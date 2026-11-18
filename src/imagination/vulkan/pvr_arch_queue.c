@@ -2358,6 +2358,35 @@ PVR_PER_ARCH(QueueSubmit2)(VkQueue _queue,
    struct vk_device *device = queue->base.device;
    VkResult result;
 
+   /* A command buffer whose recording failed (a refusal or an allocation
+    * failure: vkEndCommandBuffer returned the error and the runtime left it
+    * INVALID, as for every Mesa driver) is not executable. Submitting it is
+    * the application's error, which the runtime only asserts on
+    * (vk_queue_submit_add_command_buffer()); without asserts its half-built
+    * jobs would reach the GPU. Refuse the whole call first, with the
+    * recording's error, before any wait, signal or job is touched (the spec's
+    * rule for a failed vkQueueSubmit: semaphores and fences unaffected). */
+   if (PVR_HAS_FEATURE(&container_of(device, struct pvr_device, vk)->pdevice->dev_info, apple_g5p)) {
+      for (uint32_t i = 0; i < submitCount; i++) {
+         for (uint32_t j = 0; j < pSubmits[i].commandBufferInfoCount; j++) {
+            VK_FROM_HANDLE(vk_command_buffer, cmd, pSubmits[i].pCommandBufferInfos[j].commandBuffer);
+            if (cmd->state == MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE ||
+                cmd->state == MESA_VK_COMMAND_BUFFER_STATE_PENDING ||
+                cmd->state == MESA_VK_COMMAND_BUFFER_STATE_INITIAL)
+               continue;
+            const VkResult recorded = vk_command_buffer_get_record_result(cmd);
+            const VkResult reported = recorded == VK_ERROR_OUT_OF_DEVICE_MEMORY ? recorded
+                                                                                : VK_ERROR_OUT_OF_HOST_MEMORY;
+            static uint32_t warned;
+            if (!p_atomic_xchg(&warned, 1))
+               mesa_logw("pvr: vkQueueSubmit of a command buffer that is not executable (state %d, its recording "
+                         "failed with %s): the submission is refused with %s",
+                         cmd->state, vk_Result_to_str(recorded), vk_Result_to_str(reported));
+            return vk_error(queue, reported);
+         }
+      }
+   }
+
    result = vk_common_QueueSubmit2(_queue, submitCount, pSubmits, _fence);
    if (result == VK_SUCCESS || !vk_device_is_lost_no_report(device) ||
        !PVR_HAS_FEATURE(&container_of(device, struct pvr_device, vk)->pdevice->dev_info, apple_g5p))
