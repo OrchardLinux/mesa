@@ -5118,6 +5118,11 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
    /* FIXME: Create a separate function for everything using pass->subpasses,
     * look at cmd_buffer_begin_subpass() for example. */
    state->render_pass_info.pass = pass;
+   /* a render pass object has no dynamic render info: an earlier vkCmdBeginRendering's stays in the state
+    * after vkCmdEndRendering (its sub-command owns it), and pvr_arch_pass_info_get_hw_render() prefers it, so
+    * this pass's attachments were read with that render's hardware setup (its depth/stencil index 0 is this
+    * pass's colour attachment) */
+   state->render_pass_info.dr_info = NULL;
    state->render_pass_info.framebuffer = framebuffer;
    state->render_pass_info.rstate = framebuffer->rstate;
    state->render_pass_info.g9p_stencil_cleared = false;
