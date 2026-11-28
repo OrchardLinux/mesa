@@ -838,9 +838,12 @@ g5p_a7_clear(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwse
    const struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
    struct pvr_g5p_job *g = &job->g5p;
 
+   /* a depth/stencil attachment only with upstream's draws (PVR_G3_GFX=tri): its ZLS words are the G5P ones
+    * (pvr_arch_g5p_ds_pass()), not yet run on the A7 */
+   const bool tri = pvr_g3_tri(true);
    if (hw_render->eot_surface_count != 1 || hw_render->color_init_count != 1 ||
        hw_render->color_init[0].op != VK_ATTACHMENT_LOAD_OP_CLEAR ||
-       hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED || MAX2(hw_render->sample_count, 1) != 1)
+       (hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED && !tri) || MAX2(hw_render->sample_count, 1) != 1)
       return G5P_REFUSE(cmd_buffer, "an A7 render other than one CLEARed single-sample colour target "
                         "without depth/stencil (rung g1)");
    const struct pvr_image_view *iview = info->attachments[hw_render->eot_surfaces[0].attachment_idx];
