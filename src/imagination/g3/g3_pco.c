@@ -468,8 +468,10 @@ g3_compile_pco(void *pco, struct nir_shader *nir, struct g3_program *out)
    /* an internal program's parameters (pvr_arch_g3_compute.c's copy kernel): pool entries 0..num_params-1,
     * unified registers G3_PCO_BUFFER0 + i with no buffers, each dispatch's own values */
    const unsigned num_params = out->num_params;
+   const bool movi_consts = out->movi_consts;
    memset(out, 0, sizeof(*out));
    out->num_params = num_params;
+   out->movi_consts = movi_consts;
    out->num_pool = num_params;
    out->pco = true;
    if (nir->info.stage != MESA_SHADER_COMPUTE) {
@@ -534,7 +536,8 @@ g3_compile_pco(void *pco, struct nir_shader *nir, struct g3_program *out)
       struct pool_state ps = { .p = out, .base = G3_PCO_BUFFER0 + 2 * out->num_buffers };
       nir_shader_instructions_pass(nir, shl_to_mul, nir_metadata_control_flow, NULL);
       nir_shader_instructions_pass(nir, lower_min, nir_metadata_control_flow, NULL);
-      nir_shader_instructions_pass(nir, const_to_pool, nir_metadata_control_flow, &ps);
+      if (!out->movi_consts)
+         nir_shader_instructions_pass(nir, const_to_pool, nir_metadata_control_flow, &ps);
       nir_opt_dce(nir);
       if (ps.failed) {
          refuse(out, "more than %u 32-bit constants outside 0..31", G3_MAX_POOL);
@@ -610,13 +613,14 @@ out:
  * (G3_COPY_*: unified registers 8 + i, written by each dispatch's PDS), so one program serves every transfer.
  */
 bool
-g3_build_copy(void *pco_ctx, struct g3_program *out)
+g3_build_copy(void *pco_ctx, struct g3_program *out, const uint32_t *imm, bool bypass)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, g3_pco_nir_options(), "a7-copy");
    b.shader->info.workgroup_size[0] = 32;
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
-#define P(i) nir_load_vtxin_pco(&b, 1, nir_imm_int(&b, G3_PCO_BUFFER0 + (i)))
+   /* imm: the parameters baked in as constants (diagnostics: no parameter registers) */
+#define P(i) (imm ? nir_imm_int(&b, imm[i]) : nir_load_vtxin_pco(&b, 1, nir_imm_int(&b, G3_PCO_BUFFER0 + (i))))
    nir_def *src_lo = P(G3_COPY_SRC_LO), *src_hi = P(G3_COPY_SRC_HI);
    nir_def *dst_lo = P(G3_COPY_DST_LO), *dst_hi = P(G3_COPY_DST_HI);
    nir_def *w = P(G3_COPY_WIDTH), *h = P(G3_COPY_HEIGHT);
@@ -640,7 +644,9 @@ g3_build_copy(void *pco_ctx, struct g3_program *out)
          nir_def *soff = nir_iadd(&b, nir_imul(&b, y, sp), x4);
          nir_def *doff = nir_iadd(&b, nir_imul(&b, y, dp), x4);
          /* no carry: transfers stay within one 4 GiB window (the A7's heaps) */
-         nir_def *v = nir_load_global_2x32(&b, 1, 32, nir_vec2(&b, nir_iadd(&b, src_lo, soff), src_hi));
+         /* bypass: the ld skips the MCU cache (diagnostics) */
+         nir_def *v = nir_load_global_2x32(&b, 1, 32, nir_vec2(&b, nir_iadd(&b, src_lo, soff), src_hi),
+                                           .access = bypass ? ACCESS_COHERENT : 0);
          v = nir_bcsel(&b, nir_ine_imm(&b, mode, 0), fill, v);
          nir_store_global_2x32(&b, v, nir_vec2(&b, nir_iadd(&b, dst_lo, doff), dst_hi), .write_mask = 1);
          nir_store_var(&b, xv, nir_iadd_imm(&b, x, 32), 1);
@@ -651,6 +657,7 @@ g3_build_copy(void *pco_ctx, struct g3_program *out)
    nir_pop_loop(&b, NULL);
    nir_lower_vars_to_ssa(b.shader);
    memset(out, 0, sizeof(*out));
-   out->num_params = G3_COPY_PARAMS;
+   out->num_params = imm ? 0 : G3_COPY_PARAMS;
+   out->movi_consts = imm != NULL;
    return g3_compile_pco(pco_ctx, b.shader, out);
 }

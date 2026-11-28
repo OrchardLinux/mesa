@@ -108,6 +108,7 @@ struct g3_program {
    unsigned entry_offset;  /* the entry point's offset in code */
    unsigned num_pool;      /* 32-bit constants outside Rogue's table 0..31, from the unified store */
    unsigned num_params;    /* the first pool entries are per-dispatch parameters (internal programs) */
+   bool movi_consts;       /* input: 32-bit constants as movi32 immediates, not the pool (diagnostics) */
    uint32_t pool[G3_MAX_POOL];
    unsigned shmem_size;    /* threadgroup memory bytes per workgroup, in a buffer the dispatch allocates */
    unsigned num_buffers;
@@ -148,7 +149,7 @@ enum {
    G3_COPY_SRC_PITCH /* bytes */, G3_COPY_DST_PITCH, G3_COPY_FILL, G3_COPY_MODE /* 0 copy, 1 fill */,
    G3_COPY_PARAMS
 };
-bool g3_build_copy(void *pco_ctx, struct g3_program *out);
+bool g3_build_copy(void *pco_ctx, struct g3_program *out, const uint32_t *imm, bool bypass);
 const struct spirv_to_nir_options *g3_pco_spirv_options(void);
 const struct nir_shader_compiler_options *g3_pco_nir_options(void);
 

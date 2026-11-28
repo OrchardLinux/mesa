@@ -299,7 +299,7 @@ g3_copy_program(struct pvr_device *device, const struct g3_program **out, struct
       struct g3_program *p = vk_zalloc(&device->vk.alloc, sizeof(*p), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
       if (!p) {
          result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-      } else if (!g3_build_copy(device->pdevice->pco_ctx, p)) {
+      } else if (!g3_build_copy(device->pdevice->pco_ctx, p, NULL, getenv("PVR_G3_COPY_BYPASS") != NULL)) {
          result = vk_errorf(device, VK_ERROR_UNKNOWN, "A7 copy kernel: %s", p->refusal);
          vk_free(&device->vk.alloc, p);
       } else {
@@ -377,7 +377,30 @@ g3_cmd_copy2d(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, uint32_t w
       p->pool[G3_COPY_SRC_PITCH] = dst_pitch;
    }
 
-   result = g3_barrier(cmd, G3_ALL_STAGES, PVR_PIPELINE_STAGE_COMPUTE_BIT);
+   /* diagnostics (overlay 13): PVR_G3_COPY_IMM=1 compiles the kernel with this copy's parameters as constants
+    * and uploads it (no parameter registers); PVR_G3_COPY_NOBARRIER=1 leaves out the event barriers */
+   const bool nobarrier = getenv("PVR_G3_COPY_NOBARRIER") != NULL;
+   if (getenv("PVR_G3_COPY_IMM")) {
+      uint32_t imm[G3_COPY_PARAMS];
+      memcpy(imm, p->pool, sizeof(imm));
+      if (!g3_build_copy(cmd->device->pdevice->pco_ctx, p, imm, getenv("PVR_G3_COPY_BYPASS") != NULL)) {
+         mesa_logw("pvr/g3: the copy kernel with constants: %s", p->refusal);
+         free(p);
+         return vk_errorf(cmd, VK_ERROR_UNKNOWN, "A7 copy kernel (constants)");
+      }
+      struct pvr_suballoc_bo *ibo;
+      result = pvr_gpu_upload_usc(cmd->device, p->code, p->code_size, 64, &ibo);
+      if (result != VK_SUCCESS) {
+         free(p);
+         return result;
+      }
+      list_add(&ibo->link, &cmd->bo_list);
+      bo = ibo;
+      if (g3_dump())
+         g3_dump_bytes("copy (constants) usc", p->code, p->code_size);
+   }
+
+   result = nobarrier ? VK_SUCCESS : g3_barrier(cmd, G3_ALL_STAGES, PVR_PIPELINE_STAGE_COMPUTE_BIT);
    if (result == VK_SUCCESS)
       result = pvr_arch_cmd_buffer_start_sub_cmd(cmd, PVR_SUB_CMD_TYPE_COMPUTE);
    if (result == VK_SUCCESS) {
@@ -393,7 +416,7 @@ g3_cmd_copy2d(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, uint32_t w
          result = pvr_arch_cmd_buffer_end_sub_cmd(cmd);
    }
    free(p);
-   if (result == VK_SUCCESS)
+   if (result == VK_SUCCESS && !nobarrier)
       result = g3_barrier(cmd, PVR_PIPELINE_STAGE_COMPUTE_BIT, G3_ALL_STAGES);
    if (result == VK_SUCCESS)
       for (uint32_t i = 0; i < ARRAY_SIZE(cmd->state.barriers_needed); i++)
