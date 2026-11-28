@@ -289,23 +289,27 @@ PVR_PER_ARCH(g3_cmd_dispatch)(struct pvr_cmd_buffer *cmd, struct pvr_sub_cmd_com
  * wait for it (Zink's transfer-stage barriers name the transfer stage, which no A7 job has).
  */
 static VkResult
-g3_copy_program(struct pvr_device *device, bool fill, const struct g3_program **out, struct pvr_suballoc_bo **bo)
+g3_copy_program(struct pvr_device *device, bool fill, bool bytes, const struct g3_program **out,
+                struct pvr_suballoc_bo **bo)
 {
+   const unsigned i = fill + 2 * bytes;
    struct pvr_g5p_device *g = device->g5p;
    VkResult result = VK_SUCCESS;
 
    simple_mtx_lock(&g->clear_lock);
-   if (!g->a7_copy[fill]) {
+   if (!g->a7_copy[i]) {
       struct g3_program *p = vk_zalloc(&device->vk.alloc, sizeof(*p), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
       if (!p) {
          result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-      } else if (!g3_build_copy(device->pdevice->pco_ctx, p, NULL, getenv("PVR_G3_COPY_BYPASS") != NULL, fill)) {
+      } else if (bytes ? !g3_build_copy_bytes(device->pdevice->pco_ctx, p, fill)
+                       : !g3_build_copy(device->pdevice->pco_ctx, p, NULL, getenv("PVR_G3_COPY_BYPASS") != NULL, fill)) {
+         mesa_logw("pvr/g3: the A7 %s kernel: %s", bytes ? "byte copy" : "copy", p->refusal);
          result = vk_errorf(device, VK_ERROR_UNKNOWN, "A7 copy kernel: %s", p->refusal);
          vk_free(&device->vk.alloc, p);
       } else {
-         result = pvr_gpu_upload_usc(device, p->code, p->code_size, 64, &g->a7_copy_bo[fill]);
+         result = pvr_gpu_upload_usc(device, p->code, p->code_size, 64, &g->a7_copy_bo[i]);
          if (result == VK_SUCCESS) {
-            g->a7_copy[fill] = p;
+            g->a7_copy[i] = p;
             if (g3_dump())
                g3_dump_bytes("copy usc", p->code, p->code_size);
          } else {
@@ -313,8 +317,8 @@ g3_copy_program(struct pvr_device *device, bool fill, const struct g3_program **
          }
       }
    }
-   *out = g->a7_copy[fill];
-   *bo = g->a7_copy_bo[fill];
+   *out = g->a7_copy[i];
+   *bo = g->a7_copy_bo[i];
    simple_mtx_unlock(&g->clear_lock);
    return result;
 }
@@ -342,10 +346,18 @@ g3_cmd_copy2d(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, uint32_t w
 {
    if (!width_bytes || !height)
       return VK_SUCCESS;
-   if (width_bytes % 4 || src % 4 || dst % 4 || src_pitch % 4 || dst_pitch % 4)
-      return vk_errorf(cmd, VK_ERROR_FEATURE_NOT_PRESENT, "A7 transfer: rows of %u bytes at %#" PRIx64
-                       " -> %#" PRIx64 " (pitches %u, %u) are not whole dwords", width_bytes, src, dst, src_pitch,
-                       dst_pitch);
+   /* rows that are not whole aligned dwords (8/16-bit texels, sub-rectangles): the byte-granular kernel */
+   const bool bytes = width_bytes % 4 || (!fill && src % 4) || dst % 4 || (!fill && src_pitch % 4) || dst_pitch % 4;
+   /* rows whose edge dwords the kernel writes with a read-modify-write must not share a dword with a row it runs
+    * at the same time (tight 8/16-bit rows): every k-th row per dispatch, k rows apart by at least a dword */
+   if (bytes && height > 1 && dst_pitch < width_bytes + 3) {
+      const uint32_t k = dst_pitch ? DIV_ROUND_UP(width_bytes + 3, dst_pitch) : height;
+      VkResult result = VK_SUCCESS;
+      for (uint32_t r = 0; r < k && r < height && result == VK_SUCCESS; r++)
+         result = g3_cmd_copy2d(cmd, src + (uint64_t)r * src_pitch, dst + (uint64_t)r * dst_pitch, width_bytes,
+                                DIV_ROUND_UP(height - r, k), k * src_pitch, k * dst_pitch, fill, value);
+      return result;
+   }
    /* the kernel adds offsets to the lower words only */
    const uint64_t span = (uint64_t)(height - 1) * MAX2(src_pitch, dst_pitch) + width_bytes;
    if ((!fill && (src >> 32) != ((src + span) >> 32)) || (dst >> 32) != ((dst + span) >> 32))
@@ -353,7 +365,7 @@ g3_cmd_copy2d(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, uint32_t w
 
    const struct g3_program *proto;
    struct pvr_suballoc_bo *bo;
-   VkResult result = g3_copy_program(cmd->device, fill, &proto, &bo);
+   VkResult result = g3_copy_program(cmd->device, fill, bytes, &proto, &bo);
    if (result != VK_SUCCESS)
       return result;
    struct g3_program *p = malloc(sizeof(*p));
@@ -364,7 +376,7 @@ g3_cmd_copy2d(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, uint32_t w
    p->pool[G3_COPY_SRC_HI] = (uint32_t)(src >> 32);
    p->pool[G3_COPY_DST_LO] = (uint32_t)dst;
    p->pool[G3_COPY_DST_HI] = (uint32_t)(dst >> 32);
-   p->pool[G3_COPY_WIDTH] = width_bytes / 4;
+   p->pool[G3_COPY_WIDTH] = bytes ? width_bytes : width_bytes / 4;
    p->pool[G3_COPY_HEIGHT] = height;
    p->pool[G3_COPY_SRC_PITCH] = src_pitch;
    p->pool[G3_COPY_DST_PITCH] = dst_pitch;
@@ -380,7 +392,7 @@ g3_cmd_copy2d(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, uint32_t w
    /* diagnostics (overlay 13): PVR_G3_COPY_IMM=1 compiles the kernel with this copy's parameters as constants
     * and uploads it (no parameter registers); PVR_G3_COPY_NOBARRIER=1 leaves out the event barriers */
    const bool nobarrier = getenv("PVR_G3_COPY_NOBARRIER") != NULL;
-   if (getenv("PVR_G3_COPY_IMM")) {
+   if (getenv("PVR_G3_COPY_IMM") && !bytes) {
       uint32_t imm[G3_COPY_PARAMS];
       memcpy(imm, p->pool, sizeof(imm));
       if (!g3_build_copy(cmd->device->pdevice->pco_ctx, p, imm, getenv("PVR_G3_COPY_BYPASS") != NULL, fill)) {
@@ -475,6 +487,10 @@ PVR_PER_ARCH(g3_copy_buffer_image)(struct pvr_cmd_buffer *cmd, const struct pvr_
                            : g3_cmd_copy2d(cmd, ia, ba, w, h, pitch, rl * bpp, false, 0);
       }
    }
+   if (result != VK_SUCCESS && count)
+      mesa_logw("pvr/g3: the copy: %s, %ux%u at (%d, %d), buffer offset %" PRIu64 " row length %u",
+                vk_Format_to_str(image->vk.format), r[0].imageExtent.width, r[0].imageExtent.height,
+                r[0].imageOffset.x, r[0].imageOffset.y, (uint64_t)r[0].bufferOffset, r[0].bufferRowLength);
    g3_transfer_error(cmd, to_image ? "vkCmdCopyBufferToImage2" : "vkCmdCopyImageToBuffer2", result);
 }
 
@@ -536,11 +552,17 @@ PVR_PER_ARCH(g3_clear_color_image)(struct pvr_cmd_buffer *cmd, const struct pvr_
    VkResult result = VK_SUCCESS;
    const enum pipe_format pf = vk_format_to_pipe_format(image->vk.format);
    uint32_t word = 0;
-   if (util_format_get_blocksize(pf) != 4)
-      result = vk_errorf(cmd, VK_ERROR_FEATURE_NOT_PRESENT, "A7 clear of %s (32-bit formats only)",
+   const unsigned bs = util_format_get_blocksize(pf);
+   if (bs != 1 && bs != 2 && bs != 4)
+      result = vk_errorf(cmd, VK_ERROR_FEATURE_NOT_PRESENT, "A7 clear of %s (8-, 16- and 32-bit formats only)",
                          vk_Format_to_str(image->vk.format));
    else
       util_format_pack_rgba(pf, &word, color, 1);
+   /* the fill pattern: the texel replicated over the dword */
+   if (bs == 1)
+      word = (word & 0xff) * 0x01010101u;
+   else if (bs == 2)
+      word = (word & 0xffff) * 0x00010001u;
    for (uint32_t i = 0; i < count && result == VK_SUCCESS; i++) {
       const uint32_t levels = vk_image_subresource_level_count(&image->vk, &ranges[i]);
       const uint32_t layers = vk_image_subresource_layer_count(&image->vk, &ranges[i]);
@@ -553,7 +575,7 @@ PVR_PER_ARCH(g3_clear_color_image)(struct pvr_cmd_buffer *cmd, const struct pvr_
             result = g3_image_texel(cmd, image, ranges[i].aspectMask, level, ranges[i].baseArrayLayer + l,
                                     (VkOffset3D){ 0, 0, 0 }, &a, &pitch, &bpp);
             if (result == VK_SUCCESS)
-               result = g3_cmd_copy2d(cmd, a, a, w * 4, h, pitch, pitch, true, word);
+               result = g3_cmd_copy2d(cmd, a, a, w * bs, h, pitch, pitch, true, word);
          }
       }
    }

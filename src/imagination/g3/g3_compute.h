@@ -151,6 +151,7 @@ enum {
 };
 bool g3_nir_lower_ne(struct nir_shader *nir);
 bool g3_build_copy(void *pco_ctx, struct g3_program *out, const uint32_t *imm, bool bypass, bool fill_only);
+bool g3_build_copy_bytes(void *pco_ctx, struct g3_program *out, bool fill_only);
 const struct spirv_to_nir_options *g3_pco_spirv_options(void);
 const struct nir_shader_compiler_options *g3_pco_nir_options(void);
 

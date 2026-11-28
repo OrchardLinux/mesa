@@ -695,3 +695,89 @@ g3_build_copy(void *pco_ctx, struct g3_program *out, const uint32_t *imm, bool b
    out->movi_consts = imm != NULL;
    return g3_compile_pco(pco_ctx, b.shader, out);
 }
+
+/*
+ * The A7's byte-granular transfer kernel (pvr_arch_g3_compute.c): rows of any byte length at any byte offset
+ * and pitch (8- and 16-bit formats, sub-rectangles). Lane l writes destination dwords l, l + 32, .. of each row,
+ * built from the source bytes with shifts and masks (bitwise groups that ran: r8, pbits), and keeps the bytes of
+ * an edge dword outside the row (a read-modify-write; rows run one after another in the 32 lanes, so a dword two
+ * rows share is never written by two lanes at once). Parameters as g3_build_copy(), WIDTH in bytes; fill_only
+ * stores the 32-bit FILL pattern (already replicated for 8/16-bit texels).
+ */
+static nir_def *
+al4(nir_builder *b, nir_def *x)
+{
+   return nir_ishl_imm(b, nir_ushr_imm(b, x, 2), 2); /* x & ~3 without the constant */
+}
+
+bool
+g3_build_copy_bytes(void *pco_ctx, struct g3_program *out, bool fill_only)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, g3_pco_nir_options(), "a7-copy-bytes");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+#define P(i) nir_load_vtxin_pco(&b, 1, nir_imm_int(&b, G3_PCO_BUFFER0 + (i)))
+   nir_def *src_lo = P(G3_COPY_SRC_LO), *src_hi = P(G3_COPY_SRC_HI);
+   nir_def *dst_lo = P(G3_COPY_DST_LO), *dst_hi = P(G3_COPY_DST_HI);
+   nir_def *n = P(G3_COPY_WIDTH), *h = P(G3_COPY_HEIGHT);
+   nir_def *sp = P(G3_COPY_SRC_PITCH), *dp = P(G3_COPY_DST_PITCH);
+   nir_def *fill = P(G3_COPY_FILL);
+#undef P
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_variable *yv = nir_local_variable_create(b.impl, glsl_uint_type(), "y");
+   nir_variable *kv = nir_local_variable_create(b.impl, glsl_uint_type(), "k");
+   nir_store_var(&b, yv, nir_imm_int(&b, 0), 1);
+   nir_push_loop(&b);
+   {
+      nir_def *y = nir_load_var(&b, yv);
+      nir_break_if(&b, nir_uge(&b, y, h));
+      nir_def *db = nir_iadd(&b, dst_lo, nir_imul(&b, y, dp));      /* the row's first byte */
+      nir_def *sb = nir_iadd(&b, src_lo, nir_imul(&b, y, sp));
+      nir_def *end = nir_iadd(&b, db, n);                            /* one past its last byte */
+      nir_def *first = al4(&b, db);
+      nir_def *ndw = nir_ushr_imm(&b, nir_isub(&b, al4(&b, nir_iadd_imm(&b, end, 3)), first), 2);
+      nir_store_var(&b, kv, lane, 1);
+      nir_push_loop(&b);
+      {
+         nir_def *k = nir_load_var(&b, kv);
+         nir_break_if(&b, nir_uge(&b, k, ndw));
+         nir_def *a = nir_iadd(&b, first, nir_imul_imm(&b, k, 4));
+         nir_def *v = fill;
+         if (!fill_only) {
+            nir_def *s = nir_iadd(&b, sb, nir_isub(&b, a, db));     /* the source byte for byte 0 of this dword */
+            nir_def *s4 = al4(&b, s);
+            nir_def *sh = nir_ishl_imm(&b, nir_iand_imm(&b, s, 3), 3);
+            nir_def *aligned = nir_ult_imm(&b, sh, 1);
+            /* the dwords read stay inside the source row's (the bytes from outside it are masked off) */
+            nir_def *sfirst = al4(&b, sb);
+            nir_def *slast = al4(&b, nir_isub(&b, nir_iadd(&b, sb, n), nir_imm_int(&b, 1)));
+            nir_def *a0 = nir_bcsel(&b, nir_ult(&b, s4, sfirst), sfirst, s4);
+            nir_def *a1 = nir_bcsel(&b, aligned, a0, nir_iadd_imm(&b, s4, 4));
+            a1 = nir_bcsel(&b, nir_ult(&b, slast, a1), slast, a1);
+            nir_def *s0 = nir_load_global_2x32(&b, 1, 32, nir_vec2(&b, a0, src_hi));
+            nir_def *s1 = nir_load_global_2x32(&b, 1, 32, nir_vec2(&b, a1, src_hi));
+            nir_def *hi = nir_ishl_imm(&b, nir_ishl(&b, s1, nir_isub(&b, nir_imm_int(&b, 24), sh)), 8);
+            v = nir_ior(&b, nir_ushr(&b, s0, sh), nir_bcsel(&b, aligned, nir_imm_int(&b, 0), hi));
+         }
+         /* bytes j of this dword inside the row: lo <= j < hi */
+         nir_def *lo = nir_bcsel(&b, nir_ult(&b, a, db), nir_isub(&b, db, a), nir_imm_int(&b, 0));
+         nir_def *hi = nir_bcsel(&b, nir_ult(&b, end, nir_iadd_imm(&b, a, 4)), nir_isub(&b, end, a), nir_imm_int(&b, 4));
+         /* the row's bytes of this dword, lo <= j < hi (hi > lo), as a mask; the bytes outside it kept with a
+          * subtraction (no complement: few 32-bit constants, and an and-not is a logical op the A7 has not run) */
+         nir_def *gap = nir_imul_imm(&b, nir_isub(&b, nir_iadd_imm(&b, lo, 4), hi), 8); /* 8 * (4 - (hi - lo)) */
+         nir_def *m = nir_ishl(&b, nir_ushr(&b, nir_imm_int(&b, ~0u), gap), nir_imul_imm(&b, lo, 8));
+         nir_def *old = nir_load_global_2x32(&b, 1, 32, nir_vec2(&b, a, dst_hi));
+         nir_def *res = nir_iadd(&b, nir_isub(&b, old, nir_iand(&b, old, m)), nir_iand(&b, v, m));
+         nir_store_global_2x32(&b, res, nir_vec2(&b, a, dst_hi), .write_mask = 1);
+         nir_store_var(&b, kv, nir_iadd_imm(&b, k, 32), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_store_var(&b, yv, nir_iadd_imm(&b, y, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+   nir_lower_vars_to_ssa(b.shader);
+   memset(out, 0, sizeof(*out));
+   out->num_params = G3_COPY_PARAMS;
+   return g3_compile_pco(pco_ctx, b.shader, out);
+}

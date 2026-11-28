@@ -219,8 +219,8 @@ struct g3_program;
 struct pvr_g5p_device {
    struct pvr_g5p_programs programs;
    /* the A7's transfer kernel (pvr_arch_g3_compute.c), made at first use under clear_lock */
-   struct g3_program *a7_copy[2];       /* copy, fill */
-   struct pvr_suballoc_bo *a7_copy_bo[2];
+   struct g3_program *a7_copy[4];       /* copy, fill; then the byte-granular copy, fill */
+   struct pvr_suballoc_bo *a7_copy_bo[4];
    /* every render target dataset's local free list (pvr_arch_job_render.c) */
    struct pvr_free_list *free_list;
    /* vkCmdClearAttachments' clear quad (pvr_arch_g5p_gfx.c): its pipeline
