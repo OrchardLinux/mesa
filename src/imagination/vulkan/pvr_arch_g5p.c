@@ -645,6 +645,9 @@ PVR_PER_ARCH(g5p_device_finish)(struct pvr_device *device)
    if (device->g5p->clear_layout)
       device->vk.dispatch_table.DestroyPipelineLayout(vk_dev, device->g5p->clear_layout, NULL);
    simple_mtx_destroy(&device->g5p->clear_lock);
+   /* the A7's transfer kernel */
+   pvr_bo_suballoc_free(device->g5p->a7_copy_bo);
+   vk_free(&device->vk.alloc, device->g5p->a7_copy);
 
    if (device->g5p->free_list)
       pvr_free_list_destroy(device->g5p->free_list);

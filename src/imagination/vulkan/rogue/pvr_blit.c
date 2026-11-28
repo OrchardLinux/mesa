@@ -37,6 +37,7 @@
 #include "pvr_formats.h"
 #include "pvr_g9p.h"
 #include "pvr_g5p.h"
+#include "pvr_g3_compute.h"
 #include "pvr_hw_pass.h"
 #include "pvr_image.h"
 #include "pvr_job_transfer.h"
@@ -285,6 +286,29 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
    enum pvr_filter filter = PVR_FILTER_DONTCARE;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   /* the A7: a blit without scaling or format conversion is a copy (pvr_arch_g3_compute.c); others are refused */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3)) {
+      VkImageCopy2 c[16];
+      bool ok = src->vk.format == dst->vk.format && pBlitImageInfo->regionCount <= ARRAY_SIZE(c);
+      for (uint32_t i = 0; ok && i < pBlitImageInfo->regionCount; i++) {
+         const VkImageBlit2 *r = &pBlitImageInfo->pRegions[i];
+         const int sw = r->srcOffsets[1].x - r->srcOffsets[0].x, sh = r->srcOffsets[1].y - r->srcOffsets[0].y;
+         const int dw = r->dstOffsets[1].x - r->dstOffsets[0].x, dh = r->dstOffsets[1].y - r->dstOffsets[0].y;
+         ok = sw == dw && sh == dh && sw > 0 && sh > 0;
+         c[i] = (VkImageCopy2){ .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2, .srcSubresource = r->srcSubresource,
+                                .srcOffset = r->srcOffsets[0], .dstSubresource = r->dstSubresource,
+                                .dstOffset = r->dstOffsets[0], .extent = { sw, sh, 1 } };
+      }
+      if (ok) {
+         PVR_PER_ARCH(g3_copy_image)(cmd_buffer, src, dst, pBlitImageInfo->regionCount, c);
+      } else {
+         mesa_logw("pvr/g3: a scaling or converting blit refused (%s -> %s)", vk_Format_to_str(src->vk.format),
+                   vk_Format_to_str(dst->vk.format));
+         vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      }
+      return;
+   }
 
    /* G9P: drawn by the GPU where it can (pvr_arch_g9p_transfer.c) */
    if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) &&
@@ -887,6 +911,12 @@ void pvr_rogue_CmdCopyImage2(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
+   /* the A7: the compute copy kernel (pvr_arch_g3_compute.c) */
+   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3)) {
+      PVR_PER_ARCH(g3_copy_image)(cmd_buffer, src, dst, pCopyImageInfo->regionCount, pCopyImageInfo->pRegions);
+      return;
+   }
+
    /* G9P: drawn by the GPU where it can (pvr_arch_g9p_transfer.c) */
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p) &&
        pvr_arch_g9p_meta_copy(cmd_buffer, pCopyImageInfo))
@@ -1117,6 +1147,13 @@ void pvr_rogue_CmdCopyBufferToImage2(
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
+   /* the A7: the compute copy kernel (pvr_arch_g3_compute.c) */
+   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3)) {
+      PVR_PER_ARCH(g3_copy_buffer_image)(cmd_buffer, src, dst, true, pCopyBufferToImageInfo->regionCount,
+                                         pCopyBufferToImageInfo->pRegions);
+      return;
+   }
+
    /* G9P: drawn by the GPU where it can (pvr_arch_g9p_transfer.c) */
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p) &&
        pvr_arch_g9p_meta_upload(cmd_buffer, pCopyBufferToImageInfo))
@@ -1329,6 +1366,13 @@ void pvr_rogue_CmdCopyImageToBuffer2(
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
+   /* the A7: the compute copy kernel (pvr_arch_g3_compute.c) */
+   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3)) {
+      PVR_PER_ARCH(g3_copy_buffer_image)(cmd_buffer, dst, src, false, pCopyImageToBufferInfo->regionCount,
+                                         pCopyImageToBufferInfo->pRegions);
+      return;
+   }
+
    PVR_TRACE_BEGIN_TRANSFER(cmd_buffer, PVR_TRANSFER_OP_COPY_IMAGE_TO_BUFFER);
 
    for (uint32_t i = 0U; i < pCopyImageToBufferInfo->regionCount; i++) {
@@ -1432,6 +1476,12 @@ void pvr_rogue_CmdClearColorImage(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    VK_FROM_HANDLE(pvr_image, image, _image);
+
+   /* the A7: a fill by the compute copy kernel (pvr_arch_g3_compute.c) */
+   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3)) {
+      PVR_PER_ARCH(g3_clear_color_image)(cmd_buffer, image, pColor, rangeCount, pRanges);
+      return;
+   }
 
    /* G9P: drawn by the GPU where it can (pvr_arch_g9p_transfer.c) */
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p) &&
@@ -1623,6 +1673,10 @@ void pvr_rogue_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
       pvr_arch_cmd_buffer_upload_general(cmd_buffer, pData, dataSize, &pvr_bo);
    if (result != VK_SUCCESS)
       return;
+   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3)) {
+      PVR_PER_ARCH(g3_copy_buffer)(cmd_buffer, pvr_bo->dev_addr.addr, dst->dev_addr.addr + dstOffset, dataSize);
+      return;
+   }
 
    pvr_cmd_copy_buffer_region(cmd_buffer,
                               pvr_bo->dev_addr,
@@ -1642,6 +1696,15 @@ void pvr_rogue_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   /* the A7: the compute copy kernel (pvr_arch_g3_compute.c) */
+   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3)) {
+      for (uint32_t i = 0; i < pCopyBufferInfo->regionCount; i++)
+         PVR_PER_ARCH(g3_copy_buffer)(cmd_buffer, src->dev_addr.addr + pCopyBufferInfo->pRegions[i].srcOffset,
+                                      dst->dev_addr.addr + pCopyBufferInfo->pRegions[i].dstOffset,
+                                      pCopyBufferInfo->pRegions[i].size);
+      return;
+   }
 
    PVR_TRACE_BEGIN_TRANSFER(cmd_buffer, PVR_TRANSFER_OP_COPY_BUFFER);
 
@@ -1687,6 +1750,10 @@ void pvr_rogue_CmdFillBuffer(VkCommandBuffer commandBuffer,
     *    used."
     */
    fillSize &= ~3ULL;
+   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3)) {
+      PVR_PER_ARCH(g3_fill_buffer)(cmd_buffer, dst->dev_addr.addr + dstOffset, fillSize, data);
+      return;
+   }
 
    pvr_cmd_copy_buffer_region(cmd_buffer,
                               PVR_DEV_ADDR_INVALID,

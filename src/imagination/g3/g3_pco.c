@@ -331,7 +331,8 @@ const_to_pool(nir_builder *b, nir_instr *instr, void *data)
          return false;
    }
    unsigned i;
-   for (i = 0; i < st->p->num_pool && st->p->pool[i] != v; i++)
+   /* the first num_params entries are the caller's parameters (g3_compile_pco()), never shared */
+   for (i = st->p->num_params; i < st->p->num_pool && st->p->pool[i] != v; i++)
       ;
    if (i == st->p->num_pool) {
       if (i == G3_MAX_POOL) {
@@ -464,7 +465,12 @@ g3_compile_pco(void *pco, struct nir_shader *nir, struct g3_program *out)
    struct lower_state st = { .p = out };
    bool ok = false;
 
+   /* an internal program's parameters (pvr_arch_g3_compute.c's copy kernel): pool entries 0..num_params-1,
+    * unified registers G3_PCO_BUFFER0 + i with no buffers, each dispatch's own values */
+   const unsigned num_params = out->num_params;
    memset(out, 0, sizeof(*out));
+   out->num_params = num_params;
+   out->num_pool = num_params;
    out->pco = true;
    if (nir->info.stage != MESA_SHADER_COMPUTE) {
       refuse(out, "a non-compute shader");
@@ -595,4 +601,56 @@ g3_compile_pco(void *pco, struct nir_shader *nir, struct g3_program *out)
 out:
    ralloc_free(mem_ctx);
    return ok;
+}
+
+/*
+ * The A7's transfer kernel (pvr_arch_g3_compute.c g3_cmd_copy()): one workgroup of 32 lanes copies or fills a 2D
+ * region of dwords, lane l taking the dwords l, l + 32, .. of each row, rows one after another. Only forms that
+ * ran on the J71: ld/st with a wdf, loops on a tst ge (ploop), imadd, movc. Its parameters are pool entries
+ * (G3_COPY_*: unified registers 8 + i, written by each dispatch's PDS), so one program serves every transfer.
+ */
+bool
+g3_build_copy(void *pco_ctx, struct g3_program *out)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, g3_pco_nir_options(), "a7-copy");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+#define P(i) nir_load_vtxin_pco(&b, 1, nir_imm_int(&b, G3_PCO_BUFFER0 + (i)))
+   nir_def *src_lo = P(G3_COPY_SRC_LO), *src_hi = P(G3_COPY_SRC_HI);
+   nir_def *dst_lo = P(G3_COPY_DST_LO), *dst_hi = P(G3_COPY_DST_HI);
+   nir_def *w = P(G3_COPY_WIDTH), *h = P(G3_COPY_HEIGHT);
+   nir_def *sp = P(G3_COPY_SRC_PITCH), *dp = P(G3_COPY_DST_PITCH);
+   nir_def *fill = P(G3_COPY_FILL), *mode = P(G3_COPY_MODE);
+#undef P
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_variable *yv = nir_local_variable_create(b.impl, glsl_uint_type(), "y");
+   nir_variable *xv = nir_local_variable_create(b.impl, glsl_uint_type(), "x");
+   nir_store_var(&b, yv, nir_imm_int(&b, 0), 1);
+   nir_push_loop(&b);
+   {
+      nir_def *y = nir_load_var(&b, yv);
+      nir_break_if(&b, nir_uge(&b, y, h));
+      nir_store_var(&b, xv, lane, 1);
+      nir_push_loop(&b);
+      {
+         nir_def *x = nir_load_var(&b, xv);
+         nir_break_if(&b, nir_uge(&b, x, w));
+         nir_def *x4 = nir_imul_imm(&b, x, 4);
+         nir_def *soff = nir_iadd(&b, nir_imul(&b, y, sp), x4);
+         nir_def *doff = nir_iadd(&b, nir_imul(&b, y, dp), x4);
+         /* no carry: transfers stay within one 4 GiB window (the A7's heaps) */
+         nir_def *v = nir_load_global_2x32(&b, 1, 32, nir_vec2(&b, nir_iadd(&b, src_lo, soff), src_hi));
+         v = nir_bcsel(&b, nir_ine_imm(&b, mode, 0), fill, v);
+         nir_store_global_2x32(&b, v, nir_vec2(&b, nir_iadd(&b, dst_lo, doff), dst_hi), .write_mask = 1);
+         nir_store_var(&b, xv, nir_iadd_imm(&b, x, 32), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_store_var(&b, yv, nir_iadd_imm(&b, y, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+   nir_lower_vars_to_ssa(b.shader);
+   memset(out, 0, sizeof(*out));
+   out->num_params = G3_COPY_PARAMS;
+   return g3_compile_pco(pco_ctx, b.shader, out);
 }

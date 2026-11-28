@@ -23,6 +23,16 @@ VkResult PVR_PER_ARCH(g3_compute_pipeline_compile)(struct pvr_device *, const Vk
                                                    struct pvr_compute_pipeline *);
 VkResult PVR_PER_ARCH(g3_cmd_dispatch)(struct pvr_cmd_buffer *, struct pvr_sub_cmd_compute *, uint64_t,
                                        const uint32_t[3], const uint32_t[3]);
+struct pvr_buffer;
+struct pvr_image;
+void PVR_PER_ARCH(g3_copy_buffer_image)(struct pvr_cmd_buffer *, const struct pvr_buffer *, const struct pvr_image *,
+                                        bool to_image, uint32_t, const VkBufferImageCopy2 *);
+void PVR_PER_ARCH(g3_copy_image)(struct pvr_cmd_buffer *, const struct pvr_image *, const struct pvr_image *, uint32_t,
+                                 const VkImageCopy2 *);
+void PVR_PER_ARCH(g3_copy_buffer)(struct pvr_cmd_buffer *, uint64_t src, uint64_t dst, uint64_t size);
+void PVR_PER_ARCH(g3_fill_buffer)(struct pvr_cmd_buffer *, uint64_t dst, uint64_t size, uint32_t value);
+void PVR_PER_ARCH(g3_clear_color_image)(struct pvr_cmd_buffer *, const struct pvr_image *, const VkClearColorValue *,
+                                        uint32_t, const VkImageSubresourceRange *);
 #   define pvr_arch_g3_compute_pipeline_compile PVR_PER_ARCH(g3_compute_pipeline_compile)
 #   define pvr_arch_g3_cmd_dispatch PVR_PER_ARCH(g3_cmd_dispatch)
 #endif

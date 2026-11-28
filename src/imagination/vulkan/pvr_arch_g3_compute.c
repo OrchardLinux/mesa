@@ -29,6 +29,12 @@
 #include "pvr_device.h"
 #include "pvr_g3_compute.h"
 #include "pvr_g5p.h"
+#include "pvr_buffer.h"
+#include "pvr_image.h"
+#include "vk_format.h"
+#include "vk_log.h"
+#include "util/format/u_format.h"
+#include "util/u_math.h"
 #include "pvr_physical_device.h"
 #include "pvr_pipeline.h"
 #include "g9p_compile.h"
@@ -272,4 +278,261 @@ PVR_PER_ARCH(g3_cmd_dispatch)(struct pvr_cmd_buffer *cmd, struct pvr_sub_cmd_com
    }
    sub->g5p_kernel_since_end = true;
    return VK_SUCCESS;
+}
+
+/* ---- transfers on the A7 (vkCmdCopy*, vkCmdFillBuffer, vkCmdUpdateBuffer, vkCmdClearColorImage, 1:1 blits) ----
+ *
+ * The A8's transfer programs are Apple-agx1 code, so on the A7 every transfer is a compute job of the A7's copy
+ * kernel (g3/g3_pco.c g3_build_copy(): 32 lanes copy or fill a 2D region of dwords). Images are linear on the A7
+ * (pvr_image.c), so a region is rows of bytes at the image's pitch. Regions whose rows are not whole dwords are
+ * refused. An event barrier before the job waits for every earlier job, and one after it makes every later job
+ * wait for it (Zink's transfer-stage barriers name the transfer stage, which no A7 job has).
+ */
+static VkResult
+g3_copy_program(struct pvr_device *device, const struct g3_program **out, struct pvr_suballoc_bo **bo)
+{
+   struct pvr_g5p_device *g = device->g5p;
+   VkResult result = VK_SUCCESS;
+
+   simple_mtx_lock(&g->clear_lock);
+   if (!g->a7_copy) {
+      struct g3_program *p = vk_zalloc(&device->vk.alloc, sizeof(*p), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (!p) {
+         result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      } else if (!g3_build_copy(device->pdevice->pco_ctx, p)) {
+         result = vk_errorf(device, VK_ERROR_UNKNOWN, "A7 copy kernel: %s", p->refusal);
+         vk_free(&device->vk.alloc, p);
+      } else {
+         result = pvr_gpu_upload_usc(device, p->code, p->code_size, 64, &g->a7_copy_bo);
+         if (result == VK_SUCCESS) {
+            g->a7_copy = p;
+            if (g3_dump())
+               g3_dump_bytes("copy usc", p->code, p->code_size);
+         } else {
+            vk_free(&device->vk.alloc, p);
+         }
+      }
+   }
+   *out = g->a7_copy;
+   *bo = g->a7_copy_bo;
+   simple_mtx_unlock(&g->clear_lock);
+   return result;
+}
+
+static VkResult
+g3_barrier(struct pvr_cmd_buffer *cmd, uint32_t wait_for, uint32_t wait_at)
+{
+   VkResult result = pvr_arch_cmd_buffer_start_sub_cmd(cmd, PVR_SUB_CMD_TYPE_EVENT);
+   if (result != VK_SUCCESS)
+      return result;
+   cmd->state.current_sub_cmd->event = (struct pvr_sub_cmd_event){
+      .type = PVR_EVENT_TYPE_BARRIER,
+      .barrier = { .wait_for_stage_mask = wait_for, .wait_at_stage_mask = wait_at },
+   };
+   return pvr_arch_cmd_buffer_end_sub_cmd(cmd);
+}
+
+#define G3_ALL_STAGES (PVR_PIPELINE_STAGE_ALL_GRAPHICS_BITS | PVR_PIPELINE_STAGE_TRANSFER_BIT | \
+                       PVR_PIPELINE_STAGE_COMPUTE_BIT)
+
+/* one 2D dword copy (fill: mode 1) as its own compute job */
+static VkResult
+g3_cmd_copy2d(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, uint32_t width_bytes, uint32_t height,
+              uint32_t src_pitch, uint32_t dst_pitch, bool fill, uint32_t value)
+{
+   if (!width_bytes || !height)
+      return VK_SUCCESS;
+   if (width_bytes % 4 || src % 4 || dst % 4 || src_pitch % 4 || dst_pitch % 4)
+      return vk_errorf(cmd, VK_ERROR_FEATURE_NOT_PRESENT, "A7 transfer: rows of %u bytes at %#" PRIx64
+                       " -> %#" PRIx64 " (pitches %u, %u) are not whole dwords", width_bytes, src, dst, src_pitch,
+                       dst_pitch);
+   /* the kernel adds offsets to the lower words only */
+   const uint64_t span = (uint64_t)(height - 1) * MAX2(src_pitch, dst_pitch) + width_bytes;
+   if ((!fill && (src >> 32) != ((src + span) >> 32)) || (dst >> 32) != ((dst + span) >> 32))
+      return vk_errorf(cmd, VK_ERROR_FEATURE_NOT_PRESENT, "A7 transfer: a region across a 4 GiB boundary");
+
+   const struct g3_program *proto;
+   struct pvr_suballoc_bo *bo;
+   VkResult result = g3_copy_program(cmd->device, &proto, &bo);
+   if (result != VK_SUCCESS)
+      return result;
+   struct g3_program *p = malloc(sizeof(*p));
+   if (!p)
+      return vk_error(cmd, VK_ERROR_OUT_OF_HOST_MEMORY);
+   memcpy(p, proto, sizeof(*p));
+   p->pool[G3_COPY_SRC_LO] = (uint32_t)src;
+   p->pool[G3_COPY_SRC_HI] = (uint32_t)(src >> 32);
+   p->pool[G3_COPY_DST_LO] = (uint32_t)dst;
+   p->pool[G3_COPY_DST_HI] = (uint32_t)(dst >> 32);
+   p->pool[G3_COPY_WIDTH] = width_bytes / 4;
+   p->pool[G3_COPY_HEIGHT] = height;
+   p->pool[G3_COPY_SRC_PITCH] = src_pitch;
+   p->pool[G3_COPY_DST_PITCH] = dst_pitch;
+   p->pool[G3_COPY_FILL] = value;
+   p->pool[G3_COPY_MODE] = fill;
+   if (fill) {
+      /* the kernel still loads (and discards) the source: let it read the destination */
+      p->pool[G3_COPY_SRC_LO] = (uint32_t)dst;
+      p->pool[G3_COPY_SRC_HI] = (uint32_t)(dst >> 32);
+      p->pool[G3_COPY_SRC_PITCH] = dst_pitch;
+   }
+
+   result = g3_barrier(cmd, G3_ALL_STAGES, PVR_PIPELINE_STAGE_COMPUTE_BIT);
+   if (result == VK_SUCCESS)
+      result = pvr_arch_cmd_buffer_start_sub_cmd(cmd, PVR_SUB_CMD_TYPE_COMPUTE);
+   if (result == VK_SUCCESS) {
+      struct pvr_compute_pipeline fake = { 0 };
+      const struct pvr_compute_pipeline *saved = cmd->state.compute_pipeline;
+      fake.g3 = p;
+      fake.g9p.shader_bo = bo;
+      cmd->state.compute_pipeline = &fake;
+      result = PVR_PER_ARCH(g3_cmd_dispatch)(cmd, &cmd->state.current_sub_cmd->compute, 0,
+                                             (const uint32_t[3]){ 0, 0, 0 }, (const uint32_t[3]){ 1, 1, 1 });
+      cmd->state.compute_pipeline = saved;
+      if (result == VK_SUCCESS)
+         result = pvr_arch_cmd_buffer_end_sub_cmd(cmd);
+   }
+   free(p);
+   if (result == VK_SUCCESS)
+      result = g3_barrier(cmd, PVR_PIPELINE_STAGE_COMPUTE_BIT, G3_ALL_STAGES);
+   if (result == VK_SUCCESS)
+      for (uint32_t i = 0; i < ARRAY_SIZE(cmd->state.barriers_needed); i++)
+         cmd->state.barriers_needed[i] |= PVR_PIPELINE_STAGE_TRANSFER_BIT | PVR_PIPELINE_STAGE_COMPUTE_BIT;
+   return result;
+}
+
+/* a linear image's subresource: the address of texel (x, y) of layer `layer` and its row pitch in bytes */
+static VkResult
+g3_image_texel(struct pvr_cmd_buffer *cmd, const struct pvr_image *image, VkImageAspectFlags aspect,
+               uint32_t level, uint32_t layer, VkOffset3D o, uint64_t *addr, uint32_t *pitch, uint32_t *bpp)
+{
+   if (image->memlayout != PVR_MEMLAYOUT_LINEAR || o.z || vk_format_is_compressed(image->vk.format) ||
+       vk_format_is_depth_or_stencil(image->vk.format) || image->plane_count != 1)
+      return vk_errorf(cmd, VK_ERROR_FEATURE_NOT_PRESENT,
+                       "A7 transfer: a %s image (linear single-plane 2D colour images only)",
+                       vk_Format_to_str(image->vk.format));
+   const struct pvr_image_plane *plane = pvr_single_plane_const(image);
+   const struct pvr_mip_level *l = &plane->mip_levels[level];
+   *bpp = vk_format_get_blocksize(image->vk.format);
+   *pitch = l->pitch;
+   *addr = image->dev_addr.addr + plane->offset + l->offset + (uint64_t)layer * plane->layer_size +
+           (uint64_t)o.y * l->pitch + (uint64_t)o.x * *bpp;
+   return VK_SUCCESS;
+}
+
+static void
+g3_transfer_error(struct pvr_cmd_buffer *cmd, const char *what, VkResult result)
+{
+   if (result == VK_SUCCESS)
+      return;
+   mesa_logw("pvr/g3: %s refused or failed (%d)", what, result);
+   vk_command_buffer_set_error(&cmd->vk, result);
+}
+
+void
+PVR_PER_ARCH(g3_copy_buffer_image)(struct pvr_cmd_buffer *cmd, const struct pvr_buffer *buffer,
+                                   const struct pvr_image *image, bool to_image, uint32_t count,
+                                   const VkBufferImageCopy2 *r)
+{
+   VkResult result = VK_SUCCESS;
+   for (uint32_t i = 0; i < count && result == VK_SUCCESS; i++) {
+      for (uint32_t l = 0; l < vk_image_subresource_layer_count(&image->vk, &r[i].imageSubresource) &&
+                           result == VK_SUCCESS; l++) {
+         uint64_t ia;
+         uint32_t pitch, bpp;
+         result = g3_image_texel(cmd, image, r[i].imageSubresource.aspectMask, r[i].imageSubresource.mipLevel,
+                                 r[i].imageSubresource.baseArrayLayer + l, r[i].imageOffset, &ia, &pitch, &bpp);
+         if (result != VK_SUCCESS)
+            break;
+         const uint32_t rl = r[i].bufferRowLength ? r[i].bufferRowLength : r[i].imageExtent.width;
+         const uint32_t ih = r[i].bufferImageHeight ? r[i].bufferImageHeight : r[i].imageExtent.height;
+         const uint64_t ba = buffer->dev_addr.addr + r[i].bufferOffset + (uint64_t)l * rl * ih * bpp;
+         const uint32_t w = r[i].imageExtent.width * bpp, h = r[i].imageExtent.height * r[i].imageExtent.depth;
+         result = to_image ? g3_cmd_copy2d(cmd, ba, ia, w, h, rl * bpp, pitch, false, 0)
+                           : g3_cmd_copy2d(cmd, ia, ba, w, h, pitch, rl * bpp, false, 0);
+      }
+   }
+   g3_transfer_error(cmd, to_image ? "vkCmdCopyBufferToImage2" : "vkCmdCopyImageToBuffer2", result);
+}
+
+void
+PVR_PER_ARCH(g3_copy_image)(struct pvr_cmd_buffer *cmd, const struct pvr_image *src, const struct pvr_image *dst,
+                            uint32_t count, const VkImageCopy2 *r)
+{
+   VkResult result = VK_SUCCESS;
+   for (uint32_t i = 0; i < count && result == VK_SUCCESS; i++) {
+      const uint32_t layers = vk_image_subresource_layer_count(&src->vk, &r[i].srcSubresource);
+      for (uint32_t l = 0; l < layers && result == VK_SUCCESS; l++) {
+         uint64_t sa, da;
+         uint32_t sp, dp, sb, db;
+         result = g3_image_texel(cmd, src, r[i].srcSubresource.aspectMask, r[i].srcSubresource.mipLevel,
+                                 r[i].srcSubresource.baseArrayLayer + l, r[i].srcOffset, &sa, &sp, &sb);
+         if (result == VK_SUCCESS)
+            result = g3_image_texel(cmd, dst, r[i].dstSubresource.aspectMask, r[i].dstSubresource.mipLevel,
+                                    r[i].dstSubresource.baseArrayLayer + l, r[i].dstOffset, &da, &dp, &db);
+         if (result == VK_SUCCESS && sb != db)
+            result = vk_errorf(cmd, VK_ERROR_FEATURE_NOT_PRESENT, "A7 image copy between %u and %u bytes a texel",
+                               sb, db);
+         if (result == VK_SUCCESS)
+            result = g3_cmd_copy2d(cmd, sa, da, r[i].extent.width * sb, r[i].extent.height, sp, dp, false, 0);
+      }
+   }
+   g3_transfer_error(cmd, "vkCmdCopyImage2", result);
+}
+
+void
+PVR_PER_ARCH(g3_copy_buffer)(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, uint64_t size)
+{
+   VkResult result = VK_SUCCESS;
+   /* rows of at most 64 KiB, so that a row's offsets stay small */
+   const uint64_t row = 65536;
+   if (size >= row)
+      result = g3_cmd_copy2d(cmd, src, dst, row, size / row, row, row, false, 0);
+   if (result == VK_SUCCESS && size % row)
+      result = g3_cmd_copy2d(cmd, src + size / row * row, dst + size / row * row, size % row, 1, 0, 0, false, 0);
+   g3_transfer_error(cmd, "a buffer copy", result);
+}
+
+void
+PVR_PER_ARCH(g3_fill_buffer)(struct pvr_cmd_buffer *cmd, uint64_t dst, uint64_t size, uint32_t value)
+{
+   VkResult result = VK_SUCCESS;
+   const uint64_t row = 65536;
+   if (size >= row)
+      result = g3_cmd_copy2d(cmd, dst, dst, row, size / row, row, row, true, value);
+   if (result == VK_SUCCESS && size % row)
+      result = g3_cmd_copy2d(cmd, dst, dst + size / row * row, size % row, 1, 0, 0, true, value);
+   g3_transfer_error(cmd, "vkCmdFillBuffer", result);
+}
+
+void
+PVR_PER_ARCH(g3_clear_color_image)(struct pvr_cmd_buffer *cmd, const struct pvr_image *image,
+                                   const VkClearColorValue *color, uint32_t count,
+                                   const VkImageSubresourceRange *ranges)
+{
+   VkResult result = VK_SUCCESS;
+   const enum pipe_format pf = vk_format_to_pipe_format(image->vk.format);
+   uint32_t word = 0;
+   if (util_format_get_blocksize(pf) != 4)
+      result = vk_errorf(cmd, VK_ERROR_FEATURE_NOT_PRESENT, "A7 clear of %s (32-bit formats only)",
+                         vk_Format_to_str(image->vk.format));
+   else
+      util_format_pack_rgba(pf, &word, color, 1);
+   for (uint32_t i = 0; i < count && result == VK_SUCCESS; i++) {
+      const uint32_t levels = vk_image_subresource_level_count(&image->vk, &ranges[i]);
+      const uint32_t layers = vk_image_subresource_layer_count(&image->vk, &ranges[i]);
+      for (uint32_t m = 0; m < levels && result == VK_SUCCESS; m++) {
+         const uint32_t level = ranges[i].baseMipLevel + m;
+         const uint32_t w = u_minify(image->vk.extent.width, level), h = u_minify(image->vk.extent.height, level);
+         for (uint32_t l = 0; l < layers && result == VK_SUCCESS; l++) {
+            uint64_t a;
+            uint32_t pitch, bpp;
+            result = g3_image_texel(cmd, image, ranges[i].aspectMask, level, ranges[i].baseArrayLayer + l,
+                                    (VkOffset3D){ 0, 0, 0 }, &a, &pitch, &bpp);
+            if (result == VK_SUCCESS)
+               result = g3_cmd_copy2d(cmd, a, a, w * 4, h, pitch, pitch, true, word);
+         }
+      }
+   }
+   g3_transfer_error(cmd, "vkCmdClearColorImage", result);
 }

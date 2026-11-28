@@ -58,6 +58,10 @@ static void pvr_image_init_memlayout(const struct pvr_device *device,
       if (image->vk.wsi_legacy_scanout ||
           vk_format_get_ycbcr_info(image->vk.format))
          image->memlayout = PVR_MEMLAYOUT_LINEAR;
+      /* the A7: every image linear. Its transfers are compute copies of rows (pvr_arch_g3_compute.c), and the PBE
+       * stores linear targets right (J71: gclear, gtri). */
+      else if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3))
+         image->memlayout = PVR_MEMLAYOUT_LINEAR;
       /*
        * G9P: single-level 2D colour images linear. Their uploads (a
        * compositor's window contents through Zink) are then row copies

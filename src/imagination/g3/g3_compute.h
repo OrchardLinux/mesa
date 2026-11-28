@@ -107,6 +107,7 @@ struct g3_program {
    unsigned usc_temps;     /* USC temporaries the program allocates */
    unsigned entry_offset;  /* the entry point's offset in code */
    unsigned num_pool;      /* 32-bit constants outside Rogue's table 0..31, from the unified store */
+   unsigned num_params;    /* the first pool entries are per-dispatch parameters (internal programs) */
    uint32_t pool[G3_MAX_POOL];
    unsigned shmem_size;    /* threadgroup memory bytes per workgroup, in a buffer the dispatch allocates */
    unsigned num_buffers;
@@ -140,6 +141,14 @@ unsigned g3_pds_data(const struct g3_program *p, uint32_t usc_offset, const uint
  * from spirv_to_nir with g3_pco_spirv_options()/g3_pco_nir_options().
  */
 bool g3_compile_pco(void *pco_ctx, struct nir_shader *nir, struct g3_program *out);
+
+/* The A7's transfer kernel (g3_pco.c): its parameters, pool entries 0..G3_COPY_PARAMS-1 */
+enum {
+   G3_COPY_SRC_LO, G3_COPY_SRC_HI, G3_COPY_DST_LO, G3_COPY_DST_HI, G3_COPY_WIDTH /* dwords */, G3_COPY_HEIGHT,
+   G3_COPY_SRC_PITCH /* bytes */, G3_COPY_DST_PITCH, G3_COPY_FILL, G3_COPY_MODE /* 0 copy, 1 fill */,
+   G3_COPY_PARAMS
+};
+bool g3_build_copy(void *pco_ctx, struct g3_program *out);
 const struct spirv_to_nir_options *g3_pco_spirv_options(void);
 const struct nir_shader_compiler_options *g3_pco_nir_options(void);
 
