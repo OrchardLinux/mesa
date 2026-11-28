@@ -271,14 +271,18 @@ struct pvr_g5p_job {
 };
 
 /*
- * The A7 (apple_g3): render jobs are not built unless PVR_G3_GFX is set (GRAPHICS-PLAN.md phase B, rung g0):
+ * The A7 (apple_g3): PVR_G3_GFX picks the render path (default tri; off: no render jobs). It began as rung g0:
  * "ta" admits a render pass and submits its geometry job alone, with the TA state program a Rogue nop.end
  * (pvr_arch_g5p.c); no background, end of tile or fragment job, no graphics pipeline. NULL when unset.
  */
 static inline const char *pvr_g3_gfx(void)
 {
+   /* default "tri": the full path ran on the J71 (clears, draws, textures, depth, LOAD, blending, Zink and an
+    * on-screen demo, a7test overlays 8-19); PVR_G3_GFX=off makes the A7 compute only again */
    const char *v = getenv("PVR_G3_GFX");
-   return v && *v ? v : NULL;
+   if (!v || !*v)
+      return "tri";
+   return strcmp(v, "off") ? v : NULL;
 }
 
 /* The A7, PVR_G3_GFX=tri (rung g2): graphics pipelines and draws take upstream's Rogue path (pco vertex and
