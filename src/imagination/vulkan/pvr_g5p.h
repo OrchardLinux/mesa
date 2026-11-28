@@ -267,6 +267,7 @@ struct pvr_g5p_job {
    bool a7_clear;               /* the A7, PVR_G3_GFX=clear: Rogue background and end of tile (g5p_a7_clear()) */
    bool a7_pbe_a8;              /* the A7, PVR_G3_A7_PBE=a8: the A8's PBE register words (diagnostics) */
    bool a7_load;                /* the A7: a LOADed target, upstream's load-op background */
+   uint64_t a7_bgnd1;           /* the A7's load op: PDS_BGRND1_BASE, its texture state's data */
 };
 
 /*

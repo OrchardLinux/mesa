@@ -1735,7 +1735,7 @@ PVR_PER_ARCH(g5p_frag_stream)(const struct pvr_device *device, const struct pvr_
    const uint32_t restore[4] = { G5P_RESTORE0, g5p_mrt_restore1(g->targets), 0, 0 };
    STATIC_ASSERT(PVR_G5P_MSAA_FLAG_RESOLVE == G5P_FRAG_MSAA_RESOLVE);
 
-   g5p_put64(&s, 0); /* PDS_BGRND1_BASE: no background texture state */
+   g5p_put64(&s, g->a7_load ? g->a7_bgnd1 : 0); /* PDS_BGRND1_BASE: the A7 load op's texture state, else none */
    g5p_put(&s, zls.zls, sizeof(zls.zls), 8);
    g5p_put64(&s, ms.positions);
    g5p_put(&s, g->background, sizeof(g->background), 8);

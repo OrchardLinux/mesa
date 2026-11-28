@@ -1912,11 +1912,14 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                                                         &job->view_state);
       if (result != VK_SUCCESS)
          return result;
-      /* the A7 (g5p_a7_clear()): BGRND0, BGRND1 (texture data), BGRND3 into the G5P background words */
+      /* the A7 (g5p_a7_clear()): BGRND0 and BGRND3 into the G5P background words (the kernel's record +0xb0 and
+       * +0xc8; words 2-3 are not read), BGRND1 (the texture state's data) into the stream's own PDS_BGRND1_BASE
+       * (record +0xb8). In words 2-3 it was lost and the load program's texture DMA hung the 3D (overlay 18). */
       if (PVR_HAS_FEATURE(dev_info, apple_g3) && job->g5p.a7_load) {
          const uint64_t *r = job->view_state.view[0].pds_bgnd_reg_values;
-         const uint64_t bg[4] = { r[0], r[1], 0, r[2] };
+         const uint64_t bg[4] = { r[0], 0, 0, r[2] };
          memcpy(job->g5p.background, bg, sizeof(bg));
+         job->g5p.a7_bgnd1 = r[1];
       }
 
       job->enable_bg_tag = render_pass_info->enable_bg_tag;
