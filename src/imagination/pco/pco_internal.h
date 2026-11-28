@@ -1851,6 +1851,7 @@ bool pco_cf(pco_shader *shader);
 bool pco_dce(pco_shader *shader);
 bool pco_post_ra_legalize(pco_shader *shader);
 bool pco_pre_ra_legalize(pco_shader *shader);
+bool pco_a7_ld_addr_live(pco_shader *shader);
 bool pco_end(pco_shader *shader);
 bool pco_group_instrs(pco_shader *shader);
 bool pco_index(pco_shader *shader, bool skip_ssa);
