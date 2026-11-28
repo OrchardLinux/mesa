@@ -289,23 +289,23 @@ PVR_PER_ARCH(g3_cmd_dispatch)(struct pvr_cmd_buffer *cmd, struct pvr_sub_cmd_com
  * wait for it (Zink's transfer-stage barriers name the transfer stage, which no A7 job has).
  */
 static VkResult
-g3_copy_program(struct pvr_device *device, const struct g3_program **out, struct pvr_suballoc_bo **bo)
+g3_copy_program(struct pvr_device *device, bool fill, const struct g3_program **out, struct pvr_suballoc_bo **bo)
 {
    struct pvr_g5p_device *g = device->g5p;
    VkResult result = VK_SUCCESS;
 
    simple_mtx_lock(&g->clear_lock);
-   if (!g->a7_copy) {
+   if (!g->a7_copy[fill]) {
       struct g3_program *p = vk_zalloc(&device->vk.alloc, sizeof(*p), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
       if (!p) {
          result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-      } else if (!g3_build_copy(device->pdevice->pco_ctx, p, NULL, getenv("PVR_G3_COPY_BYPASS") != NULL)) {
+      } else if (!g3_build_copy(device->pdevice->pco_ctx, p, NULL, getenv("PVR_G3_COPY_BYPASS") != NULL, fill)) {
          result = vk_errorf(device, VK_ERROR_UNKNOWN, "A7 copy kernel: %s", p->refusal);
          vk_free(&device->vk.alloc, p);
       } else {
-         result = pvr_gpu_upload_usc(device, p->code, p->code_size, 64, &g->a7_copy_bo);
+         result = pvr_gpu_upload_usc(device, p->code, p->code_size, 64, &g->a7_copy_bo[fill]);
          if (result == VK_SUCCESS) {
-            g->a7_copy = p;
+            g->a7_copy[fill] = p;
             if (g3_dump())
                g3_dump_bytes("copy usc", p->code, p->code_size);
          } else {
@@ -313,8 +313,8 @@ g3_copy_program(struct pvr_device *device, const struct g3_program **out, struct
          }
       }
    }
-   *out = g->a7_copy;
-   *bo = g->a7_copy_bo;
+   *out = g->a7_copy[fill];
+   *bo = g->a7_copy_bo[fill];
    simple_mtx_unlock(&g->clear_lock);
    return result;
 }
@@ -353,7 +353,7 @@ g3_cmd_copy2d(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, uint32_t w
 
    const struct g3_program *proto;
    struct pvr_suballoc_bo *bo;
-   VkResult result = g3_copy_program(cmd->device, &proto, &bo);
+   VkResult result = g3_copy_program(cmd->device, fill, &proto, &bo);
    if (result != VK_SUCCESS)
       return result;
    struct g3_program *p = malloc(sizeof(*p));
@@ -383,7 +383,7 @@ g3_cmd_copy2d(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, uint32_t w
    if (getenv("PVR_G3_COPY_IMM")) {
       uint32_t imm[G3_COPY_PARAMS];
       memcpy(imm, p->pool, sizeof(imm));
-      if (!g3_build_copy(cmd->device->pdevice->pco_ctx, p, imm, getenv("PVR_G3_COPY_BYPASS") != NULL)) {
+      if (!g3_build_copy(cmd->device->pdevice->pco_ctx, p, imm, getenv("PVR_G3_COPY_BYPASS") != NULL, fill)) {
          mesa_logw("pvr/g3: the copy kernel with constants: %s", p->refusal);
          free(p);
          return vk_errorf(cmd, VK_ERROR_UNKNOWN, "A7 copy kernel (constants)");

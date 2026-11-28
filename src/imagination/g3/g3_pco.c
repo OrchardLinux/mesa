@@ -613,7 +613,7 @@ out:
  * (G3_COPY_*: unified registers 8 + i, written by each dispatch's PDS), so one program serves every transfer.
  */
 bool
-g3_build_copy(void *pco_ctx, struct g3_program *out, const uint32_t *imm, bool bypass)
+g3_build_copy(void *pco_ctx, struct g3_program *out, const uint32_t *imm, bool bypass, bool fill_only)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, g3_pco_nir_options(), "a7-copy");
    b.shader->info.workgroup_size[0] = 32;
@@ -644,10 +644,12 @@ g3_build_copy(void *pco_ctx, struct g3_program *out, const uint32_t *imm, bool b
          nir_def *soff = nir_iadd(&b, nir_imul(&b, y, sp), x4);
          nir_def *doff = nir_iadd(&b, nir_imul(&b, y, dp), x4);
          /* no carry: transfers stay within one 4 GiB window (the A7's heaps) */
-         /* bypass: the ld skips the MCU cache (diagnostics) */
-         nir_def *v = nir_load_global_2x32(&b, 1, 32, nir_vec2(&b, nir_iadd(&b, src_lo, soff), src_hi),
-                                           .access = bypass ? ACCESS_COHERENT : 0);
-         v = nir_bcsel(&b, nir_ine_imm(&b, mode, 0), fill, v);
+         /* bypass: the ld skips the MCU cache (diagnostics). Copy and fill are two programs: with one, a select on
+          * the mode register (tst ne, movc) stored the fill value in copy mode on the J71 (overlays 12-14) */
+         (void)mode;
+         nir_def *v = fill_only ? fill
+                                : nir_load_global_2x32(&b, 1, 32, nir_vec2(&b, nir_iadd(&b, src_lo, soff), src_hi),
+                                                       .access = bypass ? ACCESS_COHERENT : 0);
          nir_store_global_2x32(&b, v, nir_vec2(&b, nir_iadd(&b, dst_lo, doff), dst_hi), .write_mask = 1);
          nir_store_var(&b, xv, nir_iadd_imm(&b, x, 32), 1);
       }
