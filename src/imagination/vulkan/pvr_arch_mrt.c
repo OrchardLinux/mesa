@@ -11,6 +11,7 @@
 #include "pvr_cmd_buffer.h"
 #include "pvr_csb.h"
 #include "pvr_device.h"
+#include "pvr_g5p.h"
 #include "pvr_formats.h"
 #include "pvr_image.h"
 #include "pvr_mrt.h"
@@ -522,7 +523,7 @@ VkResult pvr_arch_mrt_load_ops_setup(struct pvr_cmd_buffer *cmd_buffer,
    /* G5P builds its LOAD background from its own programs (pvr_arch_g5p_job_init(),
     * g5p_load_background()); Rogue's load-op program was compiled and uploaded per
     * vkCmdBeginRendering and never read. */
-   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p))
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p) && !pvr_g3_tri(PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3)))
       return VK_SUCCESS;
 
    result =
@@ -661,7 +662,12 @@ pvr_arch_load_op_shader_generate(struct pvr_device *device,
    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
    const uint32_t cache_line_size = pvr_get_slc_cache_line_size(dev_info);
 
+   /* the A7: the PBE takes 8-bit targets as F16 per channel (pvr_usc.c) */
+   load_op->a7_f16 = PVR_HAS_FEATURE(dev_info, apple_g3);
    pco_shader *loadop = pvr_uscgen_loadop(device->pdevice->pco_ctx, load_op);
+   if (load_op->a7_f16 && getenv("PVR_G3_DUMP"))
+      pvr_g5p_a7_dump("loadop", pco_shader_binary_data(loadop), pco_shader_binary_size(loadop),
+                      pco_shader_data(loadop)->common.temps);
 
    VkResult result = pvr_gpu_upload_usc(device,
                                         pco_shader_binary_data(loadop),
