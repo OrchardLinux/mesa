@@ -65,6 +65,7 @@
 #include "vk_blend.h"
 #include "vk_format.h"
 #include "pvr_job_common.h"
+#include "g3_compute.h"
 #include "pvr_iface.h"
 #include "util/format/u_format.h"
 #include "vk_internal_exts.h"
@@ -3349,9 +3350,12 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
                   NULL);
 
       pco_postprocess_nir(pco_ctx, nir_shaders[stage], &shader_data[stage]);
-      if (a7)
+      if (a7) {
          NIR_PASS(_, nir_shaders[stage], nir_shader_instructions_pass, g3_lower_min, nir_metadata_control_flow,
                   NULL);
+         /* no "ne" test on the A7 (g3_pco.c) */
+         NIR_PASS(_, nir_shaders[stage], g3_nir_lower_ne);
+      }
 
       pvr_postprocess_shader_data(&shader_data[stage],
                                   nir_shaders[stage],

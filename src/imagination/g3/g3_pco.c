@@ -289,6 +289,35 @@ shl_to_mul(nir_builder *b, nir_instr *instr, void *data)
    return true;
 }
 
+/*
+ * The A7's test op has no working "ne": on the J71 (overlay 15) dne, b = a != 50 ? 1000 : 2000, came out
+ * wrong in 33 of 64 lanes, and the transfer kernel's mode != 0 select stored its fill value. Tests that ran:
+ * ge, g, z, gz. So a != b on integers is (a ^ b) > 0 unsigned (xor, then tst g after trans_cmp's swap), and
+ * on floats a < b || b < a (two tests g; a NaN operand gives false, not true).
+ */
+static bool
+lower_ne(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op != nir_op_ine && alu->op != nir_op_fneu)
+      return false;
+   b->cursor = nir_before_instr(instr);
+   nir_def *x = nir_mov_alu(b, alu->src[0], alu->def.num_components);
+   nir_def *y = nir_mov_alu(b, alu->src[1], alu->def.num_components);
+   nir_def *r = alu->op == nir_op_ine ? nir_ult(b, nir_imm_intN_t(b, 0, x->bit_size), nir_ixor(b, x, y))
+                                      : nir_ior(b, nir_flt(b, x, y), nir_flt(b, y, x));
+   nir_def_replace(&alu->def, r);
+   return true;
+}
+
+bool
+g3_nir_lower_ne(struct nir_shader *nir)
+{
+   return nir_shader_instructions_pass(nir, lower_ne, nir_metadata_control_flow, NULL);
+}
+
 /* pco's min (O_MIN) tests "less" in its own encoding: as a select of a comparison, which trans_cmp() swaps */
 static bool
 lower_min(nir_builder *b, nir_instr *instr, void *data)
@@ -439,6 +468,8 @@ g3_pco_check(pco_shader *s, struct g3_program *p)
                if (op == PCO_TST_OP_MAIN_LESS || op == PCO_TST_OP_MAIN_LEQUAL)
                   return refuse(p, "a %s test (the A7's test op has no fourth bit)",
                                 op == PCO_TST_OP_MAIN_LESS ? "less" : "lequal");
+               if (op == PCO_TST_OP_MAIN_NOTEQUAL)
+                  return refuse(p, "a notequal test (wrong on the A7: lower_ne())");
             }
             pco_instr *be = igrp->hdr.alutype == PCO_ALUTYPE_MAIN ? igrp->instrs[PCO_OP_PHASE_BACKEND] : NULL;
             if (!be || be->op != PCO_OP_ST32)
@@ -536,6 +567,7 @@ g3_compile_pco(void *pco, struct nir_shader *nir, struct g3_program *out)
       struct pool_state ps = { .p = out, .base = G3_PCO_BUFFER0 + 2 * out->num_buffers };
       nir_shader_instructions_pass(nir, shl_to_mul, nir_metadata_control_flow, NULL);
       nir_shader_instructions_pass(nir, lower_min, nir_metadata_control_flow, NULL);
+      g3_nir_lower_ne(nir);
       if (!out->movi_consts)
          nir_shader_instructions_pass(nir, const_to_pool, nir_metadata_control_flow, &ps);
       nir_opt_dce(nir);
