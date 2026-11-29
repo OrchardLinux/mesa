@@ -552,19 +552,27 @@ VkResult pvr_arch_pds_unitex_state_program_create_and_upload(
    };
    uint32_t staging_buffer_size;
    uint32_t *staging_buffer;
+   void *staging_alloc;
    VkResult result;
 
    pvr_pds_set_sizes_pixel_shader_uniform_texture_code(&program);
 
    staging_buffer_size = PVR_DW_TO_BYTES(program.code_size);
 
-   staging_buffer = vk_alloc2(&device->vk.alloc,
-                              allocator,
-                              staging_buffer_size,
-                              8U,
-                              VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
-   if (!staging_buffer)
+   /* pvr_pds_pixel_shader_uniform_texture_code() asserts 16-byte alignment
+    * (PDS_ROGUE_TA_STATE_PDS_ADDR_ALIGNSIZE), but the default allocator is
+    * plain malloc() and ignores the alignment asked for: under jemalloc
+    * (Quickshell, the Omarchy shell) a small block is only 8-byte aligned.
+    * Align by hand.
+    */
+   staging_alloc = vk_alloc2(&device->vk.alloc,
+                             allocator,
+                             staging_buffer_size + 15U,
+                             8U,
+                             VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+   if (!staging_alloc)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   staging_buffer = (uint32_t *)ALIGN_POT((uintptr_t)staging_alloc, (uintptr_t)16);
 
    pvr_pds_generate_pixel_shader_sa_code_segment(&program, staging_buffer);
 
@@ -578,14 +586,9 @@ VkResult pvr_arch_pds_unitex_state_program_create_and_upload(
                                16U,
                                16U,
                                pds_upload_out);
-   if (result != VK_SUCCESS) {
-      vk_free2(&device->vk.alloc, allocator, staging_buffer);
-      return result;
-   }
+   vk_free2(&device->vk.alloc, allocator, staging_alloc);
 
-   vk_free2(&device->vk.alloc, allocator, staging_buffer);
-
-   return VK_SUCCESS;
+   return result;
 }
 
 static VkResult pvr_pds_fragment_program_create_and_upload(
