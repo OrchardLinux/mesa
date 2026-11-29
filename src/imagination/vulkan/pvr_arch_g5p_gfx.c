@@ -1646,6 +1646,10 @@ g5p_clear_pipeline(struct pvr_cmd_buffer *cmd_buffer, VkFormat format, uint8_t w
    struct nir_shader *vs = pvr_g5p_clear_nir(true);
    struct nir_shader *fs = (pvr_g5p_raw32_kind(format) || pvr_g5p_packed_uint_bits(format)) ? pvr_g5p_clear_nir_raw(false, (pvr_g5p_raw32_kind(format) == 2 || pvr_g5p_packed_is_signed(format)))
                                                       : pvr_g5p_clear_nir(false);
+   /* The A7 (apple_g3) compiles these through upstream's pipeline path, whose vk_pipeline_shader_stage_to_nir()
+    * takes a driver's own NIR only with no options or pco's (it sets pco's): g5p_options are the A9's */
+   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3))
+      vs->options = fs->options = NULL;
    const VkPipelineShaderStageCreateInfo stages[2] = {
       { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
         .module = vk_shader_module_handle_from_nir(vs), .pName = "main" },
