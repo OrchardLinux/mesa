@@ -302,12 +302,15 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
       }
       if (ok) {
          PVR_PER_ARCH(g3_copy_image)(cmd_buffer, src, dst, pBlitImageInfo->regionCount, c);
-      } else {
-         mesa_logw("pvr/g3: a scaling or converting blit refused (%s -> %s)", vk_Format_to_str(src->vk.format),
-                   vk_Format_to_str(dst->vk.format));
-         vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
       }
-      return;
+      /* a scaling or converting blit is a render pass of one rectangle (vk_meta, pvr_arch_g5p_meta.c), as on the
+       * A9: Qt's layer downscales (blur, fades) through Zink */
+      if (pvr_arch_g5p_meta_blit(cmd_buffer, pBlitImageInfo))
+         return;
+      /* the rest (mip chains: the A7's images are linear, and the meta blit takes no linear mip views) is a
+       * transfer sub-command, which the A7 runs on the CPU at submit like the A9 (pvr_arch_queue.c,
+       * pvr_process_transfer_cmds()): Zink's glGenerateMipmap */
    }
 
    /* G9P: drawn by the GPU where it can (pvr_arch_g9p_transfer.c) */
@@ -316,6 +319,7 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
       return;
    /* G5P: a blit the A9 can sample and render is a render pass (pvr_arch_g5p_meta.c) */
    if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p) &&
+       !PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3) &&
        pvr_arch_g5p_meta_blit(cmd_buffer, pBlitImageInfo))
       return;
 
