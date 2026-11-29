@@ -251,8 +251,31 @@ PVR_PER_ARCH(g3_cmd_dispatch)(struct pvr_cmd_buffer *cmd, struct pvr_sub_cmd_com
    const uint32_t k8 = g3_cdm_kernel8(p);
    struct pvr_csb *csb = &sub->control_stream;
 
+   /* a banded transfer: each workgroup's own rows (pvr_arch_g3_compute.c g3_cmd_copy2d()) */
+   struct g3_program *band = NULL;
+   if (p->band_rows) {
+      band = malloc(sizeof(*band));
+      if (!band)
+         return vk_error(cmd, VK_ERROR_OUT_OF_HOST_MEMORY);
+      memcpy(band, p, sizeof(*band));
+   }
+
    for (uint32_t g = 0; g < group_count[0]; g++) {
-      const unsigned ndata = g3_pds_data(p, usc, buffer, base_group[0] + g, group_count[0], data);
+      const struct g3_program *pg = p;
+      if (band) {
+         const uint32_t y0 = g * p->band_rows, height = p->pool[G3_COPY_HEIGHT];
+         const uint64_t src = (p->pool[G3_COPY_SRC_LO] | (uint64_t)p->pool[G3_COPY_SRC_HI] << 32) +
+                              (uint64_t)y0 * p->pool[G3_COPY_SRC_PITCH];
+         const uint64_t dst = (p->pool[G3_COPY_DST_LO] | (uint64_t)p->pool[G3_COPY_DST_HI] << 32) +
+                              (uint64_t)y0 * p->pool[G3_COPY_DST_PITCH];
+         band->pool[G3_COPY_SRC_LO] = (uint32_t)src;
+         band->pool[G3_COPY_SRC_HI] = (uint32_t)(src >> 32);
+         band->pool[G3_COPY_DST_LO] = (uint32_t)dst;
+         band->pool[G3_COPY_DST_HI] = (uint32_t)(dst >> 32);
+         band->pool[G3_COPY_HEIGHT] = y0 < height ? MIN2(p->band_rows, height - y0) : 0;
+         pg = band;
+      }
+      const unsigned ndata = g3_pds_data(pg, usc, buffer, base_group[0] + g, group_count[0], data);
       struct pvr_pds_upload up;
 
       /* the code once, with workgroup 0's data; the other workgroups' data alone */
@@ -260,8 +283,10 @@ PVR_PER_ARCH(g3_cmd_dispatch)(struct pvr_cmd_buffer *cmd, struct pvr_sub_cmd_com
                                               g ? NULL : code, g ? 0 : ncode,
                                               ROGUE_CDMCTRL_KERNEL2_CODE_ADDR_ALIGNMENT,
                                               ROGUE_CDMCTRL_KERNEL1_DATA_ADDR_ALIGNMENT, &up);
-      if (result != VK_SUCCESS)
+      if (result != VK_SUCCESS) {
+         free(band);
          return result;
+      }
       if (!g)
          first = up;
       const uint32_t rec[7] = {
@@ -279,9 +304,12 @@ PVR_PER_ARCH(g3_cmd_dispatch)(struct pvr_cmd_buffer *cmd, struct pvr_sub_cmd_com
          memcpy(w, rec, sizeof(rec));
       pvr_csb_clear_relocation_mark(csb);
       result = pvr_csb_get_status(csb);
-      if (result != VK_SUCCESS)
+      if (result != VK_SUCCESS) {
+         free(band);
          return result;
+      }
    }
+   free(band);
    sub->g5p_kernel_since_end = true;
    return VK_SUCCESS;
 }
@@ -433,8 +461,26 @@ g3_cmd_copy2d(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, uint32_t w
       fake.g3 = p;
       fake.g9p.shader_bo = bo;
       cmd->state.compute_pipeline = &fake;
+      /* Dword rows share no dword, so workgroups can take bands of rows at the same time: one workgroup copied
+       * a 1536x2048 surface in ~350 ms. The byte kernel's edge read-modify-writes stay in one workgroup.
+       * PVR_G3_COPY_WGS: the most workgroups (1 = one, as before; default G3_MAX_WORKGROUPS) */
+      uint32_t wgs = 1;
+      if (!bytes && !getenv("PVR_G3_COPY_IMM")) {
+         const uint32_t max_wgs = CLAMP(debug_get_num_option("PVR_G3_COPY_WGS", G3_MAX_WORKGROUPS), 1,
+                                        G3_MAX_WORKGROUPS);
+         /* at least 4 rows a workgroup: a workgroup's PDS data costs about what a few rows do */
+         wgs = MIN2(max_wgs, DIV_ROUND_UP(height, 4));
+         if (wgs > 1) {
+            p->band_rows = DIV_ROUND_UP(height, wgs);
+            wgs = DIV_ROUND_UP(height, p->band_rows);
+         }
+         if (wgs <= 1) {
+            wgs = 1;
+            p->band_rows = 0;
+         }
+      }
       result = PVR_PER_ARCH(g3_cmd_dispatch)(cmd, &cmd->state.current_sub_cmd->compute, 0,
-                                             (const uint32_t[3]){ 0, 0, 0 }, (const uint32_t[3]){ 1, 1, 1 });
+                                             (const uint32_t[3]){ 0, 0, 0 }, (const uint32_t[3]){ wgs, 1, 1 });
       cmd->state.compute_pipeline = saved;
       if (result == VK_SUCCESS)
          result = pvr_arch_cmd_buffer_end_sub_cmd(cmd);

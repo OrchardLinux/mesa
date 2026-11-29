@@ -111,6 +111,10 @@ struct g3_program {
    bool movi_consts;       /* input: 32-bit constants as movi32 immediates, not the pool (diagnostics) */
    uint32_t pool[G3_MAX_POOL];
    unsigned shmem_size;    /* threadgroup memory bytes per workgroup, in a buffer the dispatch allocates */
+   /* the transfer kernel only: workgroup g copies the rows g * band_rows .. of the region in pool (its source,
+    * destination and height rebased per workgroup in the PDS data), so the workgroups spread over the clusters;
+    * 0: one workgroup */
+   unsigned band_rows;
    unsigned num_buffers;
    struct {
       uint8_t set, binding;
