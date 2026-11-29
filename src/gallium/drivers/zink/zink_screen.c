@@ -856,7 +856,10 @@ zink_init_screen_caps(struct zink_screen *screen)
 
    caps->draw_vertex_state = screen->info.have_EXT_vertex_input_dynamic_state;
 
-   caps->surface_sample_count = screen->vk_version >= VK_MAKE_VERSION(1,2,0);
+   /* EXT_multisampled_render_to_texture renders into transient multisampled images: none
+    * without multisampled colour attachments (the A7) */
+   caps->surface_sample_count = screen->vk_version >= VK_MAKE_VERSION(1,2,0) &&
+                                (screen->info.props.limits.framebufferColorSampleCounts & ~VK_SAMPLE_COUNT_1_BIT);
 
    caps->shader_group_vote =
       (screen->info.have_vulkan11 &&
