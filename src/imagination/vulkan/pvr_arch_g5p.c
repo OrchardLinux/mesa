@@ -871,9 +871,9 @@ g5p_a7_clear(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwse
       g->enabled = true;
       return VK_SUCCESS;
    }
-   if (pvr_get_pbe_accum_format_size_in_bytes(f) != 4 ||
+   if (!pvr_a7_target_format_ok(f) ||
        (!dont_care && hw_render->color_init[0].index >= info->clear_value_count))
-      return G5P_REFUSE(cmd_buffer, "an A7 clear of %s (32-bit accumulation formats only)", vk_Format_to_str(f));
+      return G5P_REFUSE(cmd_buffer, "an A7 clear of %s (32-bit accumulation or F16-per-channel formats only)", vk_Format_to_str(f));
 
    /* the colour in the PBE's source format (upstream pvr_setup_pbe_state()): without usc_f16sop_u8, as on the A7,
     * an 8-bit UNORM target takes F16 per channel, two output registers {R | G << 16, B | A << 16}. Overlay 7
