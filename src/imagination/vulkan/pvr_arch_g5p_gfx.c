@@ -29,6 +29,7 @@
 #include "pvr_g5p_depth_clip.h"
 #include "vk_log.h"
 #include "vk_shader_module.h"
+#include "pvr_entrypoints.h"
 
 #include "util/log.h"
 #include "util/ralloc.h"
@@ -1724,6 +1725,22 @@ done:
  * test off and its writes off; colour not cleared takes write mask 0 (the
  * no-colour ISP form). The application's bound state is put back
  * afterwards. One colour target, one sample, layer 0. */
+/* the A7's clear quad (g5p_clear_attachments()): the state a Rogue draw re-emits when dirty */
+static void
+g5p_a7_clear_dirty(struct pvr_cmd_buffer *cmd_buffer)
+{
+   struct pvr_cmd_buffer_state *cs = &cmd_buffer->state;
+   cs->dirty.gfx_pipeline_binding = true;
+   cs->dirty.vertex_bindings = true;
+   cs->dirty.vertex_descriptors = true;
+   cs->dirty.fragment_descriptors = true;
+   cs->dirty.draw_variant = true;
+   cs->dirty.isp_userpass = true;
+   cs->push_consts[PVR_STAGE_ALLOCATION_FRAGMENT].dirty = true;
+   cs->push_consts[PVR_STAGE_ALLOCATION_VERTEX_GEOMETRY].dirty = true;
+   BITSET_ONES(cmd_buffer->vk.dynamic_graphics_state.dirty);
+}
+
 VkResult
 PVR_PER_ARCH(g5p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer, uint32_t attachment_count,
                                     const VkClearAttachment *attachments, uint32_t rect_count,
@@ -1846,17 +1863,29 @@ PVR_PER_ARCH(g5p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer, uint32_t 
    dyn->vp.scissor_count = 1;
    dyn->vp.viewports[0] = (VkViewport){ 0, 0, info->rstate->width, info->rstate->height, 0, 1 };
 
+   /* The A7 (apple_g3) draws through upstream's Rogue path (pvr_g3_tri()): the clear pipeline was compiled
+    * there and has no G5P programs, so the quad is an ordinary vkCmdDraw, with everything it touches marked
+    * dirty for it and again for the application's state put back */
+   const bool a7 = PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3);
    const struct pvr_g5p_draw draw = { .count = 3, .instances = 1 };
    for (uint32_t r = 0; r < rect_count && result == VK_SUCCESS; r++) {
       /* the scissor: the rectangle (within the render area: the draw intersects it) */
       dyn->vp.scissors[0] = rects[r].rect;
-      result = pvr_arch_g5p_cmd_draw(cmd_buffer, &draw);
+      if (a7) {
+         g5p_a7_clear_dirty(cmd_buffer);
+         PVR_PER_ARCH(CmdDraw)(pvr_cmd_buffer_to_handle(cmd_buffer), 3, 1, 0, 0);
+         result = vk_command_buffer_get_record_result(&cmd_buffer->vk);
+      } else {
+         result = pvr_arch_g5p_cmd_draw(cmd_buffer, &draw);
+      }
    }
 
    cs->gfx_pipeline = saved_pipeline;
    cs->vertex_bindings[0] = saved_binding;
    memcpy(push, saved_push, sizeof(*push));
    memcpy(dyn, saved_dyn, sizeof(*dyn));
+   if (a7)
+      g5p_a7_clear_dirty(cmd_buffer);
    free(saved_push);
    free(saved_dyn);
    return result;
