@@ -264,7 +264,10 @@ pvr_g5p_ds_image_layout(struct pvr_image *image)
 void
 pvr_g5p_msaa_limits(struct pvr_physical_device *pdevice, struct vk_properties *p)
 {
-   const VkSampleCountFlags fb = pvr_g5p_msaa_sample_counts();
+   /* the A7 (G3): no multisampled renders yet (they are refused and skipped), so one sample:
+    * GL then exposes no MSAA and no client asks for samples it would lose */
+   const VkSampleCountFlags fb = PVR_HAS_FEATURE(&pdevice->dev_info, apple_g3) ? VK_SAMPLE_COUNT_1_BIT
+                                                                               : pvr_g5p_msaa_sample_counts();
 
    p->framebufferColorSampleCounts = fb;
    p->framebufferDepthSampleCounts = fb;
@@ -305,7 +308,9 @@ pvr_g5p_msaa_image_samples(struct pvr_physical_device *pdevice, const VkPhysical
                      info->type == VK_IMAGE_TYPE_2D && !(info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
                      (info->usage & attach) && !(info->usage & read & ~colour_read) && format_ok;
 
-   props->sampleCounts &= four ? VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT;
+   props->sampleCounts &= four && !PVR_HAS_FEATURE(&pdevice->dev_info, apple_g3)
+                             ? VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT
+                             : VK_SAMPLE_COUNT_1_BIT;
 }
 
 /*
