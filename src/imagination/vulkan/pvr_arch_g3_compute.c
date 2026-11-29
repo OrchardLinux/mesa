@@ -188,6 +188,12 @@ PVR_PER_ARCH(g3_cmd_dispatch)(struct pvr_cmd_buffer *cmd, struct pvr_sub_cmd_com
 {
    struct pvr_device *device = cmd->device;
    const struct g3_program *p = cmd->state.compute_pipeline->g3;
+   if (getenv("PVR_G3_LOG_COPY")) {
+      fprintf(stderr, "pvr/g3 dispatch: groups %ux%ux%u base %u,%u,%u indirect 0x%" PRIx64 " code %u bytes\n",
+              group_count[0], group_count[1], group_count[2], base_group[0], base_group[1], base_group[2],
+              indirect_va, p ? p->code_size : 0);
+      fflush(stderr);
+   }
    uint64_t buffer[MAX2(G3_MAX_STORES, G3_MAX_BUFFERS)];
    uint32_t code[G3_MAX_PDS_CODE], data[G3_MAX_PDS_DATA];
    struct pvr_pds_upload first = { 0 };
@@ -346,6 +352,12 @@ g3_cmd_copy2d(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, uint32_t w
 {
    if (!width_bytes || !height)
       return VK_SUCCESS;
+   /* diagnostics: PVR_G3_LOG_COPY=1 logs every A7 copy/fill job as it is recorded (which one hangs) */
+   if (getenv("PVR_G3_LOG_COPY")) {
+      fprintf(stderr, "pvr/g3 copy: %s src 0x%" PRIx64 " dst 0x%" PRIx64 " %ux%u pitch %u/%u value 0x%x\n",
+              fill ? "fill" : "copy", src, dst, width_bytes, height, src_pitch, dst_pitch, value);
+      fflush(stderr);
+   }
    /* rows that are not whole aligned dwords (8/16-bit texels, sub-rectangles): the byte-granular kernel */
    const bool bytes = width_bytes % 4 || (!fill && src % 4) || dst % 4 || (!fill && src_pitch % 4) || dst_pitch % 4;
    /* rows whose edge dwords the kernel writes with a read-modify-write must not share a dword with a row it runs
