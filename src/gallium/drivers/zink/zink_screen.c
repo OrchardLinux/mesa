@@ -3892,8 +3892,12 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    }
 
    /* Apple A9 (G5P, the PowerVR Vulkan driver): its memory, synchronization and lost-device handling */
+   /* The A7 (G3) runs the same firmware interface and has 1 GB: it shares G5P's memory, synchronization
+    * and lost-device handling. */
+   screen->is_g3 = screen->info.driver_props.driverID == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA &&
+                   !strncmp(screen->info.driver_props.driverName, "Mesa PowerVR G3", 15);
    screen->is_g5p = screen->info.driver_props.driverID == VK_DRIVER_ID_IMAGINATION_OPEN_SOURCE_MESA &&
-                    !strcmp(screen->info.driver_props.driverName, "Mesa PowerVR G5P");
+                    (!strcmp(screen->info.driver_props.driverName, "Mesa PowerVR G5P") || screen->is_g3);
    screen->is_g5p_a8 = screen->is_g5p && !strcmp(screen->info.props.deviceName, "PowerVR Apple A8");
    screen->precise_sync = screen->is_g5p;
    screen->frames_in_flight = zink_default_frames_in_flight(screen->info.driver_props.driverID);

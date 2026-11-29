@@ -333,7 +333,10 @@ kopper_CreateSwapchain(struct zink_screen *screen, struct kopper_displaytarget *
          /* A/B knob for the drawable count (CAMetalLayer defaults to 3).
           * Keep the default rule until measurements decide the image count.
           */
-         const int64_t images = debug_get_option_g5p_swapchain_images();
+         /* The A7 (1 GB, GPU memory is pinned RAM): two images unless the knob says otherwise */
+         int64_t images = debug_get_option_g5p_swapchain_images();
+         if (!images && screen->is_g3)
+            images = 2;
          if (images >= 2 && images <= 8)
             want = MAX2(cswap->scci.minImageCount, (uint32_t)images);
       }
