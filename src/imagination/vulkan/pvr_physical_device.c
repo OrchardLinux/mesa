@@ -1340,8 +1340,9 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
        * on the A10) */
       supported_extensions.EXT_non_seamless_cube_map = false;
       supported_features.nonSeamlessCubeMap = false;
-      /* Dual-source blending (source 1 in output halves 8..11) is qualified on
-       * the A9 only, not on the A7, so it is not advertised there. */
+      /* Dual-source blending (source 1 in output halves 8..11): on the A7 a draw with a second colour output
+       * writes nothing (tools dual test: ONE, ONE_MINUS_SRC1_COLOR and SRC1_COLOR, ZERO both leave the
+       * destination as it was), so it is not advertised there. */
       supported_features.dualSrcBlend = !PVR_HAS_FEATURE(&pdevice->dev_info, apple_g3);
       supported_properties.maxFragmentDualSrcAttachments = supported_features.dualSrcBlend ? 1 : 0;
       supported_features.colorWriteEnable = false; PVR_G5P_HOOK(release9_features, supported_features)
