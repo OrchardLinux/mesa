@@ -1814,7 +1814,9 @@ PVR_PER_ARCH(g5p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer, uint32_t 
    result = pvr_arch_cmd_buffer_upload_general(cmd_buffer, cover, sizeof(cover), &verts);
    if (result != VK_SUCCESS)
       return result;
-   struct pvr_buffer vbuf = { .dev_addr = verts->dev_addr };
+   /* its size too: the A7's Rogue draw bounds the vertex index by the bound buffer's size (a size of 0 would
+    * fetch vertex 0 three times, a triangle that covers nothing) */
+   struct pvr_buffer vbuf = { .vk.size = sizeof(cover), .dev_addr = verts->dev_addr };
 
    /* the application's state, put back below */
    const struct pvr_graphics_pipeline *saved_pipeline = cs->gfx_pipeline;
