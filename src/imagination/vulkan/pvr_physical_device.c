@@ -1374,6 +1374,12 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       supported_properties.identicalMemoryTypeRequirements = true;
    }
    PVR_G5P_HOOK(texel_limits, pdevice, &supported_properties)
+   /* The A7 takes the A8's buffer views (pvr_arch_image.c: a linear image PVR_G5P_TBO_WIDTH wide) but reads them
+    * through pco, which folds the index by PVR_BUFFER_VIEW_WIDTH: only the first row's elements are addressed.
+    * Advertise that many, so that Mesa's PBO uploads by texel buffer, which stopped after 4096 texels, take
+    * another path for anything larger. */
+   if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g3))
+      supported_properties.maxTexelBufferElements = PVR_G5P_TBO_WIDTH;
    vk_physical_device_dispatch_table_from_entrypoints(
       &dispatch_table,
       &pvr_physical_device_entrypoints,
