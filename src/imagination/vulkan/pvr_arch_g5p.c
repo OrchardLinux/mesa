@@ -1103,8 +1103,13 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
        * captures store (g5p_pbe.h). Device-proven as the L11 probe (36 CTS
        * cases fixed, none lost). Layered renders and 3D depth planes stay
        * refused: no capture qualifies them. */
+      /* A slice of a 3D image is the same memory as an array layer: a 2D-twiddled surface one layer pitch on
+       * (pvr_g5p_image.c), its address base_array_layer layer pitches on above. One slice per render, as one
+       * layer per render. */
+      const bool sliced_3d = image->vk.image_type == VK_IMAGE_TYPE_3D &&
+                             image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED;
       if(twiddled) {
-         if(image->memlayout!=PVR_MEMLAYOUT_TWIDDLED || image->vk.image_type!=VK_IMAGE_TYPE_2D)
+         if((image->memlayout!=PVR_MEMLAYOUT_TWIDDLED || image->vk.image_type!=VK_IMAGE_TYPE_2D) && !sliced_3d)
             return G5P_REFUSE(cmd_buffer,"a twiddled colour target in a 3D image (depth-plane PBE store is not "
                               "qualified)");
          if(iview->vk.layer_count!=1 || (iview->vk.view_type!=VK_IMAGE_VIEW_TYPE_2D &&
