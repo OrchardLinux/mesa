@@ -1085,8 +1085,8 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
       const struct pvr_image *image = pvr_image_view_get_image(iview);
       const struct pvr_image_plane *plane = pvr_single_plane_const(image);
       const struct pvr_mip_level *level = &plane->mip_levels[iview->vk.base_mip_level];
-      const uint64_t addr = image->dev_addr.addr + plane->offset + level->offset +
-                            iview->vk.base_array_layer * plane->layer_size;
+      uint64_t addr = image->dev_addr.addr + plane->offset + level->offset +
+                      iview->vk.base_array_layer * plane->layer_size;
       if (!t)
          target0_addr = addr;
       uint32_t key;
@@ -1103,14 +1103,37 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
        * captures store (g5p_pbe.h). Device-proven as the L11 probe (36 CTS
        * cases fixed, none lost). Layered renders and 3D depth planes stay
        * refused: no capture qualifies them. */
+      /* A slice of a 3D image is the same memory as an array layer: a 2D-twiddled surface one layer pitch on
+       * (pvr_g5p_image.c), its address base_array_layer layer pitches on above. One slice per render, as one
+       * layer per render. */
+      const bool sliced_3d = image->vk.image_type == VK_IMAGE_TYPE_3D &&
+                             image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED;
       if(twiddled) {
-         if(image->memlayout!=PVR_MEMLAYOUT_TWIDDLED || image->vk.image_type!=VK_IMAGE_TYPE_2D)
+         if((image->memlayout!=PVR_MEMLAYOUT_TWIDDLED || image->vk.image_type!=VK_IMAGE_TYPE_2D) && !sliced_3d)
             return G5P_REFUSE(cmd_buffer,"a twiddled colour target in a 3D image (depth-plane PBE store is not "
                               "qualified)");
          if(iview->vk.layer_count!=1 || (iview->vk.view_type!=VK_IMAGE_VIEW_TYPE_2D &&
                                          iview->vk.view_type!=VK_IMAGE_VIEW_TYPE_2D_ARRAY))
+         {
+            int op = -1;
+            bool clears = hw_render->depth_init == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+                          hw_render->stencil_init == VK_ATTACHMENT_LOAD_OP_CLEAR;
+            for (unsigned c = 0; c < hw_render->color_init_count; c++) {
+               if (hw_render->color_init[c].op == VK_ATTACHMENT_LOAD_OP_CLEAR)
+                  clears = true;
+               if (hw_render->color_init[c].index == hw_render->eot_surfaces[t].attachment_idx)
+                  op = hw_render->color_init[c].op;
+            }
+            /* Nothing drawn, nothing cleared: storing what was loaded changes no texel, so the render is not
+             * run (vkCmdClearAttachments records a draw, so a cleared attachment never gets here) */
+            if (sub_cmd->empty_cmd && !clears) {
+               g->noop = true;
+               return VK_SUCCESS;
+            }
             return G5P_REFUSE(cmd_buffer,"a layered twiddled colour target (%u layers; one layer per render is "
-                              "qualified)",iview->vk.layer_count);
+                              "qualified; draws %s, load op %d)",iview->vk.layer_count,
+                              sub_cmd->empty_cmd ? "none" : "yes", op);
+         }
       }
       if (!g5p_pbe_key(iview->vk.format, &key, &srgb))
          return G5P_REFUSE(cmd_buffer, "colour target format %s", vk_Format_to_str(iview->vk.format));
@@ -1173,6 +1196,33 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
                                                                                               * swizzle 0x968 */
                                                            : G5P_PBE_A8_SWIZZLE_RGBA,
                               twiddled, level->pitch / 4);
+      }
+      /* A small twiddled level (levels sit back to back, so one below 64 bytes is off the PBE's 64-byte
+       * base): store into an aligned scratch copy of the level, which the queue copies into the level, render
+       * area only, once the fragments finish (pvr_arch_g5p_small_level_copy()). Its LOAD still samples the
+       * level itself. Zink renders into such levels for copies and mipmaps it cannot blit. */
+      if (twiddled && !ms_store && addr % 64 && g->small_fix_count < ARRAY_SIZE(g->small_fix)) {
+         const VkRect2D *ra = &info->render_area;
+         const unsigned lw = iview->vk.extent.width, lh = iview->vk.extent.height;
+         struct pvr_suballoc_bo *bo;
+         VkResult r = pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, device->heaps.general_heap,
+                                                    MAX2(level->size, 4096u), &bo);
+         if (r != VK_SUCCESS)
+            return r;
+         unsigned k = g->small_fix_count++;
+         g->small_fix[k].dst_va = addr;
+         g->small_fix[k].scratch = pvr_bo_suballoc_get_map_addr(bo);
+         g->small_fix[k].size = level->size;
+         g->small_fix[k].width = lw;
+         g->small_fix[k].height = lh;
+         g->small_fix[k].x0 = MIN2((unsigned)MAX2(ra->offset.x, 0), lw);
+         g->small_fix[k].y0 = MIN2((unsigned)MAX2(ra->offset.y, 0), lh);
+         g->small_fix[k].x1 = MIN2((unsigned)MAX2(ra->offset.x, 0) + ra->extent.width, lw);
+         g->small_fix[k].y1 = MIN2((unsigned)MAX2(ra->offset.y, 0) + ra->extent.height, lh);
+         g->small_fix[k].cpp = vk_format_get_blocksize(iview->vk.format);
+         addr = bo->dev_addr.addr;
+         if (!t)
+            target0_addr = addr;
       }
       if ((level->pitch % 16 && !ms_store && !twiddled) || addr % 64)
          return G5P_REFUSE(cmd_buffer, "a colour target at %#" PRIx64 " with pitch %u (64-byte base, 16-byte rows)",

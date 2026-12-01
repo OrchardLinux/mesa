@@ -123,8 +123,14 @@ g5p_view_state(const struct pvr_image_view *iview, bool storage, uint64_t q[3])
       pvr_g5p_tex_twiddled(q, &v);
       return NULL;
    }
-   if (image->vk.image_type == VK_IMAGE_TYPE_3D && iview->vk.view_type != VK_IMAGE_VIEW_TYPE_3D)
-      return "2D view of a 3D image (a slice of the A9's 3D bricks is no 2D texture)";
+   /* A 3D image is stored as a 2D array of its slices, each slice its own 2D-twiddled chain one layer pitch on
+    * (pvr_g5p_image.c; the transfers already take a slice so: PVR_G5P_HOOK_transfer_slice). So a 2D or 2D-array
+    * view of its slices (VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT; base_array_layer is the first slice) is the
+    * array state at that slice, as for an array layer. */
+   if (image->vk.image_type == VK_IMAGE_TYPE_3D && iview->vk.view_type != VK_IMAGE_VIEW_TYPE_3D &&
+       (image->memlayout != PVR_MEMLAYOUT_3DTWIDDLED ||
+        (view_type != VK_IMAGE_VIEW_TYPE_2D && view_type != VK_IMAGE_VIEW_TYPE_2D_ARRAY)))
+      return "2D view of a 3D image that is not stored as slices, or not a 2D / 2D-array view";
 
    struct pvr_g5p_tex_twiddled_view v = {
       .key = key,
