@@ -184,6 +184,12 @@ if with_gallium_lima
 else
   driver_lima = declare_dependency()
 endif
+if with_gallium_sgx
+  subdir('winsys/sgx/drm')
+  subdir('drivers/sgx')
+else
+  driver_sgx = declare_dependency()
+endif
 if with_gallium_rocket
   subdir('winsys/rocket/drm')
   subdir('drivers/rocket')
