@@ -1109,8 +1109,26 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
                               "qualified)");
          if(iview->vk.layer_count!=1 || (iview->vk.view_type!=VK_IMAGE_VIEW_TYPE_2D &&
                                          iview->vk.view_type!=VK_IMAGE_VIEW_TYPE_2D_ARRAY))
+         {
+            int op = -1;
+            bool clears = hw_render->depth_init == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+                          hw_render->stencil_init == VK_ATTACHMENT_LOAD_OP_CLEAR;
+            for (unsigned c = 0; c < hw_render->color_init_count; c++) {
+               if (hw_render->color_init[c].op == VK_ATTACHMENT_LOAD_OP_CLEAR)
+                  clears = true;
+               if (hw_render->color_init[c].index == hw_render->eot_surfaces[t].attachment_idx)
+                  op = hw_render->color_init[c].op;
+            }
+            /* Nothing drawn, nothing cleared: storing what was loaded changes no texel, so the render is not
+             * run (vkCmdClearAttachments records a draw, so a cleared attachment never gets here) */
+            if (sub_cmd->empty_cmd && !clears) {
+               g->noop = true;
+               return VK_SUCCESS;
+            }
             return G5P_REFUSE(cmd_buffer,"a layered twiddled colour target (%u layers; one layer per render is "
-                              "qualified)",iview->vk.layer_count);
+                              "qualified; draws %s, load op %d)",iview->vk.layer_count,
+                              sub_cmd->empty_cmd ? "none" : "yes", op);
+         }
       }
       if (!g5p_pbe_key(iview->vk.format, &key, &srgb))
          return G5P_REFUSE(cmd_buffer, "colour target format %s", vk_Format_to_str(iview->vk.format));

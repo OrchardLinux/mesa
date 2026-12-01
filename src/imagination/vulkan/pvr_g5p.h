@@ -263,6 +263,10 @@ struct pvr_g5p_job {
    /* Colour targets below the PBE's 64-byte base (small twiddled mip levels sit back to back): the render
     * stores into an aligned scratch copy, which the queue copies into the level once the fragments finish
     * (pvr_arch_g5p_small_level_copy()). A lone twiddled level's bytes do not depend on its base address. */
+   /* A render that changes nothing (no draws, every attachment loaded, none cleared) with a target G5P cannot
+    * render, a layered one (Zink ends render passes so): not submitted; the queue waits for what it waited for
+    * and signals its syncs (pvr_arch_queue.c) */
+   bool noop;
    unsigned small_fix_count;
    struct {
       uint64_t dst_va;

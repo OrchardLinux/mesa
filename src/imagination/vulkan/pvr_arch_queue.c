@@ -334,6 +334,28 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
 
    /* FIXME: DoShadowLoadOrStore() */
 
+   /* G5P: a render that changes nothing (pvr_g5p_job.noop) is not submitted. It still orders the queue: wait for
+    * what it would have waited for, then signal its syncs, so later work waits for the same work as before. */
+   if (job->g5p.noop) {
+      for (unsigned t = 0; t < 2; t++) {
+         struct vk_sync *w = queue->next_job_wait_sync[t ? PVR_JOB_TYPE_FRAG : PVR_JOB_TYPE_GEOM];
+         if (w) {
+            result = vk_sync_wait(&device->vk, w, 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+            if (result != VK_SUCCESS)
+               goto err_destroy_frag_sync;
+         }
+      }
+      result = vk_sync_signal(&device->vk, geom_signal_sync, 0);
+      if (result == VK_SUCCESS && frag_signal_sync)
+         result = vk_sync_signal(&device->vk, frag_signal_sync, 0);
+      if (result != VK_SUCCESS)
+         goto err_destroy_frag_sync;
+      pvr_update_job_syncs(device, queue, geom_signal_sync, PVR_JOB_TYPE_GEOM);
+      if (job->run_frag)
+         pvr_update_job_syncs(device, queue, frag_signal_sync, PVR_JOB_TYPE_FRAG);
+      return VK_SUCCESS;
+   }
+
    /* Perform two render submits when using multiple framebuffer layers. The
     * first submit contains just geometry, while the second only terminates
     * (and triggers the fragment render if originally specified). This is needed
