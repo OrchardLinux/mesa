@@ -102,10 +102,19 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       plane = &image->planes[0];
    }
 
+   uint32_t array_size = iview->vk.layer_count;
    if (image->vk.image_type == VK_IMAGE_TYPE_3D &&
        (iview->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY ||
         iview->vk.view_type == VK_IMAGE_VIEW_TYPE_2D)) {
-      iview->vk.layer_count = image->vk.extent.depth;
+      array_size = image->vk.extent.depth;
+      /* G5P: a 2D (array) view of a 3D image keeps its own slice count. Its
+       * render path takes a one-slice view as one layer (pvr_arch_g5p.c,
+       * g5p_job_init(): a view of more layers is refused, which lost every
+       * draw into a 3D slice, e.g. Zink's blit for glCopyImageSubData), and
+       * its array state counts the view's slices from base_array_layer
+       * (pvr_arch_g5p_tex.c). Rogue's texture words keep the whole depth. */
+      if (!PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p))
+         iview->vk.layer_count = array_size;
    }
 
    info.type = iview->vk.view_type;
@@ -115,7 +124,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    info.aspect_mask = iview->vk.aspects;
    info.is_cube = (info.type == VK_IMAGE_VIEW_TYPE_CUBE ||
                    info.type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY);
-   info.array_size = iview->vk.layer_count;
+   info.array_size = array_size;
    info.offset = iview->vk.base_array_layer * plane->layer_size;
    info.mipmaps_present = (image->vk.mip_levels > 1) ? true : false;
    info.stride = plane->physical_extent.width;
