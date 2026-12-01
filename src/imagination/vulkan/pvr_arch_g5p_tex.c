@@ -62,8 +62,13 @@ g5p_view_state(const struct pvr_image_view *iview, bool storage, uint64_t q[3])
                         image->vk.image_type == VK_IMAGE_TYPE_2D;
    const bool storage_cube = storage && (iview->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
                                           iview->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY);
+   /* a 1D image is a 2D one of height 1: its views are 2D ones, and the compiler
+    * samples it so (g9p_compile.c: lower_1d, lower_image_1d()) */
    const VkImageViewType view_type = storage_cube ? VK_IMAGE_VIEW_TYPE_2D_ARRAY :
-                                       meta_2d ? VK_IMAGE_VIEW_TYPE_2D : iview->vk.view_type;
+                                       meta_2d ? VK_IMAGE_VIEW_TYPE_2D :
+                                       iview->vk.view_type == VK_IMAGE_VIEW_TYPE_1D ? VK_IMAGE_VIEW_TYPE_2D :
+                                       iview->vk.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY ? VK_IMAGE_VIEW_TYPE_2D_ARRAY :
+                                       iview->vk.view_type;
 
    if (image->memlayout == PVR_MEMLAYOUT_LINEAR) {
       const struct pvr_mip_level *level = &plane->mip_levels[0];
@@ -164,7 +169,7 @@ g5p_view_state(const struct pvr_image_view *iview, bool storage, uint64_t q[3])
       v.layout = PVR_G5P_TEX_LAYOUT_CUBE;
       break;
    default:
-      return "1D or cube-array view (A9 has no cube arrays; 1D textures not built)";
+      return "cube-array view (A9 has no cube arrays)";
    }
    if (v.va % 64)
       return "twiddled view of a layer that is not 64-byte aligned";

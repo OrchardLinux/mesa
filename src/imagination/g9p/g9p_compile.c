@@ -5027,6 +5027,35 @@ g9p_lower_cubes_seamful(nir_shader *nir, bool mag_at_half)
  * texelFetch as a sample of the texel's centre at its level (in float
  * coordinates; the layer of an array stays a layer index)
  */
+/*
+ * A9: a 1D image is a 2D one of height 1 (pvr_arch_g5p_tex.c: a 1D view is a
+ * 2D view, a 1D array view a 2D array view), so a 1D load or store takes
+ * y = 0, and a 1D array's layer moves from y to z.
+ */
+static bool
+lower_image_1d(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   switch (in->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+      break;
+   default:
+      return false;
+   }
+   if (nir_intrinsic_image_dim(in) != GLSL_SAMPLER_DIM_1D)
+      return false;
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def *c = in->src[1].ssa;
+   nir_def *zero = nir_imm_intN_t(b, 0, c->bit_size);
+   nir_def *comps[4] = { nir_channel(b, c, 0), zero, zero, zero };
+
+   if (nir_intrinsic_image_array(in))
+      comps[2] = nir_channel(b, c, 1);
+   nir_src_rewrite(&in->src[1], nir_vec(b, comps, c->num_components));
+   nir_intrinsic_set_image_dim(in, GLSL_SAMPLER_DIM_2D);
+   return true;
+}
+
 static bool
 lower_txf(nir_builder *b, nir_tex_instr *tex, void *data)
 {
@@ -5182,9 +5211,13 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
          .lower_txs_lod = true,
          .lower_txd = stage == MESA_SHADER_VERTEX,
          .lower_txd_cb = lower_txd_to_level,
+         /* A9: 1D textures are 2D ones of height 1 (lower_image_1d()) */
+         .lower_1d = out->a9,
       };
 
       NIR_PASS(_, nir, nir_lower_tex, &tex);
+      if (out->a9)
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_image_1d, nir_metadata_control_flow, NULL);
       if (stage == MESA_SHADER_VERTEX) {
          /* after the gradients became levels above */
          const nir_lower_tex_options offsets = {
