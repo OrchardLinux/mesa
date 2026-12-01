@@ -52,6 +52,10 @@ a9_tex_upload(struct g9p_ctx *ctx, unsigned kind, unsigned set, unsigned binding
          return u->common;
       used += same_class;
    }
+   if (kind == G9P_A9_UP_IMAGE && slots[used < nslots ? used : 0] == 48 && out->num_textures >= 2) {
+      a9_tex_refuse(ctx, "a second sampled texture with two storage images (both at common 48)");
+      return -1;
+   }
    if (used == nslots || out->a9_num_uploads == G9P_A9_MAX_UPLOADS || set > 255 || binding > 255 ||
        element > 255 || level > 255) {
       a9_tex_refuse(ctx, kind == G9P_A9_UP_IMAGE ? "more than 2 sampled textures in a compute shader" :
