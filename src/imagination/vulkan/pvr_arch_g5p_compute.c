@@ -384,7 +384,7 @@ PVR_PER_ARCH(g5p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_bo *shared_spill = NULL;
    if (state->shared_spill_stride) {
       if (indirect_va) {
-         if (p_atomic_cmpxchg(&state->shared_spill_logged, 0, 1) == 0)
+         if (p_atomic_cmpxchg((int *)&state->shared_spill_logged, 0, 1) == 0)
             mesa_logw("G5P refuses: indirect dispatch of a spilling workgroup-memory pipeline");
          vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -393,7 +393,7 @@ PVR_PER_ARCH(g5p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
       uint64_t groups = (uint64_t)group_count[0] * group_count[1] * group_count[2];
       /* Divide before multiplying: even a valid grid can overflow bytes. */
       if (groups > PVR_G5P_SHARED_SPILL_MAX_BYTES / state->shared_spill_stride) {
-         if (p_atomic_cmpxchg(&state->shared_spill_logged, 0, 1) == 0)
+         if (p_atomic_cmpxchg((int *)&state->shared_spill_logged, 0, 1) == 0)
             mesa_logw("G5P refuses: a dispatch of %" PRIu64 " groups × %u bytes of spilled workgroup memory "
                       "(%.2f MB, above the cap)", groups, state->shared_spill_stride,
                       (double)groups * state->shared_spill_stride / (1024 * 1024));
