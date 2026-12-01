@@ -507,12 +507,14 @@ static VkResult pvr_border_color_table_create_custom_entry(
 {
    const bool is_int = vk_border_color_is_int(sampler->vk.border_color);
    const VkClearColorValue color = sampler->vk.border_color_value;
-   const VkFormat vk_format = sampler->vk.format;
+   /* Zink passes no format for some custom border colours (customBorderColorWithoutFormat; GLES3.1
+    * texture.border_clamp asserted here): packed as 32-bit RGBA of the colour's type, as on the A8 */
+   const VkFormat vk_format = sampler->vk.format != VK_FORMAT_UNDEFINED ? sampler->vk.format
+                              : is_int                                    ? VK_FORMAT_R32G32B32A32_UINT
+                                                                          : VK_FORMAT_R32G32B32A32_SFLOAT;
    const bool map_table = !table->table->bo->map;
    VkResult result;
    int32_t index;
-
-   assert(vk_format != VK_FORMAT_UNDEFINED);
 
    index = pvr_border_color_table_alloc_entry(table);
    if (index < 0)
