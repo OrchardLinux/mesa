@@ -869,12 +869,13 @@ submit_queue(void *data, void *gdata, int thread_index)
       }
    }
    if (!recorded) {
-      /* the batch that lost the screen reports it (post_submit); later ones only keep their promises */
-      if (!screen_lost) {
-         mesa_loge("ZINK: batch %" PRIu64 " dropped: its semaphores are signalled without its command buffers; "
-                   "the context is lost", batch_id);
-         bs->is_device_lost = true;
-      }
+      /* The batch that lost the screen reports it (post_submit); later ones only keep their promises. A batch
+       * whose recording failed (vkEndCommandBuffer's error: a render or draw the driver refused) is dropped
+       * without losing the context: its work is missing, the device and the context's other work are not,
+       * and losing the context would fail everything after it. */
+      if (!screen_lost)
+         mesa_loge("ZINK: batch %" PRIu64 " dropped: its recording failed; its semaphores are signalled "
+                   "without its command buffers", batch_id);
       si[ZINK_SUBMIT_CMDBUF].commandBufferCount = 0;
    }
 
