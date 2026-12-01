@@ -254,6 +254,13 @@ static bool a9_image(struct g9p_ctx *ctx, nir_intrinsic_instr *in)
                                      format == PIPE_FORMAT_R32_FLOAT || format == PIPE_FORMAT_R32G32B32A32_UINT ||
                                      format == PIPE_FORMAT_R32G32B32A32_SINT ||
                                      format == PIPE_FORMAT_R32G32B32A32_FLOAT;
+   /* 8/16-bit channels: through the narrow class, two dwords of f16 (lower_image_packed_load() unpacks them) */
+   if (!store) switch (format) {
+   /* R8G8B8A8_UNORM reads back wrong this way (every channel off by up to 1.0): still refused */
+   case PIPE_FORMAT_R16G16B16A16_FLOAT: case PIPE_FORMAT_R16G16_FLOAT: case PIPE_FORMAT_R16_FLOAT:
+      supported = packed = in->def.num_components == 2; break;
+   default: break;
+   }
    if (store) switch (format) {
    case PIPE_FORMAT_R32_UINT: case PIPE_FORMAT_R32_SINT: case PIPE_FORMAT_R32_FLOAT:
    case PIPE_FORMAT_R32G32B32A32_UINT: case PIPE_FORMAT_R32G32B32A32_SINT:

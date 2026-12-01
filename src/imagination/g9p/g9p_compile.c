@@ -5056,6 +5056,50 @@ lower_image_1d(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+static nir_def *half_to_f32(nir_builder *b, nir_def *h);
+
+/*
+ * A9 compute: a storage image load of a format with 16-bit float channels reads through the narrow sample
+ * class, which returns the four channels as f16 in two dwords (g5p_image_access(), packed): load those two
+ * dwords, then unpack each half (missing channels 0, 0, 0, 1 as a load gives).
+ */
+static bool
+lower_image_packed_load(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   if (in->intrinsic != nir_intrinsic_image_deref_load)
+      return false;
+   nir_variable *v = nir_deref_instr_get_variable(nir_src_as_deref(in->src[0]));
+   if (!v)
+      return false;
+   unsigned comps;
+   switch (v->data.image.format) {
+   case PIPE_FORMAT_R16G16B16A16_FLOAT: comps = 4; break;
+   case PIPE_FORMAT_R16G16_FLOAT: comps = 2; break;
+   case PIPE_FORMAT_R16_FLOAT: comps = 1; break;
+   default: return false;
+   }
+   if (in->def.bit_size != 32 || in->def.num_components == 2 && (in->instr.pass_flags & 1))
+      return false;
+   b->cursor = nir_after_instr(&in->instr);
+   const unsigned n = in->def.num_components;
+   in->def.num_components = 2;
+   in->num_components = 2;
+   in->instr.pass_flags |= 1; /* lowered: two raw dwords */
+   nir_intrinsic_set_dest_type(in, nir_type_uint32);
+   nir_def *halves[4] = {
+      half_to_f32(b, nir_iand_imm(b, nir_channel(b, &in->def, 0), 0xffff)),
+      half_to_f32(b, nir_ushr_imm(b, nir_channel(b, &in->def, 0), 16)),
+      half_to_f32(b, nir_iand_imm(b, nir_channel(b, &in->def, 1), 0xffff)),
+      half_to_f32(b, nir_ushr_imm(b, nir_channel(b, &in->def, 1), 16)),
+   };
+   nir_def *rgba[4];
+   for (unsigned i = 0; i < 4; i++)
+      rgba[i] = i < comps ? halves[i] : nir_imm_float(b, i == 3 ? 1.0f : 0.0f);
+   nir_def *res = nir_vec(b, rgba, n);
+   nir_def_rewrite_uses_after(&in->def, res);
+   return true;
+}
+
 static bool
 lower_txf(nir_builder *b, nir_tex_instr *tex, void *data)
 {
@@ -5232,6 +5276,10 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
       /* A9 compute reads texels with the sampler's read form and the fetch sampler (g9p_a9_tex.h) */
       if (!(out->a9 && stage == MESA_SHADER_COMPUTE))
       NIR_PASS(_, nir, nir_shader_tex_pass, lower_txf, nir_metadata_control_flow, NULL);
+      if (out->a9 && stage == MESA_SHADER_COMPUTE) {
+         nir_shader_clear_pass_flags(nir);
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_image_packed_load, nir_metadata_control_flow, NULL);
+      }
       NIR_PASS(_, nir, nir_shader_instructions_pass, lower_half_packing, nir_metadata_control_flow,
                (void *)(uintptr_t)(out->a9 && stage == MESA_SHADER_COMPUTE));
    }
