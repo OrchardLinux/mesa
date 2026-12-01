@@ -27,6 +27,11 @@ VkResult PVR_PER_ARCH(g5p_transfer_submit)(struct pvr_device *device, struct pvr
                                            struct vk_sync *signal_sync);
 #   define pvr_arch_g5p_transfer_submit PVR_PER_ARCH(g5p_transfer_submit)
 
+struct pvr_g5p_job;
+/* After a render's fragments: copy its small-level scratch targets into their levels (pvr_g5p_job.small_fix) */
+void PVR_PER_ARCH(g5p_small_level_copy)(struct pvr_device *device, const struct pvr_g5p_job *g);
+#   define pvr_arch_g5p_small_level_copy PVR_PER_ARCH(g5p_small_level_copy)
+
 #endif /* PVR_PER_ARCH */
 
 #endif /* PVR_G5P_LAYOUT_H */

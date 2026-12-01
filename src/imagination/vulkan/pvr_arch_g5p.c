@@ -1085,8 +1085,8 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
       const struct pvr_image *image = pvr_image_view_get_image(iview);
       const struct pvr_image_plane *plane = pvr_single_plane_const(image);
       const struct pvr_mip_level *level = &plane->mip_levels[iview->vk.base_mip_level];
-      const uint64_t addr = image->dev_addr.addr + plane->offset + level->offset +
-                            iview->vk.base_array_layer * plane->layer_size;
+      uint64_t addr = image->dev_addr.addr + plane->offset + level->offset +
+                      iview->vk.base_array_layer * plane->layer_size;
       if (!t)
          target0_addr = addr;
       uint32_t key;
@@ -1173,6 +1173,33 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
                                                                                               * swizzle 0x968 */
                                                            : G5P_PBE_A8_SWIZZLE_RGBA,
                               twiddled, level->pitch / 4);
+      }
+      /* A small twiddled level (levels sit back to back, so one below 64 bytes is off the PBE's 64-byte
+       * base): store into an aligned scratch copy of the level, which the queue copies into the level, render
+       * area only, once the fragments finish (pvr_arch_g5p_small_level_copy()). Its LOAD still samples the
+       * level itself. Zink renders into such levels for copies and mipmaps it cannot blit. */
+      if (twiddled && !ms_store && addr % 64 && g->small_fix_count < ARRAY_SIZE(g->small_fix)) {
+         const VkRect2D *ra = &info->render_area;
+         const unsigned lw = iview->vk.extent.width, lh = iview->vk.extent.height;
+         struct pvr_suballoc_bo *bo;
+         VkResult r = pvr_arch_cmd_buffer_alloc_mem(cmd_buffer, device->heaps.general_heap,
+                                                    MAX2(level->size, 4096u), &bo);
+         if (r != VK_SUCCESS)
+            return r;
+         unsigned k = g->small_fix_count++;
+         g->small_fix[k].dst_va = addr;
+         g->small_fix[k].scratch = pvr_bo_suballoc_get_map_addr(bo);
+         g->small_fix[k].size = level->size;
+         g->small_fix[k].width = lw;
+         g->small_fix[k].height = lh;
+         g->small_fix[k].x0 = MIN2((unsigned)MAX2(ra->offset.x, 0), lw);
+         g->small_fix[k].y0 = MIN2((unsigned)MAX2(ra->offset.y, 0), lh);
+         g->small_fix[k].x1 = MIN2((unsigned)MAX2(ra->offset.x, 0) + ra->extent.width, lw);
+         g->small_fix[k].y1 = MIN2((unsigned)MAX2(ra->offset.y, 0) + ra->extent.height, lh);
+         g->small_fix[k].cpp = vk_format_get_blocksize(iview->vk.format);
+         addr = bo->dev_addr.addr;
+         if (!t)
+            target0_addr = addr;
       }
       if ((level->pitch % 16 && !ms_store && !twiddled) || addr % 64)
          return G5P_REFUSE(cmd_buffer, "a colour target at %#" PRIx64 " with pitch %u (64-byte base, 16-byte rows)",

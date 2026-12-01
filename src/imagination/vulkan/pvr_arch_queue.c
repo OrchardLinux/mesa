@@ -33,6 +33,7 @@
 #include "pvr_bo_log.h"
 #include "pvr_g9p.h"
 #include "pvr_queue.h"
+#include "pvr_g5p_layout.h"
 #include "pvr_rt_dataset.h"
 
 #include <assert.h>
@@ -427,6 +428,13 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
 
    if (result != VK_SUCCESS)
       goto err_destroy_frag_sync;
+
+   /* G5P: targets rendered into scratch (small mip levels below the PBE's 64-byte base) go into their levels
+    * once the fragments finish, before any later work can read them */
+   if (job->g5p.small_fix_count && frag_signal_sync) {
+      if (vk_sync_wait(&device->vk, frag_signal_sync, 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX) == VK_SUCCESS)
+         pvr_arch_g5p_small_level_copy(device, &job->g5p);
+   }
 
    /*
     * G9P_PMDUMP=N: every Nth render, the start of its render target's

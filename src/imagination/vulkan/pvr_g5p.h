@@ -260,6 +260,18 @@ struct pvr_g5p_job {
    bool skip_empty_tiles;
    bool enabled;
    bool a7_ta_only;             /* the A7, PVR_G3_GFX=ta: the geometry job alone (pvr_g3_gfx()) */
+   /* Colour targets below the PBE's 64-byte base (small twiddled mip levels sit back to back): the render
+    * stores into an aligned scratch copy, which the queue copies into the level once the fragments finish
+    * (pvr_arch_g5p_small_level_copy()). A lone twiddled level's bytes do not depend on its base address. */
+   unsigned small_fix_count;
+   struct {
+      uint64_t dst_va;
+      void *scratch;
+      uint32_t size;               /* the level's bytes */
+      uint16_t width, height;      /* the level's extent (its twiddle order) */
+      uint16_t x0, y0, x1, y1;     /* the render area within it: only those texels are copied */
+      uint8_t cpp;
+   } small_fix[4];
    bool a7_clear;               /* the A7, PVR_G3_GFX=clear: Rogue background and end of tile (g5p_a7_clear()) */
    bool a7_pbe_a8;              /* the A7, PVR_G3_A7_PBE=a8: the A8's PBE register words (diagnostics) */
 };
