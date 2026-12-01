@@ -233,8 +233,9 @@ static bool a9_image(struct g9p_ctx *ctx, nir_intrinsic_instr *in)
    bool array = nir_intrinsic_image_array(in);
    if (!ctx->out->a9 || ctx->stage != MESA_SHADER_COMPUTE)
       return false;
-   if ((dim != GLSL_SAMPLER_DIM_2D && !(store && dim == GLSL_SAMPLER_DIM_CUBE)) ||
-       (!store && array)) {
+   /* a load takes the third coordinate (array layer, cube face) as a store does: the same image access with
+    * three coordinates (GLES3.1 image_load_store 2d_array / cube load_store and format_reinterpret pass) */
+   if (dim != GLSL_SAMPLER_DIM_2D && dim != GLSL_SAMPLER_DIM_CUBE) {
       char why[128];
       snprintf(why, sizeof(why), "image %s dimension %s is_array=%u unsupported",
                store ? "store" : "load", (dim == GLSL_SAMPLER_DIM_CUBE ? "cube" : dim == GLSL_SAMPLER_DIM_3D ? "3D" :
