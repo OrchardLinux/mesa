@@ -322,6 +322,24 @@ static inline void pvr_bo_free_bo(const struct pvr_device *const device,
    vk_free(&device->vk.alloc, ptr);
 }
 
+/* G5P: its CPU transfers find memory by device address; the driver's own
+ * buffers (vkCmdUpdateBuffer data, uploads) are transfer sources too. The
+ * list exists from g5p_device_init() to g5p_device_finish() (device->g5p);
+ * a buffer made before or freed after that is simply not in it. Mirrored
+ * buffers (pvr_bo_alloc_mirrored()) are left out: their VMA is twice the
+ * buffer. */
+static void pvr_bo_g5p_track(struct pvr_device *device, struct pvr_bo *pvr_bo, bool add)
+{
+   if (!PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p) || !device->g5p)
+      return;
+   simple_mtx_lock(&device->g9p_vmas.lock);
+   if (add)
+      util_dynarray_append_typed(&device->g9p_vmas.vmas, struct pvr_winsys_vma *, pvr_bo->vma);
+   else
+      util_dynarray_delete_unordered(&device->g9p_vmas.vmas, struct pvr_winsys_vma *, pvr_bo->vma);
+   simple_mtx_unlock(&device->g9p_vmas.lock);
+}
+
 VkResult pvr_bo_alloc_mirrored(struct pvr_device *device,
                                struct pvr_winsys_heap *heap,
                                uint64_t size,
@@ -354,6 +372,7 @@ VkResult pvr_bo_alloc_mirrored(struct pvr_device *device,
       goto err_heap_free;
 
    pvr_bo_store_insert(device->bo_store, pvr_bo);
+   /* not tracked for G5P transfers: the VMA maps the buffer twice */
    *pvr_bo_out = pvr_bo;
    return VK_SUCCESS;
 
@@ -428,6 +447,7 @@ VkResult pvr_bo_alloc_tagged(const char *tag,
       goto err_heap_free;
 
    pvr_bo_store_insert(device->bo_store, pvr_bo);
+   pvr_bo_g5p_track(device, pvr_bo, true);
    *pvr_bo_out = pvr_bo;
    if (unlikely(device->bo_log))
       pvr_bo_log_driver_alloc(device,
@@ -539,6 +559,8 @@ void pvr_bo_free(struct pvr_device *device, struct pvr_bo *pvr_bo)
       pvr_bo_log_free(device, pvr_bo);
 
    pvr_bo_store_remove(device->bo_store, pvr_bo);
+
+   pvr_bo_g5p_track(device, pvr_bo, false);
 
    device->ws->ops->vma_unmap(pvr_bo->vma);
    device->ws->ops->heap_free(pvr_bo->vma);
