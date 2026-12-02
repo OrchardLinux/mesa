@@ -4158,13 +4158,15 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
       g9p_alu2(ctx->c, G9P_OR, ctx->instance_reg, 1, 1, false);
    }
 
-   /* compute: r0 holds the local index from the start when it is used */
+   /* compute: r0 holds the local index from the start when it is used. Pinned: every
+    * load_local_invocation_index reads r0 without code, so r0 must not be reallocated after
+    * the last use of one of them while another (e.g. after a loop) is still to come. */
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type == nir_instr_type_intrinsic &&
              nir_instr_as_intrinsic(instr)->intrinsic ==
                 nir_intrinsic_load_local_invocation_index)
-            ctx->busy |= BITFIELD64_BIT(0);
+            ctx->busy |= ctx->pinned |= BITFIELD64_BIT(0);
       }
    }
 
