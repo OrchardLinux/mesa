@@ -25,6 +25,8 @@ bool agx_nir_lower_fminmax(struct nir_shader *s);
 
 bool agx_nir_lower_texture_early(struct nir_shader *s, bool support_lod_bias);
 bool agx_nir_lower_texture(struct nir_shader *s);
+bool agx_nir_g11_coherent_image_atomics(struct nir_shader *s);
+bool agx_g11_samplers_from_0(const struct nir_shader *s);
 bool agx_nir_lower_multisampled_image_store(struct nir_shader *s);
 bool agx_nir_lower_g11_layered_image_store(struct nir_shader *s);
 bool agx_nir_needs_texture_crawl(struct nir_instr *instr);

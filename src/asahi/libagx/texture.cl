@@ -34,7 +34,7 @@ libagx_txs(constant struct agx_texture_packed *ptr, uint16_t lod,
 
    /* Linear arrays are special. G11 images use them, 1D included. */
    if ((is_1d || is_2d) && is_array && d.layout == AGX_LAYOUT_LINEAR)
-      size.z = d.depth_linear;
+      size.z = d.depth_linear >> d.g11_samples_log2_sw;
 
    /* 1D Arrays have their second component as the layer count */
    if (is_1d && is_array)
@@ -58,6 +58,14 @@ libagx_txs(constant struct agx_texture_packed *ptr, uint16_t lod,
    return size;
 }
 
+/* G11 multisampled colour reads layer * samples + sample, see agx_g11_ms_layers */
+uint
+libagx_g11_samples_log2(constant struct agx_texture_packed *ptr)
+{
+   agx_unpack(NULL, ptr, TEXTURE, d);
+   return d.g11_samples_log2_sw;
+}
+
 uint
 libagx_texture_samples(constant struct agx_texture_packed *ptr)
 {
@@ -66,6 +74,9 @@ libagx_texture_samples(constant struct agx_texture_packed *ptr)
    /* As above */
    if (d.address == AGX_ZERO_PAGE_ADDRESS)
       return 0;
+
+   if (d.g11_samples_log2_sw)
+      return 1 << d.g11_samples_log2_sw;
 
    /* We may assume the input is multisampled, so just check the samples */
    return (d.samples == AGX_SAMPLE_COUNT_2) ? 2 : 4;

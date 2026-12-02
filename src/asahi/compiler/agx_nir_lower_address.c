@@ -5,6 +5,7 @@
 
 #include <stdint.h>
 #include "compiler/nir/nir_builder.h"
+#include "asahi/genxml/agx_g11.h"
 #include "agx_nir.h"
 #include "nir.h"
 #include "nir_intrinsics.h"
@@ -150,10 +151,57 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/*
+ * G11 plain loads and stores stay in the core's cache: barriers do not make
+ * them visible to other cores, and the big barriers G13 uses end the thread.
+ * Atomics are coherent, so coherent 32 and 64-bit accesses become atomics.
+ */
+static bool
+g11_coherent_atomics(struct nir_builder *b, nir_intrinsic_instr *intr,
+                     void *data)
+{
+   bool store = intr->intrinsic == nir_intrinsic_store_global;
+   if ((!store && intr->intrinsic != nir_intrinsic_load_global) ||
+       !(nir_intrinsic_access(intr) & ACCESS_COHERENT))
+      return false;
+
+   nir_def *value = store ? intr->src[0].ssa : &intr->def;
+   unsigned bits = value->bit_size;
+   if (bits < 32)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *addr = intr->src[store ? 1 : 0].ssa;
+   nir_def *out[NIR_MAX_VEC_COMPONENTS];
+
+   for (unsigned c = 0; c < value->num_components; ++c) {
+      if (store && !(nir_intrinsic_write_mask(intr) & BITFIELD_BIT(c)))
+         continue;
+
+      nir_def *a = nir_iadd_imm(b, addr, c * (bits / 8));
+      out[c] = nir_global_atomic(
+         b, bits, a,
+         store ? nir_channel(b, value, c) : nir_imm_intN_t(b, 0, bits),
+         .atomic_op = store ? nir_atomic_op_xchg : nir_atomic_op_iadd);
+   }
+
+   if (store)
+      nir_instr_remove(&intr->instr);
+   else
+      nir_def_replace(&intr->def, nir_vec(b, out, value->num_components));
+
+   return true;
+}
+
 bool
 agx_nir_lower_address(nir_shader *nir)
 {
    bool progress = false;
+
+   /* Precompiled kernels are built without a device key, which atomics need */
+   if (AGX_G11 && !nir->info.internal)
+      NIR_PASS(progress, nir, nir_shader_intrinsics_pass, g11_coherent_atomics,
+               nir_metadata_control_flow, NULL);
 
    /* First, clean up as much as possible. This will make fusing more effective.
     */

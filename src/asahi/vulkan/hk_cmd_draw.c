@@ -645,8 +645,12 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
          if (iview) {
             struct hk_image *image =
                container_of(iview->vk.image, struct hk_image, vk);
+            /* A layer per sample, see hk_g11_ms_layers */
             render->g11_rt_stride_B[i] =
-               image->planes[iview->planes[0].image_plane].layout.layer_stride_B;
+               image->planes[iview->planes[0].image_plane].layout.layer_stride_B *
+               (hk_g11_ms_layers(image->vk.samples, image->vk.format)
+                   ? image->vk.samples
+                   : 1);
          }
       }
    }
@@ -3915,15 +3919,53 @@ hk_g11_outputs(struct hk_cmd_buffer *cmd)
                                            : 64;
 }
 
+/* 32x32 tiles a draw can touch: its viewports and scissors, in the render */
+static uint64_t
+hk_g11_tiles(struct hk_cmd_buffer *cmd)
+{
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   const struct hk_render_registers *cr = &cmd->state.gfx.render.cr;
+   float minx = cr->width, miny = cr->height, maxx = 0, maxy = 0;
+
+   for (unsigned i = 0; i < dyn->vp.viewport_count; i++) {
+      const VkViewport *vp = &dyn->vp.viewports[i];
+      float x0 = MAX2(MIN2(vp->x, vp->x + vp->width), 0);
+      float y0 = MAX2(MIN2(vp->y, vp->y + vp->height), 0);
+      float x1 = MIN2(MAX2(vp->x, vp->x + vp->width), cr->width);
+      float y1 = MIN2(MAX2(vp->y, vp->y + vp->height), cr->height);
+
+      if (i < dyn->vp.scissor_count) {
+         const VkRect2D *s = &dyn->vp.scissors[i];
+
+         x0 = MAX2(x0, s->offset.x);
+         y0 = MAX2(y0, s->offset.y);
+         x1 = MIN2(x1, (float)s->offset.x + s->extent.width);
+         y1 = MIN2(y1, (float)s->offset.y + s->extent.height);
+      }
+      if (x1 > x0 && y1 > y0) {
+         minx = MIN2(minx, x0);
+         miny = MIN2(miny, y0);
+         maxx = MAX2(maxx, x1);
+         maxy = MAX2(maxy, y1);
+      }
+   }
+   if (maxx <= minx || maxy <= miny)
+      return 0;
+   return (uint64_t)(DIV_ROUND_UP((unsigned)ceilf(maxx), 32) - (unsigned)minx / 32) *
+          (DIV_ROUND_UP((unsigned)ceilf(maxy), 32) - (unsigned)miny / 32);
+}
+
 /* End the render before G11's tiler heap fills, see agx_g11_heap_cost */
 static void
 hk_g11_heap_reserve(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 {
    uint64_t cost =
-      agx_is_indirect(draw.b)
-         ? AGX_G11_HEAP_INDIRECT
-         : agx_g11_heap_cost((uint64_t)draw.b.count[0] * draw.b.count[1],
-                             hk_g11_outputs(cmd));
+      (agx_is_indirect(draw.b)
+          ? AGX_G11_HEAP_INDIRECT
+          : agx_g11_heap_cost((uint64_t)draw.b.count[0] * draw.b.count[1],
+                              hk_g11_outputs(cmd))) +
+      AGX_G11_HEAP_TILE_B * hk_g11_tiles(cmd);
    struct hk_cs *cs = cmd->current_cs.gfx;
 
    if (cs && cs->g11_heap_B && cs->g11_heap_B + cost > AGX_G11_HEAP_BUDGET) {

@@ -451,6 +451,14 @@ hk_GetPhysicalDeviceImageFormatProperties2(
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
 
+   /* G11 has sparse binding only (hk_get_device_features). Reporting resident
+    * formats let apps make resident images, whose reads fault and wedge it.
+    */
+   if (AGX_G11 && (pImageFormatInfo->flags &
+                   (VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                    VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
    const uint32_t max_dim = 16384;
    VkExtent3D maxExtent;
    uint32_t maxArraySize;
@@ -479,7 +487,11 @@ hk_GetPhysicalDeviceImageFormatProperties2(
       maxMipLevels = 1;
 
    VkSampleCountFlags sampleCounts = VK_SAMPLE_COUNT_1_BIT;
-   if (!AGX_G11 && pImageFormatInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
+   /* G11 keeps multisampled colour as a layer per sample (hk_g11_ms_layers),
+    * which shaders cannot store to
+    */
+   if ((!AGX_G11 || !(pImageFormatInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT)) &&
+       pImageFormatInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
        pImageFormatInfo->type == VK_IMAGE_TYPE_2D && ycbcr_info == NULL &&
        (features & (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
                     VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
@@ -749,6 +761,9 @@ hk_map_tiling(struct hk_device *dev, const VkImageCreateInfo *info,
       /* G11 is best tested on linear, as the GL driver picks it. Cube views
        * of linear images can't be described, and sparse binds whole pages.
        */
+      if (hk_g11_ms_layers(info->samples, info->format))
+         return AIL_TILING_LINEAR;
+
       if (AGX_G11 && info->mipLevels == 1 && info->samples == 1 &&
           info->imageType == VK_IMAGE_TYPE_2D &&
           !(info->flags & (VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
@@ -924,6 +939,7 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
 
       bool compressed =
          hk_map_compression(dev, pCreateInfo, plane, image->vk.drm_format_mod);
+      bool ms_layers = hk_g11_ms_layers(pCreateInfo->samples, format);
 
       image->planes[plane].layout = (struct ail_layout){
          .tiling = hk_map_tiling(dev, pCreateInfo, image->vk.drm_format_mod),
@@ -935,10 +951,11 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
 
          .width_px = pCreateInfo->extent.width / width_scale,
          .height_px = pCreateInfo->extent.height / height_scale,
-         .depth_px = MAX2(pCreateInfo->extent.depth, pCreateInfo->arrayLayers),
+         .depth_px = MAX2(pCreateInfo->extent.depth, pCreateInfo->arrayLayers) *
+                     (ms_layers ? pCreateInfo->samples : 1),
 
          .levels = pCreateInfo->mipLevels,
-         .sample_count_sa = pCreateInfo->samples,
+         .sample_count_sa = ms_layers ? 1 : pCreateInfo->samples,
          .writeable_image = !compressed,
 
          /* TODO: Maybe optimize this, our GL driver doesn't bother though */
@@ -1030,12 +1047,6 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
    if (wsi_common_is_swapchain_image(pCreateInfo))
       return wsi_common_create_swapchain_image(&pdev->wsi_device, pCreateInfo,
                                                pImage);
-
-   /* G11 advertises one sample; its texture state has no multisampled
-    * array dimension to describe more
-    */
-   if (AGX_G11 && pCreateInfo->samples > 1)
-      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
 
    image = vk_zalloc2(&dev->vk.alloc, pAllocator, sizeof(*image), 8,
                       VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);

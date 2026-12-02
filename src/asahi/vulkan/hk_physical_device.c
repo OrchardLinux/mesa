@@ -255,7 +255,7 @@ hk_get_device_features(
        */
       .geometryShader = !AGX_G11,
       .tessellationShader = !AGX_G11,
-      .sampleRateShading = true,
+      .sampleRateShading = !AGX_G11,
       .dualSrcBlend = !AGX_G11,
       .logicOp = true,
       .multiDrawIndirect = true,
@@ -687,11 +687,8 @@ hk_get_device_properties(const struct agx_device *dev,
                          struct vk_properties *properties)
 {
    /* Note: update nir_shader_compiler_options.max_samples when changing this. */
-   /* G11: multisampled rendering is GL only so far (agx_g11_ms_layers) */
    const VkSampleCountFlagBits sample_counts =
-      AGX_G11 ? VK_SAMPLE_COUNT_1_BIT
-              : VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT |
-                   VK_SAMPLE_COUNT_4_BIT;
+      VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
 
    uint64_t os_page_size = 16384;
    os_get_page_size(&os_page_size);
@@ -813,7 +810,7 @@ hk_get_device_properties(const struct agx_device *dev,
       .sampledImageIntegerSampleCounts = sample_counts,
       .sampledImageDepthSampleCounts = sample_counts,
       .sampledImageStencilSampleCounts = sample_counts,
-      .storageImageSampleCounts = sample_counts,
+      .storageImageSampleCounts = AGX_G11 ? VK_SAMPLE_COUNT_1_BIT : sample_counts,
       .maxSampleMaskWords = 1,
       .timestampComputeAndGraphics = true,
       /* FIXME: Is timestamp period actually 1? */
@@ -887,7 +884,10 @@ hk_get_device_properties(const struct agx_device *dev,
       .shaderSignedZeroInfNanPreserveFloat16 = true,
       .shaderSignedZeroInfNanPreserveFloat32 = true,
       .shaderSignedZeroInfNanPreserveFloat64 = false,
-      .shaderDenormPreserveFloat16 = true,
+      /* G11 flushes half denormals in arithmetic but not in min, max and
+       * clamp, so it can promise neither
+       */
+      .shaderDenormPreserveFloat16 = !AGX_G11,
       .shaderDenormPreserveFloat32 = false,
       .shaderDenormPreserveFloat64 = false,
       .shaderDenormFlushToZeroFloat16 = false,

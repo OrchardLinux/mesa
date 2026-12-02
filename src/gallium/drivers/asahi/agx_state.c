@@ -787,6 +787,9 @@ agx_pack_texture(void *out, struct agx_resource *rsrc,
       if (rsrc->base.nr_samples > 1 && !ms_layers)
          cfg.samples = agx_translate_sample_count(rsrc->base.nr_samples);
 
+      if (agx_g11_ms_layers(&rsrc->base))
+         cfg.g11_samples_log2_sw = util_logbase2(rsrc->base.nr_samples);
+
       if (state->target == PIPE_BUFFER) {
          cfg.stride = (cfg.width * util_format_get_blocksize(format)) - 16;
       } else if (rsrc->layout.tiling == AIL_TILING_LINEAR) {
@@ -2000,6 +2003,7 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
          .callback = agx_mem_vectorize_cb,
       });
 
+   so->g11_samplers_from_0 = agx_g11_samplers_from_0(nir);
    NIR_PASS(_, nir, agx_nir_lower_texture);
    NIR_PASS(_, nir, nir_lower_ssbo, NULL);
 
@@ -3049,19 +3053,24 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
    struct agx_ptr T =
       agx_pool_alloc_aligned(&batch->pool, sampler_length * nr_samplers, 64);
 
-   /* Sampler #0 is reserved for txf */
+   /* Sampler #0 is reserved for txf, unless a G11 shader needs all 16 */
+   bool from_0 = cs && cs->so && cs->so->g11_samplers_from_0;
+   unsigned base = from_0 ? 0 : 1;
    memset(T.cpu, 0, sampler_length * nr_samplers);
-   agx_pack_txf_sampler(T.cpu);
+   if (!from_0)
+      agx_pack_txf_sampler(T.cpu);
 
    /* ponytail: a shader with 15 API samplers gives its last one this slot */
-   if (AGX_G11 && ctx->stage[stage].sampler_count < AGX_G11_TXF_LOD_SAMPLER) {
+   if (AGX_G11 && !from_0 &&
+       ctx->stage[stage].sampler_count < AGX_G11_TXF_LOD_SAMPLER) {
       agx_pack_txf_lod_sampler(
          (void *)((uint8_t *)T.cpu + sampler_length * AGX_G11_TXF_LOD_SAMPLER));
    }
 
    /* Remaining samplers are API samplers */
-   uint8_t *out_sampler = (uint8_t *)T.cpu + sampler_length;
-   for (unsigned i = 0; i < ctx->stage[stage].sampler_count; ++i) {
+   uint8_t *out_sampler = (uint8_t *)T.cpu + sampler_length * base;
+   unsigned count = MIN2(ctx->stage[stage].sampler_count, nr_samplers - base);
+   for (unsigned i = 0; i < count; ++i) {
       struct agx_sampler_state *sampler = ctx->stage[stage].samplers[i];
       struct agx_sampler_packed *out = (struct agx_sampler_packed *)out_sampler;
 
@@ -5518,9 +5527,14 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       }
 
       if (copied && !batch->g11_tib) {
-         if (batch->initialized) {
+         if (batch->draw) {
             agx_flush_batch_for_reason(ctx, batch, "G11 tilebuffer copy");
             batch = agx_get_batch(ctx);
+         } else if (batch->initialized) {
+            /* Only fast clears so far, which the background program also
+             * writes to the copy. GTK clears then blends, every pass.
+             */
+            batch->tilebuffer_layout = tib;
          }
 
          batch->g11_tib = true;
@@ -5540,6 +5554,16 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
                   : agx_g11_heap_cost((uint64_t)draws[0].count *
                                          MAX2(info->instance_count, 1),
                                       g11_outputs);
+      unsigned minx, miny, maxx, maxy;
+
+      agx_get_scissor_extents(&ctx->viewport[0],
+                              ctx->rast->base.scissor ? &ctx->scissor[0] : NULL,
+                              &batch->key, &minx, &miny, &maxx, &maxy);
+      if (maxx > minx && maxy > miny) {
+         cost += (uint64_t)AGX_G11_HEAP_TILE_B *
+                 (DIV_ROUND_UP(maxx, 32) - minx / 32) *
+                 (DIV_ROUND_UP(maxy, 32) - miny / 32);
+      }
 
       if (batch->g11_heap_B && batch->g11_heap_B + cost > AGX_G11_HEAP_BUDGET) {
          agx_flush_batch_for_reason(ctx, batch, "G11 tiler heap");
@@ -5669,6 +5693,19 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    } else if ((ctx->stage[MESA_SHADER_FRAGMENT].dirty) ||
               (ctx->dirty & (AGX_DIRTY_BLEND_COLOR | AGX_DIRTY_SAMPLE_MASK))) {
       ctx->dirty |= AGX_DIRTY_FS;
+   }
+
+   /* G11 samples and image writes reach texture states 0 to 15. Its render
+    * targets are always spilled, so their descriptors follow the textures, and
+    * a draw needing more states reads or writes through the wrong descriptor
+    * and wedges the GPU. Drop it: 16 textures and a render target do not fit.
+    */
+   if (AGX_G11 && agx_nr_tex_descriptors(batch, ctx->fs) > 16) {
+      static bool warned;
+      if (!warned)
+         agx_msg("G11: dropping draws needing over 16 texture states\n");
+      warned = true;
+      return;
    }
 
    /* This is subtle. But agx_update_fs will be true at least once per batch. */

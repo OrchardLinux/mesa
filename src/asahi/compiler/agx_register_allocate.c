@@ -1014,34 +1014,6 @@ kill_source(struct ra_ctx *rctx, const agx_instr *I, unsigned s)
    BITSET_CLEAR_COUNT(rctx->used_regs[cls], reg, count);
 }
 
-static void
-try_kill_early_sources(struct ra_ctx *rctx, const agx_instr *I,
-                       unsigned first_source, unsigned last_source,
-                       unsigned region_end, unsigned region_base)
-{
-   unsigned dest_size = util_next_power_of_two(rctx->ncomps[I->dest[0].value]);
-   unsigned dest_end = region_base + dest_size;
-
-   /* We can only early-kill a region if we can trivially allocate the
-    * destination to it. That way we never shuffle killed sources.
-    *
-    * To ensure that, the region must be aligned and cover the destination.
-    */
-   if (region_base == region_end ||
-       (rctx->ssa_to_reg[I->src[first_source].value] & (dest_size - 1)) ||
-       ((region_end < dest_end) &&
-        BITSET_TEST_RANGE(rctx->used_regs[RA_GPR], region_end, dest_end)))
-      return;
-
-   for (unsigned s = first_source; s <= last_source; ++s) {
-      if (I->src[s].kill && !I->src[s].memory) {
-         kill_source(rctx, I, s);
-         rctx->early_killed = true;
-         I->src[s].kill = false;
-      }
-   }
-}
-
 /*
  * G11 samples, image writes and tile accesses encode their data and
  * coordinate registers in six bits (16-bit halves), so those must sit in
@@ -1071,6 +1043,36 @@ g11_low_operand(const agx_instr *I, int s)
    }
 }
 
+static void
+try_kill_early_sources(struct ra_ctx *rctx, const agx_instr *I,
+                       unsigned first_source, unsigned last_source,
+                       unsigned region_end, unsigned region_base)
+{
+   unsigned dest_size = util_next_power_of_two(rctx->ncomps[I->dest[0].value]);
+   unsigned dest_end = region_base + dest_size;
+
+   /* We can only early-kill a region if we can trivially allocate the
+    * destination to it. That way we never shuffle killed sources.
+    *
+    * To ensure that, the region must be aligned and cover the destination.
+    * A G11 low destination can't take a region past r31 (g11_low_dest).
+    */
+   if (region_base == region_end ||
+       (g11_low_operand(I, -1) && dest_end > G11_LOW_REGS) ||
+       (rctx->ssa_to_reg[I->src[first_source].value] & (dest_size - 1)) ||
+       ((region_end < dest_end) &&
+        BITSET_TEST_RANGE(rctx->used_regs[RA_GPR], region_end, dest_end)))
+      return;
+
+   for (unsigned s = first_source; s <= last_source; ++s) {
+      if (I->src[s].kill && !I->src[s].memory) {
+         kill_source(rctx, I, s);
+         rctx->early_killed = true;
+         I->src[s].kill = false;
+      }
+   }
+}
+
 /*
  * Move whatever lives in [base, base + n) to free registers elsewhere,
  * recording the copies. Fails, changing nothing, if there is no room.
@@ -1083,21 +1085,25 @@ g11_evict_range(struct ra_ctx *rctx, unsigned base, unsigned n,
    unsigned vars[G11_LOW_REGS], homes[G11_LOW_REGS], nr = 0;
    bool ok = true;
 
-   /* Occupants fully inside the range, since vectors are aligned to size */
-   for (unsigned r = base; r < base + n; ++r) {
+   /* Walk from the bottom, since reg_to_ssa is only valid at a value's first
+    * register: a vector below base can reach into a range smaller than it.
+    */
+   for (unsigned r = reserved_size(rctx->shader); r < base + n; ++r) {
       if (!BITSET_TEST(used, r))
          continue;
 
       unsigned var = rctx->reg_to_ssa[r];
       unsigned k = rctx->ncomps[var];
-      if (rctx->ssa_to_reg[var] != r || k > n)
+      if (r + k > base && (r < base || r + k > base + n))
          return false;
 
-      vars[nr++] = var;
+      if (r >= base)
+         vars[nr++] = var;
       r += k - 1;
    }
 
    /* Find homes outside the range, reserving as we go */
+   unsigned nr_vars = nr;
    BITSET_SET_COUNT(used, base, n);
 
    for (unsigned i = 0; i < nr && ok; ++i) {
@@ -1109,7 +1115,10 @@ g11_evict_range(struct ra_ctx *rctx, unsigned base, unsigned n,
          nr = i;
    }
 
+   /* Free the range again, keeping the occupants if they stay */
    BITSET_CLEAR_COUNT(used, base, n);
+   for (unsigned i = 0; i < nr_vars && !ok; ++i)
+      BITSET_SET_COUNT(used, rctx->ssa_to_reg[vars[i]], rctx->ncomps[vars[i]]);
 
    for (unsigned i = 0; i < nr; ++i) {
       unsigned k = rctx->ncomps[vars[i]];

@@ -22,6 +22,80 @@
 /* Residency flags are inverted from NIR */
 #define AGX_RESIDENT (0)
 
+/*
+ * As for buffers (agx_nir_lower_address.c), G11 image loads and stores are not
+ * seen by other cores after a barrier, but atomics are. Coherent accesses to
+ * single 32-bit integer channels become image atomics, while images are still
+ * derefs so the drivers lower them like any other atomic.
+ *
+ * ponytail: other formats stay plain, they have no atomics
+ */
+static bool
+g11_coherent_image_atomic(struct nir_builder *b, nir_intrinsic_instr *intr,
+                          void *data)
+{
+   bool store = intr->intrinsic == nir_intrinsic_image_deref_store;
+   if (!store && intr->intrinsic != nir_intrinsic_image_deref_load)
+      return false;
+
+   /* The GLSL coherent qualifier sits on the variable. SPIR-V texel
+    * availability (devicecoherent) leaves a barrier just before the store or
+    * after the load, which nir_lower_memory_model drops without marking the
+    * access, so look for those first.
+    */
+   nir_variable *var = nir_intrinsic_get_var(intr, 0);
+   enum gl_access_qualifier access =
+      nir_intrinsic_access(intr) | (var ? var->data.access : 0);
+
+   nir_instr *next = &intr->instr;
+   do {
+      next = store ? nir_instr_prev(next) : nir_instr_next(next);
+   } while (next && next->type != nir_instr_type_intrinsic &&
+            next->type != nir_instr_type_tex &&
+            next->type != nir_instr_type_call);
+
+   if (next && next->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *bar = nir_instr_as_intrinsic(next);
+      if (bar->intrinsic == nir_intrinsic_barrier &&
+          (nir_intrinsic_memory_modes(bar) & nir_var_image) &&
+          (nir_intrinsic_memory_semantics(bar) &
+           (store ? NIR_MEMORY_MAKE_AVAILABLE : NIR_MEMORY_MAKE_VISIBLE)))
+         access |= ACCESS_COHERENT;
+   }
+
+   enum pipe_format format = nir_intrinsic_format(intr);
+   if (!(access & ACCESS_COHERENT) ||
+       (format != PIPE_FORMAT_R32_UINT && format != PIPE_FORMAT_R32_SINT))
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *data_in =
+      store ? nir_channel(b, intr->src[3].ssa, 0) : nir_imm_int(b, 0);
+   nir_def *res = nir_image_deref_atomic(
+      b, 32, intr->src[0].ssa, intr->src[1].ssa, intr->src[2].ssa, data_in,
+      .image_dim = nir_intrinsic_image_dim(intr),
+      .image_array = nir_intrinsic_image_array(intr), .format = format,
+      .access = access,
+      .atomic_op = store ? nir_atomic_op_xchg : nir_atomic_op_iadd);
+
+   if (store) {
+      nir_instr_remove(&intr->instr);
+   } else {
+      nir_def *zero = nir_imm_int(b, 0);
+      nir_def *v[4] = {res, zero, zero, nir_imm_int(b, 1)};
+      nir_def_replace(&intr->def, nir_vec(b, v, intr->def.num_components));
+   }
+
+   return true;
+}
+
+bool
+agx_nir_g11_coherent_image_atomics(nir_shader *s)
+{
+   return nir_shader_intrinsics_pass(s, g11_coherent_image_atomic,
+                                     nir_metadata_control_flow, NULL);
+}
+
 static bool
 fence_image(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -116,7 +190,8 @@ lower_tex_crawl(nir_builder *b, nir_instr *instr, UNUSED void *data)
          libagx_txs(b, ptr, lod, nir_imm_int(b, nr_comps),
                     nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_BUF),
                     nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_1D),
-                    nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_2D),
+                    nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
+                                       tex->sampler_dim == GLSL_SAMPLER_DIM_MS),
                     nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE),
                     nir_imm_bool(b, tex->is_array));
    } else if (tex->op == nir_texop_query_levels) {
@@ -278,9 +353,40 @@ g11_txf_to_txl(nir_builder *b, nir_tex_instr *tex)
                          nir_vec(b, c, tex->coord_components));
 }
 
-static bool
-lower_regular_texture(nir_builder *b, nir_instr *instr, UNUSED void *data)
+/*
+ * G11 has 16 sampler slots: the txf sampler takes 0 and API samplers follow.
+ * A shader using API sampler 15 (GLES needs 16) cannot fit that, so it gets
+ * slots 0 to 15 for API samplers 0 to 15 and no txf sampler. The GL driver
+ * uploads such shaders' samplers 1:1 (agx_upload_samplers).
+ *
+ * ponytail: texel fetches and image loads in such a shader sample through API
+ * sampler 0; give them the txf state if a 16-sampler shader ever needs them
+ */
+bool
+agx_g11_samplers_from_0(const nir_shader *s)
 {
+   if (!AGX_G11)
+      return false;
+
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex &&
+                nir_tex_instr_need_sampler(nir_instr_as_tex(instr)) &&
+                nir_instr_as_tex(instr)->sampler_index >= 15)
+               return true;
+         }
+      }
+   }
+
+   return false;
+}
+
+static bool
+lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
+{
+   bool samplers_from_0 = *(bool *)data;
+
    if (instr->type != nir_instr_type_tex)
       return false;
 
@@ -297,38 +403,29 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, UNUSED void *data)
    if (nir_tex_instr_src_index(tex, nir_tex_src_backend1) >= 0)
       return false;
 
-   /* Vulkan on G11 has no multisampled images (hk_CreateImage), so arrays
-    * only come with null descriptors: read sample 0
-    */
-   if (AGX_G11 && tex->op == nir_texop_txf_ms && tex->is_array) {
-      nir_steal_tex_src(tex, nir_tex_src_ms_index);
-      tex->op = nir_texop_txf;
-      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
-   }
-
-   /* A sample per layer for colour, per channel of a one-layer array for
-    * depth and stencil: see agx_g11_ms_layers
+   /* Layer * samples + sample for colour, a channel per sample of a
+    * one-layer array for depth and stencil: see agx_g11_ms_layers
     */
    if (AGX_G11 && tex->op == nir_texop_txf_ms) {
       nir_def *xy = nir_steal_tex_src(tex, nir_tex_src_coord);
-      nir_def *s = nir_i2iN(b, nir_steal_tex_src(tex, nir_tex_src_ms_index),
-                            xy->bit_size);
+      nir_def *s = nir_u2u32(b, nir_steal_tex_src(tex, nir_tex_src_ms_index));
+      nir_def *l = tex->is_array ? nir_u2u32(b, nir_channel(b, xy, 2))
+                                 : nir_imm_int(b, 0);
+
+      nir_def *k = libagx_g11_samples_log2(b, texture_descriptor_ptr(b, tex));
+      nir_def *per_layer = nir_ine_imm(b, k, 0);
+      nir_def *layer =
+         nir_bcsel(b, per_layer, nir_iadd(b, nir_ishl(b, l, k), s), l);
 
       tex->op = nir_texop_txf;
       tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
       tex->is_array = true;
       tex->coord_components = 3;
 
-      nir_def *layers = nir_channel(
-         b, nir_build_texture_query(b, tex, nir_texop_txs, 3, nir_type_int32,
-                                    false, true),
-         2);
-      nir_def *per_layer = nir_ugt_imm(b, nir_u2u32(b, layers), 1);
-
       nir_tex_instr_add_src(
          tex, nir_tex_src_coord,
          nir_vec3(b, nir_channel(b, xy, 0), nir_channel(b, xy, 1),
-                  nir_bcsel(b, per_layer, s, nir_imm_intN_t(b, 0, s->bit_size))));
+                  nir_u2uN(b, layer, xy->bit_size)));
 
       b->cursor = nir_after_instr(&tex->instr);
       nir_def *res = nir_bcsel(
@@ -479,8 +576,9 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, UNUSED void *data)
    if (!is_txf &&
        nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) < 0) {
 
-      nir_tex_instr_add_src(tex, nir_tex_src_sampler_handle,
-                            nir_iadd_imm(b, nir_u2u16(b, sampler), 1));
+      nir_tex_instr_add_src(
+         tex, nir_tex_src_sampler_handle,
+         nir_iadd_imm(b, nir_u2u16(b, sampler), samplers_from_0 ? 0 : 1));
    }
 
    return true;
@@ -834,6 +932,10 @@ agx_nir_lower_texture_early(nir_shader *s, bool support_lod_bias)
 {
    bool progress = false;
 
+   if (AGX_G11)
+      NIR_PASS(progress, s, nir_shader_intrinsics_pass,
+               g11_coherent_image_atomic, nir_metadata_control_flow, NULL);
+
    NIR_PASS(progress, s, nir_shader_intrinsics_pass, lower_robustness,
             nir_metadata_control_flow, NULL);
 
@@ -859,7 +961,8 @@ agx_nir_lower_texture_early(nir_shader *s, bool support_lod_bias)
 
 /*
  * G11 has no LOD query: compute the LOD from coordinate derivatives. The
- * sampler's LOD bias and clamps are not applied.
+ * sampler's LOD bias is not applied; Vulkan applies its clamps and mip filter
+ * after this (g11_clamp_lod_query in hk_shader.c).
  */
 static bool
 g11_lower_lod_query(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
@@ -910,10 +1013,175 @@ g11_lower_lod_query(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
    return true;
 }
 
+/*
+ * G11 has no gather: sample each of the four texels at its centre. The sampler
+ * still applies the wrap mode, the border and the depth compare, and linear
+ * filtering at a texel centre returns that texel. Cube gathers move the
+ * direction across the face, so edge texels come from the next face.
+ *
+ * ponytail: no rectangle gathers (GL only), cube corners are whatever the
+ * direction lands on
+ */
+static bool
+g11_lower_gather(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
+{
+   if (tex->op != nir_texop_tg4)
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+   bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
+   int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   nir_def *coord = nir_f2f32(b, tex->src[c].src.ssa);
+   nir_def *offset = nir_steal_tex_src(tex, nir_tex_src_offset);
+   nir_def *size = nir_i2f32(
+      b, nir_trim_vector(b,
+                         nir_build_texture_query(b, tex, nir_texop_txs,
+                                                 2 + tex->is_array,
+                                                 nir_type_int32, false, true),
+                         2));
+
+   /* Face coordinates in [0, 1] (Vulkan 16.5.4), m is the major axis */
+   nir_def *x = nir_channel(b, coord, 0), *y = nir_channel(b, coord, 1);
+   nir_def *uv = nir_vec2(b, x, y);
+   nir_def *z = NULL, *m = NULL, *isx = NULL, *isy = NULL;
+   if (cube) {
+      z = nir_channel(b, coord, 2);
+      nir_def *ax = nir_fabs(b, x), *ay = nir_fabs(b, y), *az = nir_fabs(b, z);
+      isx = nir_iand(b, nir_fge(b, ax, ay), nir_fge(b, ax, az));
+      isy = nir_iand(b, nir_inot(b, isx), nir_fge(b, ay, az));
+      m = nir_bcsel(b, isx, ax, nir_bcsel(b, isy, ay, az));
+      nir_def *sc =
+         nir_bcsel(b, isx, nir_fneg(b, nir_fmul(b, nir_fsign(b, x), z)),
+                   nir_bcsel(b, isy, x, nir_fmul(b, nir_fsign(b, z), x)));
+      nir_def *tc = nir_bcsel(b, isy, nir_fmul(b, nir_fsign(b, y), z),
+                              nir_fneg(b, y));
+      uv = nir_fmul_imm(
+         b, nir_fadd_imm(b, nir_fdiv(b, nir_vec2(b, sc, tc), m), 1.0), 0.5);
+   }
+
+   nir_def *t = nir_fadd_imm(b, nir_fmul(b, uv, size), -0.5);
+   if (offset)
+      t = nir_fadd(b, t, nir_i2f32(b, offset));
+   nir_def *i0 = nir_fadd_imm(b, nir_ffloor(b, t), 0.5);
+   nir_def *centre[2] = {nir_fdiv(b, i0, size),
+                         nir_fdiv(b, nir_fadd_imm(b, i0, 1.0), size)};
+
+   /* Gather order: (i0, j1), (i1, j1), (i1, j0), (i0, j0) */
+   static const unsigned ij[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
+   nir_def *out[4];
+   for (unsigned k = 0; k < 4; ++k) {
+      nir_def *s = nir_channel(b, centre[ij[k][0]], 0);
+      nir_def *u = nir_channel(b, centre[ij[k][1]], 1);
+      nir_def *p;
+      if (cube) {
+         /* A texel off the face is the next face's edge texel: put it at
+          * k = size / (size - 1), which projects to that texel's centre
+          */
+         s = nir_fadd_imm(b, nir_fmul_imm(b, s, 2.0), -1.0);
+         u = nir_fadd_imm(b, nir_fmul_imm(b, u, 2.0), -1.0);
+         nir_def *out_s = nir_fgt_imm(b, nir_fabs(b, s), 1.0);
+         nir_def *out_u = nir_fgt_imm(b, nir_fabs(b, u), 1.0);
+         nir_def *w = nir_channel(b, size, 0);
+         nir_def *k = nir_fdiv(b, w, nir_fmax_imm(b, nir_fadd_imm(b, w, -1.0), 1.0));
+         nir_def *s2 = nir_bcsel(b, out_s, nir_fmul(b, nir_fsign(b, s), k),
+                                 nir_bcsel(b, out_u, nir_fmul(b, s, k), s));
+         u = nir_bcsel(b, out_u, nir_fmul(b, nir_fsign(b, u), k),
+                       nir_bcsel(b, out_s, nir_fmul(b, u, k), u));
+         s = nir_fmul(b, s2, m);
+         u = nir_fmul(b, u, m);
+         p = nir_vec3(
+            b,
+            nir_bcsel(b, isx, x,
+                      nir_bcsel(b, isy, s, nir_fmul(b, nir_fsign(b, z), s))),
+            nir_bcsel(b, isy, y, nir_fneg(b, u)),
+            nir_bcsel(b, isx, nir_fneg(b, nir_fmul(b, nir_fsign(b, x), s)),
+                      nir_bcsel(b, isy, nir_fmul(b, nir_fsign(b, y), u), z)));
+      } else {
+         p = nir_vec2(b, s, u);
+      }
+
+      if (tex->is_array) {
+         p = nir_vector_insert_imm(
+            b, nir_pad_vector(b, p, p->num_components + 1),
+            nir_channel(b, coord, tex->coord_components - 1),
+            p->num_components);
+      }
+      p = nir_f2fN(b, p, tex->src[c].src.ssa->bit_size);
+
+      nir_def *zero = nir_imm_float(b, 0.0);
+
+      /* Clones get their uses on insertion, so edit them after */
+      nir_tex_instr *smp =
+         nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+      smp->op = nir_texop_txl;
+      smp->def.num_components = tex->is_shadow ? 1 : 4;
+      smp->is_new_style_shadow = true;
+      smp->component = 0;
+      nir_builder_instr_insert(b, &smp->instr);
+      nir_src_rewrite(&smp->src[c].src, p);
+      nir_tex_instr_add_src(smp, nir_tex_src_lod, zero);
+      out[k] = nir_channel(b, &smp->def, tex->is_shadow ? 0 : tex->component);
+   }
+
+   nir_def_replace(&tex->def, nir_vec(b, out, 4));
+   return true;
+}
+
+/*
+ * G11 has no LOD modes with a minimum. Compute the LOD from derivatives
+ * (gradients go through nir_lower_tex) and sample at max(LOD, min_lod).
+ */
+static bool
+g11_lower_min_lod(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
+{
+   if ((tex->op != nir_texop_tex && tex->op != nir_texop_txb) ||
+       nir_tex_instr_src_index(tex, nir_tex_src_min_lod) < 0)
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+
+   /* LOD queries take no layer */
+   unsigned n = tex->coord_components - tex->is_array;
+   nir_def *coord =
+      nir_trim_vector(b, nir_get_tex_src(tex, nir_tex_src_coord), n);
+
+   /* Clones get their uses on insertion, so edit them after */
+   nir_tex_instr *q = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+   q->op = nir_texop_lod;
+   q->is_shadow = false;
+   q->dest_type = nir_type_float32;
+   q->coord_components = n;
+   q->def.num_components = 2;
+   q->def.bit_size = 32;
+   nir_builder_instr_insert(b, &q->instr);
+   for (int i = q->num_srcs - 1; i >= 0; --i) {
+      nir_tex_src_type t = q->src[i].src_type;
+      if (t == nir_tex_src_coord)
+         nir_src_rewrite(&q->src[i].src, coord);
+      else if (t != nir_tex_src_texture_handle &&
+               t != nir_tex_src_sampler_handle &&
+               t != nir_tex_src_texture_offset &&
+               t != nir_tex_src_sampler_offset)
+         nir_tex_instr_remove_src(q, i);
+   }
+
+   nir_def *lod = nir_channel(b, &q->def, 1);
+   nir_def *bias = nir_steal_tex_src(tex, nir_tex_src_bias);
+   if (bias)
+      lod = nir_fadd(b, lod, nir_f2f32(b, bias));
+   lod = nir_fmax(b, lod,
+                  nir_f2f32(b, nir_steal_tex_src(tex, nir_tex_src_min_lod)));
+
+   tex->op = nir_texop_txl;
+   nir_tex_instr_add_src(tex, nir_tex_src_lod, lod);
+   return true;
+}
+
 bool
 agx_nir_lower_texture(nir_shader *s)
 {
    bool progress = false;
+   bool samplers_from_0 = agx_g11_samplers_from_0(s);
 
    nir_tex_src_type_constraints tex_constraints = {
       [nir_tex_src_lod] = {true, 16},
@@ -931,6 +1199,15 @@ agx_nir_lower_texture(nir_shader *s)
             nir_metadata_control_flow, NULL);
 
    NIR_PASS(progress, s, nir_lower_image_atomics_to_global, NULL, NULL);
+
+   if (AGX_G11) {
+      nir_lower_tex_options txd_clamp = {.lower_txd_clamp = true};
+      NIR_PASS(progress, s, nir_lower_tex, &txd_clamp);
+      NIR_PASS(progress, s, nir_shader_tex_pass, g11_lower_min_lod,
+               nir_metadata_control_flow, NULL);
+      NIR_PASS(progress, s, nir_shader_tex_pass, g11_lower_gather,
+               nir_metadata_control_flow, NULL);
+   }
 
    NIR_PASS(progress, s, nir_shader_intrinsics_pass, legalize_image_lod,
             nir_metadata_control_flow, NULL);
@@ -952,7 +1229,7 @@ agx_nir_lower_texture(nir_shader *s)
                nir_metadata_control_flow, NULL);
 
    NIR_PASS(progress, s, nir_shader_instructions_pass, lower_regular_texture,
-            nir_metadata_none, NULL);
+            nir_metadata_none, &samplers_from_0);
    NIR_PASS(progress, s, nir_shader_instructions_pass, lower_tex_crawl,
             nir_metadata_control_flow, NULL);
 

@@ -783,12 +783,14 @@ agx_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
           * 15:9), the immediate index flag at bit 22. The G13 form is not
           * an instruction there and the TA job never ends. The high bits of
           * both sit where G13 has them: Apple's st_vary from r37 sets bit 24.
+          * A register index (separately compiled shaders) clears bit 22, as
+          * G13 clears its bit 23.
           */
-         pack_assert(I, index_src.type == AGX_INDEX_IMMEDIATE);
          uint64_t raw = 0x01 | (I->last ? (1 << 7) : 0) | (1 << 8) |
                         ((value.value & 0x3F) << 10) |
                         (((uint64_t)(index_src.value & 0x3F)) << 16) |
-                        (1 << 22) | ((value.value >> 6) << 24) |
+                        (index_src.type == AGX_INDEX_IMMEDIATE ? (1 << 22) : 0) |
+                        ((value.value >> 6) << 24) |
                         ((index_src.value >> 6) << 26) | (0x8u << 28);
 
          memcpy(util_dynarray_grow_bytes(emission, 1, 4), &raw, 4);
