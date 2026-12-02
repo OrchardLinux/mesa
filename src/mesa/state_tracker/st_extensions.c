@@ -1460,6 +1460,15 @@ void st_init_extensions(struct pipe_screen *screen,
          get_max_samples_for_formats(screen, ARRAY_SIZE(int_formats),
                                      int_formats, consts->MaxSamples,
                                      PIPE_BIND_SAMPLER_VIEW);
+      /* GL's minimum is 1: a driver without multisampled integer formats
+       * still has single-sampled ones (ES 3.1 queries it per format)
+       */
+      if (consts->MaxSamples && !consts->MaxIntegerSamples)
+         consts->MaxIntegerSamples = 1;
+      if (consts->MaxSamples && !consts->MaxColorTextureSamples)
+         consts->MaxColorTextureSamples = 1;
+      if (consts->MaxSamples && !consts->MaxDepthTextureSamples)
+         consts->MaxDepthTextureSamples = 1;
 
       /* ARB_framebuffer_no_attachments, assume max no. of samples 32 */
       consts->MaxFramebufferSamples =
