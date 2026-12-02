@@ -13,10 +13,26 @@
 #include "libcl.h"
 #include "util/u_math.h"
 
+/* A linear (STRIDE) state's second word is STRIDE_IMAGE_WORD1, not
+ * IMAGE_WORD1: the level count sits where IMAGE_WORD1 has the base level and
+ * the stride where it has the depth; it is one 2D level with no base level. */
+static bool
+usclib_tex_state_is_stride(uint4 tex_state)
+{
+   uint32_t texstate_image_word0[] = {tex_state.x, tex_state.y};
+   struct ROGUE_TEXSTATE_IMAGE_WORD0 texstate_image_struct;
+
+   ROGUE_TEXSTATE_IMAGE_WORD0_unpack(texstate_image_word0, &texstate_image_struct);
+
+   return texstate_image_struct.textype == ROGUE_TEXSTATE_TEXTYPE_STRIDE;
+}
 
 uint
 usclib_tex_state_levels(uint4 tex_state)
 {
+   if (usclib_tex_state_is_stride(tex_state))
+      return 1;
+
    uint32_t texstate_image_word1[] = {tex_state.z, tex_state.w};
    struct ROGUE_TEXSTATE_IMAGE_WORD1 texstate_image_struct;
 
@@ -71,11 +87,14 @@ usclib_tex_state_size(uint4 tex_state, uint num_comps, enum glsl_sampler_dim dim
    ROGUE_TEXSTATE_IMAGE_WORD0_unpack(texstate_image_word0, &texstate_image_struct0);
    ROGUE_TEXSTATE_IMAGE_WORD1_unpack(texstate_image_word1, &texstate_image_struct1);
 
-   lod += texstate_image_struct1.baselevel;
+   const bool stride = usclib_tex_state_is_stride(tex_state);
+
+   if (!stride)
+      lod += texstate_image_struct1.baselevel;
 
    uint3 size_comps = (uint3)(texstate_image_struct0.width + 1,
                               texstate_image_struct0.height + 1,
-                              texstate_image_struct1.depth + 1);
+                              stride ? 1 : texstate_image_struct1.depth + 1);
 
    if (is_array)
       --num_comps;
@@ -96,6 +115,9 @@ usclib_tex_state_size(uint4 tex_state, uint num_comps, enum glsl_sampler_dim dim
 uint
 usclib_tex_state_base_level(uint4 tex_state)
 {
+   if (usclib_tex_state_is_stride(tex_state))
+      return 0;
+
    uint32_t texstate_image_word1[] = {tex_state.z, tex_state.w};
    struct ROGUE_TEXSTATE_IMAGE_WORD1 texstate_image_struct;
 

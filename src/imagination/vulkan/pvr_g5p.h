@@ -215,8 +215,12 @@ struct pvr_g5p_programs {
 #define PVR_G5P_FREE_LIST_SIZE (16U * 1024U * 1024U)
 
 /* G5P's per-device state (pvr_device::g5p), allocated by g5p_device_init() */
+struct g3_program;
 struct pvr_g5p_device {
    struct pvr_g5p_programs programs;
+   /* the A7's transfer kernel (pvr_arch_g3_compute.c), made at first use under clear_lock */
+   struct g3_program *a7_copy[4];       /* copy, fill; then the byte-granular copy, fill */
+   struct pvr_suballoc_bo *a7_copy_bo[4];
    /* every render target dataset's local free list (pvr_arch_job_render.c) */
    struct pvr_free_list *free_list;
    /* vkCmdClearAttachments' clear quad (pvr_arch_g5p_gfx.c): its pipeline
@@ -278,17 +282,23 @@ struct pvr_g5p_job {
    } small_fix[4];
    bool a7_clear;               /* the A7, PVR_G3_GFX=clear: Rogue background and end of tile (g5p_a7_clear()) */
    bool a7_pbe_a8;              /* the A7, PVR_G3_A7_PBE=a8: the A8's PBE register words (diagnostics) */
+   bool a7_load;                /* the A7: a LOADed target, upstream's load-op background */
+   uint64_t a7_bgnd1;           /* the A7's load op: PDS_BGRND1_BASE, its texture state's data */
 };
 
 /*
- * The A7 (apple_g3): render jobs are not built unless PVR_G3_GFX is set (GRAPHICS-PLAN.md phase B, rung g0):
+ * The A7 (apple_g3): PVR_G3_GFX picks the render path (default tri; off: no render jobs). It began as rung g0:
  * "ta" admits a render pass and submits its geometry job alone, with the TA state program a Rogue nop.end
  * (pvr_arch_g5p.c); no background, end of tile or fragment job, no graphics pipeline. NULL when unset.
  */
 static inline const char *pvr_g3_gfx(void)
 {
+   /* default "tri": the full path ran on the J71 (clears, draws, textures, depth, LOAD, blending, Zink and an
+    * on-screen demo, a7test overlays 8-19); PVR_G3_GFX=off makes the A7 compute only again */
    const char *v = getenv("PVR_G3_GFX");
-   return v && *v ? v : NULL;
+   if (!v || !*v)
+      return "tri";
+   return strcmp(v, "off") ? v : NULL;
 }
 
 /* The A7, PVR_G3_GFX=tri (rung g2): graphics pipelines and draws take upstream's Rogue path (pco vertex and

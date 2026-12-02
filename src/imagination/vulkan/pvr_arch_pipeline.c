@@ -65,6 +65,7 @@
 #include "vk_blend.h"
 #include "vk_format.h"
 #include "pvr_job_common.h"
+#include "g3_compute.h"
 #include "pvr_iface.h"
 #include "util/format/u_format.h"
 #include "vk_internal_exts.h"
@@ -2037,8 +2038,12 @@ static void g3_fs_outputs_f16(pco_data *data)
       uint32_t src;
       enum pvr_pbe_gamma gamma;
       pvr_arch_pbe_get_src_format_and_gamma(vf, PVR_PBE_GAMMA_NONE, false, &src, &gamma);
-      if (src == ROGUE_PBESTATE_SOURCE_FORMAT_F16_PER_CHANNEL && util_format_get_blocksizebits(pf) <= 32)
+      if (src == ROGUE_PBESTATE_SOURCE_FORMAT_F16_PER_CHANNEL && util_format_get_blocksizebits(pf) <= 32) {
          data->fs.output_formats[l] = PIPE_FORMAT_R16G16B16A16_FLOAT;
+         /* blending reads the tile in the same format */
+         if (data->fs.blend_opts.rt[l - FRAG_RESULT_DATA0].format == pf)
+            data->fs.blend_opts.rt[l - FRAG_RESULT_DATA0].format = PIPE_FORMAT_R16G16B16A16_FLOAT;
+      }
    }
 }
 
@@ -3349,9 +3354,12 @@ pvr_graphics_pipeline_compile(struct pvr_device *const device,
                   NULL);
 
       pco_postprocess_nir(pco_ctx, nir_shaders[stage], &shader_data[stage]);
-      if (a7)
+      if (a7) {
          NIR_PASS(_, nir_shaders[stage], nir_shader_instructions_pass, g3_lower_min, nir_metadata_control_flow,
                   NULL);
+         /* no "ne" test on the A7 (g3_pco.c) */
+         NIR_PASS(_, nir_shaders[stage], g3_nir_lower_ne);
+      }
 
       pvr_postprocess_shader_data(&shader_data[stage],
                                   nir_shaders[stage],

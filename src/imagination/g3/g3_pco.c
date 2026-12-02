@@ -289,6 +289,35 @@ shl_to_mul(nir_builder *b, nir_instr *instr, void *data)
    return true;
 }
 
+/*
+ * The A7's test op has no working "ne": on the J71 (overlay 15) dne, b = a != 50 ? 1000 : 2000, came out
+ * wrong in 33 of 64 lanes, and the transfer kernel's mode != 0 select stored its fill value. Tests that ran:
+ * ge, g, z, gz. So a != b on integers is (a ^ b) > 0 unsigned (xor, then tst g after trans_cmp's swap), and
+ * on floats a < b || b < a (two tests g; a NaN operand gives false, not true).
+ */
+static bool
+lower_ne(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op != nir_op_ine && alu->op != nir_op_fneu)
+      return false;
+   b->cursor = nir_before_instr(instr);
+   nir_def *x = nir_mov_alu(b, alu->src[0], alu->def.num_components);
+   nir_def *y = nir_mov_alu(b, alu->src[1], alu->def.num_components);
+   nir_def *r = alu->op == nir_op_ine ? nir_ult(b, nir_imm_intN_t(b, 0, x->bit_size), nir_ixor(b, x, y))
+                                      : nir_ior(b, nir_flt(b, x, y), nir_flt(b, y, x));
+   nir_def_replace(&alu->def, r);
+   return true;
+}
+
+bool
+g3_nir_lower_ne(struct nir_shader *nir)
+{
+   return nir_shader_instructions_pass(nir, lower_ne, nir_metadata_control_flow, NULL);
+}
+
 /* pco's min (O_MIN) tests "less" in its own encoding: as a select of a comparison, which trans_cmp() swaps */
 static bool
 lower_min(nir_builder *b, nir_instr *instr, void *data)
@@ -331,7 +360,8 @@ const_to_pool(nir_builder *b, nir_instr *instr, void *data)
          return false;
    }
    unsigned i;
-   for (i = 0; i < st->p->num_pool && st->p->pool[i] != v; i++)
+   /* the first num_params entries are the caller's parameters (g3_compile_pco()), never shared */
+   for (i = st->p->num_params; i < st->p->num_pool && st->p->pool[i] != v; i++)
       ;
    if (i == st->p->num_pool) {
       if (i == G3_MAX_POOL) {
@@ -438,6 +468,8 @@ g3_pco_check(pco_shader *s, struct g3_program *p)
                if (op == PCO_TST_OP_MAIN_LESS || op == PCO_TST_OP_MAIN_LEQUAL)
                   return refuse(p, "a %s test (the A7's test op has no fourth bit)",
                                 op == PCO_TST_OP_MAIN_LESS ? "less" : "lequal");
+               if (op == PCO_TST_OP_MAIN_NOTEQUAL)
+                  return refuse(p, "a notequal test (wrong on the A7: lower_ne())");
             }
             pco_instr *be = igrp->hdr.alutype == PCO_ALUTYPE_MAIN ? igrp->instrs[PCO_OP_PHASE_BACKEND] : NULL;
             if (!be || be->op != PCO_OP_ST32)
@@ -464,7 +496,14 @@ g3_compile_pco(void *pco, struct nir_shader *nir, struct g3_program *out)
    struct lower_state st = { .p = out };
    bool ok = false;
 
+   /* an internal program's parameters (pvr_arch_g3_compute.c's copy kernel): pool entries 0..num_params-1,
+    * unified registers G3_PCO_BUFFER0 + i with no buffers, each dispatch's own values */
+   const unsigned num_params = out->num_params;
+   const bool movi_consts = out->movi_consts;
    memset(out, 0, sizeof(*out));
+   out->num_params = num_params;
+   out->movi_consts = movi_consts;
+   out->num_pool = num_params;
    out->pco = true;
    if (nir->info.stage != MESA_SHADER_COMPUTE) {
       refuse(out, "a non-compute shader");
@@ -528,7 +567,9 @@ g3_compile_pco(void *pco, struct nir_shader *nir, struct g3_program *out)
       struct pool_state ps = { .p = out, .base = G3_PCO_BUFFER0 + 2 * out->num_buffers };
       nir_shader_instructions_pass(nir, shl_to_mul, nir_metadata_control_flow, NULL);
       nir_shader_instructions_pass(nir, lower_min, nir_metadata_control_flow, NULL);
-      nir_shader_instructions_pass(nir, const_to_pool, nir_metadata_control_flow, &ps);
+      g3_nir_lower_ne(nir);
+      if (!out->movi_consts)
+         nir_shader_instructions_pass(nir, const_to_pool, nir_metadata_control_flow, &ps);
       nir_opt_dce(nir);
       if (ps.failed) {
          refuse(out, "more than %u 32-bit constants outside 0..31", G3_MAX_POOL);
@@ -595,4 +636,148 @@ g3_compile_pco(void *pco, struct nir_shader *nir, struct g3_program *out)
 out:
    ralloc_free(mem_ctx);
    return ok;
+}
+
+/*
+ * The A7's transfer kernel (pvr_arch_g3_compute.c g3_cmd_copy()): one workgroup of 32 lanes copies or fills a 2D
+ * region of dwords, lane l taking the dwords l, l + 32, .. of each row, rows one after another. Only forms that
+ * ran on the J71: ld/st with a wdf, loops on a tst ge (ploop), imadd, movc. Its parameters are pool entries
+ * (G3_COPY_*: unified registers 8 + i, written by each dispatch's PDS), so one program serves every transfer.
+ */
+bool
+g3_build_copy(void *pco_ctx, struct g3_program *out, const uint32_t *imm, bool bypass, bool fill_only)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, g3_pco_nir_options(), "a7-copy");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   /* imm: the parameters baked in as constants (diagnostics: no parameter registers) */
+#define P(i) (imm ? nir_imm_int(&b, imm[i]) : nir_load_vtxin_pco(&b, 1, nir_imm_int(&b, G3_PCO_BUFFER0 + (i))))
+   nir_def *src_lo = P(G3_COPY_SRC_LO), *src_hi = P(G3_COPY_SRC_HI);
+   nir_def *dst_lo = P(G3_COPY_DST_LO), *dst_hi = P(G3_COPY_DST_HI);
+   nir_def *w = P(G3_COPY_WIDTH), *h = P(G3_COPY_HEIGHT);
+   nir_def *sp = P(G3_COPY_SRC_PITCH), *dp = P(G3_COPY_DST_PITCH);
+   nir_def *fill = P(G3_COPY_FILL), *mode = P(G3_COPY_MODE);
+#undef P
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_variable *yv = nir_local_variable_create(b.impl, glsl_uint_type(), "y");
+   nir_variable *xv = nir_local_variable_create(b.impl, glsl_uint_type(), "x");
+   nir_store_var(&b, yv, nir_imm_int(&b, 0), 1);
+   nir_push_loop(&b);
+   {
+      nir_def *y = nir_load_var(&b, yv);
+      nir_break_if(&b, nir_uge(&b, y, h));
+      nir_store_var(&b, xv, lane, 1);
+      nir_push_loop(&b);
+      {
+         nir_def *x = nir_load_var(&b, xv);
+         nir_break_if(&b, nir_uge(&b, x, w));
+         nir_def *x4 = nir_imul_imm(&b, x, 4);
+         nir_def *soff = nir_iadd(&b, nir_imul(&b, y, sp), x4);
+         nir_def *doff = nir_iadd(&b, nir_imul(&b, y, dp), x4);
+         /* no carry: transfers stay within one 4 GiB window (the A7's heaps) */
+         /* bypass: the ld skips the MCU cache (diagnostics). Copy and fill are two programs: with one, a select on
+          * the mode register (tst ne, movc) stored the fill value in copy mode on the J71 (overlays 12-14) */
+         (void)mode;
+         nir_def *v = fill_only ? fill
+                                : nir_load_global_2x32(&b, 1, 32, nir_vec2(&b, nir_iadd(&b, src_lo, soff), src_hi),
+                                                       .access = bypass ? ACCESS_COHERENT : 0);
+         nir_store_global_2x32(&b, v, nir_vec2(&b, nir_iadd(&b, dst_lo, doff), dst_hi), .write_mask = 1);
+         nir_store_var(&b, xv, nir_iadd_imm(&b, x, 32), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_store_var(&b, yv, nir_iadd_imm(&b, y, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+   nir_lower_vars_to_ssa(b.shader);
+   memset(out, 0, sizeof(*out));
+   out->num_params = imm ? 0 : G3_COPY_PARAMS;
+   out->movi_consts = imm != NULL;
+   return g3_compile_pco(pco_ctx, b.shader, out);
+}
+
+/*
+ * The A7's byte-granular transfer kernel (pvr_arch_g3_compute.c): rows of any byte length at any byte offset
+ * and pitch (8- and 16-bit formats, sub-rectangles). Lane l writes destination dwords l, l + 32, .. of each row,
+ * built from the source bytes with shifts and masks (bitwise groups that ran: r8, pbits), and keeps the bytes of
+ * an edge dword outside the row (a read-modify-write; rows run one after another in the 32 lanes, so a dword two
+ * rows share is never written by two lanes at once). Parameters as g3_build_copy(), WIDTH in bytes; fill_only
+ * stores the 32-bit FILL pattern (already replicated for 8/16-bit texels).
+ */
+static nir_def *
+al4(nir_builder *b, nir_def *x)
+{
+   return nir_ishl_imm(b, nir_ushr_imm(b, x, 2), 2); /* x & ~3 without the constant */
+}
+
+bool
+g3_build_copy_bytes(void *pco_ctx, struct g3_program *out, bool fill_only)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, g3_pco_nir_options(), "a7-copy-bytes");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+#define P(i) nir_load_vtxin_pco(&b, 1, nir_imm_int(&b, G3_PCO_BUFFER0 + (i)))
+   nir_def *src_lo = P(G3_COPY_SRC_LO), *src_hi = P(G3_COPY_SRC_HI);
+   nir_def *dst_lo = P(G3_COPY_DST_LO), *dst_hi = P(G3_COPY_DST_HI);
+   nir_def *n = P(G3_COPY_WIDTH), *h = P(G3_COPY_HEIGHT);
+   nir_def *sp = P(G3_COPY_SRC_PITCH), *dp = P(G3_COPY_DST_PITCH);
+   nir_def *fill = P(G3_COPY_FILL);
+#undef P
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_variable *yv = nir_local_variable_create(b.impl, glsl_uint_type(), "y");
+   nir_variable *kv = nir_local_variable_create(b.impl, glsl_uint_type(), "k");
+   nir_store_var(&b, yv, nir_imm_int(&b, 0), 1);
+   nir_push_loop(&b);
+   {
+      nir_def *y = nir_load_var(&b, yv);
+      nir_break_if(&b, nir_uge(&b, y, h));
+      nir_def *db = nir_iadd(&b, dst_lo, nir_imul(&b, y, dp));      /* the row's first byte */
+      nir_def *sb = nir_iadd(&b, src_lo, nir_imul(&b, y, sp));
+      nir_def *end = nir_iadd(&b, db, n);                            /* one past its last byte */
+      nir_def *first = al4(&b, db);
+      nir_def *ndw = nir_ushr_imm(&b, nir_isub(&b, al4(&b, nir_iadd_imm(&b, end, 3)), first), 2);
+      nir_store_var(&b, kv, lane, 1);
+      nir_push_loop(&b);
+      {
+         nir_def *k = nir_load_var(&b, kv);
+         nir_break_if(&b, nir_uge(&b, k, ndw));
+         nir_def *a = nir_iadd(&b, first, nir_imul_imm(&b, k, 4));
+         nir_def *v = fill;
+         if (!fill_only) {
+            nir_def *s = nir_iadd(&b, sb, nir_isub(&b, a, db));     /* the source byte for byte 0 of this dword */
+            nir_def *s4 = al4(&b, s);
+            nir_def *sh = nir_ishl_imm(&b, nir_iand_imm(&b, s, 3), 3);
+            nir_def *aligned = nir_ult_imm(&b, sh, 1);
+            /* the dwords read stay inside the source row's (the bytes from outside it are masked off) */
+            nir_def *sfirst = al4(&b, sb);
+            nir_def *slast = al4(&b, nir_isub(&b, nir_iadd(&b, sb, n), nir_imm_int(&b, 1)));
+            nir_def *a0 = nir_bcsel(&b, nir_ult(&b, s4, sfirst), sfirst, s4);
+            nir_def *a1 = nir_bcsel(&b, aligned, a0, nir_iadd_imm(&b, s4, 4));
+            a1 = nir_bcsel(&b, nir_ult(&b, slast, a1), slast, a1);
+            nir_def *s0 = nir_load_global_2x32(&b, 1, 32, nir_vec2(&b, a0, src_hi));
+            nir_def *s1 = nir_load_global_2x32(&b, 1, 32, nir_vec2(&b, a1, src_hi));
+            nir_def *hi = nir_ishl_imm(&b, nir_ishl(&b, s1, nir_isub(&b, nir_imm_int(&b, 24), sh)), 8);
+            v = nir_ior(&b, nir_ushr(&b, s0, sh), nir_bcsel(&b, aligned, nir_imm_int(&b, 0), hi));
+         }
+         /* bytes j of this dword inside the row: lo <= j < hi */
+         nir_def *lo = nir_bcsel(&b, nir_ult(&b, a, db), nir_isub(&b, db, a), nir_imm_int(&b, 0));
+         nir_def *hi = nir_bcsel(&b, nir_ult(&b, end, nir_iadd_imm(&b, a, 4)), nir_isub(&b, end, a), nir_imm_int(&b, 4));
+         /* the row's bytes of this dword, lo <= j < hi (hi > lo), as a mask; the bytes outside it kept with a
+          * subtraction (no complement: few 32-bit constants, and an and-not is a logical op the A7 has not run) */
+         nir_def *gap = nir_imul_imm(&b, nir_isub(&b, nir_iadd_imm(&b, lo, 4), hi), 8); /* 8 * (4 - (hi - lo)) */
+         nir_def *m = nir_ishl(&b, nir_ushr(&b, nir_imm_int(&b, ~0u), gap), nir_imul_imm(&b, lo, 8));
+         nir_def *old = nir_load_global_2x32(&b, 1, 32, nir_vec2(&b, a, dst_hi));
+         nir_def *res = nir_iadd(&b, nir_isub(&b, old, nir_iand(&b, old, m)), nir_iand(&b, v, m));
+         nir_store_global_2x32(&b, res, nir_vec2(&b, a, dst_hi), .write_mask = 1);
+         nir_store_var(&b, kv, nir_iadd_imm(&b, k, 32), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_store_var(&b, yv, nir_iadd_imm(&b, y, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+   nir_lower_vars_to_ssa(b.shader);
+   memset(out, 0, sizeof(*out));
+   out->num_params = G3_COPY_PARAMS;
+   return g3_compile_pco(pco_ctx, b.shader, out);
 }

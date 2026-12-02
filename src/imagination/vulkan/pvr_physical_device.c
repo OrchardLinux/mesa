@@ -1340,8 +1340,11 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
        * on the A10) */
       supported_extensions.EXT_non_seamless_cube_map = false;
       supported_features.nonSeamlessCubeMap = false;
-      supported_features.dualSrcBlend = true;
-      supported_properties.maxFragmentDualSrcAttachments = 1;
+      /* Dual-source blending (source 1 in output halves 8..11): on the A7 a draw with a second colour output
+       * writes nothing (tools dual test: ONE, ONE_MINUS_SRC1_COLOR and SRC1_COLOR, ZERO both leave the
+       * destination as it was), so it is not advertised there. */
+      supported_features.dualSrcBlend = !PVR_HAS_FEATURE(&pdevice->dev_info, apple_g3);
+      supported_properties.maxFragmentDualSrcAttachments = supported_features.dualSrcBlend ? 1 : 0;
       supported_features.colorWriteEnable = false; PVR_G5P_HOOK(release9_features, supported_features)
    }
    /*
@@ -1372,6 +1375,12 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       supported_properties.identicalMemoryTypeRequirements = true;
    }
    PVR_G5P_HOOK(texel_limits, pdevice, &supported_properties)
+   /* The A7 takes the A8's buffer views (pvr_arch_image.c: a linear image PVR_G5P_TBO_WIDTH wide) but reads them
+    * through pco, which folds the index by PVR_BUFFER_VIEW_WIDTH: only the first row's elements are addressed.
+    * Advertise that many, so that Mesa's PBO uploads by texel buffer, which stopped after 4096 texels, take
+    * another path for anything larger. */
+   if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g3))
+      supported_properties.maxTexelBufferElements = PVR_G5P_TBO_WIDTH;
    vk_physical_device_dispatch_table_from_entrypoints(
       &dispatch_table,
       &pvr_physical_device_entrypoints,

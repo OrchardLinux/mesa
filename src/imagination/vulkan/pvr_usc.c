@@ -1114,6 +1114,11 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
          data.fs.output_formats[FRAG_RESULT_DATA0 + rt_idx] =
             vk_format_to_pipe_format(
                load_op->clears_loads_state.dest_vk_format[rt_idx]);
+         /* the A7: no usc_f16sop_u8, so the PBE takes an 8-bit normalised target as F16 per channel */
+         const enum pipe_format lpf = data.fs.output_formats[FRAG_RESULT_DATA0 + rt_idx];
+         if (load_op->a7_f16 && !util_format_is_pure_integer(lpf) && util_format_get_blocksizebits(lpf) <= 32 &&
+             util_format_get_component_bits(lpf, UTIL_FORMAT_COLORSPACE_RGB, 0) <= 8)
+            data.fs.output_formats[FRAG_RESULT_DATA0 + rt_idx] = PIPE_FORMAT_R16G16B16A16_FLOAT;
 
          type = glsl_vec4_type();
          if (util_format_is_pure_sint(
@@ -1134,6 +1139,9 @@ pco_shader *pvr_uscgen_loadop(pco_ctx *ctx, struct pvr_load_op *load_op)
                               : mrt_resource->reg.output_reg,
          .count = accum_size_dwords,
       };
+      /* the A7's F16 outputs (above): two registers */
+      if (load_op->a7_f16 && data.fs.output_formats[FRAG_RESULT_DATA0 + rt_idx] == PIPE_FORMAT_R16G16B16A16_FLOAT)
+         data.fs.outputs[FRAG_RESULT_DATA0 + rt_idx].count = MAX2(accum_size_dwords, 2);
 
       if (tile_buffer) {
          data.fs.num_tile_buffers =

@@ -3610,7 +3610,13 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
             ctx->dynamic_fb.attachments[i].resolveImageView = iv;
             ctx->dynamic_fb.attachments[i].resolveImageLayout = res->layout;
 
-            iv = zink_create_transient_surface(ctx, &ctx->fb_state.cbufs[i], ctx->fb_state.cbufs[i].nr_samples)->image_view;
+            struct zink_surface *transient_surf =
+               zink_create_transient_surface(ctx, &ctx->fb_state.cbufs[i], ctx->fb_state.cbufs[i].nr_samples);
+            /* no multisampled image (out of memory, or samples the driver cannot make): no render pass,
+             * so the draw is skipped as for a dead swapchain instead of rendering into a null view */
+            if (!transient_surf)
+               return 0;
+            iv = transient_surf->image_view;
             struct zink_resource *transient_res = res->transient;
             prep_fb_attachment(ctx, transient_res, i);
             ctx->dynamic_fb.attachments[i].imageLayout = transient_res->layout;
@@ -3661,7 +3667,11 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
          ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS+1].resolveImageView = iv;
          ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS+1].resolveImageLayout = res->layout;
 
-         iv = zink_create_transient_surface(ctx, &ctx->fb_state.zsbuf, ctx->fb_state.zsbuf.nr_samples)->image_view;
+         struct zink_surface *transient_surf =
+            zink_create_transient_surface(ctx, &ctx->fb_state.zsbuf, ctx->fb_state.zsbuf.nr_samples);
+         if (!transient_surf)
+            return 0;
+         iv = transient_surf->image_view;
          struct zink_resource *transient_res = res->transient;
          prep_fb_attachment(ctx, transient_res, ctx->fb_state.nr_cbufs);
          ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS].imageLayout = transient_res->layout;

@@ -181,6 +181,11 @@ struct wsi_device {
    struct {
       /* Don't use the commit-timing protocol for pacing */
       bool disable_timestamps;
+
+      /* Override the minimum number of images on the swapchain, for every
+       * present mode and whether or not the compositor has the FIFO
+       * protocol. 0 = no override. */
+      uint32_t override_min_image_count;
    } wayland;
 
    /*

@@ -942,6 +942,43 @@ bool pco_pre_ra_legalize(pco_shader *shader)
 }
 
 /**
+ * \brief The Apple A7: a ld's destination must not share a register with its
+ * address.
+ *
+ * On the J71 (a7test overlays 12 and 13) a ld whose result RA put in the low
+ * register of its own address pair (ld r4 <- [r4:r5]) returned 0, while the
+ * same kernel with the result elsewhere (ld r4 <- [r5:r6]) loaded the right
+ * data. This keeps every SSA address live past its ld with an extra move
+ * after it, so the two interfere in RA.
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if the pass made progress.
+ */
+bool pco_a7_ld_addr_live(pco_shader *shader)
+{
+   bool progress = false;
+
+   if (!PVR_HAS_FEATURE(shader->ctx->dev_info, apple_g3))
+      return false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_instr_in_func_safe (instr, func) {
+         if (instr->op != PCO_OP_LD && instr->op != PCO_OP_LD_REGBL)
+            continue;
+         pco_ref addr = instr->src[2];
+         if (!pco_ref_is_ssa(addr))
+            continue;
+         const unsigned chans = pco_ref_get_chans(addr);
+         pco_builder b = pco_builder_create(func, pco_cursor_after_instr(instr));
+         pco_mov(&b, pco_ref_new_ssa(func, pco_ref_get_bits(addr), chans), addr, .rpt = chans);
+         progress = true;
+      }
+   }
+
+   return progress;
+}
+
+/**
  * \brief Post-RA legalization pass.
  *
  * \param[in,out] shader PCO shader.

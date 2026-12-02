@@ -1872,7 +1872,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
              sizeof(job->pbe_reg_words));
    }
 
-   if (PVR_HAS_FEATURE(dev_info, apple_g5p)) {
+   if (PVR_HAS_FEATURE(dev_info, apple_g5p) && !job->g5p.a7_load) {
       /* the background object: pvr_arch_g5p_job_init() */
    } else
    if (PVR_HAS_FEATURE(dev_info, apple_g9p)) {
@@ -1912,6 +1912,15 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                                                         &job->view_state);
       if (result != VK_SUCCESS)
          return result;
+      /* the A7 (g5p_a7_clear()): BGRND0 and BGRND3 into the G5P background words (the kernel's record +0xb0 and
+       * +0xc8; words 2-3 are not read), BGRND1 (the texture state's data) into the stream's own PDS_BGRND1_BASE
+       * (record +0xb8). In words 2-3 it was lost and the load program's texture DMA hung the 3D (overlay 18). */
+      if (PVR_HAS_FEATURE(dev_info, apple_g3) && job->g5p.a7_load) {
+         const uint64_t *r = job->view_state.view[0].pds_bgnd_reg_values;
+         const uint64_t bg[4] = { r[0], 0, 0, r[2] };
+         memcpy(job->g5p.background, bg, sizeof(bg));
+         job->g5p.a7_bgnd1 = r[1];
+      }
 
       job->enable_bg_tag = render_pass_info->enable_bg_tag;
       job->process_empty_tiles = render_pass_info->process_empty_tiles;
@@ -2975,10 +2984,11 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
    if (vk_command_buffer_has_error(&cmd_buffer->vk))
       return vk_command_buffer_get_record_result(&cmd_buffer->vk);
 
-   /* The A7 (apple-a7.h): compute only. Its render and transfer jobs would run the A8's Apple-agx1 USC
-    * programs, which the A7 (Rogue) cannot execute; they are not built (g5p_upload_programs()). */
+   /* The A7 (apple-a7.h): its renders go through pvr_g3_tri(); its transfer sub-commands are the CPU's at submit,
+    * as on the A9 (pvr_arch_queue.c, pvr_process_transfer_cmds(): mip chains of linear images, which neither the
+    * compute copies nor the meta blits take). */
    if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3) &&
-       ((type == PVR_SUB_CMD_TYPE_GRAPHICS && !pvr_g3_gfx()) || type == PVR_SUB_CMD_TYPE_TRANSFER)) {
+       type == PVR_SUB_CMD_TYPE_GRAPHICS && !pvr_g3_gfx()) {
       mesa_logw("pvr/g3: a %s command refused: the A7 driver is compute only",
                 type == PVR_SUB_CMD_TYPE_GRAPHICS ? "render" : "transfer");
       return vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -10700,8 +10710,11 @@ static void pvr_insert_transparent_obj(struct pvr_cmd_buffer *const cmd_buffer,
     * program) in an A9 control stream hangs the GPU. The A9 runs a render's
     * draws in order, and reads of the render's own attachments (input
     * attachments, framebuffer fetch) are not built, so there are no tags to
-    * flush for. */
-   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p))
+    * flush for. The A7 (apple_g3) draws through upstream's Rogue path
+    * (pvr_g3_tri()), whose PPP state and nop program it runs natively, so it
+    * keeps the transparent object. */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p) &&
+       !PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3))
       return;
 
    assert(clear.requires_pds_state);

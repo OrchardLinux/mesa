@@ -103,6 +103,7 @@ struct usc_mrt_setup {
 
 struct pvr_load_op {
    bool is_hw_object;
+   bool a7_f16; /* the A7: loaded 8-bit colours go out as F16 (pvr_uscgen_loadop()) */
 
    struct pvr_suballoc_bo *usc_frag_prog_bo;
    uint32_t const_shareds_count;

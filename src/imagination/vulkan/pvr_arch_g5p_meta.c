@@ -151,7 +151,9 @@ g5p_meta_blit_eligible(const struct pvr_cmd_buffer *cmd_buffer, const VkBlitImag
    /* The A8 keeps every blit a CPU transfer: vk_meta's blit shader samples with an explicit LOD, a form the A8
     * compiler refuses (the LOD operand is not decoded), so the
     * command buffer failed (Zink's glGenerateMipmap lost the GL context). The A8 renders no sRGB target either. */
-   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g4p))
+   /* The A7 (apple_g3, which carries apple_g4p too) compiles it through pco, which takes the explicit LOD */
+   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g4p) &&
+       !PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3))
       return false;
    for (uint32_t i = 0; i < info->regionCount; i++) {
       const VkImageBlit2 *r = &info->pRegions[i];

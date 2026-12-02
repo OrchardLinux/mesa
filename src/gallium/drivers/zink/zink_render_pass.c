@@ -188,7 +188,8 @@ zink_render_attachment_shadow(struct zink_context *ctx, uint32_t attachment_shad
 
    bool blitting = ctx->blitting;
    u_foreach_bit(i, attachment_shadow_mask) {
-      zink_create_transient_surface(ctx, &ctx->fb_state.cbufs[i], ctx->fb_state.cbufs[i].nr_samples);
+      if (!zink_create_transient_surface(ctx, &ctx->fb_state.cbufs[i], ctx->fb_state.cbufs[i].nr_samples))
+         continue; /* begin_rendering() then starts no render pass: the draw is skipped */
       struct pipe_resource *src = ctx->fb_state.cbufs[i].texture;
       struct zink_resource *res = zink_resource(src);
       struct zink_resource *transient = res->transient;

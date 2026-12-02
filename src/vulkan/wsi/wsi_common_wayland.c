@@ -2185,6 +2185,11 @@ static uint32_t
 wsi_wl_surface_get_min_image_count(struct wsi_wl_display *display,
                                    const VkSurfacePresentModeKHR *present_mode)
 {
+   /* A driver for a device with little memory can ask for fewer images: each
+    * one of a full-screen surface is a full-screen buffer. */
+   if (display->wsi_wl->wsi->wayland.override_min_image_count)
+      return display->wsi_wl->wsi->wayland.override_min_image_count;
+
    if (present_mode) {
       return present_mode->presentMode == VK_PRESENT_MODE_MAILBOX_KHR ?
              WSI_WL_BUMPED_NUM_IMAGES : WSI_WL_DEFAULT_NUM_IMAGES;

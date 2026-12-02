@@ -29,6 +29,7 @@
 #include "hwdef/rogue_hw_utils.h"
 #include "pvr_bo.h"
 #include "pvr_device.h"
+#include "pvr_g5p.h"
 #include "pvr_device_info.h"
 #include "pvr_entrypoints.h"
 #include "pvr_formats.h"
@@ -213,8 +214,8 @@ pvr_subpass_load_op_init(struct pvr_device *device,
       load_op->view_count++;
    }
 
-   /* G5P supplies its own LOAD background programs. */
-   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p)) {
+   /* G5P supplies its own LOAD background programs; the A7's upstream draw path (pvr_g3_tri()) takes Rogue's */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p) && !pvr_g3_tri(PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3))) {
       hw_render->subpasses[hw_subpass_idx].load_op = load_op;
       return VK_SUCCESS;
    }
@@ -333,8 +334,8 @@ static VkResult pvr_render_load_op_init(
    load_op->view_indices[0] = view_index;
    load_op->view_count = 1;
 
-   /* G5P supplies its own LOAD background programs. */
-   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p))
+   /* G5P supplies its own LOAD background programs; the A7's upstream draw path (pvr_g3_tri()) takes Rogue's */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p) && !pvr_g3_tri(PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3)))
       return VK_SUCCESS;
 
    return pvr_arch_load_op_shader_generate(device, allocator, load_op);

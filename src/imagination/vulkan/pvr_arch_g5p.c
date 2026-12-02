@@ -645,6 +645,11 @@ PVR_PER_ARCH(g5p_device_finish)(struct pvr_device *device)
    if (device->g5p->clear_layout)
       device->vk.dispatch_table.DestroyPipelineLayout(vk_dev, device->g5p->clear_layout, NULL);
    simple_mtx_destroy(&device->g5p->clear_lock);
+   /* the A7's transfer kernel */
+   for (unsigned i = 0; i < 4; i++) {
+      pvr_bo_suballoc_free(device->g5p->a7_copy_bo[i]);
+      vk_free(&device->vk.alloc, device->g5p->a7_copy[i]);
+   }
 
    if (device->g5p->free_list)
       pvr_free_list_destroy(device->g5p->free_list);
@@ -833,21 +838,49 @@ g5p_a7_clear(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwse
    const struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
    struct pvr_g5p_job *g = &job->g5p;
 
-   if (hw_render->eot_surface_count != 1 || hw_render->color_init_count != 1 ||
-       hw_render->color_init[0].op != VK_ATTACHMENT_LOAD_OP_CLEAR ||
-       hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED || MAX2(hw_render->sample_count, 1) != 1)
-      return G5P_REFUSE(cmd_buffer, "an A7 render other than one CLEARed single-sample colour target "
-                        "without depth/stencil (rung g1)");
+   /* a depth/stencil attachment only with upstream's draws (PVR_G3_GFX=tri): its ZLS words are the G5P ones
+    * (pvr_arch_g5p_ds_pass()), not yet run on the A7 */
+   const bool tri = pvr_g3_tri(true);
+   /* a LOADed target too with upstream's draws: Rogue's load-op background (pvr_arch_cmd_buffer.c) */
+   const bool load = tri && hw_render->color_init_count == 1 &&
+                     hw_render->color_init[0].op == VK_ATTACHMENT_LOAD_OP_LOAD && hw_render->load_op_state;
+   /* DONT_CARE (no colour init, upstream's color_init_count 0) with upstream's draws: a clear to zero (wlroots'
+    * passes over a whole buffer, overlay 20) */
+   const bool dont_care = tri && hw_render->color_init_count == 0;
+   if (hw_render->eot_surface_count != 1 || (hw_render->color_init_count != 1 && !dont_care) ||
+       (!dont_care && hw_render->color_init[0].op != VK_ATTACHMENT_LOAD_OP_CLEAR && !load) ||
+       (hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED && !tri) || MAX2(hw_render->sample_count, 1) != 1)
+      return G5P_REFUSE(cmd_buffer, "an A7 render other than one CLEARed%s single-sample colour target%s (rung g1): "
+                        "%u stored targets, %u initialised (op %d), depth/stencil %s, %u samples, load op state %s",
+                        tri ? "/LOADed/DONT_CARE" : "", tri ? "" : " without depth/stencil",
+                        hw_render->eot_surface_count, hw_render->color_init_count,
+                        hw_render->color_init_count ? (int)hw_render->color_init[0].op : -1,
+                        hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED ? "yes" : "no", hw_render->sample_count,
+                        hw_render->load_op_state ? "yes" : "no");
    const struct pvr_image_view *iview = info->attachments[hw_render->eot_surfaces[0].attachment_idx];
    const VkFormat f = iview->vk.format;
-   if (pvr_get_pbe_accum_format_size_in_bytes(f) != 4 || hw_render->color_init[0].index >= info->clear_value_count)
-      return G5P_REFUSE(cmd_buffer, "an A7 clear of %s (32-bit accumulation formats only)", vk_Format_to_str(f));
+   if (load) {
+      g->targets = 1;
+      g->samples = 1;
+      g->skip_empty_tiles = false;
+      g->a7_clear = true;
+      g->a7_load = true; /* g->background: upstream's load op, pvr_arch_cmd_buffer.c */
+      if (getenv("PVR_G3_DUMP"))
+         mesa_logi("pvr/g3: a LOAD render (upstream's load-op background)");
+      g->eot[2] = getenv("PVR_G3_EOT_INFO") ? (uint32_t)strtoul(getenv("PVR_G3_EOT_INFO"), NULL, 0) : 0x202;
+      g->enabled = true;
+      return VK_SUCCESS;
+   }
+   if (!pvr_a7_target_format_ok(f) ||
+       (!dont_care && hw_render->color_init[0].index >= info->clear_value_count))
+      return G5P_REFUSE(cmd_buffer, "an A7 clear of %s (32-bit accumulation or F16-per-channel formats only)", vk_Format_to_str(f));
 
    /* the colour in the PBE's source format (upstream pvr_setup_pbe_state()): without usc_f16sop_u8, as on the A7,
     * an 8-bit UNORM target takes F16 per channel, two output registers {R | G << 16, B | A << 16}. Overlay 7
     * (g7info202): the packed 0xff0033ff came out as 0x0000003f, R from the low half 0x33ff (0.2499), G from 0xff00
     * (NaN), B and A from the unwritten register 1. */
-   const VkClearColorValue *cv = &info->clear_values[hw_render->color_init[0].index].color;
+   static const VkClearColorValue zero = { 0 };
+   const VkClearColorValue *cv = dont_care ? &zero : &info->clear_values[hw_render->color_init[0].index].color;
    uint32_t words[4] = { 0 }, src_format;
    enum pvr_pbe_gamma gamma;
    pvr_arch_pbe_get_src_format_and_gamma(f, PVR_PBE_GAMMA_NONE,
@@ -1773,7 +1806,7 @@ PVR_PER_ARCH(g5p_frag_stream)(const struct pvr_device *device, const struct pvr_
    const uint32_t restore[4] = { G5P_RESTORE0, g5p_mrt_restore1(g->targets), 0, 0 };
    STATIC_ASSERT(PVR_G5P_MSAA_FLAG_RESOLVE == G5P_FRAG_MSAA_RESOLVE);
 
-   g5p_put64(&s, 0); /* PDS_BGRND1_BASE: no background texture state */
+   g5p_put64(&s, g->a7_load ? g->a7_bgnd1 : 0); /* PDS_BGRND1_BASE: the A7 load op's texture state, else none */
    g5p_put(&s, zls.zls, sizeof(zls.zls), 8);
    g5p_put64(&s, ms.positions);
    g5p_put(&s, g->background, sizeof(g->background), 8);

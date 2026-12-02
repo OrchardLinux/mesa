@@ -414,12 +414,17 @@ static pco_ref fs_is_single_sampled_covmsk(trans_ctx *tctx)
 
 static pco_ref fs_is_single_sampled_meta(trans_ctx *tctx)
 {
-   assert(tctx->shader->data.fs.meta.count > 0);
    pco_ref fs_meta = pco_ref_new_ssa32(tctx->func);
-   pco_mov(&tctx->b,
-           fs_meta,
-           pco_ref_hwreg(tctx->shader->data.fs.meta.start,
-                         PCO_REG_CLASS_SHARED));
+   /* No fs_meta shared register: the Apple A7 (pvr_arch_pipeline.c,
+    * g3_fs_meta_const()) renders single-sampled only, without sample shading.
+    */
+   if (!tctx->shader->data.fs.meta.count)
+      pco_movi32(&tctx->b, fs_meta, pco_ref_imm32(0));
+   else
+      pco_mov(&tctx->b,
+              fs_meta,
+              pco_ref_hwreg(tctx->shader->data.fs.meta.start,
+                            PCO_REG_CLASS_SHARED));
 
    pco_ref sample_shading_bit = pco_ref_new_ssa32(tctx->func);
    pco_movi32(&tctx->b,
