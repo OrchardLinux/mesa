@@ -205,6 +205,12 @@ PVR_PER_ARCH(g5p_compute_pipeline_compile)(
 
 out:
    ralloc_free(mem_ctx);
+   if (result == VK_ERROR_FEATURE_NOT_PRESENT && !pvr_g5p_internal_pipeline &&
+       device->pdevice->skip_refused_work) {
+      mesa_logw("pvr/g5p: compute pipeline admitted without program after a compile refusal");
+      state->shader_bo = NULL;
+      return VK_SUCCESS;
+   }
    return pvr_refusal_to_api(result);
 }
 
@@ -348,6 +354,9 @@ PVR_PER_ARCH(g5p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
 
    if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3))
       return pvr_refusal_to_api(pvr_arch_g3_cmd_dispatch(cmd_buffer, sub_cmd, indirect_va, base_group, group_count));
+   if (!state->shader_bo)
+      return G5P_REFUSE(cmd_buffer,
+                        "a dispatch of a compute pipeline without a G5P program (refused at creation, named there)");
    if (state->a9_compute_log) {
       result = g5p_record_dispatch(cmd_buffer, sub_cmd, indirect_va, indirect_offset, group_count);
       if (result != VK_SUCCESS) return result;
