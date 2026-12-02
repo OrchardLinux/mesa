@@ -91,6 +91,10 @@ g9p_fs_buf_base(unsigned n)
 #define G9P_NUM_WORKGROUPS (~22u)
 /* Device-backed workgroup memory, binding 0. */
 #define G9P_SHARED_SPILL (~24u)
+/* A9 image atomics (g9p_a9_compute.h): a storage image's base address, and the address of its
+ * {Morton bits, layer stride} (filled per dispatch); binding: set << 16 | binding (< 256) */
+#define G9P_IMAGE_BASE (~25u)
+#define G9P_IMAGE_INFO (~26u)
 /* A draw's parameters: binding 0's slot holds firstInstance (filled per draw) */
 #define G9P_DRAW_PARAMS (~23u)
 /* The set of the push-constant slot (its address is loaded like a buffer's) */

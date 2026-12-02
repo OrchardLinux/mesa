@@ -111,7 +111,10 @@ static VkResult pvr_drm_get_bo_mmap_offset(struct pvr_drm_winsys *drm_ws,
 
 /* G9P_BOLOG: each BO's creation (size, callers) and release on stderr, to find leaks */
 #include <dlfcn.h>
+#if __has_include(<execinfo.h>)
 #include <execinfo.h>
+#define PVR_HAVE_BACKTRACE 1
+#endif
 static void
 g9p_bolog(char op, uint32_t handle, uint64_t size)
 {
@@ -126,7 +129,11 @@ g9p_bolog(char op, uint32_t handle, uint64_t size)
       return;
    }
    void *bt[8];
+#ifdef PVR_HAVE_BACKTRACE
    const int n = backtrace(bt, 8);
+#else
+   const int n = 0; /* musl: no execinfo */
+#endif
    Dl_info info;
 
    fprintf(stderr, "g9pbo %c %u %" PRIu64, op, handle, size);

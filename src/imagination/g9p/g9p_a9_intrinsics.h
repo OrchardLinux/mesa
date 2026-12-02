@@ -233,8 +233,9 @@ static bool a9_image(struct g9p_ctx *ctx, nir_intrinsic_instr *in)
    bool array = nir_intrinsic_image_array(in);
    if (!ctx->out->a9 || ctx->stage != MESA_SHADER_COMPUTE)
       return false;
-   if ((dim != GLSL_SAMPLER_DIM_2D && !(store && dim == GLSL_SAMPLER_DIM_CUBE)) ||
-       (!store && array)) {
+   /* a load takes the third coordinate (array layer, cube face) as a store does: the same image access with
+    * three coordinates (GLES3.1 image_load_store 2d_array / cube load_store and format_reinterpret pass) */
+   if (dim != GLSL_SAMPLER_DIM_2D && dim != GLSL_SAMPLER_DIM_CUBE) {
       char why[128];
       snprintf(why, sizeof(why), "image %s dimension %s is_array=%u unsupported",
                store ? "store" : "load", (dim == GLSL_SAMPLER_DIM_CUBE ? "cube" : dim == GLSL_SAMPLER_DIM_3D ? "3D" :
@@ -249,7 +250,23 @@ static bool a9_image(struct g9p_ctx *ctx, nir_intrinsic_instr *in)
       return false;
    }
    enum pipe_format format = v->data.image.format;
-   bool packed = false, supported = format == PIPE_FORMAT_R32_UINT;
+   /* a load reads the texel's 32-bit words as they are (four raw dwords): the 32-bit-channel formats */
+   bool packed = false, supported = format == PIPE_FORMAT_R32_UINT || format == PIPE_FORMAT_R32_SINT ||
+                                     format == PIPE_FORMAT_R32_FLOAT || format == PIPE_FORMAT_R32G32B32A32_UINT ||
+                                     format == PIPE_FORMAT_R32G32B32A32_SINT ||
+                                     format == PIPE_FORMAT_R32G32B32A32_FLOAT;
+   /* 8/16-bit channels: through the narrow class, two dwords of f16 (lower_image_packed_load() unpacks them) */
+   if (!store) switch (format) {
+   /* R8G8B8A8_UNORM reads back wrong this way (every channel off by up to 1.0): still refused */
+   case PIPE_FORMAT_R16G16B16A16_FLOAT: case PIPE_FORMAT_R16G16_FLOAT: case PIPE_FORMAT_R16_FLOAT:
+      supported = packed = in->def.num_components == 2; break;
+   case PIPE_FORMAT_R8G8B8A8_UINT: case PIPE_FORMAT_R8G8B8A8_SINT: case PIPE_FORMAT_R8G8_UINT:
+   case PIPE_FORMAT_R8G8_SINT: case PIPE_FORMAT_R8_UINT: case PIPE_FORMAT_R8_SINT:
+   case PIPE_FORMAT_R16G16B16A16_UINT: case PIPE_FORMAT_R16G16B16A16_SINT: case PIPE_FORMAT_R16G16_UINT:
+   case PIPE_FORMAT_R16G16_SINT: case PIPE_FORMAT_R16_UINT: case PIPE_FORMAT_R16_SINT:
+      supported = packed = in->def.num_components == 2 && !getenv("G5P_NO_INT_PACK"); break;
+   default: break;
+   }
    if (store) switch (format) {
    case PIPE_FORMAT_R32_UINT: case PIPE_FORMAT_R32_SINT: case PIPE_FORMAT_R32_FLOAT:
    case PIPE_FORMAT_R32G32B32A32_UINT: case PIPE_FORMAT_R32G32B32A32_SINT:
@@ -258,6 +275,11 @@ static bool a9_image(struct g9p_ctx *ctx, nir_intrinsic_instr *in)
    case PIPE_FORMAT_R8G8B8A8_UNORM: case PIPE_FORMAT_R16G16B16A16_FLOAT:
    case PIPE_FORMAT_R16G16_FLOAT: case PIPE_FORMAT_R16_FLOAT:
       supported = packed = true; break;
+   case PIPE_FORMAT_R8G8B8A8_UINT: case PIPE_FORMAT_R8G8B8A8_SINT: case PIPE_FORMAT_R8G8_UINT:
+   case PIPE_FORMAT_R8G8_SINT: case PIPE_FORMAT_R8_UINT: case PIPE_FORMAT_R8_SINT:
+   case PIPE_FORMAT_R16G16B16A16_UINT: case PIPE_FORMAT_R16G16B16A16_SINT: case PIPE_FORMAT_R16G16_UINT:
+   case PIPE_FORMAT_R16G16_SINT: case PIPE_FORMAT_R16_UINT: case PIPE_FORMAT_R16_SINT:
+      supported = packed = !getenv("G5P_NO_INT_PACK"); break;
    default: break;
    }
    if (!supported) {
@@ -272,14 +294,25 @@ static bool a9_image(struct g9p_ctx *ctx, nir_intrinsic_instr *in)
       a9_tex_refuse(ctx, "image access at a nonzero or dynamic level");
       return false;
    }
-   if (ctx->out->num_textures && (ctx->out->textures[0].set != v->data.descriptor_set ||
-       ctx->out->textures[0].binding != v->data.binding)) {
-      a9_tex_refuse(ctx, "more than one storage image binding");
-      return false;
+   /* storage image i's words are DMAed to common 40 + 8 * i (pvr_arch_g5p_compute.c): two fit below the
+    * device fence at 56; the second shares 48-55 with a second sampled texture (a9_tex_image_dw) */
+   unsigned image = 0;
+   while (image < ctx->out->num_textures && (ctx->out->textures[image].set != v->data.descriptor_set ||
+                                             ctx->out->textures[image].binding != v->data.binding))
+      image++;
+   if (image == ctx->out->num_textures) {
+      unsigned sampled = 0;
+      for (unsigned i = 0; i < ctx->out->a9_num_uploads; i++)
+         sampled += ctx->out->a9_uploads[i].kind == G9P_A9_UP_IMAGE;
+      if (image >= 2 || (image == 1 && sampled >= 2)) {
+         a9_tex_refuse(ctx, image >= 2 ? "more than two storage image bindings"
+                                       : "a second storage image with two sampled textures (both at common 48)");
+         return false;
+      }
+      ctx->out->textures[image].set = v->data.descriptor_set;
+      ctx->out->textures[image].binding = v->data.binding;
+      ctx->out->num_textures = image + 1;
    }
-   ctx->out->num_textures = 1;
-   ctx->out->textures[0].set = v->data.descriptor_set;
-   ctx->out->textures[0].binding = v->data.binding;
    unsigned coords = array || dim == GLSL_SAMPLER_DIM_CUBE ? 3 : 2;
    int co = alloc_range(ctx, coords);
    if (co < 0 || co + coords > 32) return false;
@@ -302,7 +335,7 @@ static bool a9_image(struct g9p_ctx *ctx, nir_intrinsic_instr *in)
          g9p_alu2(ctx->c, G9P_OR, data + j, r, r, false);
       }
    } else if (in->def.bit_size != 32 || in->def.num_components > 4) return false;
-   g5p_image_access(ctx->c, store, packed, coords == 3, data, co, 40, 31);
+   g5p_image_access(ctx->c, store, packed, coords == 3, data, co, 40 + 8 * image, 31);
    release(ctx, &in->instr);
    if (!store) for (unsigned j = 0; j < 4; j++) {
       ctx->reg[key(&in->def, j)] = data + j;

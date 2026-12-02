@@ -219,8 +219,12 @@ static void pvr_setup_transfer_surface(struct pvr_device *device,
    surface->height = height;
    surface->depth = depth;
 
-   assert(info.rowPitch % vk_format_get_blocksize(format) == 0);
-   surface->stride = info.rowPitch / vk_format_get_blocksize(format);
+   /* One aspect of a combined depth/stencil format: the layout is that aspect's, so is its texel size */
+   const uint32_t bpp = vk_format_is_depth_or_stencil(format) && util_bitcount(aspect_mask) == 1
+                           ? vk_format_get_blocksize(vk_format_get_aspect_format(format, aspect_mask))
+                           : vk_format_get_blocksize(format);
+   assert(info.rowPitch % bpp == 0);
+   surface->stride = info.rowPitch / bpp;
 
    surface->vk_format = format;
    surface->mem_layout = image->memlayout;
@@ -503,6 +507,13 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
                                        region->dstSubresource.aspectMask),
                                     region->dstSubresource.aspectMask);
 
+         /* A source whose slices are addressed (not a 3D-twiddled surface,
+          * e.g. G5P's sliced 3D images): each destination slice's source
+          * slice is floor() of the depth position, from the setup's slice.
+          */
+         const pvr_dev_addr_t src_base = src_surface.dev_addr;
+         float src_depth = initial_depth_offset;
+
          for (uint32_t dst_z = min_dst_z; dst_z < max_dst_z; dst_z++) {
             struct pvr_transfer_cmd *transfer_cmd;
             VkResult result;
@@ -535,8 +546,9 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
             if (src_surface.mem_layout == PVR_MEMLAYOUT_3DTWIDDLED) {
                src_surface.z_position += z_slice_stride;
             } else {
-               src_surface.dev_addr.addr +=
-                  src_info.depthPitch * ((uint32_t)z_slice_stride);
+               src_depth += z_slice_stride;
+               const int64_t slice = (int64_t)floorf(src_depth) - (int64_t)floorf(initial_depth_offset);
+               src_surface.dev_addr.addr = src_base.addr + (int64_t)src_info.depthPitch * slice;
             }
 
             if (dst_surface.mem_layout == PVR_MEMLAYOUT_3DTWIDDLED)
@@ -680,7 +692,11 @@ pvr_copy_or_resolve_image_region(struct pvr_cmd_buffer *cmd_buffer,
                                         region->srcSubresource.aspectMask,
                                         do_resolve);
    } else if (dst->vk.image_type == VK_IMAGE_TYPE_3D &&
-              dst_block_compressed) {
+              dst_block_compressed &&
+              /* G5P: a 3D image's slices are 2D surfaces; compressed data is
+               * copied as raw blocks, as for 2D images
+               */
+              !PVR_G5P_IMAGE_IS_SLICED_3D(dst)) {
       src_format = dst_format =
          pvr_get_copy_or_resolve_format(dst->vk.format,
                                         region->dstSubresource.aspectMask,
@@ -1012,19 +1028,30 @@ pvr_copy_buffer_to_image_region_format(struct pvr_cmd_buffer *const cmd_buffer,
    else
       height_in_blks = region->bufferImageHeight;
 
-   if (util_format_is_compressed(pformat)) {
-      uint32_t block_width = util_format_get_blockwidth(pformat);
-      uint32_t block_height = util_format_get_blockheight(pformat);
-      uint32_t block_size = util_format_get_blocksize(pformat);
-
-      height_in_blks = DIV_ROUND_UP(height_in_blks, block_height);
-      row_length_in_texels =
-         DIV_ROUND_UP(row_length_in_texels, block_width) * block_size;
-   }
-
    row_length = row_length_in_texels * vk_format_get_blocksize(src_format);
-
    buffer_slice_size = height_in_blks * row_length;
+
+   /* A compressed image is copied in elements of its block size (the raw copy
+    * format): the buffer's rows and slices are rows of blocks.
+    * pvr_setup_buffer_surface() takes the row length in texels and divides it
+    * by the block width itself.
+    */
+   const enum pipe_format image_pformat = vk_format_to_pipe_format(
+      vk_format_get_plane_aspect_format(image->vk.format, region->imageSubresource.aspectMask));
+   if (util_format_is_compressed(image_pformat)) {
+      const uint32_t bw = util_format_get_blockwidth(image_pformat);
+      const uint32_t bh = util_format_get_blockheight(image_pformat);
+
+      height_in_blks = DIV_ROUND_UP(height_in_blks, bh);
+      buffer_slice_size = height_in_blks * DIV_ROUND_UP(row_length_in_texels, bw) *
+                          util_format_get_blocksize(image_pformat);
+   } else if (util_format_is_compressed(pformat)) {
+      height_in_blks = DIV_ROUND_UP(height_in_blks, util_format_get_blockheight(pformat));
+      row_length_in_texels = DIV_ROUND_UP(row_length_in_texels, util_format_get_blockwidth(pformat)) *
+                             util_format_get_blocksize(pformat);
+      row_length = row_length_in_texels * vk_format_get_blocksize(src_format);
+      buffer_slice_size = height_in_blks * row_length;
+   }
    buffer_layer_size = buffer_slice_size * region->imageExtent.depth;
 
    layer_count =
@@ -1214,8 +1241,16 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
       region->imageSubresource.baseArrayLayer +
       vk_image_subresource_layer_count(&image->vk, &region->imageSubresource);
 
-   buffer_slice_size = buffer_image_height * buffer_row_length *
-                       vk_format_get_blocksize(dst_format);
+   /* in elements of the copy format: a compressed image's are its blocks */
+   if (util_format_is_compressed(pformat)) {
+      buffer_slice_size =
+         DIV_ROUND_UP(buffer_image_height, util_format_get_blockheight(pformat)) *
+         DIV_ROUND_UP(buffer_row_length, util_format_get_blockwidth(pformat)) *
+         vk_format_get_blocksize(dst_format);
+   } else {
+      buffer_slice_size = buffer_image_height * buffer_row_length *
+                          vk_format_get_blocksize(dst_format);
+   }
 
    max_depth_slice = region->imageExtent.depth + region->imageOffset.z;
 

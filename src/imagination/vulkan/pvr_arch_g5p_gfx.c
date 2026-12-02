@@ -1274,6 +1274,10 @@ g5p_lod_bias_capture(struct pvr_device *device, const VkGraphicsPipelineCreateIn
          *why = "the pipeline's stages are the driver's NIR (no SPIR-V kept)";
          return VK_SUCCESS;
       }
+      if (st[k]->pSpecializationInfo && st[k]->pSpecializationInfo->mapEntryCount) {
+         *why = "the pipeline's stages take specialization constants (not kept)";
+         return VK_SUCCESS;
+      }
    }
    struct pvr_g5p_lod_bias_src *src =
       vk_zalloc(&device->vk.alloc, sizeof(*src), 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
@@ -1292,7 +1296,7 @@ g5p_lod_bias_capture(struct pvr_device *device, const VkGraphicsPipelineCreateIn
       src->stage[k] = (VkPipelineShaderStageCreateInfo){ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                          .pNext = &src->module[k], .stage = st[k]->stage,
                                                          .pName = name,
-                                                         /* specialization constants are refused at creation */
+                                                         /* stages with specialization constants are not kept */
                                                          .pSpecializationInfo = NULL };
       if (!words || !name) {
          g5p_lod_bias_src_free(device, src);
@@ -1741,6 +1745,49 @@ g5p_a7_clear_dirty(struct pvr_cmd_buffer *cmd_buffer)
    BITSET_ONES(cmd_buffer->vk.dynamic_graphics_state.dirty);
 }
 
+/* An attachment's format: its view's in a primary; a secondary has no views
+ * (its framebuffer is optional), the render pass's or the inherited dynamic
+ * rendering's description has the format. */
+static VkFormat
+g5p_attachment_format(const struct pvr_render_pass_info *info, uint32_t idx)
+{
+   if (info->attachments && info->attachments[idx])
+      return info->attachments[idx]->vk.format;
+   if (info->dr_info && idx < info->dr_info->attachment_count)
+      return info->dr_info->attachments[idx].vk_format;
+   if (info->pass && idx < info->pass->attachment_count)
+      return info->pass->attachments[idx].vk_format;
+   return VK_FORMAT_UNDEFINED;
+}
+
+/* The render's size and area as a draw clips to them. A secondary command
+ * buffer inside a render pass knows neither: its framebuffer is optional in
+ * the inheritance and the render area is the primary's. It takes the
+ * framebuffer's size when it inherits one, else the largest framebuffer, and
+ * the whole of it as the area (drawing outside the render area is undefined). */
+static bool
+g5p_render_extent(const struct pvr_cmd_buffer *cmd_buffer, uint32_t *width, uint32_t *height, VkRect2D *area)
+{
+   const struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
+
+   if (info->rstate) {
+      *width = info->rstate->width;
+      *height = info->rstate->height;
+      *area = info->render_area;
+      return true;
+   }
+   if (cmd_buffer->vk.level != VK_COMMAND_BUFFER_LEVEL_SECONDARY || (!info->pass && !info->dr_info))
+      return false;
+   if (info->framebuffer && info->framebuffer->rstate) {
+      *width = info->framebuffer->rstate->width;
+      *height = info->framebuffer->rstate->height;
+   } else {
+      *width = *height = 8192; /* maxFramebufferWidth / Height */
+   }
+   *area = (VkRect2D){ .extent = { *width, *height } };
+   return true;
+}
+
 VkResult
 PVR_PER_ARCH(g5p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer, uint32_t attachment_count,
                                     const VkClearAttachment *attachments, uint32_t rect_count,
@@ -1752,7 +1799,9 @@ PVR_PER_ARCH(g5p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer, uint32_t 
 
    if (!attachment_count || !rect_count)
       return VK_SUCCESS;
-   if (!info->rstate || (!info->pass && !info->dr_info))
+   uint32_t rt_width, rt_height;
+   VkRect2D rt_area;
+   if (!g5p_render_extent(cmd_buffer, &rt_width, &rt_height, &rt_area) || (!info->pass && !info->dr_info))
       return G5P_REFUSE(cmd_buffer, "vkCmdClearAttachments outside a render pass");
    const struct pvr_renderpass_hwsetup_render *hw_render =
       pvr_arch_pass_info_get_hw_render(info, info->current_hw_subpass);
@@ -1764,13 +1813,13 @@ PVR_PER_ARCH(g5p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer, uint32_t 
    /* no colour attachment (a depth/stencil-only pass): depth/stencil rectangles alone, the clear pipeline
     * without a colour attachment */
    const VkFormat format = hw_render->eot_surface_count
-                              ? info->attachments[hw_render->eot_surfaces[0].attachment_idx]->vk.format
+                              ? g5p_attachment_format(info, hw_render->eot_surfaces[0].attachment_idx)
                               : VK_FORMAT_UNDEFINED;
 
    /* what is cleared: the colour target, and the aspects of the render's depth/stencil attachment */
    VkImageAspectFlags ds_present = 0;
    if (hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED) {
-      const VkFormat f = info->attachments[hw_render->ds_attach_idx]->vk.format;
+      const VkFormat f = g5p_attachment_format(info, hw_render->ds_attach_idx);
       ds_present = (vk_format_has_depth(f) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
                    (vk_format_has_stencil(f) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
    }
@@ -1863,7 +1912,7 @@ PVR_PER_ARCH(g5p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer, uint32_t 
    dyn->ds.stencil.back = face;
    dyn->vp.viewport_count = 1;
    dyn->vp.scissor_count = 1;
-   dyn->vp.viewports[0] = (VkViewport){ 0, 0, info->rstate->width, info->rstate->height, 0, 1 };
+   dyn->vp.viewports[0] = (VkViewport){ 0, 0, rt_width, rt_height, 0, 1 };
 
    /* The A7 (apple_g3) draws through upstream's Rogue path (pvr_g3_tri()): the clear pipeline was compiled
     * there and has no G5P programs, so the quad is an ordinary vkCmdDraw, with everything it touches marked
@@ -2407,7 +2456,9 @@ PVR_PER_ARCH(g5p_cmd_draw)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g
                         dyn->vp.scissor_count);
    if (dyn->rs.cull_mode == VK_CULL_MODE_FRONT_AND_BACK)
       return G5P_REFUSE(cmd_buffer, "culling front and back");
-   if (!info->rstate)
+   uint32_t width, height;
+   VkRect2D rt_area;
+   if (!g5p_render_extent(cmd_buffer, &width, &height, &rt_area))
       return G5P_REFUSE(cmd_buffer, "a draw outside a render pass");
    /* the pipeline rasterizes the pass's sample count (its launch's sample rate, the ISP user pass) */
    if (info->hw_render && MAX2(info->hw_render->sample_count, 1) != g->samples)
@@ -2421,6 +2472,8 @@ PVR_PER_ARCH(g5p_cmd_draw)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g
    result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_GRAPHICS);
    if (result != VK_SUCCESS)
       return result;
+   /* the render has a draw (upstream's draw path, which marks it, is not taken) */
+   cs->current_sub_cmd->gfx.empty_cmd = false;
    /* Reserve one full CSB block for the next draw and end-of-pass words.
     * A G5P draw emits < 256 bytes of VDM (PPP payloads live elsewhere).
     * Counting full blocks overestimates the flattened length, including
@@ -2471,8 +2524,7 @@ PVR_PER_ARCH(g5p_cmd_draw)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g
     * and updateClipRegions() (AGXMetalA9) take the floor of its low edge and
     * the ceiling of its high edge, for either sign of its extent, and
     * intersect it with the scissor; Rogue's driver intersects them too. */
-   const uint32_t width = info->rstate->width, height = info->rstate->height;
-   const VkRect2D *ra = &info->render_area;
+   const VkRect2D *ra = &rt_area;
    const int64_t ra_x0 = MAX2(ra->offset.x, 0), ra_y0 = MAX2(ra->offset.y, 0);
    const int64_t ra_x1 = MIN2((int64_t)ra->offset.x + ra->extent.width, (int64_t)width);
    const int64_t ra_y1 = MIN2((int64_t)ra->offset.y + ra->extent.height, (int64_t)height);

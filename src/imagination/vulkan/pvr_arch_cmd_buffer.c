@@ -5905,6 +5905,9 @@ static inline void pvr_cmd_buffer_state_from_render_pass_inheritance(
    state->render_pass_info.subpass_idx = inheritance_info->subpass;
    state->render_pass_info.isp_userpass =
       pass->subpasses[inheritance_info->subpass].isp_userpass;
+   /* the hardware render the subpass belongs to, as vkCmdNextSubpass sets it */
+   state->render_pass_info.current_hw_subpass =
+      pass->hw_setup->subpass_map[inheritance_info->subpass].render;
 }
 
 VkResult
@@ -10702,6 +10705,17 @@ static void pvr_insert_transparent_obj(struct pvr_cmd_buffer *const cmd_buffer,
    uint32_t pds_state[PVR_PDS_STATE_LENGTH] = { 0 };
    struct pvr_csb *csb = &sub_cmd->control_stream;
    struct pvr_suballoc_bo *ppp_bo;
+
+   /* G5P: Rogue's transparent object (its PPP state and the Rogue nop
+    * program) in an A9 control stream hangs the GPU. The A9 runs a render's
+    * draws in order, and reads of the render's own attachments (input
+    * attachments, framebuffer fetch) are not built, so there are no tags to
+    * flush for. The A7 (apple_g3) draws through upstream's Rogue path
+    * (pvr_g3_tri()), whose PPP state and nop program it runs natively, so it
+    * keeps the transparent object. */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p) &&
+       !PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3))
+      return;
 
    assert(clear.requires_pds_state);
 

@@ -675,12 +675,13 @@ g5p_copy(const struct pvr_rect_mapping *mapping, struct g5p_surface *src, struct
    }
 
    for (unsigned y = 0; y < dh; y++) {
-      unsigned sy = sh == dh ? y : (uint64_t)y * sh / dh;
+      /* nearest: the source texel under the destination texel's centre, floor((y + 1/2) sh / dh) */
+      unsigned sy = sh == dh ? y : (unsigned)(((2 * (uint64_t)y + 1) * sh) / (2 * (uint64_t)dh));
 
       if (m->flip_y)
          sy = sh - 1 - sy;
       for (unsigned x = 0; x < dw; x++) {
-         unsigned sx = sw == dw ? x : (uint64_t)x * sw / dw;
+         unsigned sx = sw == dw ? x : (unsigned)(((2 * (uint64_t)x + 1) * sw) / (2 * (uint64_t)dw));
 
          if (m->flip_x)
             sx = sw - 1 - sx;
@@ -848,6 +849,32 @@ g5p_transfer_refused(const struct pvr_transfer_cmd *cmd)
       }
    }
    mesa_logw("%s", line);
+}
+
+void
+PVR_PER_ARCH(g5p_small_level_copy)(struct pvr_device *device, const struct pvr_g5p_job *g)
+{
+   for (unsigned i = 0; i < g->small_fix_count; i++) {
+      const struct pvr_transfer_cmd_surface s = { .dev_addr = PVR_DEV_ADDR(g->small_fix[i].dst_va),
+                                                  .vk_format = VK_FORMAT_R8_UINT, .width = 1, .height = 1 };
+      struct g5p_surface dst;
+
+      if (!g5p_surface_init(device, &s, &dst) || dst.available < g->small_fix[i].size) {
+         mesa_logw("G5P: small level at %#" PRIx64 " (%u bytes) has no CPU mapping: its render is lost",
+                   g->small_fix[i].dst_va, g->small_fix[i].size);
+         continue;
+      }
+      /* the render area's texels only: outside it the scratch was never written */
+      const unsigned w = g->small_fix[i].width, h = g->small_fix[i].height, cpp = g->small_fix[i].cpp;
+      const uint8_t *from = g->small_fix[i].scratch;
+      for (unsigned y = g->small_fix[i].y0; y < g->small_fix[i].y1; y++) {
+         for (unsigned x = g->small_fix[i].x0; x < g->small_fix[i].x1; x++) {
+            const size_t o = (size_t)g5p_twiddle2d(x, y, w, h) * cpp;
+            if (o + cpp <= g->small_fix[i].size)
+               memcpy(dst.base + o, from + o, cpp);
+         }
+      }
+   }
 }
 
 VkResult

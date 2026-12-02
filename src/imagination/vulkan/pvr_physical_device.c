@@ -1612,6 +1612,10 @@ void pvr_DestroyDevice(VkDevice _device,
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
 
+   /* vkDestroyDevice(VK_NULL_HANDLE) is valid and does nothing */
+   if (!device)
+      return;
+
    enum pvr_device_arch arch = device->pdevice->dev_info.ident.arch;
    PVR_ARCH_DISPATCH(destroy_device, arch, device, pAllocator);
 }

@@ -94,9 +94,11 @@ static VkResult pvr_occlusion_query_pool_setup(struct pvr_device *device,
 static VkResult pvr_xfb_query_pool_setup(struct pvr_device *device,
                                          struct pvr_query_pool *pool)
 {
-   /* G9P: two 64-bit counts the CPU keeps (pvr_g9p_xfb_core.h) */
+   /* G9P, G5P: two 64-bit counts the CPU keeps (pvr_g9p_xfb_core.h,
+    * pvr_g5p_xfb_core.h) */
    const uint32_t counter_size =
-      PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p)
+      PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) ||
+            PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p)
          ? 8
          : pvr_xfb_get_counter_bytes(&device->pdevice->dev_info);
    const uint32_t cache_line_size =

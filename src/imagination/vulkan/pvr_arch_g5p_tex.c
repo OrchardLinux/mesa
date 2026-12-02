@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "vk_sampler.h"
 #include "vk_enum_to_str.h"
 #include "vk_format.h"
 #include "pvr_g5p_shader_dump.h"
@@ -62,8 +63,13 @@ g5p_view_state(const struct pvr_image_view *iview, bool storage, uint64_t q[3])
                         image->vk.image_type == VK_IMAGE_TYPE_2D;
    const bool storage_cube = storage && (iview->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
                                           iview->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY);
+   /* a 1D image is a 2D one of height 1: its views are 2D ones, and the compiler
+    * samples it so (g9p_compile.c: lower_1d, lower_image_1d()) */
    const VkImageViewType view_type = storage_cube ? VK_IMAGE_VIEW_TYPE_2D_ARRAY :
-                                       meta_2d ? VK_IMAGE_VIEW_TYPE_2D : iview->vk.view_type;
+                                       meta_2d ? VK_IMAGE_VIEW_TYPE_2D :
+                                       iview->vk.view_type == VK_IMAGE_VIEW_TYPE_1D ? VK_IMAGE_VIEW_TYPE_2D :
+                                       iview->vk.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY ? VK_IMAGE_VIEW_TYPE_2D_ARRAY :
+                                       iview->vk.view_type;
 
    if (image->memlayout == PVR_MEMLAYOUT_LINEAR) {
       const struct pvr_mip_level *level = &plane->mip_levels[0];
@@ -123,8 +129,14 @@ g5p_view_state(const struct pvr_image_view *iview, bool storage, uint64_t q[3])
       pvr_g5p_tex_twiddled(q, &v);
       return NULL;
    }
-   if (image->vk.image_type == VK_IMAGE_TYPE_3D && iview->vk.view_type != VK_IMAGE_VIEW_TYPE_3D)
-      return "2D view of a 3D image (a slice of the A9's 3D bricks is no 2D texture)";
+   /* A 3D image is stored as a 2D array of its slices, each slice its own 2D-twiddled chain one layer pitch on
+    * (pvr_g5p_image.c; the transfers already take a slice so: PVR_G5P_HOOK_transfer_slice). So a 2D or 2D-array
+    * view of its slices (VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT; base_array_layer is the first slice) is the
+    * array state at that slice, as for an array layer. */
+   if (image->vk.image_type == VK_IMAGE_TYPE_3D && iview->vk.view_type != VK_IMAGE_VIEW_TYPE_3D &&
+       (image->memlayout != PVR_MEMLAYOUT_3DTWIDDLED ||
+        (view_type != VK_IMAGE_VIEW_TYPE_2D && view_type != VK_IMAGE_VIEW_TYPE_2D_ARRAY)))
+      return "2D view of a 3D image that is not stored as slices, or not a 2D / 2D-array view";
 
    struct pvr_g5p_tex_twiddled_view v = {
       .key = key,
@@ -158,7 +170,7 @@ g5p_view_state(const struct pvr_image_view *iview, bool storage, uint64_t q[3])
       v.layout = PVR_G5P_TEX_LAYOUT_CUBE;
       break;
    default:
-      return "1D or cube-array view (A9 has no cube arrays; 1D textures not built)";
+      return "cube-array view (A9 has no cube arrays)";
    }
    if (v.va % 64)
       return "twiddled view of a layer that is not 64-byte aligned";
@@ -230,8 +242,28 @@ const char *
 PVR_PER_ARCH(g5p_pack_sampler)(const VkSamplerCreateInfo *info, struct pvr_sampler_descriptor *desc)
 {
    const bool extension = vk_find_struct_const(info->pNext, SAMPLER_YCBCR_CONVERSION_INFO) ||
-                          vk_find_struct_const(info->pNext, SAMPLER_REDUCTION_MODE_CREATE_INFO) ||
-                          vk_find_struct_const(info->pNext, SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT);
+                          vk_find_struct_const(info->pNext, SAMPLER_REDUCTION_MODE_CREATE_INFO);
+   /* The A9's sampler word clamps to a transparent black border only. A custom border colour, or a standard
+    * one other than transparent black, is sampled with that border instead: a wrong colour where the border
+    * is read, rather than no sampler (Zink aborts on one, GLES3.1 texture.border_clamp). As the A8's
+    * clamp-to-border, which samples like clamp-to-edge. */
+   VkSamplerCreateInfo approx;
+   const bool custom = vk_find_struct_const(info->pNext, SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT) ||
+                       (info->borderColor != VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK &&
+                        info->borderColor != VK_BORDER_COLOR_INT_TRANSPARENT_BLACK);
+   if (custom && !extension) {
+      static bool warned;
+      approx = *info;
+      approx.pNext = NULL;
+      approx.borderColor = vk_border_color_is_int(info->borderColor) ? VK_BORDER_COLOR_INT_TRANSPARENT_BLACK
+                                                                    : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+      if (!warned) {
+         warned = true;
+         mesa_logw("G5P: border colour %u sampled as transparent black (the A9's only border)",
+                   info->borderColor);
+      }
+      info = &approx;
+   }
    uint64_t general, single;
    const char *why;
 

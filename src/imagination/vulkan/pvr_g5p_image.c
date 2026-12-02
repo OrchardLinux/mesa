@@ -138,7 +138,12 @@ pvr_g5p_image_layout(struct pvr_image *image, unsigned stride_align)
       const uint32_t pw = util_next_power_of_two(image->vk.extent.width);
       const uint32_t ph = util_next_power_of_two(image->vk.extent.height);
       /* the levels a layer holds: the whole chain when the image has levels */
-      const uint32_t chain = image->vk.mip_levels > 1 ? util_logbase2(MAX2(pw, ph)) + 1 : 1;
+      uint32_t chain = image->vk.mip_levels > 1 ? util_logbase2(MAX2(pw, ph)) + 1 : 1;
+      /* a compressed image's chain counts the levels of its own size, not of the power-of-two size: the
+       * layer stride of an ASTC 10x10 130x130 array is eight levels (one more single-block level put layer 1
+       * past where the A9 reads it) */
+      if (image->vk.mip_levels > 1 && vk_format_is_compressed(image->vk.format))
+         chain = util_logbase2(MAX2(image->vk.extent.width, image->vk.extent.height)) + 1;
       VkDeviceSize size = 0, own = 0;
 
       /* Blocks other than 4x4 (ASTC 5x4..12x12): each level's block grid is a
@@ -149,12 +154,18 @@ pvr_g5p_image_layout(struct pvr_image *image, unsigned stride_align)
        * offsets minify the block count instead, so these images take their
        * offsets from here. 4x4 grids are already powers of two (or one block):
        * ETC2/EAC and ASTC 4x4 keep upstream's offsets, which are the same. */
-      const bool pow2_blocks = !is3d && vk_format_is_compressed(image->vk.format) && (bw != 4 || bh != 4);
+      const bool pow2_blocks = vk_format_is_compressed(image->vk.format) && (bw != 4 || bh != 4);
       for (uint32_t l = 0; l < MAX2(chain, image->vk.mip_levels); l++) {
          uint32_t ew = DIV_ROUND_UP(u_minify(pw, l), bw), eh = DIV_ROUND_UP(u_minify(ph, l), bh);
          if (pow2_blocks) {
-            ew = util_next_power_of_two(ew);
-            eh = util_next_power_of_two(eh);
+            /* Per side: a power-of-two block side (4, 8) divides the power-of-two texel side; any other
+             * block side (5, 6, 10, 12) takes the next power of two of ceil(level side / block side), the
+             * level side minified from the image's own size. Found on the device: ASTC 5x4..8x6 sRGB copies
+             * and samples at levels >= 1 matched only this (152 GLES3.1 cases), and no linear case changed. */
+            ew = util_is_power_of_two_nonzero(bw) ? DIV_ROUND_UP(u_minify(pw, l), bw)
+                                                  : util_next_power_of_two(DIV_ROUND_UP(u_minify(image->vk.extent.width, l), bw));
+            eh = util_is_power_of_two_nonzero(bh) ? DIV_ROUND_UP(u_minify(ph, l), bh)
+                                                  : util_next_power_of_two(DIV_ROUND_UP(u_minify(image->vk.extent.height, l), bh));
          }
          const VkDeviceSize level_size = (VkDeviceSize)cpp * ew * eh;
 

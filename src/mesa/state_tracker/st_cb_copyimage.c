@@ -138,6 +138,14 @@ get_canonical_format(struct pipe_screen *screen,
             break;
 
          case 16:
+            /* UNORM for G16R16's sake, but a driver that cannot both render
+             * and sample R16G16_UNORM (a GLES driver need not: it is not a
+             * core format) copies R16G16 bit-exactly as UINT.
+             */
+            if (desc->swizzle[0] == PIPE_SWIZZLE_X && desc->swizzle[1] == PIPE_SWIZZLE_Y &&
+                !screen->is_format_supported(screen, PIPE_FORMAT_R16G16_UNORM, PIPE_TEXTURE_2D, 0, 0,
+                                             PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW))
+               return PIPE_FORMAT_R16G16_UINT;
             RETURN_FOR_SWIZZLE2(X, Y, PIPE_FORMAT_R16G16_UNORM);
             RETURN_FOR_SWIZZLE2(Y, X, PIPE_FORMAT_G16R16_UNORM);
             break;

@@ -264,6 +264,22 @@ struct pvr_g5p_job {
    bool skip_empty_tiles;
    bool enabled;
    bool a7_ta_only;             /* the A7, PVR_G3_GFX=ta: the geometry job alone (pvr_g3_gfx()) */
+   /* Colour targets below the PBE's 64-byte base (small twiddled mip levels sit back to back): the render
+    * stores into an aligned scratch copy, which the queue copies into the level once the fragments finish
+    * (pvr_arch_g5p_small_level_copy()). A lone twiddled level's bytes do not depend on its base address. */
+   /* A render that changes nothing (no draws, every attachment loaded, none cleared) with a target G5P cannot
+    * render, a layered one (Zink ends render passes so): not submitted; the queue waits for what it waited for
+    * and signals its syncs (pvr_arch_queue.c) */
+   bool noop;
+   unsigned small_fix_count;
+   struct {
+      uint64_t dst_va;
+      void *scratch;
+      uint32_t size;               /* the level's bytes */
+      uint16_t width, height;      /* the level's extent (its twiddle order) */
+      uint16_t x0, y0, x1, y1;     /* the render area within it: only those texels are copied */
+      uint8_t cpp;
+   } small_fix[4];
    bool a7_clear;               /* the A7, PVR_G3_GFX=clear: Rogue background and end of tile (g5p_a7_clear()) */
    bool a7_pbe_a8;              /* the A7, PVR_G3_A7_PBE=a8: the A8's PBE register words (diagnostics) */
    bool a7_load;                /* the A7: a LOADed target, upstream's load-op background */
@@ -537,6 +553,7 @@ static inline bool pvr_g5p_packed_is_signed(VkFormat format)
 /* The 32-bit integer colour targets the raw32 output renders (pco_g5p's PCO_G5P_COLOR_UINT32/SINT32: four raw
  * output words, no f16 conversion): 1 unsigned, 2 signed, 0 any other format. The PBE stores the target's own
  * channels (one, two or four 32-bit words of a pixel) from the first output words. */
+extern bool g5p_usc_g4p; /* g5p_usc.h */
 static inline unsigned
 pvr_g5p_raw32_kind(VkFormat format)
 {
@@ -545,6 +562,11 @@ pvr_g5p_raw32_kind(VkFormat format)
    case VK_FORMAT_R32G32_UINT:
    case VK_FORMAT_R32G32B32A32_UINT:
       return 1;
+   /* 32-bit float targets: the same raw words, stored as the UINT format's bits (pvr_g5p_format_pbe()) */
+   case VK_FORMAT_R32_SFLOAT:
+   case VK_FORMAT_R32G32_SFLOAT:
+   case VK_FORMAT_R32G32B32A32_SFLOAT:
+      return g5p_usc_g4p ? 0 : 1; /* the A8 renders R32F as a float pass */
    case VK_FORMAT_R32_SINT:
    case VK_FORMAT_R32G32_SINT:
    case VK_FORMAT_R32G32B32A32_SINT:

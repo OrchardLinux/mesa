@@ -30,6 +30,7 @@
 #include "pvr_pipeline.h"
 #include "pvr_g5p.h"
 #include "pvr_g5p_tex_encode.h"
+#include "pvr_g5p_tex.h"
 #include "pvr_g5p_a8_fetch.h"
 #include "pvr_g5p_shader_dump.h"
 #include "pvr_g5p_compute.h"
@@ -384,7 +385,7 @@ PVR_PER_ARCH(g5p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_bo *shared_spill = NULL;
    if (state->shared_spill_stride) {
       if (indirect_va) {
-         if (p_atomic_cmpxchg(&state->shared_spill_logged, 0, 1) == 0)
+         if (p_atomic_cmpxchg((int *)&state->shared_spill_logged, 0, 1) == 0)
             mesa_logw("G5P refuses: indirect dispatch of a spilling workgroup-memory pipeline");
          vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -393,7 +394,7 @@ PVR_PER_ARCH(g5p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
       uint64_t groups = (uint64_t)group_count[0] * group_count[1] * group_count[2];
       /* Divide before multiplying: even a valid grid can overflow bytes. */
       if (groups > PVR_G5P_SHARED_SPILL_MAX_BYTES / state->shared_spill_stride) {
-         if (p_atomic_cmpxchg(&state->shared_spill_logged, 0, 1) == 0)
+         if (p_atomic_cmpxchg((int *)&state->shared_spill_logged, 0, 1) == 0)
             mesa_logw("G5P refuses: a dispatch of %" PRIu64 " groups × %u bytes of spilled workgroup memory "
                       "(%.2f MB, above the cap)", groups, state->shared_spill_stride,
                       (double)groups * state->shared_spill_stride / (1024 * 1024));
@@ -439,6 +440,44 @@ PVR_PER_ARCH(g5p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
                              "G5P: gl_NumWorkGroups in an indirect dispatch");
          uniforms[2 * k] = group_count[state->buffers[k].binding ? 2 : 0];
          uniforms[2 * k + 1] = state->buffers[k].binding ? 0 : group_count[1];
+      }
+      /* image atomics (g9p_a9_compute.h a9_lower_image_atomic()): the storage image's base address, and the
+       * address of an upload of {its Morton bits, its layer stride}, from the bound storage descriptor */
+      if (state->buffers[k].set == G9P_IMAGE_BASE || state->buffers[k].set == G9P_IMAGE_INFO) {
+         const unsigned si = (state->buffers[k].binding >> 16) & 3, bi = state->buffers[k].binding & 0xff;
+         const struct pvr_descriptor_set *set = desc->sets[si];
+         if (!set || !set->layout || !set->mapping || bi >= set->layout->binding_count ||
+             set->layout->bindings[bi].type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+            return vk_errorf(cmd_buffer, VK_ERROR_UNKNOWN, "G5P compute: image atomic on set %u binding %u: no "
+                             "bound storage image", si, bi);
+         uint64_t q[3];
+         memcpy(q, (const uint8_t *)set->mapping + set->layout->bindings[bi].offset, sizeof(q));
+         if (!(q[0] & PVR_G5P_TEX_TWIDDLED))
+            return vk_errorf(cmd_buffer, VK_ERROR_UNKNOWN, "G5P compute: image atomic on a linear image");
+         const uint64_t va = (q[1] & ((UINT64_C(1) << 39) - 1) & ~UINT64_C(31)) << 1;
+         from_uniforms[k] = true; /* DMAed from the uniforms upload, not from descriptor memory */
+         if (state->buffers[k].set == G9P_IMAGE_BASE) {
+            uniforms[2 * k] = va;
+            uniforms[2 * k + 1] = va >> 32;
+         } else {
+            const uint32_t w = ((q[0] >> 27) & 0x3fff) + 1, h = ((q[0] >> 41) & 0x3fff) + 1;
+            const uint32_t pw = util_next_power_of_two(w), ph = util_next_power_of_two(h);
+            /* the layer: a 4-byte texel chain, the whole chain when the image has levels (pvr_g5p_image.c) */
+            const unsigned chain = (q[1] & PVR_G5P_TEX_HAS_MIPS) ? util_logbase2(MAX2(pw, ph)) + 1 : 1;
+            uint64_t size = 0;
+            for (unsigned l = 0; l < chain; l++)
+               size += 4ull * u_minify(pw, l) * u_minify(ph, l);
+            const uint32_t info[2] = {
+               util_logbase2_ceil(MAX2(MIN2(w, h), 1)),
+               (uint32_t)align64(size, size >= PVR_G5P_IMAGE_BIG_LAYER ? PVR_G5P_IMAGE_BIG_LAYER : 64),
+            };
+            struct pvr_suballoc_bo *bo;
+            VkResult r = pvr_arch_cmd_buffer_upload_general(cmd_buffer, info, sizeof(info), &bo);
+            if (r != VK_SUCCESS)
+               return r;
+            uniforms[2 * k] = bo->dev_addr.addr;
+            uniforms[2 * k + 1] = bo->dev_addr.addr >> 32;
+         }
       }
       if (state->buffers[k].set == G9P_SHARED_SPILL) {
          uniforms[2 * k] = shared_spill->vma->dev_addr.addr;

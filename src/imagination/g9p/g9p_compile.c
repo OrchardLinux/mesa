@@ -4158,13 +4158,15 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
       g9p_alu2(ctx->c, G9P_OR, ctx->instance_reg, 1, 1, false);
    }
 
-   /* compute: r0 holds the local index from the start when it is used */
+   /* compute: r0 holds the local index from the start when it is used. Pinned: every
+    * load_local_invocation_index reads r0 without code, so r0 must not be reallocated after
+    * the last use of one of them while another (e.g. after a loop) is still to come. */
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type == nir_instr_type_intrinsic &&
              nir_instr_as_intrinsic(instr)->intrinsic ==
                 nir_intrinsic_load_local_invocation_index)
-            ctx->busy |= BITFIELD64_BIT(0);
+            ctx->busy |= ctx->pinned |= BITFIELD64_BIT(0);
       }
    }
 
@@ -5027,6 +5029,92 @@ g9p_lower_cubes_seamful(nir_shader *nir, bool mag_at_half)
  * texelFetch as a sample of the texel's centre at its level (in float
  * coordinates; the layer of an array stays a layer index)
  */
+/*
+ * A9: a 1D image is a 2D one of height 1 (pvr_arch_g5p_tex.c: a 1D view is a
+ * 2D view, a 1D array view a 2D array view), so a 1D load or store takes
+ * y = 0, and a 1D array's layer moves from y to z.
+ */
+static bool
+lower_image_1d(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   switch (in->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+      break;
+   default:
+      return false;
+   }
+   if (nir_intrinsic_image_dim(in) != GLSL_SAMPLER_DIM_1D)
+      return false;
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def *c = in->src[1].ssa;
+   nir_def *zero = nir_imm_intN_t(b, 0, c->bit_size);
+   nir_def *comps[4] = { nir_channel(b, c, 0), zero, zero, zero };
+
+   if (nir_intrinsic_image_array(in))
+      comps[2] = nir_channel(b, c, 1);
+   nir_src_rewrite(&in->src[1], nir_vec(b, comps, c->num_components));
+   nir_intrinsic_set_image_dim(in, GLSL_SAMPLER_DIM_2D);
+   return true;
+}
+
+static nir_def *half_to_f32(nir_builder *b, nir_def *h);
+
+/*
+ * A9 compute: a storage image load of a format with 16-bit float channels reads through the narrow sample
+ * class, which returns the four channels as f16 in two dwords (g5p_image_access(), packed): load those two
+ * dwords, then unpack each half (missing channels 0, 0, 0, 1 as a load gives).
+ */
+static bool
+lower_image_packed_load(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   if (in->intrinsic != nir_intrinsic_image_deref_load)
+      return false;
+   nir_variable *v = nir_deref_instr_get_variable(nir_src_as_deref(in->src[0]));
+   if (!v)
+      return false;
+   unsigned comps;
+   int integer = 0; /* 1: unsigned lanes, -1: signed lanes (the integer formats' packed load) */
+   switch (v->data.image.format) {
+   case PIPE_FORMAT_R16G16B16A16_FLOAT: comps = 4; break;
+   case PIPE_FORMAT_R16G16_FLOAT: comps = 2; break;
+   case PIPE_FORMAT_R16_FLOAT: comps = 1; break;
+   case PIPE_FORMAT_R16G16B16A16_UINT: case PIPE_FORMAT_R8G8B8A8_UINT: comps = 4; integer = 1; break;
+   case PIPE_FORMAT_R16G16_UINT: case PIPE_FORMAT_R8G8_UINT: comps = 2; integer = 1; break;
+   case PIPE_FORMAT_R16_UINT: case PIPE_FORMAT_R8_UINT: comps = 1; integer = 1; break;
+   case PIPE_FORMAT_R16G16B16A16_SINT: case PIPE_FORMAT_R8G8B8A8_SINT: comps = 4; integer = -1; break;
+   case PIPE_FORMAT_R16G16_SINT: case PIPE_FORMAT_R8G8_SINT: comps = 2; integer = -1; break;
+   case PIPE_FORMAT_R16_SINT: case PIPE_FORMAT_R8_SINT: comps = 1; integer = -1; break;
+   default: return false;
+   }
+   if (integer && getenv("G5P_NO_INT_PACK"))
+      return false;
+   if (in->def.bit_size != 32 || in->def.num_components == 2 && (in->instr.pass_flags & 1))
+      return false;
+   b->cursor = nir_after_instr(&in->instr);
+   const unsigned n = in->def.num_components;
+   in->def.num_components = 2;
+   in->num_components = 2;
+   in->instr.pass_flags |= 1; /* lowered: two raw dwords */
+   nir_intrinsic_set_dest_type(in, nir_type_uint32);
+   nir_def *lane[4] = {
+      nir_iand_imm(b, nir_channel(b, &in->def, 0), 0xffff), nir_ushr_imm(b, nir_channel(b, &in->def, 0), 16),
+      nir_iand_imm(b, nir_channel(b, &in->def, 1), 0xffff), nir_ushr_imm(b, nir_channel(b, &in->def, 1), 16),
+   };
+   nir_def *rgba[4];
+   for (unsigned i = 0; i < 4; i++) {
+      if (!integer)
+         rgba[i] = i < comps ? half_to_f32(b, lane[i]) : nir_imm_float(b, i == 3 ? 1.0f : 0.0f);
+      else if (i >= comps)
+         rgba[i] = nir_imm_int(b, i == 3 ? 1 : 0);
+      else
+         rgba[i] = integer < 0 ? nir_ishr_imm(b, nir_ishl_imm(b, lane[i], 16), 16) : lane[i];
+   }
+   nir_def *res = nir_vec(b, rgba, n);
+   nir_def_rewrite_uses_after(&in->def, res);
+   return true;
+}
+
 static bool
 lower_txf(nir_builder *b, nir_tex_instr *tex, void *data)
 {
@@ -5182,9 +5270,13 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
          .lower_txs_lod = true,
          .lower_txd = stage == MESA_SHADER_VERTEX,
          .lower_txd_cb = lower_txd_to_level,
+         /* A9: 1D textures are 2D ones of height 1 (lower_image_1d()) */
+         .lower_1d = out->a9,
       };
 
       NIR_PASS(_, nir, nir_lower_tex, &tex);
+      if (out->a9)
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_image_1d, nir_metadata_control_flow, NULL);
       if (stage == MESA_SHADER_VERTEX) {
          /* after the gradients became levels above */
          const nir_lower_tex_options offsets = {
@@ -5199,6 +5291,10 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
       /* A9 compute reads texels with the sampler's read form and the fetch sampler (g9p_a9_tex.h) */
       if (!(out->a9 && stage == MESA_SHADER_COMPUTE))
       NIR_PASS(_, nir, nir_shader_tex_pass, lower_txf, nir_metadata_control_flow, NULL);
+      if (out->a9 && stage == MESA_SHADER_COMPUTE) {
+         nir_shader_clear_pass_flags(nir);
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_image_packed_load, nir_metadata_control_flow, NULL);
+      }
       NIR_PASS(_, nir, nir_shader_instructions_pass, lower_half_packing, nir_metadata_control_flow,
                (void *)(uintptr_t)(out->a9 && stage == MESA_SHADER_COMPUTE));
    }

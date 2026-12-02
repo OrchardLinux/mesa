@@ -633,6 +633,8 @@ void PVR_PER_ARCH(push_descriptor_set_update)(
    struct pvr_descriptor_set *set = (struct pvr_descriptor_set *)alloca(set_size);
 
    memset(set, 0, set_size);
+   /* the writers reach the device through the set (the G5P descriptor hooks) */
+   set->base.device = layout->vk.base.device;
    set->layout = layout;
    set->size = layout->size;
    set->mapping = push_set->data;
@@ -754,6 +756,8 @@ void PVR_PER_ARCH(push_descriptor_set_update_template)(
    struct pvr_descriptor_set *set = (struct pvr_descriptor_set *)alloca(set_size);
 
    memset(set, 0, set_size);
+   /* the writers reach the device through the set (the G5P descriptor hooks) */
+   set->base.device = layout->vk.base.device;
    set->layout = layout;
    set->size = layout->size;
    set->mapping = push_set->data;
