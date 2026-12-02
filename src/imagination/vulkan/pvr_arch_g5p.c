@@ -276,8 +276,10 @@ g5p_free_programs(struct pvr_device *device, struct pvr_g5p_programs *p)
    pvr_bo_suballoc_free(p->null_rt);
    pvr_bo_suballoc_free(p->scissor_pool);
    pvr_bo_suballoc_free(p->dbias_pool);
-   pvr_bo_suballoc_free(p->eot_usc_ms);
-   pvr_bo_suballoc_free(p->clear_kick_ms.pvr_bo);
+   for (unsigned i = 0; i < p->eot_ms_count; i++)
+      pvr_bo_suballoc_free(p->eot_ms[i].usc);
+   for (unsigned i = 0; i < ARRAY_SIZE(p->clear_kick_ms); i++)
+      pvr_bo_suballoc_free(p->clear_kick_ms[i].pvr_bo);
    pvr_bo_suballoc_free(p->load_usc);
    pvr_bo_suballoc_free(p->load_kick.pvr_bo);
    pvr_bo_suballoc_free(p->load_dma.pvr_bo);
@@ -423,6 +425,46 @@ g5p_raw_programs(struct pvr_device *device, unsigned raw, unsigned words, unsign
 }
 
 static VkResult
+g5p_msaa_eot_program(struct pvr_cmd_buffer *cmd_buffer, unsigned emits, uint8_t store_mask,
+                     const struct pvr_suballoc_bo **out)
+{
+   struct pvr_device *device = cmd_buffer->device;
+   struct pvr_g5p_programs *p = &device->g5p->programs;
+   VkResult result = VK_SUCCESS;
+
+   simple_mtx_lock(&device->g5p->clear_lock);
+   for (unsigned i = 0; i < p->eot_ms_count; i++) {
+      if (p->eot_ms[i].emits == emits && p->eot_ms[i].store_mask == store_mask) {
+         *out = p->eot_ms[i].usc;
+         simple_mtx_unlock(&device->g5p->clear_lock);
+         return VK_SUCCESS;
+      }
+   }
+   if (p->eot_ms_count >= ARRAY_SIZE(p->eot_ms)) {
+      simple_mtx_unlock(&device->g5p->clear_lock);
+      return G5P_REFUSE(cmd_buffer, "more than %u distinct 4x end-of-tile emit masks",
+                        (unsigned)ARRAY_SIZE(p->eot_ms));
+   }
+   uint8_t code[G5P_MRT_EOT_USC_MAX];
+   const unsigned size = pvr_g5p_msaa_eot_usc_mask(code, emits, store_mask);
+   if (!size) {
+      simple_mtx_unlock(&device->g5p->clear_lock);
+      return G5P_REFUSE(cmd_buffer, "4x end-of-tile program for %u emits (mask %#x)", emits, store_mask);
+   }
+   struct pvr_suballoc_bo *usc = NULL;
+   result = pvr_gpu_upload_usc(device, code, size, 64, &usc);
+   if (result == VK_SUCCESS) {
+      p->eot_ms[p->eot_ms_count].emits = (uint8_t)emits;
+      p->eot_ms[p->eot_ms_count].store_mask = store_mask;
+      p->eot_ms[p->eot_ms_count].usc = usc;
+      p->eot_ms_count++;
+      *out = usc;
+   }
+   simple_mtx_unlock(&device->g5p->clear_lock);
+   return result;
+}
+
+static VkResult
 g5p_upload_programs(struct pvr_device *device, struct pvr_g5p_programs *p)
 {
    const uint32_t halt = pvr_pds_inst_encode_halt(0);
@@ -545,17 +587,15 @@ g5p_upload_programs(struct pvr_device *device, struct pvr_g5p_programs *p)
       if (result != VK_SUCCESS)
          return result;
    }
-   /* 4x (one target): the multisample store's end of tile, and the clear's
-    * kick at sample rate */
+   /* 4x (1, 2 and 4 logical targets): sample-rate kicks of clear_usc[0..2];
+    * the per-(emits, store_mask) 4x end-of-tile USC programs are uploaded
+    * lazily by g5p_msaa_eot_program(). */
    if (!g4p) {
-      uint8_t code[G5P_MRT_EOT_USC_MAX];
-      const unsigned size = pvr_g5p_msaa_eot_usc(code);
-      result = pvr_gpu_upload_usc(device, code, size, 64, &p->eot_usc_ms);
-      if (result != VK_SUCCESS)
-         return result;
-      result = g5p_upload_kick(device, p->clear_usc[0], 4, &p->clear_kick_ms);
-      if (result != VK_SUCCESS)
-         return result;
+      for (unsigned i = 0; i < ARRAY_SIZE(p->clear_kick_ms); i++) {
+         result = g5p_upload_kick(device, p->clear_usc[i], 4, &p->clear_kick_ms[i]);
+         if (result != VK_SUCCESS)
+            return result;
+      }
    }
 
    uint32_t pds[8];
@@ -987,7 +1027,7 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
     * Apple's own depth-only pass is not captured (bench-gaps.md section 6.5); this takes only the forms the
     * one-target pass already runs. */
    const bool null_target = hw_render->eot_surface_count == 0;
-   const unsigned n = null_target ? 1 : hw_render->eot_surface_count;
+   const unsigned n = null_target ? 1 : pvr_arch_g5p_colour_outputs(hw_render);
    unsigned v;
 
    memset(g, 0, sizeof(*g));
@@ -1024,6 +1064,9 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
    g->samples = MAX2(hw_render->sample_count, 1);
    if (null_target && g->samples != 1)
       return G5P_REFUSE(cmd_buffer, "a %u-sample render without colour attachments", g->samples);
+   struct pvr_g5p_msaa_plan ms_plan = { 0 };
+   if (!null_target && g->samples == 4 && !pvr_arch_g5p_msaa_build_plan(hw_render, &ms_plan))
+      return G5P_REFUSE(cmd_buffer, "4x render pass surface layout");
    /* the render's depth-bias table (upstream's, uploaded before this hook):
     * the kernel takes its entries from ISP_DBIAS_BASE */
    if (sub_cmd->depth_bias_bo)
@@ -1055,9 +1098,12 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
 
    /* targets: PBE words and clear colours */
    uint64_t pbe[G5P_MRT_MAX][3];
+   uint32_t ms_pbe_halves[G5P_MRT_MAX] = { 0 };
+   unsigned ms_emits = 0;
+   uint8_t ms_store_mask = 0;
    unsigned raw = 0;
    const VkFormat first_format = null_target ? VK_FORMAT_UNDEFINED
-      : info->attachments[hw_render->eot_surfaces[0].attachment_idx]->vk.format;
+      : info->attachments[g->samples == 4 ? ms_plan.color_att[0] : hw_render->eot_surfaces[0].attachment_idx]->vk.format;
    /* 32-bit integer targets (R, RG, RGBA; unsigned 1, signed 2): the four-word raw program, the PBE storing the
     * target's channels (pvr_g5p_raw32_kind()); RGBA16UI clears: five (below) */
    raw = pvr_g5p_raw32_kind(first_format);
@@ -1121,7 +1167,60 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
    }
    uint64_t target0_addr = 0; /* the A8's end of tile takes the target's address (below) */
    bool a8_load_twiddled = false; /* the A8's LOAD samples a twiddled target only (Apple's capture) */
-   for (unsigned t = 0; t < n && !null_target; t++) {
+   if (g->samples == 4 && !null_target) {
+      /* 4x pass (1..4 logical targets): build PBE entries in Apple's order
+       * (for each logical target t: store slot t first if present, then
+       * resolve slot 8 + t if present, both reading output half 4t). */
+      const struct pvr_image_view *v0 = info->attachments[ms_plan.color_att[0]];
+      g->width = v0->vk.extent.width;
+      g->height = v0->vk.extent.height;
+      for (unsigned t = 0; t < ms_plan.outputs; t++) {
+         if (ms_plan.store_idx[t] >= 0) {
+            const struct pvr_image_view *iview =
+               info->attachments[hw_render->eot_surfaces[ms_plan.store_idx[t]].attachment_idx];
+            const struct pvr_image *image = pvr_image_view_get_image(iview);
+            const struct pvr_image_plane *plane = pvr_single_plane_const(image);
+            const struct pvr_mip_level *level = &plane->mip_levels[iview->vk.base_mip_level];
+            const uint64_t addr = image->dev_addr.addr + plane->offset + level->offset +
+                                  iview->vk.base_array_layer * plane->layer_size;
+            uint32_t key;
+            bool srgb;
+            if (!g5p_pbe_key(iview->vk.format, &key, &srgb))
+               return G5P_REFUSE(cmd_buffer, "4x colour target format %s", vk_Format_to_str(iview->vk.format));
+            if (addr % 64)
+               return G5P_REFUSE(cmd_buffer, "a 4x colour target at %#" PRIx64 " (64-byte base)", addr);
+            pvr_g5p_msaa_pbe_store(pbe[ms_emits], key, addr, iview->vk.extent.width, iview->vk.extent.height,
+                                   vk_format_is_srgb(iview->vk.format));
+            ms_pbe_halves[ms_emits] = 4 * t;
+            ms_store_mask |= (uint8_t)(1u << ms_emits);
+            ms_emits++;
+         }
+         if (ms_plan.resolve_idx[t] >= 0) {
+            const struct pvr_image_view *r =
+               info->attachments[hw_render->eot_surfaces[ms_plan.resolve_idx[t]].attachment_idx];
+            const struct pvr_image *ri = pvr_image_view_get_image(r);
+            const struct pvr_image_plane *rplane = pvr_single_plane_const(ri);
+            const struct pvr_mip_level *rlevel = &rplane->mip_levels[r->vk.base_mip_level];
+            const uint64_t raddr = ri->dev_addr.addr + rplane->offset + rlevel->offset +
+                                   r->vk.base_array_layer * rplane->layer_size;
+            const bool rtwiddled = ri->memlayout != PVR_MEMLAYOUT_LINEAR;
+            uint32_t key;
+            bool srgb;
+            if (!g5p_pbe_key(r->vk.format, &key, &srgb))
+               return G5P_REFUSE(cmd_buffer, "resolve target format %s", vk_Format_to_str(r->vk.format));
+            if ((rlevel->pitch % 16 && !rtwiddled) || raddr % 64)
+               return G5P_REFUSE(cmd_buffer, "a resolve target at %#" PRIx64 " with pitch %u (64-byte base, 16-byte rows)",
+                                 raddr, rlevel->pitch);
+            g5p_pbe_2d(pbe[ms_emits], key, srgb, raddr, r->vk.extent.width, r->vk.extent.height, rlevel->pitch,
+                       rtwiddled);
+            pvr_g5p_msaa_pbe_resolve(pbe[ms_emits]);
+            ms_pbe_halves[ms_emits] = 4 * t;
+            g->msaa_resolve = true;
+            ms_emits++;
+         }
+      }
+   }
+   for (unsigned t = 0; t < n && !null_target && g->samples != 4; t++) {
       const struct pvr_image_view *iview = info->attachments[hw_render->eot_surfaces[t].attachment_idx];
       const struct pvr_image *image = pvr_image_view_get_image(iview);
       const struct pvr_image_plane *plane = pvr_single_plane_const(image);
@@ -1330,7 +1429,7 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
          g->height = iview->vk.extent.height;
       }
    }
-   if (nt == 4 && n == 3) {
+   if (nt == 4 && n == 3 && g->samples != 4) {
       uint32_t key;
       bool srgb;
       if (!g5p_pbe_key(first_format, &key, &srgb))
@@ -1357,7 +1456,18 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
     * only a later subpass of the same render reads, its store op not storing) has nothing to act on. Taken,
     * it ran the background LOAD / empty tiles against the null target, and the render hung. */
    for (unsigned i = 0; i < (null_target ? 0 : hw_render->color_init_count); i++) {
-      const unsigned t = i; /* color_init follows the EOT surfaces' order */
+      unsigned t = i; /* color_init follows the EOT surfaces' order */
+      if (g->samples == 4) {
+         t = n;
+         for (unsigned k = 0; k < ms_plan.outputs; k++) {
+            if (ms_plan.color_att[k] == hw_render->color_init[i].index) {
+               t = k;
+               break;
+            }
+         }
+         if (t >= n)
+            continue;
+      }
       if (partial && !sub_cmd->barrier_load && hw_render->color_init[i].op == VK_ATTACHMENT_LOAD_OP_CLEAR)
          return G5P_REFUSE(cmd_buffer, "a CLEAR of colour attachment %u in a partial render area (%d,%d %ux%u of "
                            "%ux%u): no clear of the area alone", t, area->offset.x, area->offset.y,
@@ -1394,14 +1504,12 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
    if (load && g->samples == 4) {
       /* Apple's 4x loader (an iOS capture of a 4x colour load): kicked at sample rate, each instance
        * samples the multisample surface at its own sample (pvr_g5p_compile_load_ms()), from the 4x texture
-       * state of that surface (pvr_g5p_msaa_tex_state()). One target (pvr_arch_g5p_msaa.c); integer targets
-       * are refused above at 4x. */
-      const struct pvr_renderpass_hwsetup_eot_surface *eot = &hw_render->eot_surfaces[0];
-      if (eot->need_resolve && (partial || sub_cmd->barrier_load))
+       * state of that surface (pvr_g5p_msaa_tex_state()). One target (n > 1 LOAD refused above); integer
+       * targets are refused above at 4x. */
+      if (ms_plan.store_idx[0] < 0 && (partial || sub_cmd->barrier_load))
          return G5P_REFUSE(cmd_buffer, "a 4x %s with a resolve: the pass stores no samples to reload",
                            partial ? "partial render area" : "VDM continuation");
-      const struct pvr_image_view *src = info->attachments[eot->need_resolve ? eot->src_attachment_idx
-                                                                             : eot->attachment_idx];
+      const struct pvr_image_view *src = info->attachments[ms_plan.color_att[0]];
       const struct pvr_image *image = pvr_image_view_get_image(src);
       const struct pvr_image_plane *plane = pvr_single_plane_const(image);
       const uint64_t addr = image->dev_addr.addr + plane->offset;
@@ -1459,9 +1567,12 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
    }
    struct pvr_suballoc_bo *floats, *block;
    uint32_t pbe_words[G5P_MRT_PBE_STRIDE * G5P_MRT_MAX];
-   /* each target's source: output half 4t (8-bit RGBA, two dwords), 8t (raw32, four words) */
-   unsigned pbe_dwords = g5p_mrt_pbe_block_halves(pbe_words, nt, (const uint64_t(*)[3])pbe,
-                                                  raw ? 2 * raw_words : compact ? 2 : 4);
+   /* each target's source: output half 4t (8-bit RGBA, two dwords), 8t (raw32, four words);
+    * 4x passes carry explicit per-entry offsets (store and resolve of target t both read 4t). */
+   unsigned pbe_dwords = g->samples == 4 && !null_target
+                            ? g5p_mrt_pbe_block_offsets(pbe_words, ms_emits, (const uint64_t(*)[3])pbe, ms_pbe_halves)
+                            : g5p_mrt_pbe_block_halves(pbe_words, nt, (const uint64_t(*)[3])pbe,
+                                                       raw ? 2 * raw_words : compact ? 2 : 4);
    if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p)) {
       /*
        * The A8's end of tile DMAs four dwords: the target's address and 2, 0
@@ -1510,8 +1621,15 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
          return result;
    }
    {
-      /* a 4x store's end of tile emits per sample (pvr_g5p_msaa_eot_usc()); a resolve keeps the 1x one */
-      const struct pvr_suballoc_bo *eot_usc = raw ? (narrow ? p->narrow_eot_usc : p->raw_eot_usc[n - 1]) : g->samples == 4 && !g->msaa_resolve ? p->eot_usc_ms : p->eot_usc[v];
+      /* a 4x pass's end of tile sets sample mode per entry (1c 09 store, 1c 05 resolve) */
+      const struct pvr_suballoc_bo *eot_usc = NULL;
+      if (g->samples == 4) {
+         result = g5p_msaa_eot_program(cmd_buffer, ms_emits, ms_store_mask, &eot_usc);
+         if (result != VK_SUCCESS)
+            return result;
+      } else {
+         eot_usc = raw ? (narrow ? p->narrow_eot_usc : p->raw_eot_usc[n - 1]) : p->eot_usc[v];
+      }
       const uint64_t doutu = g5p_doutu_src0(g5p_usc_off(device, eot_usc), G5P_TEMPS);
       const uint32_t data[8] = { (uint32_t)block->dev_addr.addr, (uint32_t)(block->dev_addr.addr >> 32),
                                  g5p_doutd_control(pbe_dwords), 0, (uint32_t)doutu, (uint32_t)(doutu >> 32),
@@ -1571,7 +1689,7 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
          return result;
    } else {
       pvr_csb_pack (&bgnd[0], CR_PDS_BGRND0_BASE, b0) {
-         b0.shader_addr = PVR_DEV_ADDR(raw ? p->raw_clear_kick[g5p_raw_variant(raw_total)].data_offset : g->samples == 4 ? p->clear_kick_ms.data_offset
+         b0.shader_addr = PVR_DEV_ADDR(raw ? p->raw_clear_kick[g5p_raw_variant(raw_total)].data_offset : g->samples == 4 ? p->clear_kick_ms[v].data_offset
                                                      : g->a8_narrow_halves ? p->clear_kick_narrow[g->a8_narrow_halves - 1].data_offset
                                                      : a8_rgba8ui ? p->clear_kick_rgba8ui.data_offset
                                                      : a8_r32f ? p->clear_kick_r32f.data_offset
@@ -1612,7 +1730,9 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
    memcpy(g->background, bgnd, sizeof(g->background));
    g->eot[0] = eot_data.data_offset;
    g->eot[1] = p->eot.code_offset;
-   g->eot[2] = PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p) ? g5p_mrt_eot_info_g4p(nt) : g5p_mrt_eot_info(nt);
+   const unsigned eot_entries = g->samples == 4 && !null_target ? ms_emits : nt;
+   g->eot[2] = PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p) ? g5p_mrt_eot_info_g4p(eot_entries)
+                                                                      : g5p_mrt_eot_info(eot_entries);
    g->enabled = true;
    return VK_SUCCESS;
 }

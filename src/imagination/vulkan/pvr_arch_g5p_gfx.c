@@ -529,10 +529,13 @@ g5p_check_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo *c
    /* pvr_* gives a render pass without multiview the view mask 1 */
    if (s->mv && util_bitcount(s->mv->view_mask) > 1)
       return G5P_REFUSE(device, "multiview (view mask %#x)", s->mv->view_mask);
-   /* several colour targets: 2 or 4 in one format (pvr_g5p_mrt.h) */
+   /* several colour targets: 2 or 4 in one format (pvr_g5p_mrt.h); 5..8 compact targets are 1x only */
    if (colors > 1) {
       if (colors > PVR_G5P_MRT_MAX_COLORS)
          return G5P_REFUSE(device, "%u colour attachments (at most %u)", colors, PVR_G5P_MRT_MAX_COLORS);
+      if (colors > PVR_G5P_MSAA_MAX_TARGETS && s->ms && s->ms->rasterization_samples != VK_SAMPLE_COUNT_1_BIT)
+         return G5P_REFUSE(device, "%u colour attachments at %u samples (at most %u targets at 4 samples)", colors,
+                           s->ms->rasterization_samples, PVR_G5P_MSAA_MAX_TARGETS);
       VkResult mrt = pvr_arch_g5p_mrt_pipeline_check(device, colors, cfs);
       if (mrt != VK_SUCCESS)
          return mrt;
@@ -1622,7 +1625,7 @@ PVR_PER_ARCH(g5p_graphics_pipeline_compile)(struct pvr_device *device,
  * disabled, user pass 0: depth/stencil updates only, pvr_g5p_blend.h). The
  * depth/stencil tests and writes are the draw's dynamic state. */
 static VkResult
-g5p_clear_pipeline(struct pvr_cmd_buffer *cmd_buffer, VkFormat format, uint8_t write_mask,
+g5p_clear_pipeline(struct pvr_cmd_buffer *cmd_buffer, VkFormat format, uint8_t write_mask, uint8_t samples,
                    const struct pvr_graphics_pipeline **out)
 {
    struct pvr_device *device = cmd_buffer->device;
@@ -1633,7 +1636,7 @@ g5p_clear_pipeline(struct pvr_cmd_buffer *cmd_buffer, VkFormat format, uint8_t w
 
    simple_mtx_lock(&gd->clear_lock);
    for (unsigned i = 0; i < gd->clear_count; i++)
-      if (gd->clear[i].format == format && gd->clear[i].write_mask == write_mask)
+      if (gd->clear[i].format == format && gd->clear[i].write_mask == write_mask && gd->clear[i].samples == samples)
          pipe = gd->clear[i].pipeline;
    if (pipe)
       goto done;
@@ -1678,7 +1681,7 @@ g5p_clear_pipeline(struct pvr_cmd_buffer *cmd_buffer, VkFormat format, uint8_t w
       .cullMode = VK_CULL_MODE_NONE, .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1.0f };
    const VkPipelineMultisampleStateCreateInfo ms = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
+      .rasterizationSamples = (VkSampleCountFlagBits)samples };
    const VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = write_mask };
    const VkPipelineColorBlendStateCreateInfo cb = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = format != VK_FORMAT_UNDEFINED,
@@ -1705,6 +1708,7 @@ g5p_clear_pipeline(struct pvr_cmd_buffer *cmd_buffer, VkFormat format, uint8_t w
    }
    gd->clear[gd->clear_count].format = format;
    gd->clear[gd->clear_count].write_mask = write_mask;
+   gd->clear[gd->clear_count].samples = samples;
    gd->clear[gd->clear_count++].pipeline = pipe;
 done:
    simple_mtx_unlock(&gd->clear_lock);
@@ -1806,11 +1810,12 @@ PVR_PER_ARCH(g5p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer, uint32_t 
       return G5P_REFUSE(cmd_buffer, "vkCmdClearAttachments outside a render pass");
    const struct pvr_renderpass_hwsetup_render *hw_render =
       pvr_arch_pass_info_get_hw_render(info, info->current_hw_subpass);
-   if (hw_render->eot_surface_count > 1)
+   if (pvr_arch_g5p_colour_outputs(hw_render) > 1)
       return G5P_REFUSE(cmd_buffer, "vkCmdClearAttachments with %u colour targets (one is built)",
-                        hw_render->eot_surface_count);
-   if (MAX2(hw_render->sample_count, 1) != 1)
-      return G5P_REFUSE(cmd_buffer, "vkCmdClearAttachments at %u samples (one is built)", hw_render->sample_count);
+                        pvr_arch_g5p_colour_outputs(hw_render));
+   const uint32_t samples = MAX2(hw_render->sample_count, 1);
+   if (samples != 1 && samples != 4)
+      return G5P_REFUSE(cmd_buffer, "vkCmdClearAttachments at %u samples (1 and 4 are built)", samples);
    /* no colour attachment (a depth/stencil-only pass): depth/stencil rectangles alone, the clear pipeline
     * without a colour attachment */
    const VkFormat format = hw_render->eot_surface_count
@@ -1854,7 +1859,7 @@ PVR_PER_ARCH(g5p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer, uint32_t 
                            rects[r].baseArrayLayer, rects[r].baseArrayLayer + rects[r].layerCount - 1);
 
    const struct pvr_graphics_pipeline *pipeline;
-   VkResult result = g5p_clear_pipeline(cmd_buffer, format, colour ? 0xf : 0, &pipeline);
+   VkResult result = g5p_clear_pipeline(cmd_buffer, format, colour ? 0xf : 0, (uint8_t)samples, &pipeline);
    if (result != VK_SUCCESS)
       return result;
    /* one triangle covering the viewport (the whole attachment) at the clear depth: each rectangle is its scissor */

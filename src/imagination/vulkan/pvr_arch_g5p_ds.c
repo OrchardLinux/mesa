@@ -25,6 +25,7 @@
 #include "pvr_device.h"
 #include "pvr_physical_device.h"
 #include "pvr_g5p_ds.h"
+#include "pvr_g5p_msaa.h"
 #include "pvr_g5p_shader_dump.h"
 #include "pvr_g5p_tex_encode.h"
 #include "pvr_hw_pass.h"
@@ -64,9 +65,9 @@ PVR_PER_ARCH(g5p_ds_admit)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_r
    /* upstream's own test (pvr_arch_hw_pass.c): a resolve mode; the index is set only with one */
    if (hw_render->depth_resolve_mode || hw_render->stencil_resolve_mode)
       return G5P_REFUSE(cmd_buffer, "a depth/stencil resolve (no capture)");
-   if (hw_render->eot_surface_count > 1)
+   if (pvr_arch_g5p_colour_outputs(hw_render) > 1)
       return G5P_REFUSE(cmd_buffer, "depth/stencil beside %u colour targets (no capture of the combination)",
-                           hw_render->eot_surface_count);
+                           pvr_arch_g5p_colour_outputs(hw_render));
    if (hw_render->eot_surface_count) {
       const struct pvr_image_view *c = info->attachments[hw_render->eot_surfaces[0].attachment_idx];
       if (c->vk.extent.width != iview->vk.extent.width || c->vk.extent.height != iview->vk.extent.height)
