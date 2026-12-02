@@ -40,6 +40,12 @@ static const uint8_t sample_loop_header[] = {
    0x62, 0x04, 0x01, 0x00,
 };
 
+#if AGX_G11
+/* G11 stop is 0x0801; pad with more */
+#define STOP                                                                   \
+   0x01, 0x08, 0x01, 0x08, 0x01, 0x08, 0x01, 0x08, 0x01, 0x08,                 \
+   0x01, 0x08, 0x01, 0x08, 0x01, 0x08, 0x01, 0x08,
+#else
 #define STOP                                                                   \
    /* stop */                                                                  \
    0x88, 0x00,                                                                 \
@@ -47,6 +53,7 @@ static const uint8_t sample_loop_header[] = {
    /* trap */                                                                  \
    0x08, 0x00, 0x08, 0x00, 0x08, 0x00, 0x08, 0x00,                             \
    0x08, 0x00, 0x08, 0x00, 0x08, 0x00, 0x08, 0x00,
+#endif
 
 static const uint8_t stop[] = {STOP};
 
@@ -153,6 +160,8 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
    }
 
    if (nr_samples_shaded > 1) {
+      /* The loop is G13 code */
+      assert(!AGX_G11 && "G11 sample shading");
       assert(sample_loop_footer[SAMPLE_LOOP_FOOTER_COUNT_PATCH_OFFS] == 0);
 
       /* Make a stack copy of the footer so we can efficiently patch it */
@@ -180,6 +189,8 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
    }
 
    assert(offset == size);
+
+   linked->nr_gprs = nr_gprs;
 
    agx_pack(&linked->shader, USC_SHADER, cfg) {
       cfg.code = agx_usc_addr(dev, linked->bo->va->addr);
@@ -211,6 +222,8 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
          writes_sample_mask = false;
          linked->no_op = true;
       }
+
+      linked->reads_tib = reads_tib;
 
       agx_pack(&linked->fragment_control, FRAGMENT_CONTROL, cfg) {
          cfg.tag_write_disable = tag_write_disable;

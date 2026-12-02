@@ -212,6 +212,10 @@ hk_CreateSampler(VkDevice device,
    struct agx_sampler_packed samp;
    pack_sampler(pdev, info, true, workaround_rgba4, &samp);
 
+   /* G11 adds the border in the shader, see g11_lower_border */
+   if (AGX_G11 && uses_border(info))
+      sampler->custom_border = sampler->vk.border_color_value;
+
    /* LOD bias passed in the descriptor set */
    sampler->lod_bias_fp16 = _mesa_float_to_half(info->mipLodBias);
 

@@ -553,6 +553,26 @@ agx_pack_alu(struct util_dynarray *emission, agx_instr *I)
    }
 }
 
+/* G11 texture dimension, bits 9:8 of samples and writes. Arrays add a
+ * coordinate.
+ *
+ * Multisampled accesses are not known: Mesa never needs them, see
+ * agx_g11_ms_layers.
+ */
+static const uint8_t agx_g11_dims[] = {
+   [AGX_DIM_1D] = 0,       [AGX_DIM_1D_ARRAY] = 0, [AGX_DIM_2D] = 1,
+   [AGX_DIM_2D_ARRAY] = 1, [AGX_DIM_2D_MS] = 1,    [AGX_DIM_3D] = 2,
+   [AGX_DIM_CUBE] = 3,     [AGX_DIM_CUBE_ARRAY] = 3,
+   [AGX_DIM_2D_MS_ARRAY] = 1,
+};
+
+static bool
+agx_g11_array(enum agx_dim dim)
+{
+   return dim == AGX_DIM_1D_ARRAY || dim == AGX_DIM_2D_ARRAY ||
+          dim == AGX_DIM_CUBE_ARRAY;
+}
+
 static void
 agx_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
                agx_instr *I, enum u_tristate needs_g13x_coherency)
@@ -576,6 +596,31 @@ agx_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
 
       pack_assert(I, I->explicit_coords == (coords.type == AGX_INDEX_REGISTER));
       unsigned C = I->explicit_coords ? coords.value : 0;
+
+      if (AGX_G11) {
+         /*
+          * From Apple's G11 fragment shaders lined up with the same shaders
+          * built for G13: opcode 0x09 / 0x79, the format in 9:7 (no
+          * conversions past S16NORM), the register in 16-bit halves at
+          * 15:10, the byte offset << 4 in byte 2, bit 49 for explicit
+          * coordinates (register in byte 4), bit 51 for loads, the mask in
+          * 55:52 and the sample mask in byte 7. The format sets the register
+          * size: 32-bit for I32, else 16-bit.
+          */
+         pack_assert(I, I->format < AGX_FORMAT_RGB10A2);
+         pack_assert(I, (D >> 2) < 64 && I->pixel_offset < 16 && C < 0x100);
+         pack_assert(I, !St);
+         uint64_t raw = (load ? 0x79 : 0x09) | ((uint64_t)I->format << 7) |
+                        ((uint64_t)(D >> 2) << 10) |
+                        ((uint64_t)I->pixel_offset << 20) |
+                        ((uint64_t)C << 32) |
+                        (I->explicit_coords ? BITFIELD64_BIT(49) : 0) |
+                        (load ? BITFIELD64_BIT(51) : 0) |
+                        ((uint64_t)I->mask << 52) | ((uint64_t)S << 56);
+
+         memcpy(util_dynarray_grow_bytes(emission, 1, 8), &raw, 8);
+         break;
+      }
 
       uint64_t raw = agx_opcodes_info[I->op].encoding.exact |
                      ((uint64_t)((D >> 1) & BITFIELD_MASK(7)) << 8) |
@@ -604,6 +649,22 @@ agx_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
       uint32_t raw = 0xc1 | (Tt ? BITFIELD_BIT(8) : 0) |
                      ((T & BITFIELD_MASK(6)) << 9) | ((S & 0xff) << 16) |
                      ((T >> 6) << 24) | ((S >> 8) << 26);
+
+      /*
+       * G11 moves the operands up as for zs_emit: T a bit, S two with its
+       * immediate flag in bit 17 (Apple's RenderBox discard, c1fe0603:
+       * immediate 255 and immediate 1). Where the high bits of an immediate
+       * S go is unknown, but at most 4 samples exist so the low ones do.
+       */
+      if (AGX_G11) {
+         bool St = I->src[1].type == AGX_INDEX_IMMEDIATE;
+         unsigned Sv = I->src[1].value & (St ? 0xf : ~0);
+
+         pack_assert(I, Sv < 64);
+         raw = 0xc1 | (Tt ? BITFIELD_BIT(9) : 0) |
+               ((T & BITFIELD_MASK(6)) << 10) | (St ? BITFIELD_BIT(17) : 0) |
+               (Sv << 18) | ((T >> 6) << 24);
+      }
 
       unsigned size = 4;
       memcpy(util_dynarray_grow_bytes(emission, 1, size), &raw, size);
@@ -662,6 +723,32 @@ agx_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
       bool kill = false;    // TODO: optimize
       bool forward = false; // TODO: optimize
 
+      if (AGX_G11) {
+         /*
+          * From Apple's G11 fragment shaders lined up with the same shaders
+          * built for G13 (QuartzCore, SiriUICore, MentalHealthUI): iter 0x11,
+          * iterproj 0x51 and ldcf 0x91, G13's opcodes minus 0x10 (0x21 is
+          * the texture sample on G11). The destination at bits 15:8, cf at
+          * 21:16, channels at 23:22, W's cf at 29:24 (always 0 in Apple's).
+          * Bit 31 adds G13's upper word: sample index and interpolation.
+          * Centroid never shows up in Apple's code, so its value is G13's.
+          * The upper word also holds the destination's high bits at 56, as
+          * on G13 (Apple's iter to r55). G13's 0x61 iterproj runs as a sample
+          * of a junk address and wedges the GPU.
+          */
+         pack_assert(I, src_I.type == AGX_INDEX_IMMEDIATE);
+         pack_assert(I, D < 0x400 && cf_I < 64 && cf_J < 64);
+         bool L = interp != AGX_INTERPOLATION_CENTER || D >= 0x100;
+         uint64_t raw = (flat ? 0x91 : perspective ? 0x51 : 0x11) |
+                        ((D & 0xff) << 8) | (cf_I << 16) | (channels << 22) |
+                        (cf_J << 24) | (L ? BITFIELD_BIT(31) : 0) |
+                        ((uint64_t)sample_index.value << 32) |
+                        ((uint64_t)interp << 48) | ((uint64_t)(D >> 8) << 56);
+
+         memcpy(util_dynarray_grow_bytes(emission, 1, L ? 8 : 4), &raw, L ? 8 : 4);
+         break;
+      }
+
       uint64_t raw =
          0x21 | (flat ? (1 << 7) : 0) | (perspective ? (1 << 6) : 0) |
          ((D & 0xFF) << 7) | (1ull << 15) | /* XXX */
@@ -687,6 +774,26 @@ agx_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
       pack_assert(I, index_src.value < BITFIELD_MASK(8));
       pack_assert(I, value.type == AGX_INDEX_REGISTER);
       pack_assert(I, value.size == AGX_SIZE_32);
+
+      if (AGX_G11) {
+         /*
+          * Apple's G11 vertex shaders: opcode 0x01, bit 8 set, the source
+          * register in 16-bit halves at bits 15:10 (ds.g11p@0x11540 stores
+          * x, y, z, w from r0, r2, r3, r1 as 0x00, 0x08, 0x0c, 0x04 in bits
+          * 15:9), the immediate index flag at bit 22. The G13 form is not
+          * an instruction there and the TA job never ends. The high bits of
+          * both sit where G13 has them: Apple's st_vary from r37 sets bit 24.
+          */
+         pack_assert(I, index_src.type == AGX_INDEX_IMMEDIATE);
+         uint64_t raw = 0x01 | (I->last ? (1 << 7) : 0) | (1 << 8) |
+                        ((value.value & 0x3F) << 10) |
+                        (((uint64_t)(index_src.value & 0x3F)) << 16) |
+                        (1 << 22) | ((value.value >> 6) << 24) |
+                        ((index_src.value >> 6) << 26) | (0x8u << 28);
+
+         memcpy(util_dynarray_grow_bytes(emission, 1, 4), &raw, 4);
+         break;
+      }
 
       uint64_t raw = 0x11 | (I->last ? (1 << 7) : 0) |
                      ((value.value & 0x3F) << 9) |
@@ -779,6 +886,27 @@ agx_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
       unsigned O =
          agx_pack_local_index(I, is_load ? I->src[1] : I->src[2], &Ot);
 
+      if (AGX_G11) {
+         /* G11 has no separate threadgroup opcodes: it uses the device
+          * load/store layout with address space 2 in bits 28-29 and a
+          * 16-bit register base holding the byte address.
+          */
+         pack_assert(I, At == 0 && Ot);
+         uint64_t raw =
+            (is_load ? 0x05 : 0x45) | ((I->format & BITFIELD_MASK(3)) << 7) |
+            ((R & BITFIELD_MASK(6)) << 10) | ((A & BITFIELD_MASK(4)) << 16) |
+            ((O & BITFIELD_MASK(4)) << 20) | (1 << 24) | (2 << 28) |
+            (I->scoreboard << 30) |
+            (((uint64_t)((O >> 4) & BITFIELD_MASK(4))) << 32) |
+            (((uint64_t)((A >> 4) & BITFIELD_MASK(4))) << 36) |
+            (((uint64_t)((R >> 6) & BITFIELD_MASK(2))) << 40) |
+            BITFIELD64_BIT(47) | (((uint64_t)(I->format >> 3)) << 48) |
+            (((uint64_t)Rt) << 49) | (((uint64_t)I->mask) << 52) |
+            (((uint64_t)(O >> 8)) << 56);
+         memcpy(util_dynarray_grow_bytes(emission, 1, 8), &raw, 8);
+         break;
+      }
+
       uint64_t raw =
          agx_opcodes_info[I->op].encoding.exact | (Rt ? BITFIELD64_BIT(8) : 0) |
          ((R & BITFIELD_MASK(6)) << 9) | (L ? BITFIELD64_BIT(15) : 0) |
@@ -827,6 +955,31 @@ agx_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
    }
 
    case AGX_OPCODE_LOCAL_ATOMIC: {
+      if (AGX_G11) {
+         /* The device atomic with address space 2 in bits 28-29 and the
+          * byte address in a 16-bit register, as Apple's G11 code has it.
+          */
+         bool Rt, Ot;
+         unsigned At;
+         unsigned R = agx_pack_atomic_dest(I, I->dest[0], &Rt);
+         unsigned S = agx_pack_atomic_source(I, I->src[0]);
+         unsigned A = agx_pack_local_base(I, I->src[1], &At);
+         unsigned O = agx_pack_local_index(I, I->src[2], &Ot);
+
+         pack_assert(I, At == 0 && Ot);
+         uint64_t raw =
+            0x15 | (((uint64_t)I->atomic_opc) << 6) |
+            ((R & BITFIELD_MASK(6)) << 10) | ((A & BITFIELD_MASK(4)) << 16) |
+            ((O & BITFIELD_MASK(4)) << 20) | (1 << 24) | (2 << 28) |
+            (I->scoreboard << 30) | (1u << 31) |
+            (((uint64_t)((O >> 4) & BITFIELD_MASK(4))) << 32) |
+            (((uint64_t)((A >> 4) & BITFIELD_MASK(4))) << 36) |
+            (((uint64_t)(R >> 6)) << 40) | (Rt ? BITFIELD64_BIT(47) : 0) |
+            (((uint64_t)S) << 48) | (((uint64_t)(O >> 8)) << 56);
+         memcpy(util_dynarray_grow_bytes(emission, 1, 8), &raw, 8);
+         break;
+      }
+
       bool L = true; /* TODO: Don't force */
 
       unsigned At;
@@ -871,6 +1024,43 @@ agx_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
       unsigned S = agx_pack_sampler(I, I->src[4], &St);
       unsigned O = agx_pack_sample_compare_offset(I, I->src[5]);
       unsigned D = agx_pack_lod(I, I->src[1], &lod_mode);
+
+      if (AGX_G11) {
+         /*
+          * From Apple's G11 kernels lined up with the same kernels built for
+          * G13. Ten bytes, always a sample: loads come as samples at pixel
+          * centres through the txf sampler.
+          */
+         pack_assert(I, Tt == 0 && T < 16 && !St && S < 16 && U == 0);
+         pack_assert(I, !Cs && (C & 1) == 0 && C < 128 && R < 256);
+         pack_assert(I, !I->query_lod);
+         pack_assert(I, !I->gather && !I->sparse && lod_mode < 8);
+
+         bool array = agx_g11_array(I->dim);
+         uint64_t raw =
+            0x21 | ((I->dim == AGX_DIM_3D || array) ? 0x80 : 0) |
+            (agx_g11_dims[I->dim] << 8) |
+            ((R & BITFIELD_MASK(6)) << 10) | (T << 16) | (S << 20) |
+            (Rt ? BITFIELD_BIT(24) : 0) | (((C >> 1) & BITFIELD_MASK(5)) << 25) |
+            (((uint64_t)I->scoreboard) << 31) | (((uint64_t)I->mask) << 32) |
+            (((uint64_t)lod_mode) << 40) | (0x18ull << 43) |
+            (((uint64_t)D & BITFIELD_MASK(8)) << 48) | BITFIELD64_BIT(63);
+         uint16_t raw2 = (R >> 6) | ((C >> 6) << 2) | BITFIELD_BIT(13);
+
+         /* Texel offsets (bit 78, as in Apple's kernels) and depth compares
+          * (bit 79, found on the phone) take G13's operand register in place
+          * of the high register bits.
+          */
+         if (I->offset || I->shadow) {
+            pack_assert(I, R < 64 && C < 64);
+            raw2 = O | BITFIELD_BIT(13) | (I->offset ? BITFIELD_BIT(14) : 0) |
+                   (I->shadow ? BITFIELD_BIT(15) : 0);
+         }
+
+         memcpy(util_dynarray_grow_bytes(emission, 1, 8), &raw, 8);
+         memcpy(util_dynarray_grow_bytes(emission, 1, 2), &raw2, 2);
+         break;
+      }
 
       unsigned q1 = I->shadow;
       unsigned q2 = I->query_lod ? 2 : 0;
@@ -963,6 +1153,46 @@ agx_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
 
       unsigned coherency = I->coherent ? 0xf : 0x9;
 
+      if (AGX_G11) {
+         /*
+          * Apple's kernels write with LOD 0, data in 32-bit registers. The
+          * texture state and the coordinate register (halves) are split in
+          * nibbles: state 23:20 and 35:32, coordinates 19:16 and 39:36, found
+          * by writing through each state on the phone.
+          */
+         pack_assert(I, Tt == 0 && T < 256 && U == 0 && C < 256);
+         pack_assert(I, Rt && !Cs && Dt && D == 0);
+
+         /* Arrays take the sample's 0x80 and two-byte tail with three
+          * coordinates. Without them a write to an array writes nothing,
+          * with them it writes and ends the thread (Vulkan avoids them, see
+          * lower_g11_layered_store).
+          */
+         bool three = I->dim == AGX_DIM_3D || agx_g11_array(I->dim);
+         uint64_t raw = 0x31 | (three ? 0x80 : 0) | (agx_g11_dims[I->dim] << 8) |
+                        ((R & BITFIELD_MASK(6)) << 10) |
+                        ((C & 0xf) << 16) | ((T & 0xf) << 20) | (0x09u << 24) |
+                        (((uint64_t)T >> 4) << 32) | (((uint64_t)C >> 4) << 36) |
+                        (((uint64_t)coherency) << 44) |
+                        (((uint64_t)I->dim) << 48);
+
+         if (three) {
+            uint16_t raw2 = (R >> 6) | ((C >> 6) << 2) | (3 << 4);
+
+            raw |= BITFIELD64_BIT(63);
+            memcpy(util_dynarray_grow_bytes(emission, 1, 8), &raw, 8);
+            memcpy(util_dynarray_grow_bytes(emission, 1, 2), &raw2, 2);
+            break;
+         }
+
+         /* ponytail: Apple's kernels only write from r0-r31, so the high data
+          * register bits are a guess at G13's place.
+          */
+         raw |= ((uint64_t)R >> 6) << 56;
+         memcpy(util_dynarray_grow_bytes(emission, 1, 8), &raw, 8);
+         break;
+      }
+
       uint64_t raw = agx_opcodes_info[I->op].encoding.exact |
                      (Rt ? (1 << 8) : 0) | ((R & BITFIELD_MASK(6)) << 9) |
                      ((C & BITFIELD_MASK(6)) << 16) | (Ct ? (1 << 22) : 0) |
@@ -1047,10 +1277,16 @@ agx_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
 
       pack_assert(I, I->zs >= 1 && I->zs <= 3);
 
+      /*
+       * G11 moves S up a bit and T up two (Apple's RenderBox and QuartzCore
+       * depth writes: 41fe0823 and 41fe1023 where G13 has 417f0223 and
+       * 417f0423).
+       */
+      unsigned s_shift = AGX_G11 ? 1 : 0, t_shift = AGX_G11 ? 2 : 0;
       uint32_t word0 = agx_opcodes_info[I->op].encoding.exact |
-                       ((S.type == AGX_INDEX_IMMEDIATE) ? (1 << 8) : 0) |
-                       ((S.value & BITFIELD_MASK(6)) << 9) |
-                       ((T.value & BITFIELD_MASK(6)) << 16) |
+                       ((S.type == AGX_INDEX_IMMEDIATE) ? (1 << (8 + s_shift)) : 0) |
+                       ((S.value & BITFIELD_MASK(6)) << (9 + s_shift)) |
+                       ((T.value & BITFIELD_MASK(6)) << (16 + t_shift)) |
                        ((T.value >> 6) << 26) | ((S.value >> 6) << 24) |
                        (I->zs << 29);
 

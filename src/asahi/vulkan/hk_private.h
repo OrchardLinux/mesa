@@ -16,6 +16,7 @@
 #define HK_MAX_PUSH_SIZE                 256
 #define HK_MAX_DYNAMIC_BUFFERS           64
 #define HK_MAX_RTS                       8
+#define HK_G11_MAX_LAYERS                256
 #define HK_MIN_SSBO_ALIGNMENT            16
 #define HK_MIN_TEXEL_BUFFER_ALIGNMENT    16
 #define HK_MIN_UBO_ALIGNMENT             64

@@ -130,6 +130,17 @@ write_layer_viewport_sysval(struct ctx *ctx)
 }
 
 static bool
+drop_layer(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output ||
+       nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_LAYER)
+      return false;
+
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static bool
 gather_components(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    struct agx_unlinked_uvs_layout *layout = data;
@@ -159,6 +170,15 @@ agx_nir_lower_uvs(nir_shader *s, struct agx_unlinked_uvs_layout *layout)
    /* Scalarize up front so we can ignore vectors later */
    NIR_PASS(progress, s, nir_lower_io_to_scalar, nir_var_shader_out, NULL,
             NULL);
+
+   /* G11 layered rendering is not known and the kernel takes one layer, so
+    * everything lands on layer 0.
+    */
+   if (AGX_G11) {
+      NIR_PASS(progress, s, nir_shader_intrinsics_pass, drop_layer,
+               nir_metadata_control_flow, NULL);
+      s->info.outputs_written &= ~VARYING_BIT_LAYER;
+   }
 
    /* Determine the unlinked UVS layout */
    NIR_PASS(progress, s, nir_shader_intrinsics_pass, gather_components,
@@ -310,7 +330,7 @@ agx_link_varyings_vs_fs(void *out, struct agx_varyings_vs *vs,
                         unsigned provoking_vertex, uint8_t sprite_coord_enable,
                         bool *generate_primitive_id)
 {
-   assert(fs->nr_bindings > 0);
+   assert(fs->nr_bindings > 0 || AGX_G11);
 
    *generate_primitive_id = false;
 

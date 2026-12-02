@@ -573,6 +573,13 @@ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
    case nir_intrinsic_load_view_index:
       return lower_sysval_to_root_table(b, intrin, draw.view_index);
 
+   case nir_intrinsic_load_layer_id:
+      if (!AGX_G11)
+         return false;
+
+      /* G11 renders each layer on its own, see hk_g11_layer_cs */
+      return lower_sysval_to_root_table(b, intrin, draw.g11_layer);
+
    case nir_intrinsic_image_deref_load:
    case nir_intrinsic_image_deref_sparse_load:
    case nir_intrinsic_image_deref_store:
@@ -660,6 +667,26 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
          plane_offset_B + offs, ctx);
 
       nir_def_replace(&tex->def, nir_ige_imm(b, res, 0));
+      return true;
+   }
+
+   /* Sampler word and border map for g11_lower_border */
+   if (AGX_G11 && tex->op == nir_texop_sampler_descriptor_amd) {
+      nir_def *samp = load_resource_deref_desc(
+         b, 2, 32, nir_src_as_deref(nir_src_for_ssa(sampler)),
+         plane_offset_B + offsetof(struct hk_sampled_image_descriptor, sampler),
+         ctx);
+
+      nir_def *map = load_resource_deref_desc(
+         b, 1, 16, nir_src_as_deref(nir_src_for_ssa(texture)),
+         plane_offset_B +
+            offsetof(struct hk_sampled_image_descriptor, border_map),
+         ctx);
+
+      nir_def_replace(&tex->def,
+                      nir_vec4(b, nir_channel(b, samp, 0),
+                               nir_channel(b, samp, 1), nir_u2u32(b, map),
+                               nir_imm_int(b, 0)));
       return true;
    }
 

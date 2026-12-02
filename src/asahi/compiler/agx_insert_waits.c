@@ -15,6 +15,11 @@
 static bool
 instr_is_async(agx_instr *I)
 {
+   /* G11 threadgroup loads and atomics use the device memory encodings. */
+   if (AGX_G11 &&
+       (I->op == AGX_OPCODE_LOCAL_LOAD || I->op == AGX_OPCODE_LOCAL_ATOMIC))
+      return true;
+
    return agx_opcodes_info[I->op].immediates & AGX_IMMEDIATE_SCOREBOARD;
 }
 

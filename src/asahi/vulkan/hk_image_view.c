@@ -53,6 +53,15 @@ static enum agx_texture_dimension
 translate_image_view_type(VkImageViewType view_type, bool msaa, bool layered,
                           enum hk_desc_usage usage)
 {
+   /* G11 writes arrays with a longer form that ends the thread, so spilled
+    * render targets are bound as 2D at their first layer (GL driver's
+    * agx_upload_spilled_rt_descriptors).
+    *
+    * ponytail: single-sampled, one layer
+    */
+   if (AGX_G11 && usage == HK_DESC_USAGE_EMRT)
+      return AGX_TEXTURE_DIMENSION_2D;
+
    if (usage == HK_DESC_USAGE_EMRT || usage == HK_DESC_USAGE_INPUT ||
        (usage == HK_DESC_USAGE_LAYERED_BG_EOT && layered)) {
       return msaa ? AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED
@@ -257,6 +266,28 @@ pack_texture(struct hk_image_view *view, unsigned view_plane,
 
    util_format_compose_swizzles(format_swizzle, view_swizzle, out_swizzle);
 
+   /* See g11_lower_border. Depth and stencil borders keep the swizzle's
+    * constants, colour borders do not.
+    */
+   if (usage == HK_DESC_USAGE_SAMPLED) {
+      bool zs = util_format_is_depth_or_stencil(p_format);
+      uint16_t map = 0;
+      for (unsigned c = 0; c < 4; ++c) {
+         unsigned code = out_swizzle[c] == PIPE_SWIZZLE_0         ? 4
+                         : out_swizzle[c] == PIPE_SWIZZLE_1 && zs ? 4
+                         : out_swizzle[c] == PIPE_SWIZZLE_1       ? 5
+                                                                  : view_swizzle[c];
+         map |= code << (3 * c);
+      }
+
+      view->planes[view_plane].border_map = map;
+   }
+
+   /* See translate_image_view_type */
+   bool g11_2d = AGX_G11 && usage == HK_DESC_USAGE_EMRT;
+   if (g11_2d)
+      layers = 1;
+
    agx_pack(out, TEXTURE, cfg) {
       cfg.dimension = translate_image_view_type(
          view->vk.view_type, view->vk.image->samples > 1, layers > 1, usage);
@@ -337,7 +368,7 @@ pack_texture(struct hk_image_view *view, unsigned view_plane,
                                    (layer * layout->compression_layer_stride_B);
       }
 
-      if (layout->tiling == AIL_TILING_LINEAR &&
+      if (layout->tiling == AIL_TILING_LINEAR && !g11_2d &&
           (hk_image_view_type_is_array(view->vk.view_type))) {
 
          cfg.depth_linear = layers;
@@ -392,6 +423,11 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
                         ? image->vk.extent.depth
                         : view->vk.layer_count;
 
+   /* See translate_image_view_type */
+   bool g11_2d = AGX_G11 && usage == HK_DESC_USAGE_EMRT;
+   if (g11_2d)
+      layers = 1;
+
    agx_pack(out, PBE, cfg) {
       cfg.dimension =
          translate_image_view_type(view->vk.view_type, msaa, layers > 1, usage);
@@ -414,7 +450,8 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
       }
 
       cfg.buffer = base_addr + ail_get_layer_offset_B(layout, layer);
-      cfg.unk_mipmapped = layout->levels > 1;
+      /* Apple sets it on G11 too, but image writes then drop level 0 */
+      cfg.unk_mipmapped = layout->levels > 1 && !AGX_G11;
 
       if (msaa & !eot) {
          /* Multisampled images are bound like buffer textures, with
@@ -431,7 +468,7 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
          cfg.layout = AGX_LAYOUT_LINEAR;
          cfg.width = AGX_TEXTURE_BUFFER_WIDTH;
          cfg.height = DIV_ROUND_UP(size_px, cfg.width);
-         cfg.stride = (cfg.width * blocksize_B) - 4;
+         cfg.stride = (cfg.width * blocksize_B) - AGX_PBE_STRIDE_BIAS;
          cfg.layers = 1;
          cfg.levels = 1;
 
@@ -457,7 +494,7 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
             cfg.level = level;
          }
 
-         if (layout->tiling == AIL_TILING_LINEAR &&
+         if (layout->tiling == AIL_TILING_LINEAR && !g11_2d &&
              (hk_image_view_type_is_array(view->vk.view_type))) {
 
             cfg.depth_linear = layers;
@@ -471,7 +508,8 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
          cfg.levels = image->vk.mip_levels;
 
          if (layout->tiling == AIL_TILING_LINEAR) {
-            cfg.stride = ail_get_linear_stride_B(layout, level) - 4;
+            cfg.stride =
+               ail_get_linear_stride_B(layout, level) - AGX_PBE_STRIDE_BIAS;
             assert(cfg.levels == 1);
          } else {
             cfg.page_aligned_layers = layout->page_aligned_layers;
@@ -479,6 +517,15 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
 
          if (image->vk.samples > 1)
             cfg.samples = agx_translate_sample_count(image->vk.samples);
+
+         /* G11 image writes take level 0, so point at the level itself */
+         if (AGX_G11 && cfg.level) {
+            cfg.buffer += ail_get_level_offset_B(layout, cfg.level);
+            cfg.width = u_minify(cfg.width, cfg.level);
+            cfg.height = u_minify(cfg.height, cfg.level);
+            cfg.level = 0;
+            cfg.levels = 1;
+         }
       }
 
       if (layout->compressed && usage != HK_DESC_USAGE_EMRT) {
@@ -516,6 +563,62 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
          }
       }
    };
+
+   /* G11 writes arrays, 3D and cubes as 2D through this buffer-like PBE, see
+    * lower_g11_layered_store. The sideband gives the texel index.
+    */
+   VkImageViewType vt = view->vk.view_type;
+   if (AGX_G11 && usage == HK_DESC_USAGE_STORAGE && !msaa &&
+       (hk_image_view_type_is_array(vt) || vt == VK_IMAGE_VIEW_TYPE_3D ||
+        vt == VK_IMAGE_VIEW_TYPE_CUBE)) {
+
+      unsigned blocksize_B = util_format_get_blocksize(p_format);
+      bool linear = layout->tiling == AIL_TILING_LINEAR;
+      unsigned size_px =
+         (layout->size_B - ail_get_layer_level_B(layout, layer, level)) /
+         blocksize_B;
+      struct ail_tile tile = layout->tilesize_el[level];
+
+      assert(util_is_power_of_two_nonzero(blocksize_B));
+      assert(util_is_aligned(layout->layer_stride_B, 128));
+
+      agx_pack(out, PBE, cfg) {
+         cfg.dimension = AGX_TEXTURE_DIMENSION_2D;
+         cfg.layout = AGX_LAYOUT_LINEAR;
+         cfg.channels = ail_pixel_format[p_format].channels;
+         cfg.type = ail_pixel_format[p_format].type;
+         cfg.srgb = util_format_is_srgb(p_format);
+
+         for (unsigned i = 0; i < desc->nr_channels; ++i) {
+            if (desc->swizzle[i] == 0)
+               cfg.swizzle_r = i;
+            else if (desc->swizzle[i] == 1)
+               cfg.swizzle_g = i;
+            else if (desc->swizzle[i] == 2)
+               cfg.swizzle_b = i;
+            else if (desc->swizzle[i] == 3)
+               cfg.swizzle_a = i;
+         }
+
+         cfg.buffer = base_addr + ail_get_layer_level_B(layout, layer, level);
+         cfg.width = AGX_TEXTURE_BUFFER_WIDTH;
+         cfg.height = DIV_ROUND_UP(size_px, cfg.width);
+         cfg.stride = (cfg.width * blocksize_B) - AGX_PBE_STRIDE_BIAS;
+         cfg.layers = 1;
+         cfg.levels = 1;
+
+         cfg.aligned_width_msaa_sw =
+            linear ? ail_get_linear_stride_B(layout, level) / blocksize_B
+                   : align(util_format_get_nblocksx(
+                              layout->format, u_minify(layout->width_px, level)),
+                           tile.width_el);
+         cfg.tile_width_sw = linear ? 1 : tile.width_el;
+         cfg.tile_height_sw = linear ? 1 : tile.height_el;
+         cfg.layer_stride_sw = layout->layer_stride_B;
+      }
+
+      out->opaque[4] |= util_logbase2(blocksize_B) << 17;
+   }
 }
 
 static VkResult

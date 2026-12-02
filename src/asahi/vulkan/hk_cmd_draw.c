@@ -200,6 +200,7 @@ hk_cmd_buffer_begin_graphics(struct hk_cmd_buffer *cmd,
     * hk_set_view_index will dirty the root each draw.
     */
    cmd->state.gfx.descriptors.root.draw.view_index = 0;
+   cmd->state.gfx.descriptors.root.draw.g11_layer = 0;
    cmd->state.gfx.descriptors.root_dirty = true;
 }
 
@@ -265,6 +266,34 @@ is_attachment_stored(const VkRenderingAttachmentInfo *att)
           att->resolveMode != VK_RESOLVE_MODE_NONE;
 }
 
+/*
+ * G11 has no layered rendering. A layered or multiview render is one render
+ * per layer, at that layer of the attachments (hk_rt_descs, hk_cs_init_graphics
+ * for depth and stencil). Every draw is recorded into each layer's control
+ * stream with the layer in the root table: the vertex shader drops primitives
+ * of other layers and gl_Layer reads it in the fragment shader.
+ *
+ * ponytail: every draw costs one pass per layer
+ */
+static struct hk_cs *
+hk_g11_layer_cs(struct hk_cmd_buffer *cmd, unsigned layer)
+{
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   struct hk_root_descriptor_table *root = &cmd->state.gfx.descriptors.root;
+
+   render->g11_layer = layer;
+   root->draw.g11_layer = layer;
+   root->draw.view_index = render->view_mask ? layer : 0;
+   cmd->state.gfx.descriptors.root_dirty = true;
+
+   if (cmd->current_cs.gfx != render->g11_cs[layer]) {
+      cmd->current_cs.gfx = render->g11_cs[layer];
+      hk_cmd_buffer_dirty_all(cmd);
+   }
+
+   return hk_cmd_buffer_get_cs(cmd, false /* compute */);
+}
+
 static struct hk_bg_eot
 hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                 bool store, bool partial_render, bool incomplete_render_area)
@@ -276,7 +305,8 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    struct agx_bg_eot_key key = {.tib = render->tilebuffer};
    static_assert(AGX_BG_EOT_NONE == 0, "default initializer");
 
-   key.tib.layered = (render->cr.layers > 1);
+   /* G11 renders each layer on its own, see hk_g11_layer_cs */
+   key.tib.layered = (render->cr.layers > 1) && !AGX_G11;
 
    bool needs_textures_for_spilled_rts =
       agx_tilebuffer_spills(&render->tilebuffer) && !partial_render && !store;
@@ -288,9 +318,9 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
 
       /* Partial render programs exist only to store/load the tilebuffer to
        * main memory. When render targets are already spilled to main memory,
-       * there's nothing to do.
+       * there's nothing to do, except to reload G11's tilebuffer copy.
        */
-      if (key.tib.spilled[i] && (partial_render || store))
+      if (key.tib.spilled[i] && (store || (partial_render && !key.tib.g11_tib[i])))
          continue;
 
       if (store) {
@@ -315,8 +345,10 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
           */
          load |= incomplete_render_area;
 
-         /* Don't read back spilled render targets, they're already in memory */
-         load &= !key.tib.spilled[i];
+         /* Don't read back spilled render targets, they're already in memory.
+          * G11 copies them into the tilebuffer for blending.
+          */
+         load &= !key.tib.spilled[i] || key.tib.g11_tib[i];
 
          /* This is a very frustrating corner case. From the spec:
           *
@@ -346,7 +378,7 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
          /* Don't apply clears for spilled render targets when we clear the
           * render area explicitly after.
           */
-         if (key.tib.spilled[i] && incomplete_render_area)
+         if (key.tib.spilled[i] && !key.tib.g11_tib[i] && incomplete_render_area)
             continue;
 
          if (load)
@@ -412,6 +444,10 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    if (needs_textures_for_spilled_rts) {
       hk_usc_upload_spilled_rt_descs(&b, cmd);
       uniforms = MAX2(uniforms, 4);
+
+      /* G11 binds them as texture state */
+      if (AGX_G11)
+         nr_tex = MAX2(nr_tex, 2 * render->color_att_count);
    }
 
    if (uses_txf) {
@@ -421,7 +457,10 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    /* For attachmentless rendering, we don't know the sample count until
     * draw-time. But we have trivial bg/eot programs in that case too.
     */
-   if (key.tib.nr_samples >= 1) {
+   if (AGX_G11) {
+      /* In the shader word below */
+      key.tib.nr_samples = MAX2(key.tib.nr_samples, 1);
+   } else if (key.tib.nr_samples >= 1) {
       agx_usc_push_packed(&b, SHARED, &key.tib.usc);
    } else {
       assert(key.tib.sample_size_B == 0);
@@ -435,6 +474,12 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    /* XXX: locking? */
    struct agx_bg_eot_shader *shader = agx_get_bg_eot_shader(&dev->bg_eot, &key);
 
+#if AGX_G11
+   agx_usc_shader_g11_frag(&b, agx_usc_addr(&dev->dev, shader->ptr +
+                                               shader->info.main_offset),
+                           shader->info.nr_gprs, agx_g11_tib_size_B(&key.tib),
+                           key.tib.tile_size);
+#else
    agx_usc_pack(&b, SHADER, cfg) {
       cfg.code = agx_usc_addr(&dev->dev, shader->ptr);
       cfg.unk_2 = 0;
@@ -442,6 +487,7 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
 
    agx_usc_pack(&b, REGISTERS, cfg)
       cfg.register_count = shader->info.nr_gprs;
+#endif
 
    if (shader->info.has_preamble) {
       agx_usc_pack(&b, PRESHADER, cfg) {
@@ -461,6 +507,14 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
       cfg.texture_state_register_count = nr_tex;
       cfg.sampler_state_register_count =
          agx_translate_sampler_state_count(uses_txf ? 1 : 0, false);
+   }
+
+   if (AGX_G11) {
+      agx_g11_clear_counts((uint32_t *)&ret.counts, nr_tex, uses_txf);
+
+      /* The tilebuffer words written, see hk_g11_flush_ppp_state */
+      if (!store && agx_g11_tib_size_B(&key.tib))
+         *(uint32_t *)&ret.counts |= BITFIELD_MASK(17) << 15;
    }
 
    return ret;
@@ -583,6 +637,20 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
    render->cr.layers = layer_count;
 
+   if (AGX_G11 && layer_count > 1) {
+      render->g11_layers = MIN2(layer_count, HK_G11_MAX_LAYERS);
+
+      for (uint32_t i = 0; i < render->color_att_count; i++) {
+         struct hk_image_view *iview = render->color_att[i].iview;
+         if (iview) {
+            struct hk_image *image =
+               container_of(iview->vk.image, struct hk_image, vk);
+            render->g11_rt_stride_B[i] =
+               image->planes[iview->planes[0].image_plane].layout.layer_stride_B;
+         }
+      }
+   }
+
    /* Choose a tilebuffer layout given the framebuffer key */
    enum pipe_format formats[HK_MAX_RTS] = {0};
    for (unsigned i = 0; i < render->color_att_count; ++i) {
@@ -615,6 +683,14 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       render->area.extent.height < render->cr.height ||
       (render->view_mask &&
        render->view_mask != BITFIELD64_MASK(render->cr.layers));
+
+   /* G11 turns the tilebuffer copy on at the first read (hk_g11_tib_on).
+    * Layered renders record every layer's stream up front and keep it, and
+    * so do renders that clear part of the image with draws.
+    */
+   render->g11_tib = render->g11_layers != 0 || incomplete_render_area;
+   if (!render->g11_tib)
+      agx_tilebuffer_drop_g11_tib(&render->tilebuffer);
 
    perf_debug(cmd, "Rendering %ux%ux%u@%u %s%s", render->cr.width,
               render->cr.height, render->cr.layers,
@@ -668,6 +744,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
       unsigned stride_pages = z_layout->layer_stride_B / AIL_PAGESIZE;
       render->cr.depth.stride = ((stride_pages - 1) << 14) | 1;
+      render->g11_z_stride_B = z_layout->layer_stride_B;
 
       assert(z_layout->tiling != AIL_TILING_LINEAR && "must tile");
 
@@ -719,6 +796,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
              "Page aligned S layers");
       unsigned stride_pages = s_layout->layer_stride_B / AIL_PAGESIZE;
       render->cr.stencil.stride = ((stride_pages - 1) << 14) | 1;
+      render->g11_s_stride_B = s_layout->layer_stride_B;
 
       if (s_layout->compressed) {
          render->cr.stencil.meta =
@@ -750,6 +828,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     * hk_set_view_index will dirty the root each draw.
     */
    cmd->state.gfx.descriptors.root.draw.view_index = 0;
+   cmd->state.gfx.descriptors.root.draw.g11_layer = 0;
    cmd->state.gfx.descriptors.root_dirty = true;
 
    if (render->flags & VK_RENDERING_RESUMING_BIT)
@@ -759,12 +838,32 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     * the clears. Create it and swap in the clear.
     */
    assert(!cmd->current_cs.gfx && "not already in a render pass");
-   struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
-   if (!cs)
-      return;
+   struct hk_cs *cs = NULL;
 
-   cs->cr.bg.main = render->cr.bg.main;
-   cs->cr.zls_control = render->cr.zls_control;
+   /* Each layer of a G11 layered render clears in its own render. Layer 0
+    * is first in the command buffer, so compute queued before the current
+    * render runs before all of them.
+    */
+   for (unsigned l = 0; l < render->g11_layers; ++l) {
+      cs = hk_g11_layer_cs(cmd, l);
+      if (!cs)
+         return;
+
+      cs->cr.bg.main = hk_build_bg_eot(cmd, pRenderingInfo, false, false,
+                                       incomplete_render_area);
+      cs->cr.zls_control = render->cr.zls_control;
+   }
+
+   if (render->g11_layers) {
+      cs = hk_g11_layer_cs(cmd, 0);
+   } else {
+      cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
+      if (!cs)
+         return;
+
+      cs->cr.bg.main = render->cr.bg.main;
+      cs->cr.zls_control = render->cr.zls_control;
+   }
 
    /* Reordering barrier for post-gfx, in case we had any. */
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
@@ -899,6 +998,9 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
        * fast clearing and then storing.
        */
       cs->cr.process_empty_tiles = resolved_clear;
+
+      for (unsigned l = 0; l < render->g11_layers; ++l)
+         render->g11_cs[l]->cr.process_empty_tiles = resolved_clear;
    }
 }
 
@@ -915,6 +1017,11 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    struct hk_cs *cs = cmd->current_cs.gfx;
    if (cs) {
       cs->cr.eot.main = render->cr.eot.main;
+   }
+
+   for (unsigned l = 0; l < render->g11_layers; ++l) {
+      if (render->g11_cs[l])
+         render->g11_cs[l]->cr.eot.main = render->cr.eot.main;
    }
 
    perf_debug(cmd, "End rendering");
@@ -2041,7 +2148,8 @@ hk_stencil_test_enabled(struct hk_cmd_buffer *cmd)
           render->stencil_att.vk_format != VK_FORMAT_UNDEFINED;
 }
 
-static void
+/* Returns G11's depth bias/scissor word, which it emits on its own */
+static uint32_t
 hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
 {
    const struct vk_dynamic_graphics_state *dyn =
@@ -2089,16 +2197,18 @@ hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
    }
 
    /* Upload a hardware scissor for each viewport, whether there's a
-    * corresponding API scissor or not.
+    * corresponding API scissor or not. G11's are G13's without the Z range.
     */
-   unsigned index = cs->scissor.size / AGX_SCISSOR_LENGTH;
-   struct agx_scissor_packed *scissors =
-      util_dynarray_grow_bytes(&cs->scissor, count, AGX_SCISSOR_LENGTH);
+   unsigned scissor_size = AGX_G11 ? 8 : AGX_SCISSOR_LENGTH;
+   unsigned index = cs->scissor.size / scissor_size;
+   uint8_t *scissors =
+      util_dynarray_grow_bytes(&cs->scissor, count, scissor_size);
 
    for (unsigned i = 0; i < count; ++i) {
       const VkViewport *vp = &dyn->vp.viewports[i];
+      struct agx_scissor_packed scissor;
 
-      agx_pack(scissors + i, SCISSOR, cfg) {
+      agx_pack(&scissor, SCISSOR, cfg) {
          cfg.min_x = minx[i];
          cfg.min_y = miny[i];
          cfg.max_x = maxx[i];
@@ -2118,11 +2228,22 @@ hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
             cfg.max_z = 1.0;
          }
       }
+
+      memcpy(scissors + (i * scissor_size), &scissor, scissor_size);
+   }
+
+   uint32_t depth_bias_scissor;
+   agx_pack(&depth_bias_scissor, DEPTH_BIAS_SCISSOR, cfg) {
+      cfg.scissor = index;
+
+      /* Use the current depth bias, we allocate linearly */
+      unsigned count = cs->depth_bias.size / AGX_DEPTH_BIAS_LENGTH;
+      cfg.depth_bias = count ? count - 1 : 0;
    }
 
    /* Upload state */
    struct AGX_PPP_HEADER present = {
-      .depth_bias_scissor = true,
+      .depth_bias_scissor = !AGX_G11,
       .region_clip = true,
       .viewport = true,
       .viewport_count = count,
@@ -2131,21 +2252,17 @@ hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
    size_t size = agx_ppp_update_size(&present);
    struct agx_ptr T = hk_pool_alloc(cmd, size, AGX_PPP_HEADER_ALIGN);
    if (!T.cpu)
-      return;
+      return depth_bias_scissor;
 
    struct agx_ppp_update ppp = agx_new_ppp_update(T, size, &present);
 
-   agx_ppp_push(&ppp, DEPTH_BIAS_SCISSOR, cfg) {
-      cfg.scissor = index;
-
-      /* Use the current depth bias, we allocate linearly */
-      unsigned count = cs->depth_bias.size / AGX_DEPTH_BIAS_LENGTH;
-      cfg.depth_bias = count ? count - 1 : 0;
-   };
+   if (!AGX_G11)
+      agx_ppp_push_packed(&ppp, &depth_bias_scissor, DEPTH_BIAS_SCISSOR);
 
    for (unsigned i = 0; i < count; ++i) {
       agx_ppp_push(&ppp, REGION_CLIP, cfg) {
-         cfg.enable = true;
+         /* AGXMetalA12 leaves the region clip disabled */
+         cfg.enable = !AGX_G11;
          cfg.min_x = minx[i] / 32;
          cfg.min_y = miny[i] / 32;
          cfg.max_x = DIV_ROUND_UP(MAX2(maxx[i], 1), 32);
@@ -2153,8 +2270,10 @@ hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       }
    }
 
-   agx_ppp_push(&ppp, VIEWPORT_CONTROL, cfg)
-      ;
+   if (!AGX_G11) {
+      agx_ppp_push(&ppp, VIEWPORT_CONTROL, cfg)
+         ;
+   }
 
    /* Upload viewports */
    for (unsigned i = 0; i < count; ++i) {
@@ -2172,6 +2291,7 @@ hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
    }
 
    agx_ppp_fini(out, &ppp);
+   return depth_bias_scissor;
 }
 
 static enum agx_object_type
@@ -2634,6 +2754,240 @@ agx_fill_velem_keys(const struct vk_vertex_input_state *vi,
    }
 }
 
+#if AGX_G11
+/* See agx_g11_ppp_emit */
+static void
+hk_g11_ppp(struct hk_cmd_buffer *cmd, uint8_t **out, const uint32_t *words,
+           unsigned count)
+{
+   struct agx_ptr T = hk_pool_alloc(cmd, count * 4, 4);
+   if (T.cpu)
+      agx_g11_ppp_emit(out, T, words, count);
+}
+
+static uint32_t
+hk_g11_stencil(struct vk_stencil_test_face_state s, bool enabled)
+{
+   uint32_t w;
+   agx_pack(&w, FRAGMENT_STENCIL, cfg) {
+      cfg.compare = enabled ? translate_compare_op(s.op.compare)
+                            : AGX_ZS_FUNC_ALWAYS;
+      cfg.write_mask = enabled ? s.write_mask : 0xFF;
+      cfg.read_mask = enabled ? s.compare_mask : 0xFF;
+      cfg.depth_pass =
+         enabled ? translate_stencil_op(s.op.pass) : AGX_STENCIL_OP_KEEP;
+      cfg.depth_fail =
+         enabled ? translate_stencil_op(s.op.depth_fail) : AGX_STENCIL_OP_KEEP;
+      cfg.stencil_fail =
+         enabled ? translate_stencil_op(s.op.fail) : AGX_STENCIL_OP_KEEP;
+   }
+   return w;
+}
+
+/*
+ * G11's vertex state is a fixed four word token (Metal's
+ * VDMEncoderGen2_1<G11>::VsStateToken), see the GL driver's agx_encode_state.
+ * The varying counts go first, in their own PPP block.
+ */
+static void
+hk_g11_flush_vs(struct hk_cmd_buffer *cmd, struct hk_shader *hw_vs,
+                struct hk_linked_shader *linked, bool varyings_dirty,
+                uint8_t **out)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   unsigned outputs = hw_vs->info.uvs.size;
+
+   if (varyings_dirty) {
+      uint32_t counts[3] = {BITFIELD_RANGE(18, 2)};
+
+      memcpy(&counts[1], &gfx->linked_varyings.counts_32, 4);
+      memcpy(&counts[2], &gfx->linked_varyings.counts_16, 4);
+      hk_g11_ppp(cmd, out, counts, 3);
+   }
+
+   uint32_t *w = (uint32_t *)*out;
+
+   w[0] = agx_g11_vs_header(hk_rast_discard(cmd), gfx->provoking, outputs);
+   gfx->g11_vs_header = w[0];
+
+   struct hk_g11_counts n = hk_g11_counts(cmd, hw_vs, false);
+   agx_pack(&w[1], VDM_STATE_VERTEX_SHADER_WORD_0, cfg) {
+      cfg.uniform_register_count = hw_vs->b.info.push_count;
+      cfg.texture_state_register_count = n.textures;
+      cfg.sampler_state_register_count =
+         agx_translate_sampler_state_count(n.samplers, false);
+   }
+   agx_g11_clear_counts(&w[1], n.textures, n.samplers);
+
+   w[2] = hk_upload_usc_words(cmd, hw_vs, linked) |
+          agx_g11_regs(linked->b.nr_gprs);
+   w[3] = outputs & 0xff;
+   *out += 16;
+}
+
+/*
+ * G11 draw state in AGXMetalA12's blocks and order: the fragment shader,
+ * output select, fragment state, viewport, W clamp with cull, and depth
+ * bias/scissor (the GL driver's agx_g11_encode_ppp).
+ */
+static void
+hk_g11_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                       uint8_t **out, bool vp_dirty)
+{
+   const struct hk_rendering_state *render = &cmd->state.gfx.render;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
+   struct hk_shader *fs = hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT]);
+   struct hk_linked_shader *linked_fs = gfx->linked[MESA_SHADER_FRAGMENT];
+   uint32_t fs_control = linked_fs->b.fragment_control.opaque[0];
+
+   bool hw_vs_dirty = IS_SHADER_DIRTY(VERTEX) || IS_SHADER_DIRTY(TESS_EVAL) ||
+                      IS_SHADER_DIRTY(GEOMETRY);
+   bool fs_dirty = IS_SHADER_DIRTY(FRAGMENT);
+   bool linked_fs_dirty = IS_LINKED_DIRTY(FRAGMENT);
+   bool varyings_dirty = gfx->dirty & HK_DIRTY_VARYINGS;
+
+   if ((fs_dirty || linked_fs_dirty || varyings_dirty ||
+        gfx->descriptors.root_dirty) &&
+       !linked_fs->b.no_op) {
+
+      hk_reserve_scratch(cmd, cs, fs);
+
+      struct hk_g11_counts n = hk_g11_counts(
+         cmd, fs, agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer));
+
+      uint32_t counts;
+      agx_pack(&counts, FRAGMENT_SHADER_WORD_0, cfg) {
+         cfg.uniform_register_count = fs->b.info.push_count;
+         cfg.texture_state_register_count = n.textures;
+         cfg.sampler_state_register_count =
+            agx_translate_sampler_state_count(n.samplers, false);
+      }
+      agx_g11_clear_counts(&counts, n.textures, n.samplers);
+
+      /* The tilebuffer words the shader writes, from bit 15, see
+       * agx_g11_encode_ppp
+       */
+      if (agx_g11_tib_size_B(&render->tilebuffer))
+         counts |= BITFIELD_MASK(17) << 15;
+
+      uint32_t words[] = {
+         BITFIELD_BIT(7) | BITFIELD_BIT(8),
+         counts,
+         hk_upload_usc_words(cmd, fs, linked_fs) |
+            agx_g11_regs(linked_fs->b.nr_gprs),
+         gfx->varyings,
+         linked_fs->b.cf.nr_bindings & 0x7f,
+      };
+
+      hk_g11_ppp(cmd, out, words, ARRAY_SIZE(words));
+   }
+
+   if (hw_vs_dirty || linked_fs_dirty || varyings_dirty) {
+      uint32_t osel =
+         agx_g11_osel(&hw_vs->info.uvs, linked_fs->b.osel.opaque[0]);
+      hk_g11_ppp(cmd, out, (uint32_t[]){BITFIELD_BIT(17), osel}, 2);
+   }
+
+   bool face_dirty =
+      IS_DIRTY(DS_DEPTH_TEST_ENABLE) || IS_DIRTY(DS_DEPTH_WRITE_ENABLE) ||
+      IS_DIRTY(DS_DEPTH_COMPARE_OP) || IS_DIRTY(DS_STENCIL_REFERENCE) ||
+      IS_DIRTY(RS_LINE_WIDTH) || IS_DIRTY(RS_POLYGON_MODE) || fs_dirty ||
+      IS_DIRTY(DS_STENCIL_OP) || IS_DIRTY(DS_STENCIL_COMPARE_MASK) ||
+      IS_DIRTY(DS_STENCIL_WRITE_MASK) || IS_DIRTY(DS_STENCIL_TEST_ENABLE) ||
+      IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) || IS_DIRTY(RS_DEPTH_BIAS_ENABLE) ||
+      linked_fs_dirty || (gfx->dirty & HK_DIRTY_OCCLUSION);
+
+   if (face_dirty) {
+      bool stencil = hk_stencil_test_enabled(cmd);
+
+      uint32_t control;
+      agx_pack(&control, FRAGMENT_CONTROL, cfg) {
+         cfg.visibility_mode = gfx->occlusion.mode;
+         cfg.stencil_test_enable = stencil;
+         cfg.two_sided_stencil = stencil;
+         cfg.depth_bias_enable = dyn->rs.depth_bias.enable &&
+                                 gfx->object_type == AGX_OBJECT_TYPE_TRIANGLE;
+         cfg.scissor_enable = true;
+         cfg.disable_tri_merging = gfx->object_type != AGX_OBJECT_TYPE_TRIANGLE;
+      }
+
+      control &= ~BITFIELD_BIT(9);
+      control |= fs_control & (BITFIELD_BIT(21) | BITFIELD_BIT(26));
+      if (gfx->occlusion.mode != AGX_VISIBILITY_MODE_NONE)
+         control |= (gfx->occlusion.index * 2) & BITFIELD_MASK(14);
+
+      bool has_z = render->depth_att.vk_format != VK_FORMAT_UNDEFINED;
+      bool z_test = has_z && dyn->ds.depth.test_enable;
+      enum agx_zs_func zf =
+         (z_test && !gfx->descriptors.root.draw.force_never_in_shader)
+            ? translate_compare_op(dyn->ds.depth.compare_op)
+            : AGX_ZS_FUNC_ALWAYS;
+
+      unsigned type = gfx->object_type;
+      if (type == AGX_OBJECT_TYPE_TRIANGLE &&
+          dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL)
+         type = dyn->rs.polygon_mode == VK_POLYGON_MODE_LINE ? 5 : 6;
+
+      /* Stencil reference 7:0, line width 15:8, depth compare 19:17, shader
+       * writes depth 20, depth write off 21, pass type 26:24, object type
+       * 31:28
+       */
+      uint32_t face = (agx_pack_line_width(dyn->rs.line.width) << 8) |
+                      (zf << 17) |
+                      (!(z_test && dyn->ds.depth.write_enable) ? BITFIELD_BIT(21)
+                                                               : 0) |
+                      (((fs_control >> 29) & 7) << 24) | (type << 28);
+
+      if (fs->b.info.depth_layout != FRAG_DEPTH_LAYOUT_UNCHANGED)
+         face |= BITFIELD_BIT(20);
+
+      hk_g11_ppp(cmd, out,
+                 (uint32_t[]){
+                    BITFIELD_MASK(5),
+                    control,
+                    face | dyn->ds.stencil.front.reference,
+                    hk_g11_stencil(dyn->ds.stencil.front, stencil),
+                    face | dyn->ds.stencil.back.reference,
+                    hk_g11_stencil(dyn->ds.stencil.back, stencil),
+                 },
+                 6);
+   }
+
+   uint32_t depth_bias_scissor = 0;
+   if (vp_dirty)
+      depth_bias_scissor = hk_flush_vp_state(cmd, cs, out);
+
+   if (IS_DIRTY(RS_CULL_MODE) || IS_DIRTY(RS_RASTERIZER_DISCARD_ENABLE) ||
+       IS_DIRTY(RS_FRONT_FACE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE) ||
+       IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_LINE_MODE) ||
+       IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) || (gfx->dirty & HK_DIRTY_PROVOKING) ||
+       varyings_dirty) {
+
+      uint32_t cull;
+      agx_pack(&cull, CULL, cfg) {
+         cfg.cull_front = dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT;
+         cfg.cull_back = dyn->rs.cull_mode & VK_CULL_MODE_BACK_BIT;
+         cfg.front_face_ccw = dyn->rs.front_face != VK_FRONT_FACE_CLOCKWISE;
+         cfg.flat_shading_vertex = translate_ppp_vertex(gfx->provoking);
+         cfg.rasterizer_discard = hk_rast_discard(cmd);
+         cfg.depth_clip = vk_rasterization_state_depth_clip_enable(&dyn->rs);
+         cfg.depth_clamp = !cfg.depth_clip;
+      }
+
+      /* No cull 2: clamp W is cull bit 5 */
+      hk_g11_ppp(cmd, out,
+                 (uint32_t[]){BITFIELD_BIT(16) | BITFIELD_BIT(21), fui(1e-20),
+                              cull | BITFIELD_BIT(5)},
+                 3);
+   }
+
+   if (vp_dirty)
+      hk_g11_ppp(cmd, out, (uint32_t[]){BITFIELD_BIT(5), depth_bias_scissor}, 2);
+}
+#endif
+
 static void
 hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                        uint32_t draw_id, struct agx_draw draw)
@@ -2892,6 +3246,8 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
       key.epilog.link.already_ran_zs |= nontrivial_force_early;
 
+      key.epilog.g11_tib = cmd->state.gfx.render.g11_tib;
+
       struct hk_rendering_state *render = &cmd->state.gfx.render;
       for (uint32_t i = 0; i < render->color_att_count; i++) {
          key.epilog.rt_formats[i] =
@@ -3055,7 +3411,9 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    if ((gfx->dirty & HK_DIRTY_PROVOKING) || vgt_dirty || linked_fs_dirty) {
       unsigned bindings = linked_fs->b.cf.nr_bindings;
-      if (bindings) {
+
+      /* G11 reads the binding header even without bindings */
+      if (bindings || AGX_G11) {
          size_t linkage_size =
             AGX_CF_BINDING_HEADER_LENGTH + (bindings * AGX_CF_BINDING_LENGTH);
 
@@ -3066,6 +3424,10 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          agx_link_varyings_vs_fs(
             t.cpu, &gfx->linked_varyings, hw_vs->info.uvs.user_size,
             &linked_fs->b.cf, gfx->provoking, 0, &gfx->generate_primitive_id);
+
+         /* AGXMetalA12 leaves the varying table empty without inputs */
+         if (AGX_G11 && !bindings)
+            memset(t.cpu, 0, linkage_size);
 
          gfx->varyings = agx_usc_addr(&dev->dev, t.gpu);
       } else {
@@ -3123,6 +3485,11 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       /* TODO: Do less often? */
       hk_reserve_scratch(cmd, cs, hw_vs);
 
+#if AGX_G11
+      hk_g11_flush_vs(cmd, hw_vs,
+                      (hw_vs == sw_vs) ? linked_vs : hw_vs->only_linked,
+                      gfx->dirty & HK_DIRTY_VARYINGS, &out);
+#else
       agx_push(out, VDM_STATE, cfg) {
          cfg.vertex_shader_word_0_present = true;
          cfg.vertex_shader_word_1_present = true;
@@ -3150,6 +3517,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       /* Pad up to a multiple of 8 bytes */
       memset(out, 0, 4);
       out += 4;
+#endif
    }
 
    if (IS_DIRTY(RS_DEPTH_BIAS_FACTORS)) {
@@ -3171,16 +3539,25 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    /* Hardware viewport/scissor state is entangled with depth bias. */
+   UNUSED bool vp_dirty = false;
    if (IS_DIRTY(RS_DEPTH_BIAS_FACTORS) || IS_DIRTY(VP_SCISSORS) ||
        IS_DIRTY(VP_SCISSOR_COUNT) || IS_DIRTY(VP_VIEWPORTS) ||
        IS_DIRTY(VP_VIEWPORT_COUNT) ||
        IS_DIRTY(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
        IS_DIRTY(RS_DEPTH_CLIP_ENABLE) || IS_DIRTY(RS_DEPTH_CLAMP_ENABLE)) {
 
+#if AGX_G11
+      vp_dirty = true;
+#else
       hk_flush_vp_state(cmd, cs, &out);
+#endif
    }
 
+#if AGX_G11
+   hk_g11_flush_ppp_state(cmd, cs, &out, vp_dirty);
+#else
    hk_flush_ppp_state(cmd, cs, &out);
+#endif
    cs->current = out;
 
    vk_dynamic_graphics_state_clear_dirty(dyn);
@@ -3385,7 +3762,8 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    if (desc->push_dirty)
       hk_cmd_buffer_flush_push_descriptors(cmd, desc);
 
-   if (draw.restart || gfx->shaders[MESA_SHADER_GEOMETRY])
+   /* G11 takes the restart index in a token before each draw (hk_draw) */
+   if (!AGX_G11 && (draw.restart || gfx->shaders[MESA_SHADER_GEOMETRY]))
       hk_flush_index(cmd, cs);
 
    hk_flush_dynamic_state(cmd, cs, draw_id, draw);
@@ -3445,7 +3823,15 @@ hk_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
 static bool
 hk_set_view_index(struct hk_cmd_buffer *cmd, uint32_t view_idx)
 {
-   if (cmd->state.gfx.render.view_mask) {
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+
+   if (render->view_mask && !(render->view_mask & BITFIELD_BIT(view_idx)))
+      return false;
+
+   if (render->g11_layers)
+      return hk_g11_layer_cs(cmd, view_idx) != NULL;
+
+   if (render->view_mask) {
       cmd->state.gfx.descriptors.root.draw.view_index = view_idx;
       cmd->state.gfx.descriptors.root_dirty = true;
    }
@@ -3453,13 +3839,24 @@ hk_set_view_index(struct hk_cmd_buffer *cmd, uint32_t view_idx)
    return true;
 }
 
+static unsigned
+hk_view_count(struct hk_cmd_buffer *cmd)
+{
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+
+   return render->g11_layers   ? render->g11_layers
+          : render->view_mask ? util_last_bit(render->view_mask)
+                              : 1;
+}
+
 /*
  * Iterator macro to duplicate a draw for each enabled view (when multiview is
  * enabled, else always view 0). Along with hk_lower_multiview, this forms the
- * world's worst multiview lowering.
+ * world's worst multiview lowering. G11 also goes over every layer of a
+ * layered render.
  */
 #define hk_foreach_view(cmd)                                                   \
-   u_foreach_bit(view_idx, cmd->state.gfx.render.view_mask ?: 1)               \
+   for (unsigned view_idx = 0; view_idx < hk_view_count(cmd); ++view_idx)    \
       if (hk_set_view_index(cmd, view_idx))
 
 static void
@@ -3509,6 +3906,138 @@ hk_ia_update(struct hk_cmd_buffer *cmd, struct agx_draw draw,
    }
 }
 
+#if AGX_G11
+static unsigned
+hk_g11_outputs(struct hk_cmd_buffer *cmd)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   return gfx->shaders[MESA_SHADER_VERTEX] ? hk_bound_hw_vs(gfx)->info.uvs.size
+                                           : 64;
+}
+
+/* End the render before G11's tiler heap fills, see agx_g11_heap_cost */
+static void
+hk_g11_heap_reserve(struct hk_cmd_buffer *cmd, struct agx_draw draw)
+{
+   uint64_t cost =
+      agx_is_indirect(draw.b)
+         ? AGX_G11_HEAP_INDIRECT
+         : agx_g11_heap_cost((uint64_t)draw.b.count[0] * draw.b.count[1],
+                             hk_g11_outputs(cmd));
+   struct hk_cs *cs = cmd->current_cs.gfx;
+
+   if (cs && cs->g11_heap_B && cs->g11_heap_B + cost > AGX_G11_HEAP_BUDGET) {
+      perf_debug(cmd, "Splitting control stream for the G11 tiler heap");
+      hk_cmd_buffer_end_graphics(cmd);
+   }
+
+   cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
+   if (cs)
+      cs->g11_heap_B += cost;
+}
+#endif
+
+static void hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id,
+                    struct agx_draw draw_);
+
+#if AGX_G11
+/*
+ * The tilebuffer copy costs every fragment a tile store, so a render starts
+ * without it (agx_tilebuffer_drop_g11_tib) and the first draw that reads its
+ * render targets turns it on: a new stream, whose partial background program
+ * reloads the copy from memory. Returns false if no target can have one.
+ */
+static bool
+hk_g11_tib_on(struct hk_cmd_buffer *cmd)
+{
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   VkRenderingAttachmentInfo atts[HK_MAX_RTS] = {0};
+   struct agx_tilebuffer_layout tib = agx_build_tilebuffer_layout(
+      render->tilebuffer.logical_format, render->color_att_count,
+      render->tilebuffer.nr_samples, true);
+
+   if (!agx_g11_tib_size_B(&tib))
+      return false;
+
+   for (unsigned i = 0; i < render->color_att_count; ++i) {
+      atts[i] = (VkRenderingAttachmentInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(render->color_att[i].iview),
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+   }
+
+   const VkRenderingInfo info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .colorAttachmentCount = render->color_att_count,
+      .pColorAttachments = atts,
+   };
+
+   perf_debug(cmd, "Splitting control stream for the G11 tilebuffer copy");
+   if (cmd->current_cs.gfx)
+      hk_cmd_buffer_end_graphics(cmd);
+
+   render->tilebuffer = tib;
+   render->g11_tib = true;
+   render->cr.bg.partial = hk_build_bg_eot(cmd, &info, false, true, false);
+   render->cr.eot.main = hk_build_bg_eot(cmd, &info, true, false, false);
+   render->cr.eot.partial = hk_build_bg_eot(cmd, &info, true, true, false);
+   hk_cmd_buffer_dirty_all(cmd);
+   return true;
+}
+#endif
+
+#if AGX_G11
+/* Split a direct draw too big for G11's tiler heap into list or strip pieces */
+static bool
+hk_g11_split_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id,
+                  struct agx_draw draw)
+{
+   VkPrimitiveTopology topo =
+      cmd->vk.dynamic_graphics_state.ia.primitive_topology;
+   unsigned overlap;
+
+   switch (topo) {
+   case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
+      overlap = 0;
+      break;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+      overlap = 1;
+      break;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
+      overlap = 2;
+      break;
+   default:
+      return false;
+   }
+
+   if (agx_is_indirect(draw.b) || draw.restart ||
+       cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY] ||
+       cmd->state.gfx.shaders[MESA_SHADER_TESS_EVAL])
+      return false;
+
+   uint32_t max = agx_g11_split_max(draw.b.count[1], hk_g11_outputs(cmd));
+   uint32_t left = draw.b.count[0];
+
+   if (left <= max)
+      return false;
+
+   while (left > overlap) {
+      struct agx_draw piece = draw;
+      uint32_t n = MIN2(left, max);
+
+      piece.b.count[0] = n;
+      hk_draw(cmd, draw_id, piece);
+      draw.start += n - overlap;
+      left -= n - overlap;
+   }
+
+   return true;
+}
+#endif
+
 static void
 hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
 {
@@ -3522,6 +4051,11 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
 
    draw_.restart = dyn->ia.primitive_restart_enable && draw_.indexed;
    draw_.index_size = cmd->state.gfx.index.size;
+
+#if AGX_G11
+   if (hk_g11_split_draw(cmd, draw_id, draw_))
+      return;
+#endif
 
    uint64_t stat_ia_verts = hk_pipeline_stat_addr(
       cmd, VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT);
@@ -3546,7 +4080,37 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
 
    hk_foreach_view(cmd) {
       struct agx_draw draw = draw_;
+#if AGX_G11
+      hk_g11_heap_reserve(cmd, draw);
+#endif
       struct hk_cs *cs = hk_flush_gfx_state(cmd, draw_id, draw);
+#if AGX_G11
+      /* G11 blends render targets that are only in memory through the
+       * texture unit, which does not see what earlier draws in the render
+       * wrote (agx_draw_vbo does the same). Start a new render, which has a
+       * clean texture cache. Targets also in the tilebuffer are read there.
+       *
+       * ponytail: one render per such draw, slow, and overlap within one draw
+       * is still wrong
+       */
+      struct hk_linked_shader *g11_fs =
+         cmd->state.gfx.linked[MESA_SHADER_FRAGMENT];
+
+      if (cs && g11_fs && g11_fs->b.reads_tib &&
+          !cmd->state.gfx.render.g11_tib && hk_g11_tib_on(cmd)) {
+         hk_g11_heap_reserve(cmd, draw);
+         cs = hk_flush_gfx_state(cmd, draw_id, draw);
+         g11_fs = cmd->state.gfx.linked[MESA_SHADER_FRAGMENT];
+      }
+
+      if (cs && cs->stats.calls && g11_fs && g11_fs->b.reads_tib &&
+          !agx_g11_tib_all(&cmd->state.gfx.render.tilebuffer)) {
+         perf_debug(cmd, "Splitting control stream for a G11 blend");
+         hk_cmd_buffer_end_graphics(cmd);
+         hk_g11_heap_reserve(cmd, draw);
+         cs = hk_flush_gfx_state(cmd, draw_id, draw);
+      }
+#endif
       /* If we failed to allocate a control stream, we've already lost the
        * device. Just drop the draw so we don't crash.
        */
@@ -3627,6 +4191,14 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
       }
 
       enum agx_primitive topology = cmd->state.gfx.topology;
+
+#if AGX_G11
+      if (draw.indexed) {
+         out = agx_g11_restart(out, cmd->state.gfx.g11_vs_header, draw.restart,
+                               dyn->ia.primitive_restart_index);
+      }
+#endif
+
       if (needs_idx_robust) {
          assert(!geom && !tess && !adj);
          perf_debug(cmd, "lowering robust index buffer");

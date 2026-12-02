@@ -940,6 +940,8 @@ struct pipe_caps {
    bool query_pipeline_statistics;
    bool mixed_framebuffer_sizes;
    bool vs_layer_viewport;
+   /* Only the first layer of a render target can be drawn to */
+   bool no_layered_rendering;
    bool texture_gather_sm5;
    bool buffer_map_persistent_coherent;
    bool fake_sw_msaa;

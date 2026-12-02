@@ -29,6 +29,7 @@
 #include "gallium/auxiliary/util/u_framebuffer.h"
 #include "gallium/auxiliary/util/u_helpers.h"
 #include "gallium/auxiliary/util/u_prim_restart.h"
+#include "gallium/auxiliary/util/u_split_draw.h"
 #include "gallium/auxiliary/util/u_viewport.h"
 #include "pipe/p_context.h"
 #include "pipe/p_defines.h"
@@ -231,6 +232,10 @@ agx_create_blend_state(struct pipe_context *ctx,
 
       if (rt.colormask)
          so->store |= (PIPE_CLEAR_COLOR0 << i);
+
+      if (rt.colormask && (state->logicop_enable || rt.blend_enable ||
+                           rt.colormask != 0xf))
+         so->reads |= BITFIELD_BIT(i);
    }
 
    return so;
@@ -639,6 +644,42 @@ agx_pack_texture(void *out, struct agx_resource *rsrc,
                  enum pipe_format format /* override */,
                  const struct pipe_sampler_view *state)
 {
+   /* A sample per layer or channel, see agx_g11_ms_layers */
+   struct pipe_sampler_view layers_state;
+   bool ms_layers = AGX_G11 && rsrc->base.nr_samples > 1 &&
+                    state->target != PIPE_BUFFER;
+   if (ms_layers) {
+      bool zs = util_format_is_depth_or_stencil(format);
+      unsigned n = rsrc->base.nr_samples;
+
+      assert(rsrc->base.array_size == 1 && "no multisampled arrays");
+      layers_state = *state;
+      layers_state.target = PIPE_TEXTURE_2D_ARRAY;
+      layers_state.u.tex.first_layer = 0;
+      layers_state.u.tex.last_layer = zs ? 0 : n - 1;
+      state = &layers_state;
+
+      if (zs) {
+         static const enum pipe_format wide[][2] = {
+            {PIPE_FORMAT_R32G32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT},
+            {PIPE_FORMAT_R16G16_UNORM, PIPE_FORMAT_R16G16B16A16_UNORM},
+            {PIPE_FORMAT_R8G8_UINT, PIPE_FORMAT_R8G8B8A8_UINT},
+         };
+         /* Z24 is Z32F underneath */
+         unsigned i = format == PIPE_FORMAT_Z16_UNORM ? 1
+                      : format == PIPE_FORMAT_S8_UINT ? 2
+                                                      : 0;
+         assert(i || util_format_get_blocksize(format) == 4);
+         format = wide[i][n == 4];
+
+         /* The shader picks the sample's channel */
+         layers_state.swizzle_r = PIPE_SWIZZLE_X;
+         layers_state.swizzle_g = PIPE_SWIZZLE_Y;
+         layers_state.swizzle_b = PIPE_SWIZZLE_Z;
+         layers_state.swizzle_a = PIPE_SWIZZLE_W;
+      }
+   }
+
    const struct util_format_description *desc = util_format_description(format);
 
    assert(ail_is_valid_pixel_format(format));
@@ -674,8 +715,8 @@ agx_pack_texture(void *out, struct agx_resource *rsrc,
 
    /* Pack the descriptor into GPU memory */
    agx_pack(out, TEXTURE, cfg) {
-      cfg.dimension = agx_translate_tex_dim(state->target,
-                                            util_res_sample_count(&rsrc->base));
+      cfg.dimension = agx_translate_tex_dim(
+         state->target, ms_layers ? 1 : util_res_sample_count(&rsrc->base));
       cfg.layout = agx_translate_layout(rsrc->layout.tiling);
       cfg.channels = ail_pixel_format[format].channels;
       cfg.type = ail_pixel_format[format].type;
@@ -743,7 +784,7 @@ agx_pack_texture(void *out, struct agx_resource *rsrc,
          }
       }
 
-      if (rsrc->base.nr_samples > 1)
+      if (rsrc->base.nr_samples > 1 && !ms_layers)
          cfg.samples = agx_translate_sample_count(rsrc->base.nr_samples);
 
       if (state->target == PIPE_BUFFER) {
@@ -933,7 +974,17 @@ agx_get_scissor_extents(const struct pipe_viewport_state *vp,
    }
 }
 
+/* See agx_g11_ppp_emit */
 static void
+agx_g11_ppp(struct agx_batch *batch, uint8_t **out, const uint32_t *words,
+            unsigned count)
+{
+   agx_g11_ppp_emit(
+      out, agx_pool_alloc_aligned(&batch->pool, count * 4, 4), words, count);
+}
+
+/* Returns the depth bias/scissor word, which G11 emits on its own */
+static uint32_t
 agx_upload_viewport_scissor(struct agx_pool *pool, struct agx_batch *batch,
                             uint8_t **out, const struct pipe_viewport_state *vp,
                             const struct pipe_scissor_state *ss,
@@ -946,9 +997,11 @@ agx_upload_viewport_scissor(struct agx_pool *pool, struct agx_batch *batch,
    unsigned count = multi_viewport ? AGX_MAX_VIEWPORTS : 1;
 
    /* Allocate scissor descriptors */
-   unsigned index = batch->scissor.size / AGX_SCISSOR_LENGTH;
-   struct agx_scissor_packed *scissors =
-      util_dynarray_grow_bytes(&batch->scissor, count, AGX_SCISSOR_LENGTH);
+   /* G11 scissors are G13's without the Z range (AGXMetalA12 ScissorBits) */
+   unsigned scissor_size = AGX_G11 ? 8 : AGX_SCISSOR_LENGTH;
+   unsigned index = batch->scissor.size / scissor_size;
+   uint8_t *scissors =
+      util_dynarray_grow_bytes(&batch->scissor, count, scissor_size);
 
    unsigned minx[AGX_MAX_VIEWPORTS], miny[AGX_MAX_VIEWPORTS];
    unsigned maxx[AGX_MAX_VIEWPORTS], maxy[AGX_MAX_VIEWPORTS];
@@ -961,7 +1014,8 @@ agx_upload_viewport_scissor(struct agx_pool *pool, struct agx_batch *batch,
       float minz, maxz;
       util_viewport_zmin_zmax(vp, clip_halfz, &minz, &maxz);
 
-      agx_pack(scissors + i, SCISSOR, cfg) {
+      struct agx_scissor_packed scissor;
+      agx_pack(&scissor, SCISSOR, cfg) {
          cfg.min_x = minx[i];
          cfg.min_y = miny[i];
          cfg.min_z = minz;
@@ -969,11 +1023,21 @@ agx_upload_viewport_scissor(struct agx_pool *pool, struct agx_batch *batch,
          cfg.max_y = maxy[i];
          cfg.max_z = maxz;
       }
+
+      memcpy(scissors + (i * scissor_size), &scissor, scissor_size);
+   }
+
+   /* Use the current depth bias, we allocate linearly */
+   unsigned nr_depth_bias = batch->depth_bias.size / AGX_DEPTH_BIAS_LENGTH;
+   uint32_t depth_bias_scissor;
+   agx_pack(&depth_bias_scissor, DEPTH_BIAS_SCISSOR, cfg) {
+      cfg.scissor = index;
+      cfg.depth_bias = nr_depth_bias ? nr_depth_bias - 1 : 0;
    }
 
    /* Upload state */
    struct AGX_PPP_HEADER present = {
-      .depth_bias_scissor = true,
+      .depth_bias_scissor = !AGX_G11,
       .region_clip = true,
       .viewport = true,
       .viewport_count = count,
@@ -984,17 +1048,13 @@ agx_upload_viewport_scissor(struct agx_pool *pool, struct agx_batch *batch,
       agx_pool_alloc_aligned(&batch->pool, size, AGX_PPP_HEADER_ALIGN);
    struct agx_ppp_update ppp = agx_new_ppp_update(T, size, &present);
 
-   agx_ppp_push(&ppp, DEPTH_BIAS_SCISSOR, cfg) {
-      cfg.scissor = index;
-
-      /* Use the current depth bias, we allocate linearly */
-      unsigned count = batch->depth_bias.size / AGX_DEPTH_BIAS_LENGTH;
-      cfg.depth_bias = count ? count - 1 : 0;
-   };
+   if (!AGX_G11)
+      agx_ppp_push_packed(&ppp, &depth_bias_scissor, DEPTH_BIAS_SCISSOR);
 
    for (unsigned i = 0; i < count; ++i) {
       agx_ppp_push(&ppp, REGION_CLIP, cfg) {
-         cfg.enable = true;
+         /* AGXMetalA12 leaves the region clip disabled */
+         cfg.enable = !AGX_G11;
          cfg.min_x = minx[i] / 32;
          cfg.min_y = miny[i] / 32;
          cfg.max_x = DIV_ROUND_UP(MAX2(maxx[i], 1), 32);
@@ -1002,8 +1062,10 @@ agx_upload_viewport_scissor(struct agx_pool *pool, struct agx_batch *batch,
       }
    }
 
-   agx_ppp_push(&ppp, VIEWPORT_CONTROL, cfg)
-      ;
+   if (!AGX_G11) {
+      agx_ppp_push(&ppp, VIEWPORT_CONTROL, cfg)
+         ;
+   }
 
    /* Upload viewports */
    for (unsigned i = 0; i < count; ++i) {
@@ -1023,6 +1085,7 @@ agx_upload_viewport_scissor(struct agx_pool *pool, struct agx_batch *batch,
    }
 
    agx_ppp_fini(out, &ppp);
+   return depth_bias_scissor;
 }
 
 static void
@@ -1177,7 +1240,8 @@ agx_batch_upload_pbe(struct agx_batch *batch, struct agx_pbe_packed *out,
       }
 
       cfg.buffer = agx_map_texture_gpu(tex, layer);
-      cfg.unk_mipmapped = tex->mipmapped;
+      /* Apple sets it on G11 too, but Mesa's image writes then drop level 0 */
+      cfg.unk_mipmapped = tex->mipmapped && !AGX_G11;
 
       if (is_buffer) {
          unsigned size_el =
@@ -1190,9 +1254,23 @@ agx_batch_upload_pbe(struct agx_batch *batch, struct agx_pbe_packed *out,
          cfg.width = AGX_TEXTURE_BUFFER_WIDTH;
          cfg.height = DIV_ROUND_UP(size_el, cfg.width);
          cfg.level = 0;
-         cfg.stride = (cfg.width * util_format_get_blocksize(view->format)) - 4;
+         cfg.stride = (cfg.width * util_format_get_blocksize(view->format)) - AGX_PBE_STRIDE_BIAS;
          cfg.layers = 1;
          cfg.levels = 1;
+      } else if (agx_g11_ms_layers(&tex->base)) {
+         /* The sample layers as one tall 2D image.
+          *
+          * ponytail: height is 14 bits, so 4x tops out at 4096 rows
+          */
+         assert(level == 0 && layer == 0);
+         cfg.dimension = AGX_TEXTURE_DIMENSION_2D;
+         cfg.width = view->resource->width0;
+         cfg.height = view->resource->height0 * tex->base.nr_samples;
+         cfg.stride =
+            ail_get_linear_stride_B(&tex->layout, 0) - AGX_PBE_STRIDE_BIAS;
+         cfg.layers = 1;
+         cfg.levels = 1;
+         cfg.level = 0;
       } else if (util_res_sample_count(&tex->base) > 1 && !block_access) {
          /* Multisampled images are bound like buffer textures, with
           * addressing arithmetic to determine the texel to write.
@@ -1209,7 +1287,7 @@ agx_batch_upload_pbe(struct agx_batch *batch, struct agx_pbe_packed *out,
          cfg.layout = AGX_LAYOUT_LINEAR;
          cfg.width = AGX_TEXTURE_BUFFER_WIDTH;
          cfg.height = DIV_ROUND_UP(size_px, cfg.width);
-         cfg.stride = (cfg.width * blocksize_B) - 4;
+         cfg.stride = (cfg.width * blocksize_B) - AGX_PBE_STRIDE_BIAS;
          cfg.layers = 1;
          cfg.levels = 1;
 
@@ -1235,7 +1313,7 @@ agx_batch_upload_pbe(struct agx_batch *batch, struct agx_pbe_packed *out,
          }
 
          if (tex->layout.tiling == AIL_TILING_LINEAR) {
-            cfg.stride = ail_get_linear_stride_B(&tex->layout, level) - 4;
+            cfg.stride = ail_get_linear_stride_B(&tex->layout, level) - AGX_PBE_STRIDE_BIAS;
             cfg.levels = 1;
          } else {
             cfg.page_aligned_layers = tex->layout.page_aligned_layers;
@@ -1244,6 +1322,15 @@ agx_batch_upload_pbe(struct agx_batch *batch, struct agx_pbe_packed *out,
 
          if (tex->base.nr_samples > 1)
             cfg.samples = agx_translate_sample_count(tex->base.nr_samples);
+
+         /* G11 image writes take level 0, so point at the level itself */
+         if (AGX_G11 && level) {
+            cfg.buffer += ail_get_level_offset_B(&tex->layout, level);
+            cfg.width = u_minify(cfg.width, level);
+            cfg.height = u_minify(cfg.height, level);
+            cfg.level = 0;
+            cfg.levels = 1;
+         }
       }
 
       if (tex->layout.compressed && !emrt) {
@@ -1272,7 +1359,8 @@ agx_batch_upload_pbe(struct agx_batch *batch, struct agx_pbe_packed *out,
                ail_get_level_offset_B(&tex->layout, cfg.level);
          }
 
-         if (tex->layout.tiling != AIL_TILING_LINEAR || emrt) {
+         /* G11's linear render targets have no tiles */
+         if (tex->layout.tiling != AIL_TILING_LINEAR || (emrt && !AGX_G11)) {
             struct ail_tile tile_size = tex->layout.tilesize_el[level];
             cfg.tile_width_sw = tile_size.width_el;
             cfg.tile_height_sw = tile_size.height_el;
@@ -1435,6 +1523,55 @@ agx_nir_lower_point_sprite_zw(nir_builder *b, nir_intrinsic_instr *intr,
  * shader key should have already been applied. agx_compile_variant may call
  * this multiple times if there are auxiliary shaders.
  */
+/*
+ * G11's stack instructions differ from G13's and are not known yet, so keep
+ * private memory in global memory instead: each thread gets stride bytes at
+ * scratch_base + its index in the dispatch * stride.
+ *
+ * ponytail: sized for the whole grid. Per-core slots like Apple's spill
+ * buffer once the G11 stack instructions are known.
+ */
+static bool
+lower_scratch_to_global(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   unsigned stride = *(unsigned *)data;
+   bool store = intr->intrinsic == nir_intrinsic_store_scratch;
+
+   if (!store && intr->intrinsic != nir_intrinsic_load_scratch)
+      return false;
+
+   /* The thread's index in the grid, from the hardware grid position, which
+    * leaves out CL's global offset.
+    */
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *id = nir_load_global_invocation_id(b, 32);
+   nir_def *size = nir_imul(b, nir_load_num_workgroups(b), nir_load_workgroup_size(b));
+   nir_def *index = nir_iadd(
+      b, nir_channel(b, id, 0),
+      nir_imul(b, nir_channel(b, size, 0),
+               nir_iadd(b, nir_channel(b, id, 1),
+                        nir_imul(b, nir_channel(b, size, 1), nir_channel(b, id, 2)))));
+   nir_def *offset = nir_iadd(b, nir_imul_imm(b, index, stride),
+                              intr->src[store ? 1 : 0].ssa);
+   nir_def *addr = nir_iadd(b, nir_load_scratch_base_ptr(b, 1, 64, 0),
+                            nir_u2u64(b, offset));
+
+   if (store) {
+      nir_store_global(b, intr->src[0].ssa, addr,
+                       .write_mask = nir_intrinsic_write_mask(intr),
+                       .align_mul = nir_intrinsic_align_mul(intr),
+                       .align_offset = nir_intrinsic_align_offset(intr));
+      nir_instr_remove(&intr->instr);
+   } else {
+      nir_def_replace(&intr->def,
+                      nir_load_global(b, intr->def.num_components,
+                                      intr->def.bit_size, addr,
+                                      .align_mul = nir_intrinsic_align_mul(intr),
+                                      .align_offset = nir_intrinsic_align_offset(intr)));
+   }
+   return true;
+}
+
 static struct agx_compiled_shader *
 agx_compile_nir(struct agx_device *dev, nir_shader *nir,
                 struct util_debug_callback *debug, mesa_shader_stage stage,
@@ -1462,6 +1599,13 @@ agx_compile_nir(struct agx_device *dev, nir_shader *nir,
    if (nir->info.stage == MESA_SHADER_FRAGMENT &&
        nir->info.fs.uses_sample_shading)
       key.fs.inside_sample_loop = true;
+
+   if (AGX_G11 && nir->info.stage == MESA_SHADER_COMPUTE && nir->scratch_size) {
+      compiled->global_scratch_B = align(nir->scratch_size, 16);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_scratch_to_global,
+               nir_metadata_control_flow, &compiled->global_scratch_B);
+      nir->scratch_size = 0;
+   }
 
    if (internal_kernel) {
       key.reserved_preamble = 8;
@@ -1496,6 +1640,46 @@ agx_build_meta_shader_internal(struct agx_context *ctx,
                                meta_shader_builder_t builder, void *data,
                                size_t data_size, bool prolog, bool epilog,
                                unsigned cf_base, bool internal_kernel);
+
+/*
+ * G11's st_vary only takes an immediate slot, so the slots must be known when
+ * compiling. They depend on the fragment shader's flat and linear inputs,
+ * which the GS copy program does not know, so G11 compiles it for each.
+ */
+static struct agx_compiled_shader *
+agx_compile_gs_copy(struct agx_device *dev, struct util_debug_callback *debug,
+                    nir_shader *gs_copy, const struct agx_uncompiled_shader *so,
+                    uint64_t flat, uint64_t linear)
+{
+   /* Replace the point size write if present, but do not insert a write:
+    * the GS rast program writes point size iff we have points.
+    */
+   NIR_PASS(_, gs_copy, agx_nir_lower_point_size, false);
+
+   NIR_PASS(_, gs_copy, nir_lower_clip_halfz_dynamic);
+
+   NIR_PASS(_, gs_copy, nir_lower_io_to_scalar, nir_var_shader_out, NULL,
+            NULL);
+   NIR_PASS(_, gs_copy, agx_nir_lower_cull_distance_vs);
+
+   if (AGX_G11) {
+      gs_copy->info.known_interpolation_qualifiers = true;
+      gs_copy->info.linear_varyings = linear;
+      gs_copy->info.perspective_varyings = ~(flat | linear);
+   }
+
+   struct agx_unlinked_uvs_layout uvs = {0};
+   NIR_PASS(_, gs_copy, agx_nir_lower_uvs, &uvs);
+
+   struct agx_compiled_shader *cs = agx_compile_nir(
+      dev, gs_copy, debug, MESA_SHADER_GEOMETRY, false, true, false, 0, NULL);
+   cs->so = so;
+   cs->stage = so->type;
+   cs->uvs = uvs;
+   cs->flat = flat;
+   cs->linear = linear;
+   return cs;
+}
 
 /* Does not take ownership of key. Clones if necessary. */
 static struct agx_compiled_shader *
@@ -1535,7 +1719,11 @@ agx_compile_variant(struct agx_device *dev, struct pipe_context *pctx,
       }
 
       if (key->hw) {
-         NIR_PASS(_, nir, agx_nir_lower_point_size, true);
+         /* ponytail: no point size output on G11 (Metal writes it only
+          * when the shader does); points need it back
+          */
+         if (!AGX_G11)
+            NIR_PASS(_, nir, agx_nir_lower_point_size, true);
          NIR_PASS(_, nir, nir_lower_clip_halfz_dynamic);
 
          NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_shader_out, NULL,
@@ -1574,6 +1762,9 @@ agx_compile_variant(struct agx_device *dev, struct pipe_context *pctx,
 
          if (dev->debug & AGX_DBG_SMALLTILE)
             tib.tile_size = 16 * 16;
+
+         if (!key->g11_tib)
+            agx_tilebuffer_drop_g11_tib(&tib);
 
          /* XXX: don't replicate this all over the driver */
          unsigned rt_spill_base = BITSET_LAST_BIT(nir->info.textures_used) +
@@ -1631,26 +1822,16 @@ agx_compile_variant(struct agx_device *dev, struct pipe_context *pctx,
    }
 
    if (gs_copy) {
-      /* Replace the point size write if present, but do not insert a write:
-       * the GS rast program writes point size iff we have points.
-       */
-      NIR_PASS(_, gs_copy, agx_nir_lower_point_size, false);
-
-      NIR_PASS(_, gs_copy, nir_lower_clip_halfz_dynamic);
-
-      NIR_PASS(_, gs_copy, nir_lower_io_to_scalar, nir_var_shader_out, NULL,
-               NULL);
-      NIR_PASS(_, gs_copy, agx_nir_lower_cull_distance_vs);
-
-      struct agx_unlinked_uvs_layout uvs = {0};
-      NIR_PASS(_, gs_copy, agx_nir_lower_uvs, &uvs);
+      if (AGX_G11) {
+         compiled->gs_copy_nir = nir_shader_clone(NULL, gs_copy);
+         util_dynarray_init(&compiled->gs_copies, NULL);
+      }
 
       compiled->gs_copy =
-         agx_compile_nir(dev, gs_copy, &pctx->debug, MESA_SHADER_GEOMETRY,
-                         false, true, false, 0, NULL);
-      compiled->gs_copy->so = so;
-      compiled->gs_copy->stage = so->type;
-      compiled->gs_copy->uvs = uvs;
+         agx_compile_gs_copy(dev, &pctx->debug, gs_copy, so, 0, 0);
+
+      if (AGX_G11)
+         util_dynarray_append(&compiled->gs_copies, compiled->gs_copy);
    }
 
    compiled->gs = gs_info;
@@ -1667,12 +1848,15 @@ agx_get_shader_variant(struct agx_screen *screen, struct pipe_context *pctx,
                        struct agx_uncompiled_shader *so,
                        union asahi_shader_key *key)
 {
+   /* The cache does not keep G11's GS copy NIR */
+   bool cache = !(AGX_G11 && so->type == MESA_SHADER_GEOMETRY);
    struct agx_compiled_shader *compiled =
-      agx_disk_cache_retrieve(screen, so, key);
+      cache ? agx_disk_cache_retrieve(screen, so, key) : NULL;
 
    if (!compiled) {
       compiled = agx_compile_variant(&screen->dev, pctx, so, key);
-      agx_disk_cache_store(screen->disk_cache, so, key, compiled);
+      if (cache)
+         agx_disk_cache_store(screen->disk_cache, so, key, compiled);
    }
 
    /* key may be destroyed after we return, so clone it before using it as a
@@ -1998,6 +2182,13 @@ agx_get_compute_state_info(struct pipe_context *pctx, void *cso,
 
    info->max_threads =
       agx_occupancy_for_register_count(so->b.info.nr_gprs).max_threads;
+
+   /* G11 spills share the threadgroup memory, see agx_lower_spill.c */
+   if (so->b.info.spill_stride) {
+      unsigned fit = (AGX_G11_SPILL_TOP - so->b.info.local_size) /
+                     so->b.info.spill_stride;
+      info->max_threads = MIN2(info->max_threads, fit);
+   }
    info->private_memory = 0;
    info->preferred_simd_size = 32;
    info->simd_sizes = 32;
@@ -2221,6 +2412,37 @@ agx_update_gs(struct agx_context *ctx, const struct pipe_draw_info *info,
    ctx->gs = _mesa_hash_table_next_entry(
                 ctx->stage[MESA_SHADER_GEOMETRY].shader->variants, NULL)
                 ->data;
+
+   /* G11: pick or compile the copy program for this fragment shader.
+    *
+    * ponytail: switches the shared GS's current copy program without a lock
+    */
+   if (ctx->gs->gs_copy_nir) {
+      struct agx_uncompiled_shader *fs = ctx->stage[MESA_SHADER_FRAGMENT].shader;
+      uint64_t flat = fs->info.inputs_flat_shaded;
+      uint64_t linear = fs->info.inputs_linear_shaded;
+      struct agx_compiled_shader *copy = NULL;
+
+      util_dynarray_foreach(&ctx->gs->gs_copies, struct agx_compiled_shader *,
+                            cs) {
+         if ((*cs)->flat == flat && (*cs)->linear == linear)
+            copy = *cs;
+      }
+
+      if (!copy) {
+         nir_shader *nir = nir_shader_clone(NULL, ctx->gs->gs_copy_nir);
+         copy = agx_compile_gs_copy(agx_device(ctx->base.screen),
+                                    &ctx->base.debug, nir, gs, flat, linear);
+         util_dynarray_append(&ctx->gs->gs_copies, copy);
+         ralloc_free(nir);
+      }
+
+      if (copy != ctx->gs->gs_copy) {
+         ctx->gs->gs_copy = copy;
+         ctx->dirty |= AGX_DIRTY_VS | AGX_DIRTY_VS_PROG;
+      }
+   }
+
    return true;
 }
 
@@ -2272,6 +2494,7 @@ agx_update_fs(struct agx_batch *batch)
 
    if (ctx->stage[MESA_SHADER_FRAGMENT].shader->info.uses_fbfetch) {
       key.nr_samples = nr_samples;
+      key.g11_tib = batch->g11_tib;
 
       for (unsigned i = 0; i < batch->key.nr_cbufs; ++i) {
          key.rt_formats[i] = batch->key.cbufs[i].format;
@@ -2305,6 +2528,7 @@ agx_update_fs(struct agx_batch *batch)
       .epilog.fs.nr_samples = nr_samples,
       .epilog.fs.link = ctx->fs->epilog_key,
       .epilog.fs.force_small_tile = dev->debug & AGX_DBG_SMALLTILE,
+      .epilog.fs.g11_tib = batch->g11_tib,
 
       .main = ctx->fs,
       .nr_samples_shaded = ctx->fs->epilog_key.sample_shading ? nr_samples : 0,
@@ -2435,8 +2659,15 @@ agx_delete_compiled_shader(struct agx_device *dev,
    if (so->pre_gs)
       agx_delete_compiled_shader(dev, so->pre_gs);
 
-   if (so->gs_copy)
+   if (so->gs_copy_nir) {
+      util_dynarray_foreach(&so->gs_copies, struct agx_compiled_shader *, cs)
+         agx_delete_compiled_shader(dev, *cs);
+
+      util_dynarray_fini(&so->gs_copies);
+      ralloc_free(so->gs_copy_nir);
+   } else if (so->gs_copy) {
       agx_delete_compiled_shader(dev, so->gs_copy);
+   }
 
    free(so->b.binary);
    agx_bo_unreference(dev, so->bo);
@@ -2613,8 +2844,10 @@ agx_build_meta_shader(struct agx_context *ctx, meta_shader_builder_t builder,
 static unsigned
 sampler_count(struct agx_context *ctx, mesa_shader_stage stage)
 {
-   /* We reserve sampler #0 for txf so add 1 to the API count */
-   return ctx->stage[stage].sampler_count + 1;
+   /* We reserve sampler #0 for txf so add 1 to the API count. G11 also keeps
+    * AGX_G11_TXF_LOD_SAMPLER, the last of its 16.
+    */
+   return AGX_G11 ? 16 : ctx->stage[stage].sampler_count + 1;
 }
 
 static inline enum agx_sampler_states
@@ -2671,8 +2904,18 @@ agx_upload_spilled_rt_descriptors(struct agx_texture_packed *out,
       struct pipe_sampler_view sampler_view = sampler_view_for_surface(surf);
       sampler_view.target = PIPE_TEXTURE_2D_ARRAY;
 
+      /* G11 writes arrays with a longer form that ends the thread, so the
+       * next render target is never written. Bind the first layer as 2D.
+       *
+       * ponytail: one layer, as in agx_nir_lower_tilebuffer.c
+       */
+      if (AGX_G11) {
+         sampler_view.target = PIPE_TEXTURE_2D;
+         view.u.tex.single_layer_view = true;
+      }
+
       agx_pack_texture(texture, rsrc, surf->format, &sampler_view);
-      agx_batch_upload_pbe(batch, pbe, &view, false, false, true, true);
+      agx_batch_upload_pbe(batch, pbe, &view, false, false, !AGX_G11, true);
    }
 }
 
@@ -2807,7 +3050,14 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
       agx_pool_alloc_aligned(&batch->pool, sampler_length * nr_samplers, 64);
 
    /* Sampler #0 is reserved for txf */
+   memset(T.cpu, 0, sampler_length * nr_samplers);
    agx_pack_txf_sampler(T.cpu);
+
+   /* ponytail: a shader with 15 API samplers gives its last one this slot */
+   if (AGX_G11 && ctx->stage[stage].sampler_count < AGX_G11_TXF_LOD_SAMPLER) {
+      agx_pack_txf_lod_sampler(
+         (void *)((uint8_t *)T.cpu + sampler_length * AGX_G11_TXF_LOD_SAMPLER));
+   }
 
    /* Remaining samplers are API samplers */
    uint8_t *out_sampler = (uint8_t *)T.cpu + sampler_length;
@@ -2889,7 +3139,11 @@ agx_build_pipeline(struct agx_batch *batch, struct agx_compiled_shader *cs,
 
    mesa_shader_stage stage = cs->stage;
 
-   if (batch->texture_count[stage]) {
+   /* G11 reads the words even for kernels without textures, so leave them out */
+   bool textures = batch->texture_count[stage] &&
+                   (!AGX_G11 || agx_nr_tex_descriptors(batch, cs));
+
+   if (textures) {
       agx_usc_pack(&b, TEXTURE, cfg) {
          cfg.start = 0;
          cfg.count =
@@ -2898,7 +3152,17 @@ agx_build_pipeline(struct agx_batch *batch, struct agx_compiled_shader *cs,
       }
    }
 
-   if (batch->sampler_count[stage]) {
+   /*
+    * On G11 the epilog reads spilled render targets through the txf sampler,
+    * so a blend with no API sampler still needs the samplers loaded.
+    */
+   bool g11_samplers =
+      cs->b.info.sampler_state_count ||
+      (stage == MESA_SHADER_FRAGMENT &&
+       agx_tilebuffer_spills(&batch->tilebuffer_layout));
+
+   if (batch->sampler_count[stage] &&
+       (!AGX_G11 || (textures && g11_samplers))) {
       agx_usc_pack(&b, SAMPLER, cfg) {
          cfg.start = 0;
          cfg.count = batch->sampler_count[stage];
@@ -2954,30 +3218,52 @@ agx_build_pipeline(struct agx_batch *batch, struct agx_compiled_shader *cs,
       }
    }
 
-   if (stage == MESA_SHADER_FRAGMENT) {
-      agx_usc_push_packed(&b, SHARED, &batch->tilebuffer_layout.usc);
-   } else {
-      agx_usc_shared_non_fragment(&b, &cs->b.info, variable_shared_mem);
-   }
+   /* G11 takes one combined shader word for every stage (Metal's
+    * emitUscStateLoad). The linked program has the prolog (vertex attributes)
+    * and epilog (colour output).
+    */
+   if (AGX_G11) {
+      uint32_t code =
+         linked ? agx_usc_addr(dev, linked->bo->va->addr)
+                : agx_usc_addr(dev, cs->bo->va->addr + cs->b.info.main_offset);
+      unsigned gprs = linked ? linked->nr_gprs : cs->b.info.nr_gprs;
 
-   if (linked) {
-      agx_usc_push_packed(&b, SHADER, linked->shader);
-      agx_usc_push_packed(&b, REGISTERS, linked->regs);
-
+      /* Spills take the whole window, see agx_lower_spill.c */
       if (stage == MESA_SHADER_FRAGMENT)
-         agx_usc_push_packed(&b, FRAGMENT_PROPERTIES, linked->fragment_props);
+         agx_usc_shader_g11_frag(
+            &b, code, gprs, agx_g11_tib_size_B(&batch->tilebuffer_layout),
+            batch->tilebuffer_layout.tile_size);
+      else
+         agx_usc_shader_g11(&b, code, gprs,
+                            cs->b.info.spill_stride
+                               ? AGX_G11_SPILL_TOP
+                               : cs->b.info.local_size + variable_shared_mem);
    } else {
-      agx_usc_pack(&b, SHADER, cfg) {
-         cfg.code =
-            agx_usc_addr(dev, cs->bo->va->addr + cs->b.info.main_offset);
-         cfg.unk_2 = 3;
+      if (stage == MESA_SHADER_FRAGMENT) {
+         agx_usc_push_packed(&b, SHARED, &batch->tilebuffer_layout.usc);
+      } else {
+         agx_usc_shared_non_fragment(&b, &cs->b.info, variable_shared_mem);
       }
 
-      agx_usc_pack(&b, REGISTERS, cfg) {
-         cfg.register_count = cs->b.info.nr_gprs;
-         cfg.spill_size = cs->b.info.scratch_size
-                             ? agx_scratch_get_bucket(cs->b.info.scratch_size)
-                             : 0;
+      if (linked) {
+         agx_usc_push_packed(&b, SHADER, linked->shader);
+         agx_usc_push_packed(&b, REGISTERS, linked->regs);
+
+         if (stage == MESA_SHADER_FRAGMENT)
+            agx_usc_push_packed(&b, FRAGMENT_PROPERTIES, linked->fragment_props);
+      } else {
+         agx_usc_pack(&b, SHADER, cfg) {
+            cfg.code =
+               agx_usc_addr(dev, cs->bo->va->addr + cs->b.info.main_offset);
+            cfg.unk_2 = 3;
+         }
+
+         agx_usc_pack(&b, REGISTERS, cfg) {
+            cfg.register_count = cs->b.info.nr_gprs;
+            cfg.spill_size = cs->b.info.scratch_size
+                                ? agx_scratch_get_bucket(cs->b.info.scratch_size)
+                                : 0;
+         }
       }
    }
 
@@ -3070,7 +3356,8 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
       if (store) {
          /* TODO: Suppress stores to discarded render targets */
          key.op[rt] = AGX_EOT_STORE;
-      } else if (batch->tilebuffer_layout.spilled[rt] && partial_render) {
+      } else if (batch->tilebuffer_layout.spilled[rt] &&
+                 !batch->tilebuffer_layout.g11_tib[rt] && partial_render) {
          /* Partial render programs exist only to store/load the tilebuffer to
           * main memory. When render targets are already spilled to main memory,
           * there's nothing to do.
@@ -3081,8 +3368,11 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
          bool clear = (batch->clear & (PIPE_CLEAR_COLOR0 << rt));
          bool load = valid && !clear;
 
-         /* Don't read back spilled render targets, they're already in memory */
-         load &= !batch->tilebuffer_layout.spilled[rt];
+         /* Don't read back spilled render targets, they're already in memory.
+          * G11 copies them into the tilebuffer for blending.
+          */
+         load &= !batch->tilebuffer_layout.spilled[rt] ||
+                 batch->tilebuffer_layout.g11_tib[rt];
 
          /* The background program used for partial renders must always load
           * whatever was stored in the mid-frame end-of-tile program.
@@ -3206,8 +3496,6 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
       }
    }
 
-   agx_usc_push_packed(&b, SHARED, &batch->tilebuffer_layout.usc);
-
    /* Get the shader */
    key.reserved_preamble = uniforms;
    struct agx_device *dev = agx_device(ctx->base.screen);
@@ -3215,13 +3503,22 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
    agx_batch_add_bo(batch, shader->bo);
    assert(shader->info.rodata.size_16 == 0);
 
-   agx_usc_pack(&b, SHADER, cfg) {
-      cfg.code = agx_usc_addr(dev, shader->ptr + shader->info.main_offset);
-      cfg.unk_2 = 0;
-   }
+   if (AGX_G11) {
+      agx_usc_shader_g11_frag(
+         &b, agx_usc_addr(dev, shader->ptr + shader->info.main_offset),
+         shader->info.nr_gprs, agx_g11_tib_size_B(&batch->tilebuffer_layout),
+         batch->tilebuffer_layout.tile_size);
+   } else {
+      agx_usc_push_packed(&b, SHARED, &batch->tilebuffer_layout.usc);
 
-   agx_usc_pack(&b, REGISTERS, cfg)
-      cfg.register_count = shader->info.nr_gprs;
+      agx_usc_pack(&b, SHADER, cfg) {
+         cfg.code = agx_usc_addr(dev, shader->ptr + shader->info.main_offset);
+         cfg.unk_2 = 0;
+      }
+
+      agx_usc_pack(&b, REGISTERS, cfg)
+         cfg.register_count = shader->info.nr_gprs;
+   }
 
    if (shader->info.has_preamble) {
       agx_usc_pack(&b, PRESHADER, cfg) {
@@ -3242,8 +3539,17 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
       cfg.sampler_state_register_count =
          agx_translate_sampler_state_count(needs_sampler ? 1 : 0, false);
 
-      if (!store)
+      /* G11 (Apple's background programs use 2) has no such field. */
+      if (!store && !AGX_G11)
          cfg.unknown = 0xFFFF;
+   }
+
+   if (AGX_G11) {
+      agx_g11_clear_counts((uint32_t *)&ret.counts, nr_tex, needs_sampler);
+
+      /* The tilebuffer words written, see agx_g11_encode_ppp */
+      if (!store && agx_g11_tib_size_B(&batch->tilebuffer_layout))
+         *(uint32_t *)&ret.counts |= BITFIELD_MASK(17) << 15;
    }
 
    return ret;
@@ -3313,27 +3619,30 @@ agx_batch_init_state(struct agx_batch *batch)
       cfg.usc_cache_inval = true;
    }
 
-   struct AGX_PPP_HEADER present = {
-      .w_clamp = true,
-      .occlusion_query_2 = true,
-      .output_unknown = true,
-      .varying_word_2 = true,
-      .viewport_count = 1, /* irrelevant */
-   };
+   /* G11 sends the W clamp with every draw, see agx_g11_encode_ppp */
+   if (!AGX_G11) {
+      struct AGX_PPP_HEADER present = {
+         .w_clamp = true,
+         .occlusion_query_2 = true,
+         .output_unknown = true,
+         .varying_word_2 = true,
+         .viewport_count = 1, /* irrelevant */
+      };
 
-   size_t size = agx_ppp_update_size(&present);
-   struct agx_ptr T =
-      agx_pool_alloc_aligned(&batch->pool, size, AGX_PPP_HEADER_ALIGN);
-   struct agx_ppp_update ppp = agx_new_ppp_update(T, size, &present);
+      size_t size = agx_ppp_update_size(&present);
+      struct agx_ptr T =
+         agx_pool_alloc_aligned(&batch->pool, size, AGX_PPP_HEADER_ALIGN);
+      struct agx_ppp_update ppp = agx_new_ppp_update(T, size, &present);
 
-   /* clang-format off */
-   agx_ppp_push(&ppp, W_CLAMP, cfg) cfg.w_clamp = 1e-10;
-   agx_ppp_push(&ppp, FRAGMENT_OCCLUSION_QUERY_2, cfg);
-   agx_ppp_push(&ppp, OUTPUT_UNKNOWN, cfg);
-   agx_ppp_push(&ppp, VARYING_2, cfg);
-   /* clang-format on */
+      /* clang-format off */
+      agx_ppp_push(&ppp, W_CLAMP, cfg) cfg.w_clamp = 1e-10;
+      agx_ppp_push(&ppp, FRAGMENT_OCCLUSION_QUERY_2, cfg);
+      agx_ppp_push(&ppp, OUTPUT_UNKNOWN, cfg);
+      agx_ppp_push(&ppp, VARYING_2, cfg);
+      /* clang-format on */
 
-   agx_ppp_fini(&out, &ppp);
+      agx_ppp_fini(&out, &ppp);
+   }
    batch->vdm.current = out;
 
    /* Mark it as initialized now, since agx_batch_writes() will check this. */
@@ -3352,6 +3661,9 @@ agx_batch_init_state(struct agx_batch *batch)
 
    if (agx_device(batch->ctx->base.screen)->debug & AGX_DBG_SMALLTILE)
       batch->tilebuffer_layout.tile_size = 16 * 16;
+
+   if (!batch->g11_tib)
+      agx_tilebuffer_drop_g11_tib(&batch->tilebuffer_layout);
 
    /* If the layout spilled render targets, we need to decompress those render
     * targets to ensure we can write to them.
@@ -3416,8 +3728,170 @@ agx_point_object_type(struct agx_rasterizer *rast)
              : AGX_OBJECT_TYPE_POINT_SPRITE_UV10;
 }
 
-#define MAX_PPP_UPDATES 2
+#define MAX_PPP_UPDATES (AGX_G11 ? 7 : 2)
 #define IS_DIRTY(ST)    !!(ctx->dirty & AGX_DIRTY_##ST)
+
+/*
+ * G11 draw state in AGXMetalA12's blocks and order (see agx_g11_ppp): the
+ * fragment shader, output select, fragment state, viewport, W clamp with
+ * cull, and depth bias/scissor.
+ */
+static void
+agx_g11_encode_ppp(struct agx_batch *batch, uint8_t **out,
+                   enum agx_object_type object_type, bool viewport_dirty,
+                   bool fragment_dirty,
+                   bool varyings_dirty, bool fs_dirty)
+{
+   struct agx_context *ctx = batch->ctx;
+   struct agx_rasterizer *rast = ctx->rast;
+   struct agx_compiled_shader *vs = ctx->gs ? ctx->gs->gs_copy : ctx->vs;
+   uint32_t fs_control = ctx->linked.fs->fragment_control.opaque[0];
+
+   if (fs_dirty) {
+      /*
+       * Resource counts as G13 without the preshader, and from bit 15 the
+       * tilebuffer words the shader writes, padded with ones up to 17 words
+       * when it writes the last one (agxsGetShaderPassInfo).
+       *
+       * ponytail: assumes the shader writes every render target in the
+       * tilebuffer; compute the mask from the outputs when partial writes
+       * matter
+       */
+      bool tib_writes = batch->tilebuffer_layout.sample_size_B != 0;
+      uint32_t counts;
+      agx_pack(&counts, FRAGMENT_SHADER_WORD_0, cfg) {
+         cfg.uniform_register_count = ctx->fs->b.info.push_count;
+         cfg.texture_state_register_count =
+            agx_nr_tex_descriptors(batch, ctx->fs);
+         cfg.sampler_state_register_count =
+            translate_sampler_state_count(ctx, MESA_SHADER_FRAGMENT);
+      }
+      agx_g11_clear_counts(&counts, agx_nr_tex_descriptors(batch, ctx->fs),
+                           ctx->stage[MESA_SHADER_FRAGMENT].sampler_count ||
+                              ctx->fs->b.info.uses_txf ||
+                              agx_tilebuffer_spills(&batch->tilebuffer_layout));
+
+      /* ponytail: varying count as the binding count, unverified with
+       * varyings (ProgramVaryingTable iteration counts)
+       */
+      uint32_t words[] = {
+         BITFIELD_BIT(7) | BITFIELD_BIT(8),
+         counts | (tib_writes ? BITFIELD_MASK(17) << 15 : 0),
+         agx_build_pipeline(batch, ctx->fs, ctx->linked.fs,
+                            MESA_SHADER_FRAGMENT, 0, 0) |
+            agx_g11_regs(ctx->linked.fs->nr_gprs),
+         batch->varyings,
+         ctx->linked.fs->cf.nr_bindings & 0x7f,
+      };
+
+      agx_g11_ppp(batch, out, words, ARRAY_SIZE(words));
+   }
+
+   /* Fragments always take varyings (RenderPipeline +0x7f0) */
+   if (varyings_dirty) {
+      uint32_t osel = agx_g11_osel(&vs->uvs, ctx->linked.fs->osel.opaque[0]);
+      agx_g11_ppp(batch, out, (uint32_t[]){BITFIELD_BIT(17), osel}, 2);
+   }
+
+   if (fragment_dirty) {
+      /*
+       * Control as G13 without bit 9, the visibility index in 13:0
+       * (setVisibilityResultMode), the shader's tag write disable 21 and
+       * tri merging 26 (RenderPipeline::setFragmentVariant).
+       */
+      uint32_t control;
+      agx_pack(&control, FRAGMENT_CONTROL, cfg) {
+         if (ctx->active_queries && ctx->occlusion_query) {
+            if (ctx->occlusion_query->type == PIPE_QUERY_OCCLUSION_COUNTER)
+               cfg.visibility_mode = AGX_VISIBILITY_MODE_COUNTING;
+            else
+               cfg.visibility_mode = AGX_VISIBILITY_MODE_BOOLEAN;
+         }
+
+         /* Both stencil bits for any stencil (newDepthStencilState) */
+         cfg.stencil_test_enable = ctx->zs->base.stencil[0].enabled;
+         cfg.two_sided_stencil = ctx->zs->base.stencil[0].enabled;
+         cfg.depth_bias_enable =
+            rast->depth_bias && object_type == AGX_OBJECT_TYPE_TRIANGLE;
+         cfg.scissor_enable = true;
+         cfg.disable_tri_merging = object_type != AGX_OBJECT_TYPE_TRIANGLE;
+      }
+
+      control &= ~BITFIELD_BIT(9);
+      control |= fs_control & (BITFIELD_BIT(21) | BITFIELD_BIT(26));
+
+      if (ctx->active_queries && ctx->occlusion_query)
+         control |= (agx_get_oq_index(batch, ctx->occlusion_query) * 2) &
+                    BITFIELD_MASK(14);
+
+      /*
+       * Face: stencil reference 7:0, line width 15:8, depth compare 19:17,
+       * shader writes depth 20 (else the test uses the interpolated depth),
+       * depth write disable 21, pass type 26:24, object type 31:28 (5 line
+       * and 6 point filled triangles; encodeISPPrimitiveType).
+       */
+      uint32_t depth = ctx->zs->depth.opaque[0];
+      unsigned type = object_type;
+      if (object_type == AGX_OBJECT_TYPE_TRIANGLE &&
+          rast->polygon_mode != AGX_POLYGON_MODE_FILL)
+         type = rast->polygon_mode == AGX_POLYGON_MODE_LINE ? 5 : 6;
+
+      uint32_t face = (rast->line_width << 8) | (((depth >> 24) & 7) << 17) |
+                      (depth & BITFIELD_BIT(21)) |
+                      (((fs_control >> 29) & 7) << 24) | (type << 28);
+
+      if (ctx->fs->b.info.depth_layout != FRAG_DEPTH_LAYOUT_UNCHANGED)
+         face |= BITFIELD_BIT(20);
+
+      bool twosided = ctx->zs->base.stencil[1].enabled;
+
+      agx_g11_ppp(batch, out,
+                  (uint32_t[]){
+                     BITFIELD_MASK(5),
+                     control,
+                     face | ctx->stencil_ref.ref_value[0],
+                     ctx->zs->front_stencil.opaque[0],
+                     face | ctx->stencil_ref.ref_value[twosided ? 1 : 0],
+                     ctx->zs->back_stencil.opaque[0],
+                  },
+                  6);
+   }
+
+   uint32_t depth_bias_scissor = 0;
+   if (viewport_dirty) {
+      depth_bias_scissor = agx_upload_viewport_scissor(
+         &batch->pool, batch, out, ctx->viewport,
+         rast->base.scissor ? ctx->scissor : NULL, rast->base.clip_halfz,
+         vs->b.info.nonzero_viewport);
+   }
+
+   /* G11 has no cull 2: clamp W is cull bit 5 */
+   if (IS_DIRTY(RS)) {
+      uint32_t cull;
+      agx_pack(&cull, CULL, cfg) {
+         cfg.front_face_ccw = rast->base.front_ccw;
+
+         if (ctx->in_tess && !ctx->gs) {
+            /* Yes, OpenGL is backwards. Deal with it. */
+            cfg.front_face_ccw ^=
+               !ctx->stage[MESA_SHADER_TESS_EVAL].shader->tess.ccw;
+         }
+      }
+
+      uint32_t rast_cull;
+      memcpy(&rast_cull, rast->cull, sizeof(rast_cull));
+
+      agx_g11_ppp(batch, out,
+                  (uint32_t[]){BITFIELD_BIT(16) | BITFIELD_BIT(21), fui(1e-20),
+                               cull | rast_cull | BITFIELD_BIT(5)},
+                  3);
+   }
+
+   if (viewport_dirty) {
+      agx_g11_ppp(batch, out,
+                  (uint32_t[]){BITFIELD_BIT(5), depth_bias_scissor}, 2);
+   }
+}
 
 static uint8_t *
 agx_encode_state(struct agx_batch *batch, uint8_t *out)
@@ -3442,7 +3916,8 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out)
        IS_DIRTY(PRIM)) {
 
       unsigned bindings = ctx->linked.fs->cf.nr_bindings;
-      if (bindings) {
+      /* G11 reads the binding header even without bindings (USC 0 faults) */
+      if (bindings || AGX_G11) {
          size_t linkage_size =
             AGX_CF_BINDING_HEADER_LENGTH + (bindings * AGX_CF_BINDING_LENGTH);
 
@@ -3457,6 +3932,10 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out)
                                     : 0,
                                  &batch->generate_primitive_id);
 
+         /* AGXMetalA12 leaves the varying table empty without inputs */
+         if (AGX_G11 && !bindings)
+            memset(t.cpu, 0, linkage_size);
+
          batch->varyings = agx_usc_addr(dev, t.gpu);
       } else {
          batch->varyings = 0;
@@ -3466,7 +3945,48 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out)
       ppp_updates++;
    }
 
-   if (IS_DIRTY(VS) || varyings_dirty) {
+   if (AGX_G11 && (IS_DIRTY(VS) || varyings_dirty)) {
+      /*
+       * G11's vertex state is a fixed four word token (Metal's
+       * VDMEncoderGen2_1<G11>::VsStateToken): a header with a class for the
+       * vertex output count, the resource counts (G13's word 0 without the
+       * preshader, 0 for none), the pipeline with the register count in
+       * bits 5:2 and its length in 64 byte units in 1:0 (0: 256 bytes), and
+       * the output count.
+       */
+      unsigned outputs = vs->uvs.size;
+      struct agx_linked_shader *linked = ctx->gs ? NULL : ctx->linked.vs;
+      uint32_t *w;
+
+      /* Varying counts go with the vertex shader (VS variant PPP block) */
+      if (varyings_dirty) {
+         uint32_t counts[3] = {BITFIELD_RANGE(18, 2)};
+
+         memcpy(&counts[1], &batch->linked_varyings.counts_32, 4);
+         memcpy(&counts[2], &batch->linked_varyings.counts_16, 4);
+         agx_g11_ppp(batch, &out, counts, 3);
+      }
+
+      w = (uint32_t *)out;
+
+      w[0] = agx_g11_vs_header(ctx->rast->base.rasterizer_discard,
+                               ctx->rast->base.flatshade_first ? 0 : 2,
+                               outputs);
+      batch->g11_vs_header = w[0];
+      agx_pack(&w[1], VDM_STATE_VERTEX_SHADER_WORD_0, cfg) {
+         cfg.uniform_register_count = vs->b.info.push_count;
+         cfg.texture_state_register_count = agx_nr_tex_descriptors(batch, vs);
+         cfg.sampler_state_register_count =
+            translate_sampler_state_count(ctx, vs->stage);
+      }
+      agx_g11_clear_counts(&w[1], agx_nr_tex_descriptors(batch, vs),
+                           ctx->stage[vs->stage].sampler_count ||
+                              vs->b.info.uses_txf);
+      w[2] = agx_build_pipeline(batch, vs, linked, MESA_SHADER_VERTEX, 0, 0) |
+             agx_g11_regs(linked ? linked->nr_gprs : vs->b.info.nr_gprs);
+      w[3] = outputs & 0xff;
+      out += 16;
+   } else if (IS_DIRTY(VS) || varyings_dirty) {
       agx_push(out, VDM_STATE, cfg) {
          cfg.vertex_shader_word_0_present = true;
          cfg.vertex_shader_word_1_present = true;
@@ -3511,8 +4031,8 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out)
       ctx->dirty |= AGX_DIRTY_SCISSOR_ZBIAS;
    }
 
-   if (ctx->dirty & (AGX_DIRTY_VIEWPORT | AGX_DIRTY_SCISSOR_ZBIAS |
-                     AGX_DIRTY_RS | AGX_DIRTY_VS)) {
+   if (!AGX_G11 && (ctx->dirty & (AGX_DIRTY_VIEWPORT | AGX_DIRTY_SCISSOR_ZBIAS |
+                                  AGX_DIRTY_RS | AGX_DIRTY_VS))) {
 
       agx_upload_viewport_scissor(pool, batch, &out, ctx->viewport,
                                   ctx->rast->base.scissor ? ctx->scissor : NULL,
@@ -3532,6 +4052,21 @@ agx_encode_state(struct agx_batch *batch, uint8_t *out)
    enum agx_object_type object_type = is_points  ? agx_point_object_type(rast)
                                       : is_lines ? AGX_OBJECT_TYPE_LINE
                                                  : AGX_OBJECT_TYPE_TRIANGLE;
+
+   if (AGX_G11) {
+      agx_g11_encode_ppp(batch, &out, object_type,
+                         ctx->dirty & (AGX_DIRTY_VIEWPORT |
+                                       AGX_DIRTY_SCISSOR_ZBIAS | AGX_DIRTY_RS |
+                                       AGX_DIRTY_VS),
+                         IS_DIRTY(ZS) || IS_DIRTY(RS) || IS_DIRTY(PRIM) ||
+                            IS_DIRTY(QUERY) || IS_DIRTY(FS_PROG) ||
+                            fragment_face_dirty || object_type_dirty,
+                         varyings_dirty,
+                         (IS_DIRTY(FS) || varyings_dirty ||
+                          IS_DIRTY(SAMPLE_MASK)) &&
+                            !ctx->linked.fs->no_op);
+      return out;
+   }
 
    struct AGX_PPP_HEADER dirty = {
       .fragment_control =
@@ -4911,6 +5446,32 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       return;
    }
 
+   /* A draw too big for G11's tiler heap is split, see agx_g11_heap_cost */
+   /* ctx->vs is only current once the VS is clean (it may be freed) */
+   unsigned g11_outputs =
+      (ctx->vs && !(ctx->dirty & AGX_DIRTY_VS)) ? ctx->vs->uvs.size : 64;
+   if (AGX_G11 && !indirect &&
+       (info->mode == MESA_PRIM_POINTS || info->mode == MESA_PRIM_LINES ||
+        info->mode == MESA_PRIM_LINE_STRIP ||
+        info->mode == MESA_PRIM_TRIANGLES ||
+        info->mode == MESA_PRIM_TRIANGLE_STRIP)) {
+      uint32_t max = agx_g11_split_max(info->instance_count, g11_outputs);
+
+      if (draws[0].count > max) {
+         struct pipe_draw_start_count_bias d = draws[0];
+
+         for (uint32_t left = draws[0].count; left > 2;) {
+            uint32_t step;
+            d.count = left;
+            u_split_draw(info, max, &d.count, &step);
+            agx_draw_vbo(pctx, info, drawid_offset, NULL, &d, 1);
+            d.start += step;
+            left -= step;
+         }
+         return;
+      }
+   }
+
    /* We must legalize feedback loops and transform feedback writes before
     * getting the batch, since once we have the batch we're not allowed to flush
     * the bound render targets.
@@ -4919,6 +5480,75 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    agx_legalize_xfb(ctx);
 
    struct agx_batch *batch = agx_get_batch(ctx);
+
+   /*
+    * G11's blend epilog reads render targets from their tilebuffer copy. The
+    * copy costs every fragment a tile store, so a batch starts without it and
+    * the first draw that reads turns it on, in a new batch whose background
+    * program reloads the copy from memory.
+    *
+    * Targets without a copy are read through the texture unit, and nothing
+    * makes that see what the PBE or the clear wrote earlier in the pass
+    * (Apple's G11 shaders blend in the tilebuffer). A new pass starts with a
+    * clean texture cache.
+    *
+    * ponytail: one pass per such draw, slow, and overlap within one draw is
+    * still wrong
+    */
+   if (AGX_G11) {
+      unsigned nr = batch->key.nr_cbufs;
+      unsigned reads =
+         (ctx->stage[MESA_SHADER_FRAGMENT].shader->info.uses_fbfetch
+             ? ~0u
+             : ctx->blend->reads) &
+         BITFIELD_MASK(nr);
+
+      enum pipe_format formats[PIPE_MAX_COLOR_BUFS] = {0};
+      for (unsigned i = 0; i < nr; ++i)
+         formats[i] = batch->key.cbufs[i].format;
+
+      struct agx_tilebuffer_layout tib = agx_build_tilebuffer_layout(
+         formats, nr, util_framebuffer_get_num_samples(&batch->key),
+         util_framebuffer_get_num_layers(&batch->key) > 1);
+
+      unsigned copied = 0;
+      u_foreach_bit(rt, reads) {
+         if (tib.g11_tib[rt])
+            copied |= BITFIELD_BIT(rt);
+      }
+
+      if (copied && !batch->g11_tib) {
+         if (batch->initialized) {
+            agx_flush_batch_for_reason(ctx, batch, "G11 tilebuffer copy");
+            batch = agx_get_batch(ctx);
+         }
+
+         batch->g11_tib = true;
+      }
+
+      if ((reads & ~copied) &&
+          ((batch->draw | batch->clear) & PIPE_CLEAR_COLOR)) {
+         agx_flush_batch_for_reason(ctx, batch, "G11 render target read");
+         batch = agx_get_batch(ctx);
+         batch->g11_tib = copied != 0;
+      }
+   }
+
+   if (AGX_G11) {
+      uint64_t cost =
+         indirect ? AGX_G11_HEAP_INDIRECT
+                  : agx_g11_heap_cost((uint64_t)draws[0].count *
+                                         MAX2(info->instance_count, 1),
+                                      g11_outputs);
+
+      if (batch->g11_heap_B && batch->g11_heap_B + cost > AGX_G11_HEAP_BUDGET) {
+         agx_flush_batch_for_reason(ctx, batch, "G11 tiler heap");
+         batch = agx_get_batch(ctx);
+      }
+
+      batch->g11_heap_B += cost;
+   }
+
    uint64_t ib = 0;
    size_t ib_extent = 0;
 
@@ -5202,7 +5832,10 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
 
    uint8_t *out = agx_encode_state(batch, batch->vdm.current);
 
-   if (info->index_size && info->primitive_restart) {
+   if (AGX_G11 && info->index_size) {
+      out = agx_g11_restart(out, batch->g11_vs_header, info->primitive_restart,
+                            info->restart_index);
+   } else if (info->index_size && info->primitive_restart) {
       agx_push(out, VDM_STATE, cfg)
          cfg.restart_index_present = true;
 
@@ -5314,6 +5947,19 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
       batch->incoherent_writes = true;
    }
 
+   if (cs && cs->global_scratch_B) {
+      assert(grid.mode == AGX_CDM_MODE_DIRECT && "no G11 scratch for indirect");
+      uint64_t size = (uint64_t)grid.count[0] * grid.count[1] * grid.count[2] *
+                      cs->global_scratch_B;
+      batch->uniforms.scratch_base =
+         agx_pool_alloc_aligned(&batch->pool, size, 64).gpu;
+   }
+
+   assert(!cs || !cs->b.info.spill_stride ||
+          cs->b.info.local_size + variable_shared_mem +
+                wg.x * wg.y * wg.z * cs->b.info.spill_stride <=
+             AGX_G11_SPILL_TOP);
+
    agx_update_descriptors(batch, cs);
    agx_upload_uniforms(batch);
 
@@ -5344,6 +5990,11 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
          cs ? agx_nr_tex_descriptors(batch, cs) : 0;
       cfg.sampler_state_register_count =
          translate_sampler_state_count(ctx, stage);
+
+      /* See agx_build_pipeline */
+      if (AGX_G11 && (!cfg.texture_state_register_count ||
+                      !cs->b.info.sampler_state_count))
+         cfg.sampler_state_register_count = 0;
    }
 
    agx_launch_internal(batch, grid, wg, launch, stage, usc);

@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_cmd_buffer.h"
+#include "agx_nir_texture.h"
 
 #include "agx_abi.h"
 #include "agx_bo.h"
@@ -306,8 +307,9 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    hk_cmd_buffer_end_compute(cmd);
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
 
+   /* G11's CDM stream link is not known, so its streams stay apart */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (likely(!(dev->dev.debug & AGX_DBG_NOMERGE))) {
+   if (likely(!(dev->dev.debug & AGX_DBG_NOMERGE)) && !AGX_G11) {
       merge_control_streams(cmd);
    }
 
@@ -592,6 +594,41 @@ hk_cmd_buffer_upload_root(struct hk_cmd_buffer *cmd,
    return root_ptr.gpu;
 }
 
+/* Add to the 36-bit, 16 byte unit address at bit start of a descriptor */
+static void
+hk_g11_add_address(void *desc, unsigned start, uint64_t offset_B)
+{
+   uint64_t *w = (uint64_t *)desc + 1;
+   unsigned shift = start - 64;
+   uint64_t mask = BITFIELD64_MASK(36) << shift;
+   uint64_t addr = (*w & mask) + ((offset_B >> 4) << shift);
+
+   *w = (*w & ~mask) | (addr & mask);
+}
+
+/*
+ * Texture and PBE descriptors of a spilled render target, at the layer of
+ * the G11 render being recorded (hk_g11_layer_cs). Each layer is a render of
+ * its own, so the descriptors stay 2D.
+ */
+void
+hk_rt_descs(struct hk_cmd_buffer *cmd, unsigned rt,
+            struct agx_texture_packed out[2])
+{
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   struct hk_image_view *iview = render->color_att[rt].iview;
+
+   memcpy(&out[0], &iview->planes[0].emrt_texture, sizeof(out[0]));
+   memcpy(&out[1], &iview->planes[0].emrt_pbe, sizeof(out[1]));
+
+   if (AGX_G11 && render->g11_layer) {
+      uint64_t offset_B = render->g11_layer * render->g11_rt_stride_B[rt];
+
+      hk_g11_add_address(&out[0], 66, offset_B);
+      hk_g11_add_address(&out[1], 64, offset_B);
+   }
+}
+
 void
 hk_usc_upload_spilled_rt_descs(struct agx_usc_builder *b,
                                struct hk_cmd_buffer *cmd)
@@ -614,11 +651,23 @@ hk_usc_upload_spilled_rt_descs(struct agx_usc_builder *b,
          continue;
       }
 
-      memcpy(&desc[(i * 2) + 0], &iview->planes[0].emrt_texture, sizeof(*desc));
-      memcpy(&desc[(i * 2) + 1], &iview->planes[0].emrt_pbe, sizeof(*desc));
+      hk_rt_descs(cmd, i, &desc[i * 2]);
    }
 
    desc = descs.cpu;
+
+   /* G11 has no bindless access: bind them as texture state from 0, read
+    * through the txf sampler (agx_nir_lower_tilebuffer.c)
+    */
+   if (AGX_G11) {
+      agx_usc_pack(b, TEXTURE, cfg) {
+         cfg.start = 0;
+         cfg.count = 2 * render->color_att_count;
+         cfg.buffer = descs.gpu;
+      }
+
+      return;
+   }
 
    /* Bind the base as u0_u1 for bindless access */
    agx_usc_uniform(b, 0, 4, hk_pool_upload(cmd, &descs.gpu, 8, 8));
@@ -662,6 +711,120 @@ hk_reserve_scratch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 }
 
+#if AGX_G11
+struct hk_g11_counts
+hk_g11_counts(struct hk_cmd_buffer *cmd, struct hk_shader *s, bool spilled)
+{
+   unsigned rts = spilled ? 2 * cmd->state.gfx.render.color_att_count : 0;
+
+   return (struct hk_g11_counts){
+      .textures = s->info.g11_nr_tex + rts,
+      .samplers =
+         (s->info.g11_nr_samp || s->b.info.uses_txf || rts) ? 16 : 0,
+   };
+}
+
+/* Descriptor in a bound set, or NULL past its end (unrolled arrays) */
+static const void *
+hk_g11_desc(struct hk_descriptor_state *desc, struct hk_g11_state st,
+            unsigned size_B)
+{
+   struct hk_descriptor_set *set = desc->sets[st.set];
+   const uint8_t *base = set ? set->mapped_ptr
+                         : desc->push[st.set] ? desc->push[st.set]->data
+                                              : NULL;
+   unsigned end = set ? set->size : HK_PUSH_DESCRIPTOR_SET_SIZE;
+
+   return base && st.offset_B + size_B <= end ? base + st.offset_B : NULL;
+}
+
+/*
+ * G11 has no bindless textures: copy the descriptors the shader uses (see
+ * hk_g11_lower_handles) into its texture and sampler state, spilled render
+ * targets after the textures. Sampler 0 is the txf sampler and 15 the
+ * txf-lod one, as in the GL driver. Vulkan forbids updating a bound set, so
+ * copying at record time is safe without update-after-bind.
+ */
+static void
+hk_g11_bind_state(struct hk_cmd_buffer *cmd, struct agx_usc_builder *b,
+                  struct hk_shader *s, struct hk_descriptor_state *desc,
+                  bool spilled)
+{
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   struct hk_g11_counts n = hk_g11_counts(cmd, s, spilled);
+
+   if (n.textures) {
+      struct agx_ptr T = hk_pool_alloc(cmd, AGX_TEXTURE_LENGTH * n.textures, 64);
+      if (!T.cpu)
+         return;
+
+      struct agx_texture_packed *out = T.cpu;
+      memset(out, 0, AGX_TEXTURE_LENGTH * n.textures);
+
+      /* Unwritten descriptors are zero and would read address 0, which
+       * wedges G11: they get the null texture instead
+       */
+      static const struct agx_texture_packed zero;
+      for (unsigned i = 0; i < s->info.g11_nr_tex; ++i) {
+         const void *d =
+            hk_g11_desc(desc, s->info.g11_tex[i], AGX_TEXTURE_LENGTH);
+         if (d && memcmp(d, &zero, AGX_TEXTURE_LENGTH))
+            memcpy(&out[i], d, AGX_TEXTURE_LENGTH);
+         else
+            agx_set_null_texture(&out[i]);
+      }
+
+      for (unsigned rt = 0; spilled && rt < render->color_att_count; ++rt) {
+         struct hk_image_view *iview = render->color_att[rt].iview;
+         struct agx_texture_packed *o = &out[s->info.g11_nr_tex + 2 * rt];
+
+         if (iview) {
+            hk_rt_descs(cmd, rt, o);
+         } else {
+            agx_set_null_texture(o);
+            agx_set_null_pbe((struct agx_pbe_packed *)(o + 1));
+         }
+      }
+
+      agx_usc_pack(b, TEXTURE, cfg) {
+         cfg.start = 0;
+         cfg.count = n.textures;
+         cfg.buffer = T.gpu;
+      }
+
+      /* The epilog reads spilled render target sizes from these descriptors
+       * through u0_u1, as on G13 (hk_usc_upload_spilled_rt_descs)
+       */
+      if (spilled)
+         agx_usc_uniform(b, 0, 4, hk_pool_upload(cmd, &T.gpu, 8, 8));
+   }
+
+   if (n.samplers) {
+      struct agx_ptr T = hk_pool_alloc(cmd, AGX_SAMPLER_LENGTH * 16, 64);
+      if (!T.cpu)
+         return;
+
+      struct agx_sampler_packed *out = T.cpu;
+      memset(out, 0, AGX_SAMPLER_LENGTH * 16);
+      agx_pack_txf_sampler(&out[0]);
+      agx_pack_txf_lod_sampler(&out[AGX_G11_TXF_LOD_SAMPLER]);
+
+      for (unsigned i = 0; i < s->info.g11_nr_samp; ++i) {
+         const void *d =
+            hk_g11_desc(desc, s->info.g11_samp[i], AGX_SAMPLER_LENGTH);
+         if (d)
+            memcpy(&out[1 + i], d, AGX_SAMPLER_LENGTH);
+      }
+
+      agx_usc_pack(b, SAMPLER, cfg) {
+         cfg.start = 0;
+         cfg.count = 16;
+         cfg.buffer = T.gpu;
+      }
+   }
+}
+#endif
+
 uint32_t
 hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                     struct hk_linked_shader *linked)
@@ -675,7 +838,7 @@ hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    unsigned stage_ranges = 3;
 
    size_t usc_size =
-      agx_usc_size(constant_push_ranges + push_ranges + stage_ranges + 4);
+      agx_usc_size(constant_push_ranges + push_ranges + stage_ranges + 6);
    struct agx_ptr t = hk_pool_usc_alloc(cmd, usc_size, 64);
    if (!t.cpu)
       return 0;
@@ -726,7 +889,9 @@ hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
 
       root_unif = AGX_ABI_VUNI_COUNT_VK(count);
    } else if (sw_stage == MESA_SHADER_FRAGMENT) {
-      if (agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer)) {
+      /* G11 binds them with the textures below */
+      if (agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer) &&
+          !AGX_G11) {
          hk_usc_upload_spilled_rt_descs(&b, cmd);
       }
 
@@ -741,12 +906,30 @@ hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
        *
        * TODO: We probably could with some refactor.
        */
-      agx_usc_push_packed(&b, SHARED, &cmd->state.gfx.render.tilebuffer.usc);
+      /* G11 has it in the shader word, which depends on the render */
+      struct agx_tilebuffer_layout *tib = &cmd->state.gfx.render.tilebuffer;
+      if (AGX_G11) {
+         agx_usc_shader_g11_frag(
+            &b, agx_usc_addr(&dev->dev, linked->b.bo->va->addr),
+            linked->b.nr_gprs, agx_g11_tib_size_B(tib), tib->tile_size);
+      } else {
+         agx_usc_push_packed(&b, SHARED, &tib->usc);
+      }
       root_unif = AGX_ABI_FUNI_ROOT;
    }
 
    /* Address for the root and each set */
    agx_usc_uniform(&b, root_unif, 4 * (1 + s->info.set_count), root_ptr);
+
+#if AGX_G11
+   hk_g11_bind_state(
+      cmd, &b, s,
+      hk_get_descriptors_state(cmd, sw_stage == MESA_SHADER_COMPUTE
+                                       ? VK_PIPELINE_BIND_POINT_COMPUTE
+                                       : VK_PIPELINE_BIND_POINT_GRAPHICS),
+      sw_stage == MESA_SHADER_FRAGMENT &&
+         agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer));
+#endif
 
    agx_usc_push_blob(&b, linked->usc.data, linked->usc.size);
    return agx_usc_addr(&dev->dev, t.gpu);
@@ -795,12 +978,35 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->cr.eot.main = render->cr.eot.partial;
    cs->cr.zls_control = render->cr.zls_control_partial;
 
+   /* A layer of a G11 layered render, see hk_g11_layer_cs */
+   if (render->g11_layers) {
+      unsigned l = render->g11_layer;
+
+      if (cs->cr.depth.buffer)
+         cs->cr.depth.buffer += l * render->g11_z_stride_B;
+
+      if (cs->cr.stencil.buffer)
+         cs->cr.stencil.buffer += l * render->g11_s_stride_B;
+
+      cs->cr.layers = 1;
+      render->g11_cs[l] = cs;
+   }
+
    /* Barrier to enforce GPU-CPU coherency, in case this batch is back to back
     * with another that caused stale data to be cached and the CPU wrote to it
     * in the meantime.
     */
    agx_push(map, VDM_BARRIER, cfg) {
       cfg.usc_cache_inval = true;
+   }
+
+   /* G11 sends the W clamp with every draw, see hk_g11_flush_ppp_state */
+   if (AGX_G11) {
+      cs->current = map;
+      cs->scissor = UTIL_DYNARRAY_INIT;
+      cs->depth_bias = UTIL_DYNARRAY_INIT;
+      hk_cmd_buffer_dirty_all(cmd);
+      return;
    }
 
    struct AGX_PPP_HEADER present = {
@@ -860,7 +1066,12 @@ hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    /* Otherwise, we need to allocate a new command buffer. We use memory owned
     * by the batch to simplify lifetime management for the BO.
+    *
+    * ponytail: G11's CDM link is not known (VDM's works), so a compute stream
+    * past 64 KiB (about 20 dispatches) breaks; end the stream there instead
+    * if a command buffer needs that many
     */
+   assert(!(AGX_G11 && !vdm) && "G11 CDM stream link");
    size_t size = 65536;
    struct agx_ptr T = hk_pool_alloc(cmd, size, 256);
 

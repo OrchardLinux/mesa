@@ -231,6 +231,8 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr,
          load_sysval(b, 1, 32, AGX_SYSVAL_TABLE_PARAMS, 0), nir_imm_int(b, 0));
    case nir_intrinsic_load_draw_id:
       return load_sysval_root(b, 1, 32, &u->draw_id);
+   case nir_intrinsic_load_scratch_base_ptr:
+      return load_sysval_root(b, 1, 64, &u->scratch_base);
    default:
       return NULL;
    }

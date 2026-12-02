@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "asahi/genxml/agx_g11.h"
+
 #include "compiler/libcl/libcl.h"
 #include "util/bitpack_helpers.h"
 

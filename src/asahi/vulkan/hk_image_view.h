@@ -22,6 +22,7 @@ struct hk_image_view {
    uint8_t plane_count;
    struct {
       uint8_t image_plane;
+      uint16_t border_map;
 
       struct agx_texture_packed ia, sampled, ro_storage, background,
          layered_background, emrt_texture;

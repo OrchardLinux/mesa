@@ -81,6 +81,7 @@ write_sampled_image_view_desc(struct hk_descriptor_set *set,
 
          desc[plane].min_lod_fp16 = _mesa_float_to_half(min_lod);
          desc[plane].min_lod_uint16 = min_lod;
+         desc[plane].border_map = view->planes[plane].border_map;
       }
    }
 
@@ -117,6 +118,11 @@ write_sampled_image_view_desc(struct hk_descriptor_set *set,
          desc[plane].sampler = sampler->planes[sampler_plane].hw->key;
          desc[plane].lod_bias_fp16 = sampler->lod_bias_fp16;
          desc[plane].clamp_0_sampler_index_or_negative = -1;
+
+         /* See g11_lower_border */
+         if (AGX_G11)
+            memcpy(desc[plane].border, sampler->custom_border.uint32,
+                   sizeof(desc[plane].border));
       }
 
       if (sampler->has_border) {

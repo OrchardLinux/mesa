@@ -62,6 +62,7 @@ hk_device_init_meta(struct hk_device *dev)
       return result;
 
    dev->meta.use_gs_for_layer = false;
+   dev->meta.blit_per_layer = AGX_G11;
    dev->meta.use_stencil_export = true;
    dev->meta.use_rect_list_pipeline = true;
    dev->meta.cmd_bind_map_buffer = hk_cmd_bind_map_buffer;
@@ -289,6 +290,11 @@ canonical_format_pipe(enum pipe_format fmt)
 #undef CASE
 
    enum agx_channels channels = ail_pixel_format[fmt].channels;
+
+   /* G11 writes R9G9B9E5 wrong, copy the bits */
+   if (AGX_G11 && channels == AGX_CHANNELS_R9G9B9E5)
+      return PIPE_FORMAT_R32_UINT;
+
    assert(channels < ARRAY_SIZE(map) && "all valid channels handled");
    assert(map[channels] != PIPE_FORMAT_NONE && "all valid channels handled");
    return map[channels];
@@ -976,9 +982,9 @@ hk_meta_copy_buffer_to_image2(struct vk_command_buffer *cmd,
             .dst_format = canonical_format_pipe(
                hk_format_to_pipe_format(aspect_format(image->format, aspect))),
 
-            /* TODO: MSAA path */
-            .block_based =
-               (image->image_type != VK_IMAGE_TYPE_1D) && image->samples == 1,
+            /* TODO: MSAA path. G11's block store is not known. */
+            .block_based = (image->image_type != VK_IMAGE_TYPE_1D) &&
+                           image->samples == 1 && !AGX_G11,
          };
 
          VkPipelineLayout pipeline_layout;
@@ -1138,9 +1144,9 @@ hk_meta_copy_image2(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
                .dst_format = canonical_format_pipe(hk_format_to_pipe_format(
                   aspect_format(dst_image->format, dst_aspect_mask))),
 
-               /* TODO: MSAA path */
+               /* TODO: MSAA path. G11's block store is not known. */
                .block_based = (dst_image->image_type != VK_IMAGE_TYPE_1D) &&
-                              dst_image->samples == 1,
+                              dst_image->samples == 1 && !AGX_G11,
             };
 
             assert(key.nr_samples == src_image->samples);

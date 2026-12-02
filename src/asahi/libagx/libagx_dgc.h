@@ -234,6 +234,15 @@ agx_cdm_launch(GLOBAL uint32_t *out, enum agx_chip chip, struct agx_grid grid,
    agx_merge(launch, mode, CDM_LAUNCH_WORD_0);
 #endif
 
+#if AGX_G11
+   /* Leave the preshader count clear, as Apple's driver does. The mode sits
+    * one bit up, in 29:28 (ComputeProgramVariant's launch templates: 1,
+    * 0x10000001 and 0x20000001 for direct, indirect global and local).
+    */
+   launch.opaque[0] =
+      (launch.opaque[0] & BITFIELD_MASK(12)) | ((uint32_t)grid.mode << 28);
+#endif
+
    agx_push_packed(out, launch, CDM_LAUNCH_WORD_0);
 
    agx_push(out, CDM_LAUNCH_WORD_1, cfg) {
@@ -269,10 +278,56 @@ agx_cdm_launch(GLOBAL uint32_t *out, enum agx_chip chip, struct agx_grid grid,
    return out;
 }
 
+#if AGX_G11
+/*
+ * G11 draw header, from Apple's PrimitiveTypeToVDMCTRLType tables: the
+ * presence bits sit elsewhere (count, instances, start 25-27, index buffer
+ * 28, indirect 23; no index buffer size). The index buffer's low word comes
+ * first (SampledRenderContext<G11>::drawIndexedPrimitives). Non-indexed draws
+ * set index size 2 as Apple does. Restart goes in a token before the draw.
+ */
+static inline GLOBAL uint32_t *
+agx_vdm_draw_g11(GLOBAL uint32_t *out, struct agx_draw draw,
+                 enum agx_primitive topology)
+{
+   uint64_t ib = draw.indexed ? agx_draw_index_buffer(draw) : 0;
+   uint32_t hdr = (3u << 29) | ((uint32_t)topology << 8);
+
+   if (agx_is_indirect(draw.b))
+      hdr |= 1u << 23;
+   else
+      hdr |= 7u << 25;
+
+   if (draw.indexed) {
+      hdr |= (1u << 28) | (uint32_t)(ib >> 32) |
+             ((uint32_t)draw.index_size << 17);
+   } else {
+      hdr |= 2u << 17;
+   }
+
+   *(out++) = hdr;
+   if (draw.indexed)
+      *(out++) = ib;
+   if (agx_is_indirect(draw.b)) {
+      *(out++) = draw.b.ptr >> 32;
+      *(out++) = draw.b.ptr & BITFIELD_MASK(32);
+   } else {
+      *(out++) = draw.b.count[0];
+      *(out++) = draw.b.count[1];
+      *(out++) = draw.indexed ? draw.index_bias : draw.start;
+   }
+
+   return out;
+}
+#endif
+
 static inline GLOBAL uint32_t *
 agx_vdm_draw(GLOBAL uint32_t *out, enum agx_chip chip, struct agx_draw draw,
              enum agx_primitive topology)
 {
+#if AGX_G11
+   return agx_vdm_draw_g11(out, draw, topology);
+#endif
    uint64_t ib = draw.indexed ? agx_draw_index_buffer(draw) : 0;
 
    agx_push(out, INDEX_LIST, cfg) {
@@ -333,6 +388,10 @@ agx_vdm_draw(GLOBAL uint32_t *out, enum agx_chip chip, struct agx_draw draw,
 static inline uint32_t
 agx_vdm_draw_size(enum agx_chip chip, struct agx_draw draw)
 {
+#if AGX_G11
+   /* Must match agx_vdm_draw_g11 exactly: a gap would be parsed as words */
+   return 4 + (draw.indexed ? 4 : 0) + (agx_is_indirect(draw.b) ? 8 : 12);
+#endif
    uint32_t size = AGX_INDEX_LIST_LENGTH;
 
    if (agx_is_indirect(draw.b)) {
@@ -371,6 +430,16 @@ agx_vdm_barrier(GLOBAL uint32_t *out, enum agx_chip chip)
 static inline GLOBAL uint32_t *
 agx_cdm_barrier(GLOBAL uint32_t *out, enum agx_chip chip)
 {
+#if AGX_G11
+   /* 0xc0000160, as Apple's G11 driver emits between launches. */
+   agx_push(out, CDM_BARRIER, cfg) {
+      cfg.unk_5 = true;
+      cfg.unk_6 = true;
+      cfg.unk_8 = true;
+   }
+   return out;
+#endif
+
    agx_push(out, CDM_BARRIER, cfg) {
       cfg.unk_5 = true;
       cfg.unk_6 = true;
@@ -581,6 +650,7 @@ agx_usc_uniform(struct agx_usc_builder *b, unsigned start_halfs,
    assert((start_halfs + size_halfs) <= (1 << 9) && "uniform file overflow");
    assert(size_halfs <= 64 && "caller's responsibility to split");
    assert(size_halfs > 0 && "no empty uniforms");
+   assert(!(AGX_G11 && (start_halfs & BITFIELD_BIT(8))) && "no G11 high uniforms");
 
    if (start_halfs & BITFIELD_BIT(8)) {
       agx_usc_pack(b, UNIFORM_HIGH, cfg) {

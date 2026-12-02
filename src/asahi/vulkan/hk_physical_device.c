@@ -42,7 +42,8 @@ hk_get_vk_version()
    if (version_override)
       return version_override;
 
-   return VK_MAKE_VERSION(1, 4, VK_HEADER_VERSION);
+   /* G11 lacks the subgroup operations 1.4 requires */
+   return VK_MAKE_VERSION(1, AGX_G11 ? 3 : 4, VK_HEADER_VERSION);
 }
 
 static void
@@ -107,7 +108,8 @@ hk_get_device_extensions(const struct hk_instance *instance,
       .KHR_push_descriptor = true,
       .KHR_relaxed_block_layout = true,
       .KHR_robustness2 = true,
-      .KHR_sampler_mirror_clamp_to_edge = true,
+      /* G11's wrap modes stop at clamp to border (AGXMetalA12) */
+      .KHR_sampler_mirror_clamp_to_edge = !AGX_G11,
       .KHR_sampler_ycbcr_conversion = true,
       .KHR_separate_depth_stencil_layouts = true,
       .KHR_shader_atomic_int64 = false,
@@ -121,10 +123,10 @@ hk_get_device_extensions(const struct hk_instance *instance,
       .KHR_shader_integer_dot_product = true,
       .KHR_shader_maximal_reconvergence = true,
       .KHR_shader_non_semantic_info = true,
-      .KHR_shader_quad_control = true,
+      .KHR_shader_quad_control = !AGX_G11,
       .KHR_shader_relaxed_extended_instruction = true,
       .KHR_shader_subgroup_extended_types = true,
-      .KHR_shader_subgroup_rotate = true,
+      .KHR_shader_subgroup_rotate = !AGX_G11,
       .KHR_shader_subgroup_uniform_control_flow = true,
       .KHR_shader_terminate_invocation = true,
       .KHR_shader_untyped_pointers = true,
@@ -151,7 +153,8 @@ hk_get_device_extensions(const struct hk_instance *instance,
       .EXT_calibrated_timestamps = true,
       .EXT_conditional_rendering = false,
       .EXT_color_write_enable = true,
-      .EXT_custom_border_color = true,
+      /* G11: no state slot for the clamp-to-0 sampler of the emulation */
+      .EXT_custom_border_color = !AGX_G11,
       .EXT_debug_marker = true,
       .EXT_depth_bias_control = true,
       .EXT_depth_clip_control = false,
@@ -200,7 +203,7 @@ hk_get_device_extensions(const struct hk_instance *instance,
       .EXT_provoking_vertex = true,
       .EXT_queue_family_foreign = true,
       .EXT_robustness2 = true,
-      .EXT_sample_locations = true,
+      .EXT_sample_locations = !AGX_G11,
       .EXT_sampler_filter_minmax = false,
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
@@ -210,17 +213,17 @@ hk_get_device_extensions(const struct hk_instance *instance,
       .EXT_shader_object = true,
       .EXT_shader_replicated_composites = true,
       .EXT_shader_stencil_export = true,
-      .EXT_shader_subgroup_ballot = true,
-      .EXT_shader_subgroup_vote = true,
+      .EXT_shader_subgroup_ballot = !AGX_G11,
+      .EXT_shader_subgroup_vote = !AGX_G11,
       .EXT_shader_uniform_buffer_unsized_array = true,
-      .EXT_shader_viewport_index_layer = true,
+      .EXT_shader_viewport_index_layer = !AGX_G11,
       .EXT_subgroup_size_control = true,
 #ifdef HK_USE_WSI_PLATFORM
       .EXT_swapchain_maintenance1 = true,
 #endif
       .EXT_texel_buffer_alignment = true,
       .EXT_tooling_info = true,
-      .EXT_transform_feedback = true,
+      .EXT_transform_feedback = !AGX_G11,
       .EXT_vertex_attribute_divisor = true,
       .EXT_vertex_input_dynamic_state = true,
       .EXT_ycbcr_2plane_444_formats = false,
@@ -247,10 +250,13 @@ hk_get_device_features(
       .fullDrawIndexUint32 = true,
       .imageCubeArray = true,
       .independentBlend = true,
-      .geometryShader = true,
-      .tessellationShader = true,
+      /* G11: geometry and tessellation hang in the TA, dual source blending
+       * does not compile yet
+       */
+      .geometryShader = !AGX_G11,
+      .tessellationShader = !AGX_G11,
       .sampleRateShading = true,
-      .dualSrcBlend = true,
+      .dualSrcBlend = !AGX_G11,
       .logicOp = true,
       .multiDrawIndirect = true,
       .drawIndirectFirstInstance = true,
@@ -261,16 +267,17 @@ hk_get_device_features(
       .wideLines = true,
       .largePoints = true,
       .alphaToOne = true,
-      .multiViewport = true,
+      /* G11: one viewport, layer writes dropped (agx_nir_lower_uvs) */
+      .multiViewport = !AGX_G11,
       .samplerAnisotropy = true,
       .textureCompressionETC2 = true,
-      .textureCompressionBC = true,
+      .textureCompressionBC = !AGX_G11,
       .textureCompressionASTC_LDR = true,
       .occlusionQueryPrecise = true,
       .pipelineStatisticsQuery = true,
       .vertexPipelineStoresAndAtomics = instance->drirc.misc.enable_vertex_pipeline_stores_atomics,
       .fragmentStoresAndAtomics = true,
-      .shaderTessellationAndGeometryPointSize = true,
+      .shaderTessellationAndGeometryPointSize = !AGX_G11,
       .shaderImageGatherExtended = true,
       .shaderStorageImageExtendedFormats = true,
       /* TODO: hitting the vertex shader timeout in CTS, but should work */
@@ -286,7 +293,8 @@ hk_get_device_features(
       .shaderFloat64 = false,
       .shaderInt64 = true,
       .shaderInt16 = true,
-      .shaderResourceResidency = true,
+      /* G11: no sparse texture reads, and unbound pages would fault */
+      .shaderResourceResidency = !AGX_G11,
       .shaderResourceMinLod = true,
       .sparseBinding = true,
 
@@ -296,9 +304,9 @@ hk_get_device_features(
       .sparseResidency2Samples = false,
       .sparseResidency4Samples = false,
       .sparseResidency8Samples = false,
-      .sparseResidencyAliased = true,
-      .sparseResidencyImage2D = true,
-      .sparseResidencyBuffer = true,
+      .sparseResidencyAliased = !AGX_G11,
+      .sparseResidencyImage2D = !AGX_G11,
+      .sparseResidencyBuffer = !AGX_G11,
 
       /* This needs investigation. */
       .sparseResidencyImage3D = false,
@@ -319,7 +327,7 @@ hk_get_device_features(
       .samplerYcbcrConversion = true,
 
       /* Vulkan 1.2 */
-      .samplerMirrorClampToEdge = true,
+      .samplerMirrorClampToEdge = !AGX_G11,
       .drawIndirectCount = true,
       .storageBuffer8BitAccess = true,
       .uniformAndStorageBuffer8BitAccess = true,
@@ -363,8 +371,8 @@ hk_get_device_features(
       .vulkanMemoryModel = true,
       .vulkanMemoryModelDeviceScope = true,
       .vulkanMemoryModelAvailabilityVisibilityChains = false,
-      .shaderOutputViewportIndex = true,
-      .shaderOutputLayer = true,
+      .shaderOutputViewportIndex = !AGX_G11,
+      .shaderOutputLayer = !AGX_G11,
       .subgroupBroadcastDynamicId = true,
 
       /* Vulkan 1.3 */
@@ -461,11 +469,11 @@ hk_get_device_features(
       .shaderMaximalReconvergence = true,
 
       /* VK_KHR_shader_quad_control */
-      .shaderQuadControl = true,
+      .shaderQuadControl = !AGX_G11,
 
       /* VK_KHR_shader_subgroup_rotate */
-      .shaderSubgroupRotate = true,
-      .shaderSubgroupRotateClustered = true,
+      .shaderSubgroupRotate = !AGX_G11,
+      .shaderSubgroupRotateClustered = !AGX_G11,
 
       /* VK_KHR_vertex_attribute_divisor */
       .vertexAttributeInstanceRateDivisor = true,
@@ -499,8 +507,8 @@ hk_get_device_features(
       .inheritedConditionalRendering = false,
 
       /* VK_EXT_custom_border_color */
-      .customBorderColors = true,
-      .customBorderColorWithoutFormat = true,
+      .customBorderColors = !AGX_G11,
+      .customBorderColorWithoutFormat = !AGX_G11,
 
       /* VK_EXT_depth_bias_control */
       .depthBiasControl = true,
@@ -646,8 +654,8 @@ hk_get_device_features(
       .texelBufferAlignment = true,
 
       /* VK_EXT_transform_feedback */
-      .transformFeedback = true,
-      .geometryStreams = true,
+      .transformFeedback = !AGX_G11,
+      .geometryStreams = !AGX_G11,
 
       /* VK_EXT_vertex_input_dynamic_state */
       .vertexInputDynamicState = true,
@@ -679,8 +687,11 @@ hk_get_device_properties(const struct agx_device *dev,
                          struct vk_properties *properties)
 {
    /* Note: update nir_shader_compiler_options.max_samples when changing this. */
+   /* G11: multisampled rendering is GL only so far (agx_g11_ms_layers) */
    const VkSampleCountFlagBits sample_counts =
-      VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
+      AGX_G11 ? VK_SAMPLE_COUNT_1_BIT
+              : VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT |
+                   VK_SAMPLE_COUNT_4_BIT;
 
    uint64_t os_page_size = 16384;
    os_get_page_size(&os_page_size);
@@ -762,7 +773,7 @@ hk_get_device_properties(const struct agx_device *dev,
       /* Set to match maxVertexOutputComponents, hardware limit is higher. */
       .maxFragmentInputComponents = max_vgt_output_components,
       .maxFragmentOutputAttachments = HK_MAX_RTS,
-      .maxFragmentDualSrcAttachments = 1,
+      .maxFragmentDualSrcAttachments = AGX_G11 ? 0 : 1,
       .maxFragmentCombinedOutputResources = HK_MAX_RTS + HK_MAX_DESCRIPTORS,
       .maxComputeSharedMemorySize = HK_MAX_SHARED_SIZE,
       .maxComputeWorkGroupCount = {0x7fffffff, 65535, 65535},
@@ -775,7 +786,7 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxDrawIndirectCount = UINT16_MAX,
       .maxSamplerLodBias = 15,
       .maxSamplerAnisotropy = 16,
-      .maxViewports = HK_MAX_VIEWPORTS,
+      .maxViewports = AGX_G11 ? 1 : HK_MAX_VIEWPORTS,
       .maxViewportDimensions = {32768, 32768},
       .viewportBoundsRange = {-65536, 65536},
       .viewportSubPixelBits = 8,
@@ -792,7 +803,7 @@ hk_get_device_properties(const struct agx_device *dev,
       .subPixelInterpolationOffsetBits = 4,
       .maxFramebufferHeight = 16384,
       .maxFramebufferWidth = 16384,
-      .maxFramebufferLayers = 2048,
+      .maxFramebufferLayers = AGX_G11 ? HK_G11_MAX_LAYERS : 2048,
       .framebufferColorSampleCounts = sample_counts,
       .framebufferDepthSampleCounts = sample_counts,
       .framebufferNoAttachmentsSampleCounts = sample_counts,
@@ -839,8 +850,12 @@ hk_get_device_properties(const struct agx_device *dev,
       /* Vulkan 1.1 properties */
       .subgroupSize = 32,
       .subgroupSupportedStages =
-         VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_ALL_GRAPHICS,
+         AGX_G11 ? VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT |
+                      VK_SHADER_STAGE_FRAGMENT_BIT
+                 : VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_ALL_GRAPHICS,
+      /* G11 has no SIMD-group operations beyond barriers and elect */
       .subgroupSupportedOperations =
+         AGX_G11 ? VK_SUBGROUP_FEATURE_BASIC_BIT :
          VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
          VK_SUBGROUP_FEATURE_VOTE_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT |
          VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
@@ -849,7 +864,7 @@ hk_get_device_properties(const struct agx_device *dev,
          VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
          VK_SUBGROUP_FEATURE_CLUSTERED_BIT |
          VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR,
-      .subgroupQuadOperationsInAllStages = true,
+      .subgroupQuadOperationsInAllStages = !AGX_G11,
       .pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_USER_CLIP_PLANES_ONLY,
       .maxMultiviewViewCount = HK_MAX_MULTIVIEW_VIEW_COUNT,
       .maxMultiviewInstanceIndex = UINT32_MAX,

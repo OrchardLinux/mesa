@@ -221,24 +221,27 @@
     <field name="Enabled" size="1" start="31" type="bool"/>
   </struct>
 
+  <!-- G11: as for Texture, word 0 sits a bit lower than on G13
+       (AGXMetalA12 PBEStateEncoderGen5<kAGXRevG11>::StateFields). Bits 55:54
+       hold a rotation there. -->
   <struct name="PBE" size="24">
-    <field name="Dimension" size="4" start="0" type="Texture dimension"/>
-    <field name="Layout" size="2" start="4" type="Layout"/>
-    <field name="Channels" size="7" start="6" type="Channels"/>
-    <field name="Type" size="3" start="13" type="Texture Type"/>
-    <field name="Swizzle R" size="2" start="16" type="Channel"/>
-    <field name="Swizzle G" size="2" start="18" type="Channel"/>
-    <field name="Swizzle B" size="2" start="20" type="Channel"/>
-    <field name="Swizzle A" size="2" start="22" type="Channel"/>
-    <field name="Width" size="14" start="24" type="uint" modifier="minus(1)"/>
-    <field name="Height" size="14" start="38" type="uint" modifier="minus(1)"/>
-    <field name="Unk 52" size="1" start="52" type="bool"/>
-    <field name="Rotate 90" size="1" start="53" type="bool"/>
-    <field name="Flip vertical" size="1" start="54" type="bool"/>
-    <field name="Samples" size="1" start="56" type="Sample Count"/>
-    <field name="Unk mipmapped" size="1" start="58" type="bool"/>
-    <field name="Compressed" size="1" start="59" type="bool"/>
-    <field name="Mode" size="2" start="60" type="Image Mode"/>
+    <field name="Dimension" size="3" start="0" type="Texture dimension"/>
+    <field name="Layout" size="2" start="3" type="Layout"/>
+    <field name="Channels" size="7" start="5" type="Channels"/>
+    <field name="Type" size="3" start="12" type="Texture Type"/>
+    <field name="Swizzle R" size="2" start="15" type="Channel"/>
+    <field name="Swizzle G" size="2" start="17" type="Channel"/>
+    <field name="Swizzle B" size="2" start="19" type="Channel"/>
+    <field name="Swizzle A" size="2" start="21" type="Channel"/>
+    <field name="Width" size="14" start="23" type="uint" modifier="minus(1)"/>
+    <field name="Height" size="14" start="37" type="uint" modifier="minus(1)"/>
+    <!-- Set by Metal with more than one level, as for Texture -->
+    <field name="Unk mipmapped" size="1" start="51" type="bool"/>
+    <field name="Rotate 90" size="1" start="52" type="bool"/>
+    <field name="Flip vertical" size="1" start="53" type="bool"/>
+    <field name="Samples" size="2" start="56" type="Sample Count"/>
+    <field name="Compressed" size="1" start="58" type="bool"/>
+    <field name="Mode" size="2" start="59" type="Image Mode"/>
     <field name="Buffer" size="36" start="64" type="address" modifier="shr(4)"/>
     <field name="Level" size="4" start="100" type="uint"/>
 
@@ -280,25 +283,26 @@
     <field name="Buffer offset (sw)" size="32" start="128" type="uint"/>
   </struct>
 
+  <!-- G11: the dimension is 3 bits, so the rest of word 0 sits a bit lower
+       than on G13 (AGXMetalA12 TextureGen3::texBaseAddressesUpdated). -->
   <struct name="Texture" size="24">
-    <field name="Dimension" size="4" start="0" type="Texture dimension"/>
-    <field name="Layout" size="2" start="4" type="Layout"/>
-    <field name="Channels" size="7" start="6" type="Channels"/>
-    <field name="Type" size="3" start="13" type="Texture Type"/>
-    <field name="Swizzle R" size="3" start="16" type="Channel"/>
-    <field name="Swizzle G" size="3" start="19" type="Channel"/>
-    <field name="Swizzle B" size="3" start="22" type="Channel"/>
-    <field name="Swizzle A" size="3" start="25" type="Channel"/>
-    <field name="Width" size="14" start="28" type="uint" modifier="minus(1)"/>
-    <field name="Height" size="14" start="42" type="uint" modifier="minus(1)"/>
-    <field name="First level" size="4" start="56" type="uint"/>
-    <field name="Last level" size="4" start="60" type="uint"/>
-    <field name="Samples" size="1" start="64" type="Sample Count"/>
+    <field name="Dimension" size="3" start="0" type="Texture dimension"/>
+    <field name="Layout" size="2" start="3" type="Layout"/>
+    <field name="Channels" size="7" start="5" type="Channels"/>
+    <field name="Type" size="3" start="12" type="Texture Type"/>
+    <field name="Swizzle R" size="3" start="15" type="Channel"/>
+    <field name="Swizzle G" size="3" start="18" type="Channel"/>
+    <field name="Swizzle B" size="3" start="21" type="Channel"/>
+    <field name="Swizzle A" size="3" start="24" type="Channel"/>
+    <field name="Width" size="14" start="27" type="uint" modifier="minus(1)"/>
+    <field name="Height" size="14" start="41" type="uint" modifier="minus(1)"/>
+    <field name="First level" size="4" start="55" type="uint"/>
+    <field name="Last level" size="4" start="59" type="uint"/>
+    <!-- Set by Metal when the texture has more than one level. Without it
+         the sampler only sees the first level. -->
+    <field name="Unk mipmapped" size="1" start="63" type="bool"/>
+    <field name="Samples" size="2" start="64" type="Sample Count"/>
     <field name="Address" size="36" start="66" type="hex" modifier="shr(4)"/>
-    <!-- Unknown bit set by Metal when mipmapping. Might relate to a mechanism
-    to switch tile size (or disable tiling altogether?) at small mip levels to
-    reduce wasted memory due to padding. Causing test flakiness when set. -->
-    <field name="Unk mipmapped" size="1" start="102" type="bool"/>
     <field name="Compressed" size="1" start="103" type="bool"/>
     <field name="Mode" size="2" start="104" type="Image Mode"/>
     <field name="Compression" size="2" start="106" type="hex"/> <!-- 0 for uncompressed -->
@@ -637,17 +641,19 @@
   <!-- PPP state ends -->
 
   <!-- USC state starts -->
+  <!-- G11 (AGX_G11) tags: uniform 0x03, no preshader 0x08, and the shader
+       word below. The others are G13's and unknown on G11. -->
   <enum name="USC Control">
     <value name="Preshader" value="0x38"/>
     <value name="Fragment properties" value="0x58"/>
-    <value name="No preshader" value="0x88"/>
+    <value name="No preshader" value="0x08"/>
     <value name="Shader" value="0x0d"/>
-    <value name="Uniform" value="0x1d"/>
+    <value name="Uniform" value="0x03"/>
     <value name="Uniform high" value="0x3d"/>
     <value name="Shared" value="0x4d"/>
     <value name="Registers" value="0x8d"/>
-    <value name="Sampler" value="0x9d"/>
-    <value name="Texture" value="0xdd"/>
+    <value name="Sampler" value="0x13"/>
+    <value name="Texture" value="0x17"/>
   </enum>
 
   <struct name="USC Uniform" size="8">
@@ -664,20 +670,22 @@
     <field name="Buffer" size="38" start="0:26" type="address" modifier="shr(2)"/>
   </struct>
 
+  <!-- G11: texture descriptors are 24 bytes apart, count 0 is 64
+       (AGXMetalA12 ESLStateLoadEncoderGen1::addImageStateDMA). -->
   <struct name="USC Texture" size="8">
     <field name="Tag" size="8" start="0:0" type="USC Control" exact="Texture"/>
     <field name="Start" size="8" start="0:8" type="uint"/>
-    <!-- Exact split is unknown. Count is at least 5 bits. Less than 8 bits. -->
-    <field name="Count" size="7" start="0:20" type="uint"/>
-    <field name="Buffer" size="36" start="0:27" type="address" modifier="shr(3)"/>
+    <field name="Count" size="6" start="0:20" type="uint"/>
+    <field name="Buffer" size="38" start="0:26" type="address" modifier="shr(2)"/>
   </struct>
 
+  <!-- G11: the word AGXMetalA12 uses for a program's constant samplers,
+       8 bytes apart. Metal's own samplers load indirectly (tag 0x07). -->
   <struct name="USC Sampler" size="8">
     <field name="Tag" size="8" start="0:0" type="USC Control" exact="Sampler"/>
     <field name="Start" size="8" start="0:8" type="uint"/>
-    <field name="Count" size="7" start="0:20" type="uint"/>
-    <!-- Exact split is unknown. -->
-    <field name="Buffer" size="36" start="0:27" type="address" modifier="shr(3)"/>
+    <field name="Count" size="6" start="0:20" type="uint"/>
+    <field name="Buffer" size="38" start="0:26" type="address" modifier="shr(2)"/>
   </struct>
 
   <enum name="Shared layout">
@@ -705,6 +713,17 @@
     <field name="Code" size="32" start="16" type="address"/>
   </struct>
 
+  <!-- G11: Shader, Registers and Shared in one word. The driver adds 16
+       bytes to the threadgroup memory size. -->
+  <struct name="USC Shader G11" size="8">
+    <field name="Tag" size="4" start="0" type="hex" exact="0xf"/>
+    <field name="Register count" size="4" start="4" type="uint" modifier="groups(16)"/>
+    <field name="Uses shared memory" size="1" start="8" type="bool"/>
+    <field name="Bytes per threadgroup" size="8" start="16" type="uint" modifier="groups(256)"/>
+    <field name="Unk" size="4" start="28" type="hex" exact="0x9"/>
+    <field name="Code" size="26" start="38" type="address" modifier="shr(6)"/>
+  </struct>
+
   <struct name="USC Registers" size="4">
     <field name="Tag" size="8" start="0" type="USC Control" exact="Registers"/>
     <field name="Register count" size="5" start="8" type="uint" modifier="groups(8)"/>
@@ -715,11 +734,12 @@
 
   <struct name="USC No Preshader" size="2">
     <field name="Tag" size="8" start="0" type="USC Control" exact="No preshader"/>
+    <field name="Unk" size="8" start="8" type="hex" exact="0x1"/>
   </struct>
 
   <struct name="USC Preshader" size="8">
     <field name="Tag" size="8" start="0" type="USC Control" exact="Preshader"/>
-    <field name="Unk" size="24" start="8" type="hex" exact="0xc08000"/>
+    <field name="Unk" size="24" start="8" type="hex" exact="0xc04000"/>
     <field name="Code" size="32" start="32" type="address"/>
   </struct>
 
@@ -996,12 +1016,15 @@
   <!-- VDM commands end -->
 
   <!-- CDM commands start -->
+  <!-- G11 has the block type in bits 31:30: launch 0, terminate 2,
+       barrier 3. Here they are as bits 31:29. Link and return are unknown
+       on G11. -->
   <enum name="CDM Block Type">
     <value name="Launch" value="0"/>
     <value name="Stream Link" value="1"/>
-    <value name="Stream Terminate" value="2"/>
-    <value name="Barrier" value="3"/>
-    <value name="Stream Return" value="4"/>
+    <value name="Stream Terminate" value="4"/>
+    <value name="Barrier" value="6"/>
+    <value name="Stream Return" value="7"/>
   </enum>
 
   <enum name="CDM Mode">
@@ -1020,6 +1043,8 @@
   </enum>
 
   <struct name="CDM Launch Word 0" size="4">
+    <!-- G11: without it every other threadgroup is dropped. -->
+    <field name="G11 always" size="1" start="0" type="bool" exact="true"/>
     <field name="Uniform register count" size="3" start="1" type="uint" modifier="groups(64)"/>
     <field name="Texture state register count" size="5" start="4" type="uint" modifier="groups(8)"/>
     <field name="Sampler state register count" size="3" start="9" type="Sampler states"/>

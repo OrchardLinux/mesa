@@ -54,6 +54,10 @@ lower_zs_emit(nir_block *block, bool force_early_z)
        */
       if (z)
          value = nir_f2f32(&b, value);
+
+      /* G11 does not clamp the depth a shader writes to [0, 1] */
+      if (z && AGX_G11)
+         value = nir_fsat(&b, value);
       else
          value = nir_u2u16(&b, value);
 

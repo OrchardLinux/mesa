@@ -21,6 +21,7 @@
 #include "agx_compiler.h"
 #include "agx_debug.h"
 #include "agx_nir.h"
+#include "agx_nir_texture.h"
 #include "agx_opcodes.h"
 #include "glsl_types.h"
 #include "nir.h"
@@ -686,8 +687,12 @@ agx_emit_local_store_pixel(agx_builder *b, nir_intrinsic_instr *instr)
    agx_index collected = agx_emit_collect(b, compact_count, compacted);
    agx_index coords = explicit ? agx_src_index(&instr->src[2]) : agx_null();
 
+   /* G11 tilebuffers are single-sampled, see agx_build_tilebuffer_layout */
+   agx_index samples =
+      AGX_G11 ? agx_immediate(0xff) : agx_src_index(&instr->src[1]);
+
    b->shader->out->tag_write_disable = false;
-   return agx_st_tile(b, collected, agx_src_index(&instr->src[1]), coords,
+   return agx_st_tile(b, collected, samples, coords,
                       agx_format_for_pipe(nir_intrinsic_format(instr)),
                       nir_intrinsic_write_mask(instr),
                       nir_intrinsic_base(instr), explicit);
@@ -730,7 +735,9 @@ agx_emit_local_load_pixel(agx_builder *b, agx_index dest,
    agx_wait_pixel_mask(b, 0x8);
 
    unsigned nr_comps = instr->def.num_components;
-   agx_ld_tile_to(b, dest, agx_src_index(&instr->src[0]), agx_null(),
+   agx_ld_tile_to(b, dest,
+                  AGX_G11 ? agx_immediate(0xff) : agx_src_index(&instr->src[0]),
+                  agx_null(),
                   agx_format_for_pipe(nir_intrinsic_format(instr)),
                   BITFIELD_MASK(nr_comps), nir_intrinsic_base(instr), false);
    agx_emit_cached_split(b, dest, nr_comps);
@@ -977,7 +984,7 @@ translate_atomic_opcode(nir_atomic_op op)
 static agx_index
 agx_local_base(nir_src src)
 {
-   if (nir_src_is_const(src) && nir_src_as_uint(src) == 0)
+   if (!AGX_G11 && nir_src_is_const(src) && nir_src_as_uint(src) == 0)
       return agx_zero();
    else
       return agx_src_index(&src);
@@ -1106,6 +1113,18 @@ agx_expand_tex_to(agx_builder *b, nir_def *def, agx_index src, bool masked)
    return mask;
 }
 
+/*
+ * G11 has no texture_load, so loads sample at the pixel centre through the
+ * txf sampler, which takes pixel coordinates there.
+ */
+static agx_index
+agx_g11_pixel_centre(agx_builder *b, agx_index c)
+{
+   agx_index f = agx_temp(b->shader, AGX_SIZE_32);
+   agx_convert_to(b, f, agx_immediate(AGX_CONVERT_S32_TO_F), c, AGX_ROUND_RTE);
+   return agx_fadd(b, f, agx_immediate_f(0.5f));
+}
+
 static agx_instr *
 agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
 {
@@ -1171,6 +1190,16 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
    if (is_ms) {
       lod_mode = AGX_LOD_MODE_AUTO_LOD;
       lod = agx_zero();
+   }
+
+   if (AGX_G11) {
+      /* Images have one level */
+      lod_mode = AGX_LOD_MODE_AUTO_LOD;
+      lod = agx_zero();
+
+      for (unsigned i = 0; i < glsl_get_sampler_dim_coordinate_components(dim);
+           ++i)
+         coord[i] = agx_g11_pixel_centre(b, coord[i]);
    }
 
    agx_index coords = agx_emit_collect(b, coord_comps, coord);
@@ -1501,6 +1530,18 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
          b, dst, instr, AGX_SR_THREAD_POSITION_IN_THREADGROUP_X);
 
    case nir_intrinsic_load_local_invocation_index:
+      if (AGX_G11) {
+         /* G11 has no thread index register (Apple's G11 code never reads
+          * one): build it from the position and size of the threadgroup.
+          */
+         agx_index x = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_THREADGROUP_X);
+         agx_index y = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_THREADGROUP_X + 1);
+         agx_index z = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_THREADGROUP_X + 2);
+         agx_index wx = agx_get_sr(b, 32, AGX_SR_THREADS_PER_THREADGROUP_X);
+         agx_index wy = agx_get_sr(b, 32, AGX_SR_THREADS_PER_THREADGROUP_X + 1);
+         agx_index yz = agx_imad(b, z, wy, y, 0);
+         return agx_imad_to(b, dst, yz, wx, x, 0);
+      }
       return agx_get_sr_to(b, dst, AGX_SR_THREAD_INDEX_IN_THREADGROUP);
 
    case nir_intrinsic_load_layer_id:
@@ -1520,7 +1561,9 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
             /* Pull out all the big hammers to make cross-workgroup memory
              * barriers work.
              */
-            if (nir_intrinsic_memory_scope(instr) >= SCOPE_QUEUE_FAMILY) {
+            /* G11 kills the thread on all of these but memory_barrier. */
+            if (!AGX_G11 &&
+                nir_intrinsic_memory_scope(instr) >= SCOPE_QUEUE_FAMILY) {
                agx_unknown_barrier_1(b);
                agx_memory_barrier_2(b);
 
@@ -1567,7 +1610,10 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
    case nir_intrinsic_fence_mem_to_tex_agx: {
       /* Flush out the atomic to main memory... Found experimentally... */
       agx_memory_barrier(b);
-      agx_memory_barrier_2(b);
+
+      /* G11 kills the thread on memory_barrier_2 and the texture flush */
+      if (!AGX_G11)
+         agx_memory_barrier_2(b);
 
       /* TODO: Which ones do we actually need? */
       agx_image_barrier_1(b);
@@ -1576,14 +1622,20 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
       agx_image_barrier_4(b);
 
       /* Flush out the texture cache */
-      agx_flush_memory_to_texture(b);
+      if (!AGX_G11)
+         agx_flush_memory_to_texture(b);
       return NULL;
    }
 
    case nir_intrinsic_fence_pbe_to_tex_pixel_agx: {
       agx_image_barrier_1(b);
       agx_image_barrier_2(b);
-      agx_flush_memory_to_texture(b);
+
+      /* G11 ends the thread there, which drops the image writes after it
+       * when the fence lands in a per-sample loop
+       */
+      if (!AGX_G11)
+         agx_flush_memory_to_texture(b);
       agx_image_barrier_3(b);
       return NULL;
    }
@@ -2260,18 +2312,31 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
       case nir_tex_src_texture_offset:
          texture = index;
          break;
-      case nir_tex_src_sampler_handle:
-         b->shader->out->uses_sampler_heap = true;
+      case nir_tex_src_sampler_handle: {
          nir_intrinsic_instr *intr = nir_src_as_intrinsic(instr->src[i].src);
-         if (intr && intr->intrinsic == nir_intrinsic_bindless_sampler_agx) {
+         bool bindless =
+            intr && intr->intrinsic == nir_intrinsic_bindless_sampler_agx;
+
+         /* G11 samples from state slots; Vulkan's bindless handle only
+          * serves descriptor reads (hk_g11_lower_handles)
+          */
+         if (AGX_G11 && bindless)
+            break;
+
+         b->shader->out->uses_sampler_heap = true;
+         if (bindless) {
             /* Heap offset */
             sampler = agx_src_index(&intr->src[1]);
          } else {
             sampler = index;
          }
          break;
+      }
 
       case nir_tex_src_texture_handle:
+         if (AGX_G11)
+            break;
+
          texture =
             agx_translate_bindless_handle(b, &instr->src[i].src, &bindless);
          break;
@@ -2352,12 +2417,38 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
    else if (!agx_is_null(compare))
       compare_offset = compare;
 
+   if (AGX_G11 && instr->op == nir_texop_txf) {
+      unsigned n = agx_channels(coords);
+      agx_index c[4];
+      assert(n <= 4);
+
+      agx_emit_split(b, c, coords, n);
+      for (unsigned i = 0;
+           i < glsl_get_sampler_dim_coordinate_components(instr->sampler_dim);
+           ++i)
+         c[i] = agx_g11_pixel_centre(b, c[i]);
+
+      coords = agx_emit_collect(b, n, c);
+   }
+
    agx_index tmp = agx_vec_temp(b->shader, dst.size, instr->is_sparse ? 8 : 4);
    agx_instr *I = agx_texture_sample_to(
       b, tmp, coords, lod, bindless, texture, sampler, compare_offset,
       agx_tex_dim(instr->sampler_dim, instr->is_array), lod_mode, 0,
       !agx_is_null(packed_offset), !agx_is_null(compare),
       instr->op == nir_texop_lod, agx_gather_for_nir(instr), instr->is_sparse);
+
+   /* G11 only binds samplers for shaders that use them */
+   b->shader->out->sampler_state_count =
+      MAX2(b->shader->out->sampler_state_count, 1);
+
+   /* A fetch above level 0 samples through the driver's txf-lod sampler
+    * (g11_txf_to_txl), which Vulkan binds with the txf one
+    */
+   int handle = nir_tex_instr_src_index(instr, nir_tex_src_sampler_handle);
+   if (AGX_G11 && handle >= 0 && nir_src_is_const(instr->src[handle].src) &&
+       nir_src_as_uint(instr->src[handle].src) == AGX_G11_TXF_LOD_SAMPLER)
+      b->shader->out->uses_txf = true;
 
    if (instr->op == nir_texop_txf || instr->op == nir_texop_txf_ms) {
       I->op = AGX_OPCODE_TEXTURE_LOAD;
@@ -2853,6 +2944,205 @@ set_speculate(nir_builder *b, nir_instr *instr, UNUSED void *_)
    return false;
 }
 
+/*
+ * G11 lowering, late so that nothing re-forms what it splits:
+ *
+ * - G11 flushes half denormals wherever an f16 value meets the hardware, but
+ *   f16 <-> f32 conversions must be exact. Handle the denormal range with
+ *   integer and f32 arithmetic and keep the hardware conversion for the rest.
+ * - G11 has no srsqrt, so sqrt is x * rsqrt(x) with 0 and inf passed through.
+ * - Nor roundeven: round floor(x) up when the rest is over a half, or a half
+ *   with floor(x) odd. Nor trunc: floor(|x|) with x's sign, which NIR's own
+ *   lowering loses for -0. agx_nir_options lowers ceil to -floor(-x).
+ */
+/* f16 -> f32 that keeps half denormals: sign | 0 | mantissa is
+ * +-mantissa * 2^-24, the rest is the hardware conversion.
+ */
+static nir_def *
+exact_f2f32(nir_builder *b, nir_def *x)
+{
+   nir_def *bits = nir_u2u32(b, x);
+   nir_def *den = nir_fmul_imm(b, nir_u2f32(b, nir_iand_imm(b, bits, 0x3ff)),
+                               0x1p-24);
+   den = nir_bcsel(b, nir_test_mask(b, bits, 0x8000), nir_fneg(b, den), den);
+   return nir_bcsel(b, nir_ieq_imm(b, nir_iand_imm(b, bits, 0x7c00), 0), den,
+                    nir_f2f32(b, x));
+}
+
+/*
+ * 8-bit normalized values are 0 or at least 1/255 apart, so flushing half
+ * denormals changes none of them: conversions that only feed 8-bit
+ * normalized tile or image stores, or read such a tile, keep the hardware's.
+ */
+static bool
+g11_unorm8_access(nir_instr *instr, bool load)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_local_pixel_agx:
+      if (!load)
+         return false;
+      break;
+   case nir_intrinsic_store_local_pixel_agx:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_image_store:
+      if (load)
+         return false;
+      break;
+   default:
+      return false;
+   }
+
+   const struct util_format_description *desc =
+      util_format_description(nir_intrinsic_format(intr));
+   return desc->channel[0].size == 8 && desc->channel[0].normalized &&
+          desc->colorspace != UTIL_FORMAT_COLORSPACE_SRGB;
+}
+
+static bool
+g11_only_unorm8_stores(nir_def *def)
+{
+   nir_foreach_use_including_if(src, def) {
+      if (nir_src_is_if(src))
+         return false;
+
+      nir_instr *use = nir_src_use_instr(src);
+      if (use->type == nir_instr_type_alu &&
+          nir_op_is_vec(nir_instr_as_alu(use)->op)) {
+         if (!g11_only_unorm8_stores(&nir_instr_as_alu(use)->def))
+            return false;
+      } else if (!g11_unorm8_access(use, false)) {
+         return false;
+      }
+   }
+
+   return true;
+}
+
+static bool
+lower_g11_alu(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+{
+   nir_def *x = alu->src[0].src.ssa;
+   bool to_f32 = alu->op == nir_op_f2f32 && x->bit_size == 16;
+
+   /* f16 compares see denormals as zero, which breaks libclc's rtp and rtn
+    * conversions: compare in f32 instead.
+    */
+   if (nir_alu_instr_is_comparison(alu) && x->bit_size == 16 &&
+       nir_alu_type_get_base_type(nir_op_infos[alu->op].input_types[0]) ==
+          nir_type_float) {
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_def *srcs[2];
+      for (unsigned i = 0; i < 2; ++i)
+         srcs[i] = exact_f2f32(b, nir_ssa_for_alu_src(b, alu, i));
+      nir_def_replace(&alu->def, nir_build_alu2(b, alu->op, srcs[0], srcs[1]));
+      return true;
+   }
+
+   if (alu->op == nir_op_fround_even) {
+      b->cursor = nir_before_instr(&alu->instr);
+      x = nir_ssa_for_alu_src(b, alu, 0);
+      unsigned sz = x->bit_size;
+      nir_def *f = nir_ffloor(b, x);
+      nir_def *d = nir_fadd(b, x, nir_fneg(b, f));
+      nir_def *h = nir_fmul_imm(b, f, 0.5);
+      nir_def *odd = nir_fneu(b, nir_ffloor(b, h), h);
+      nir_def *up = nir_ior(b, nir_flt(b, nir_imm_floatN_t(b, 0.5, sz), d),
+                            nir_iand(b, nir_feq_imm(b, d, 0.5), odd));
+      nir_def *r = nir_fadd(b, f, nir_bcsel(b, up, nir_imm_floatN_t(b, 1.0, sz),
+                                             nir_imm_floatN_t(b, 0.0, sz)));
+      /* A zero result keeps x's sign */
+      nir_def *sign = nir_iand_imm(b, x, 1ull << (sz - 1));
+      nir_def_replace(&alu->def,
+                      nir_bcsel(b, nir_feq_imm(b, r, 0.0), sign, r));
+      return true;
+   }
+
+   if (alu->op == nir_op_ftrunc) {
+      b->cursor = nir_before_instr(&alu->instr);
+      x = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *sign = nir_iand_imm(b, x, 1ull << (x->bit_size - 1));
+      nir_def_replace(&alu->def, nir_ior(b, nir_ffloor(b, nir_fabs(b, x)), sign));
+      return true;
+   }
+
+   if (alu->op == nir_op_fsqrt) {
+      b->cursor = nir_before_instr(&alu->instr);
+      x = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *edge = nir_ior(b, nir_feq_imm(b, x, 0.0),
+                              nir_feq_imm(b, x, INFINITY));
+      nir_def_replace(&alu->def,
+                      nir_bcsel(b, edge, x, nir_fmul(b, x, nir_frsq(b, x))));
+      return true;
+   }
+
+   if (to_f32 && (g11_unorm8_access(nir_def_instr(x), true) ||
+                  g11_only_unorm8_stores(&alu->def)))
+      return false;
+
+   if (to_f32) {
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_def_replace(&alu->def, exact_f2f32(b, nir_ssa_for_alu_src(b, alu, 0)));
+      return true;
+   }
+
+   if (alu->op != nir_op_f2f16 && alu->op != nir_op_f2f16_rtne)
+      return false;
+
+   if (g11_only_unorm8_stores(&alu->def))
+      return false;
+
+   b->cursor = nir_after_instr(&alu->instr);
+   x = nir_ssa_for_alu_src(b, alu, 0);
+
+   /*
+    * Below 2^-14 the result is |x| in units of 2^-24, rounded to even,
+    * with x's sign: the 24-bit mantissa shifted right by 126 - exponent.
+    * Integer only, since G11 has no round instruction. Shifts clamp at
+    * 31, where the mantissa rounds to 0.
+    */
+   nir_def *e = nir_iand_imm(b, nir_ushr_imm(b, x, 23), 0xff);
+   nir_def *mant = nir_ior_imm(b, nir_iand_imm(b, x, 0x7fffff), 0x800000);
+   nir_def *s = nir_isub(b, nir_imm_int(b, 126), e);
+   s = nir_bcsel(b, nir_ult_imm(b, s, 31), s, nir_imm_int(b, 31));
+   nir_def *q = nir_ushr(b, mant, s);
+   nir_def *rem =
+      nir_iand(b, mant, nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), s), -1));
+   nir_def *half = nir_ishl(b, nir_imm_int(b, 1), nir_iadd_imm(b, s, -1));
+   nir_def *up = nir_ior(b, nir_ult(b, half, rem),
+                         nir_iand(b, nir_ieq(b, rem, half), nir_test_mask(b, q, 1)));
+   q = nir_iadd(b, q, nir_bcsel(b, up, nir_imm_int(b, 1), nir_imm_int(b, 0)));
+   nir_def *sign = nir_ushr_imm(b, nir_iand_imm(b, x, 0x80000000), 16);
+   nir_def *den = nir_u2u16(b, nir_ior(b, q, sign));
+   nir_def *res =
+      nir_bcsel(b, nir_flt_imm(b, nir_fabs(b, x), 0x1p-14), den, &alu->def);
+
+   nir_def_rewrite_uses_after(&alu->def, res);
+   return true;
+}
+
+/* Vulkan's bindless textures leave textures_used empty */
+static bool
+agx_g11_has_textures(nir_shader *nir)
+{
+   if (!BITSET_IS_EMPTY(nir->info.textures_used))
+      return true;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex)
+               return true;
+         }
+      }
+   }
+
+   return false;
+}
+
 static void
 agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
                  uint8_t *ts_count, uint8_t *ss_count)
@@ -2900,7 +3190,9 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
       .lower_subgroup_masks = true,
    };
 
-   NIR_PASS(progress, nir, nir_opt_uniform_atomics, true);
+   /* G11 has no SIMD reductions (simd_iadd kills the thread). */
+   if (!AGX_G11)
+      NIR_PASS(progress, nir, nir_opt_uniform_atomics, true);
 
    /* Lower addressing modes. The sooner we do this, the sooner we get rid of
     * amul/aadd instructions and can let nir_opt_algebraic do its job. But we
@@ -2968,7 +3260,23 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
    /* Force preamble generation for internal shaders since hk's meta copies
     * depend on it for correctness with imgwblk intrinsics.
     */
-   if (preamble_size &&
+   /*
+    * G11 fragment preambles go stale: in a run of draws, some cores shade
+    * with an earlier draw's preamble results (dEQP-GLES3 shaders.matrix
+    * uniform cases, varying regions of the image).
+    *
+    * ponytail: no fragment preambles on G11, uniform math runs per pixel;
+    * find what Apple sets to rerun them if that ever shows up in a profile
+    *
+    * A G11 preamble that samples drops a triangle now and then (dEQP-GLES3
+    * uniform_api struct_in_array sampler2D_samplerCube_both, 9 in 100
+    * runs), so shaders with textures get none either.
+    */
+   bool g11_no_preamble =
+      AGX_G11 && (nir->info.stage == MESA_SHADER_FRAGMENT ||
+                  agx_g11_has_textures(nir));
+
+   if (preamble_size && !g11_no_preamble &&
        (!(agx_compiler_debug & AGX_DBG_NOPREAMBLE) || nir->info.internal)) {
       unsigned sizes[] = {
          *preamble_size,
@@ -3034,6 +3342,10 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
     * do it after fusing constant shifts. Constant folding will clean up.
     */
    NIR_PASS(_, nir, agx_nir_lower_algebraic_late);
+   if (AGX_G11) {
+      NIR_PASS(_, nir, nir_shader_alu_pass, lower_g11_alu,
+               nir_metadata_control_flow, NULL);
+   }
    NIR_PASS(_, nir, agx_nir_fuse_selects);
    NIR_PASS(_, nir, nir_opt_constant_folding);
    NIR_PASS(_, nir, nir_opt_combine_barriers, NULL, NULL);
@@ -3412,7 +3724,8 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    AGX_PASS(ctx, agx_ra);
    agx_lower_64bit_postra(ctx);
 
-   if (ctx->scratch_size_B > 0) {
+   /* G11 spills to threadgroup memory, see agx_lower_spill.c */
+   if (ctx->scratch_size_B > 0 && !AGX_G11) {
       /* Apple always allocate 40 more bytes in the entrypoint and align to 4. */
       uint64_t stack_size = align(DIV_ROUND_UP(ctx->scratch_size_B, 4) + 10, 4);
 
@@ -3502,7 +3815,8 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
     */
    bool dump_shaders = agx_should_dump(nir, AGX_DBG_SHADERS);
 #ifndef NDEBUG
-   bool selftest = !dump_shaders;
+   /* The ISA description does not know the G11 threadgroup encoding. */
+   bool selftest = !dump_shaders && !AGX_G11;
 #else
    bool selftest = false;
 #endif
@@ -3512,7 +3826,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
       bool errors =
          agx2_disassemble(binary->data + offset, binary->size - offset, fp);
 
-      if (errors) {
+      if (errors && !AGX_G11) {
          /* In a self-test, disassemble again to get something the user can look
           * at to figure out what went wrong.
           */
@@ -3592,9 +3906,16 @@ agx_preprocess_nir(nir_shader *nir)
 
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
 
-   /* Lower large arrays to scratch and small arrays to csel */
-   NIR_PASS(_, nir, nir_lower_vars_to_scratch, 256,
-            glsl_get_natural_size_align_bytes, glsl_get_word_size_align_bytes);
+   /*
+    * Lower large arrays to scratch and small arrays to csel. G11 has scratch
+    * only for compute (in global memory); the G13 stack instructions graphics
+    * would get hang it, so keep every array in registers there.
+    */
+   if (!AGX_G11 || nir->info.stage == MESA_SHADER_COMPUTE ||
+       nir->info.stage == MESA_SHADER_KERNEL)
+      NIR_PASS(_, nir, nir_lower_vars_to_scratch, 256,
+               glsl_get_natural_size_align_bytes,
+               glsl_get_word_size_align_bytes);
    NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
             nir_var_function_temp, ~0);
    NIR_PASS(_, nir, nir_split_var_copies);

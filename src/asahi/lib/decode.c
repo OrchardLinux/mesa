@@ -27,7 +27,8 @@ static void
 agx_disassemble(void *_code, size_t maxlen, FILE *fp)
 {
    bool errors = agx2_disassemble(_code, maxlen, fp);
-   assert(!errors);
+   /* The ISA description lacks G11's threadgroup memory encodings. */
+   assert(!errors || AGX_G11);
 }
 
 FILE *agxdecode_dump_stream;
@@ -309,6 +310,20 @@ agxdecode_usc(struct agxdecode_ctx *ctx, const uint8_t *map,
       return AGX_USC_##name##_LENGTH;                                          \
    }
 
+#if AGX_G11
+   if ((map[0] & 0xf) == 0xf) {
+      agx_unpack(agxdecode_dump_stream, map, USC_SHADER_G11, ctrl);
+      DUMP_UNPACKED(USC_SHADER_G11, ctrl, "Shader\n");
+
+      void *buf;
+      size_t size =
+         agxdecode_grab_mapped(ctx, decode_usc(ctx, ctrl.code), &buf);
+
+      agx_disassemble(buf, size, agxdecode_dump_stream);
+      return AGX_USC_SHADER_G11_LENGTH;
+   }
+#endif
+
    switch (type) {
    case AGX_USC_CONTROL_NO_PRESHADER: {
       DUMP_CL(USC_NO_PRESHADER, map, "No preshader");
@@ -441,6 +456,24 @@ agxdecode_record(struct agxdecode_ctx *ctx, uint64_t va, size_t size,
 
    agxdecode_fetch_gpu_array(ctx, va, buf);
 
+   if (AGX_G11) {
+      fprintf(agxdecode_dump_stream, "PPP %zu words:", size / 4);
+      for (unsigned i = 0; i < size / 4; ++i)
+         fprintf(agxdecode_dump_stream, " %08x", ((uint32_t *)buf)[i]);
+      fprintf(agxdecode_dump_stream, "\n");
+
+      /* G11 blocks (agx_g11_ppp): follow the fragment shader block */
+      uint32_t *w = (uint32_t *)buf;
+      if (size == 20 && w[0] == 0x180) {
+         uint32_t samplers = (w[1] >> 9) & 7;
+         agxdecode_stateful(ctx, decode_usc(ctx, w[2] & ~0x3fu),
+                            "Fragment pipeline", agxdecode_usc, verbose, params,
+                            &samplers);
+      }
+
+      return;
+   }
+
    agx_unpack(agxdecode_dump_stream, map, PPP_HEADER, hdr);
    map += AGX_PPP_HEADER_LENGTH;
 
@@ -475,8 +508,10 @@ agxdecode_record(struct agxdecode_ctx *ctx, uint64_t va, size_t size,
          return;
       }
 
-      DUMP_CL(VIEWPORT_CONTROL, map, "Viewport control");
-      map += AGX_VIEWPORT_CONTROL_LENGTH;
+      if (!AGX_G11) {
+         DUMP_CL(VIEWPORT_CONTROL, map, "Viewport control");
+         map += AGX_VIEWPORT_CONTROL_LENGTH;
+      }
 
       for (unsigned i = 0; i < hdr.viewport_count; ++i) {
          DUMP_CL(VIEWPORT, map, "Viewport");
@@ -654,6 +689,22 @@ agxdecode_vdm(struct agxdecode_ctx *ctx, const uint8_t *map, uint64_t *link,
    }
 
    case AGX_VDM_BLOCK_TYPE_VDM_STATE_UPDATE: {
+      /* G11's restart token is class 0x50, its vertex state token 0x48 */
+      if (AGX_G11 && (*(const uint32_t *)map >> 27) == 0xa) {
+         const uint32_t *w = (const uint32_t *)map;
+         fprintf(agxdecode_dump_stream, "G11 restart %08x %08x\n", w[0], w[1]);
+         return 8;
+      }
+
+      if (AGX_G11) {
+         const uint32_t *w = (const uint32_t *)map;
+         fprintf(agxdecode_dump_stream, "G11 vertex state %08x %08x %08x %08x\n",
+                 w[0], w[1], w[2], w[3]);
+         agxdecode_stateful(ctx, decode_usc(ctx, w[2] & ~0x3fu), "Pipeline",
+                            agxdecode_usc, verbose, params, NULL);
+         return 16;
+      }
+
       size_t length = AGX_VDM_STATE_LENGTH;
       agx_unpack(agxdecode_dump_stream, map, VDM_STATE, hdr);
       map += AGX_VDM_STATE_LENGTH;
@@ -700,6 +751,17 @@ agxdecode_vdm(struct agxdecode_ctx *ctx, const uint8_t *map, uint64_t *link,
    }
 
    case AGX_VDM_BLOCK_TYPE_INDEX_LIST: {
+      if (AGX_G11) {
+         const uint32_t *w = (const uint32_t *)map;
+         unsigned n = 1 + util_bitcount(w[0] & BITFIELD_RANGE(25, 4)) +
+                      ((w[0] & BITFIELD_BIT(23)) ? 2 : 0);
+         fprintf(agxdecode_dump_stream, "G11 draw:");
+         for (unsigned i = 0; i < n; ++i)
+            fprintf(agxdecode_dump_stream, " %08x", w[i]);
+         fprintf(agxdecode_dump_stream, "\n");
+         return n * 4;
+      }
+
       size_t length = AGX_INDEX_LIST_LENGTH;
       agx_unpack(agxdecode_dump_stream, map, INDEX_LIST, hdr);
       DUMP_UNPACKED(INDEX_LIST, hdr, "Index List\n");

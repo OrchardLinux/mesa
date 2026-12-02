@@ -62,6 +62,14 @@ hk_tess_info_merge(struct hk_tess_info a, struct hk_tess_info b)
    return out;
 }
 
+/* Texture state counts in 8s up to 64; leave room for 8 spilled render
+ * targets. Samplers 1-14: 0 is the txf sampler, 15 the txf-lod sampler.
+ */
+#define HK_G11_MAX_TEXTURES 48
+/* Samples and loads only reach states 0-15; past that they read zero */
+#define HK_G11_MAX_READ_TEXTURES 16
+#define HK_G11_MAX_SAMPLERS 14
+
 struct hk_shader_info {
    union {
       struct {
@@ -108,6 +116,16 @@ struct hk_shader_info {
    uint8_t clip_distance_array_size;
    uint8_t cull_distance_array_size;
    uint8_t set_count;
+
+   /* G11 has no bindless textures. These are the descriptors the shader uses
+    * (descriptor set, byte offset in it), copied into its texture and sampler
+    * state at draw time; see hk_g11_bind_state.
+    */
+   struct hk_g11_state {
+      uint32_t offset_B;
+      uint8_t set;
+   } g11_tex[HK_G11_MAX_TEXTURES], g11_samp[HK_G11_MAX_SAMPLERS];
+   uint8_t g11_nr_tex, g11_nr_samp;
 
    /* XXX: is there a less goofy way to do this? I really don't want dynamic
     * allocation here.

@@ -105,6 +105,28 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
    return pdev->dev.debug;
 }
 
+/*
+ * A GPU fault wedges G11 until reboot (the firmware has no soft faults), so
+ * bound every buffer access whatever the pipeline asks for.
+ */
+static const struct vk_pipeline_robustness_state *
+hk_robustness(const struct vk_pipeline_robustness_state *rs)
+{
+   static const struct vk_pipeline_robustness_state g11 = {
+      .storage_buffers =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT,
+      .uniform_buffers =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT,
+      .vertex_inputs =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT,
+      .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_2_EXT,
+      .null_uniform_buffer_descriptor = true,
+      .null_storage_buffer_descriptor = true,
+   };
+
+   return AGX_G11 ? &g11 : rs;
+}
+
 const nir_shader_compiler_options *
 hk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
                    UNUSED const struct vk_pipeline_robustness_state *rs)
@@ -117,6 +139,7 @@ hk_get_spirv_options(struct vk_physical_device *vk_pdev,
                      UNUSED mesa_shader_stage stage,
                      const struct vk_pipeline_robustness_state *rs)
 {
+   rs = hk_robustness(rs);
    return (struct spirv_to_nir_options){
       .ssbo_addr_format = hk_buffer_addr_format(rs->storage_buffers),
       .phys_ssbo_addr_format = nir_address_format_64bit_global,
@@ -265,6 +288,10 @@ enum hk_feature_key {
 static enum hk_feature_key
 hk_make_feature_key(const struct vk_features *feats)
 {
+   /* G11 has no custom border colours, see g11_lower_border */
+   if (AGX_G11)
+      return 0;
+
    return (!feats || feats->customBorderColors) ? HK_FEAT_CUSTOM_BORDER : 0;
 }
 
@@ -573,6 +600,68 @@ hk_lower_multiview(nir_shader *nir)
    b.shader->info.outputs_written |= VARYING_BIT_LAYER;
 }
 
+/*
+ * G11 records a layered render once per layer (hk_g11_layer_cs, the layer is
+ * load_layer_id). The vertex shader collapses primitives of other layers to
+ * one point outside the clip volume, and the fragment
+ * shader's gl_Layer is the render's layer.
+ */
+static void
+hk_g11_lower_layer_vs(nir_shader *nir)
+{
+   nir_builder b =
+      nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(nir)));
+
+   nir_variable *layer =
+      nir_find_variable_with_location(nir, nir_var_shader_out, VARYING_SLOT_LAYER);
+   nir_variable *pos =
+      nir_find_variable_with_location(nir, nir_var_shader_out, VARYING_SLOT_POS);
+
+   if (!pos)
+      return;
+
+   /* The hardware drops layer writes (agx_nir_lower_uvs), keep it as a
+    * temporary to read back
+    */
+   if (layer) {
+      layer->data.mode = nir_var_shader_temp;
+      layer->data.location = 0;
+      nir_fixup_deref_modes(nir);
+      nir->info.outputs_written &= ~VARYING_BIT_LAYER;
+   }
+
+   /* Write the position once at the end, outside control flow */
+   nir_variable *out = nir_variable_clone(pos, nir);
+   nir_shader_add_variable(nir, out);
+   pos->data.mode = nir_var_shader_temp;
+   pos->data.location = 0;
+   nir_fixup_deref_modes(nir);
+
+   nir_def *l = layer ? nir_load_var(&b, layer) : nir_imm_int(&b, 0);
+   nir_def *cull = nir_imm_vec4(&b, -2.0, -2.0, -2.0, 1.0);
+   nir_store_var(&b, out,
+                 nir_bcsel(&b, nir_ine(&b, l, nir_load_layer_id(&b)), cull,
+                           nir_load_var(&b, pos)),
+                 0xf);
+}
+
+static bool
+hk_g11_lower_layer_fs_instr(nir_builder *b, nir_intrinsic_instr *intr,
+                            UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_deref)
+      return false;
+
+   nir_variable *var = nir_intrinsic_get_var(intr, 0);
+   if (!var || var->data.mode != nir_var_shader_in ||
+       var->data.location != VARYING_SLOT_LAYER)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_load_layer_id(b));
+   return true;
+}
+
 static nir_def *
 query_custom_border(nir_builder *b, nir_tex_instr *tex)
 {
@@ -658,6 +747,242 @@ agx_nir_lower_custom_border(nir_shader *nir)
 {
    return nir_shader_tex_pass(nir, lower, nir_metadata_none, NULL);
 }
+
+#if AGX_G11
+/*
+ * G11 samplers have no border colour: clamp to border reads transparent black,
+ * applied after the swizzle for colour formats (docs/gpu.md). Add the border
+ * colour times the filter weight of texels outside the image. The weight comes
+ * from the coordinates, the LOD and the sampler word, which the descriptor
+ * holds (hk_sampled_image_descriptor, read through sampler_descriptor_amd).
+ * Sampling through a state swizzled to 1 does not give it: G11 keeps the
+ * constants at the border.
+ *
+ * ponytail: no anisotropy, depth compares or view min LOD; add them when a
+ * test needs them
+ */
+
+/* No ubfe on AGX */
+static nir_def *
+g11_bits(nir_builder *b, nir_def *x, unsigned offset, unsigned bits)
+{
+   return nir_iand_imm(b, nir_ushr_imm(b, x, offset), BITFIELD_MASK(bits));
+}
+
+static bool
+g11_border_sample(const nir_tex_instr *tex)
+{
+   return nir_tex_instr_need_sampler(tex) && !nir_tex_instr_is_query(tex) &&
+          !tex->is_shadow && tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE;
+}
+
+/*
+ * Each sample adds about 180 instructions, and G11 runs very big shaders
+ * wrong (robustness2's 126 samples made 150 KiB).
+ *
+ * ponytail: shaders with more than 32 samples keep the transparent black
+ * border; find G11's code size limit if that matters
+ */
+static unsigned
+g11_border_samples(nir_shader *nir)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex &&
+                g11_border_sample(nir_instr_as_tex(instr)))
+               ++n;
+         }
+      }
+   }
+
+   return n;
+}
+
+static bool
+g11_lower_border(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
+{
+   if (!g11_border_sample(tex))
+      return false;
+
+   /* Derivatives before the branch, which may diverge */
+   b->cursor = nir_before_instr(&tex->instr);
+   unsigned n = tex->coord_components - tex->is_array;
+   nir_def *coord = nir_f2f32(
+      b, nir_trim_vector(b, nir_get_tex_src(tex, nir_tex_src_coord), n));
+   nir_def *offset = nir_get_tex_src(tex, nir_tex_src_offset);
+
+   nir_def *dx = NULL, *dy = NULL;
+   if (tex->op == nir_texop_txd) {
+      dx = nir_f2f32(b, nir_get_tex_src(tex, nir_tex_src_ddx));
+      dy = nir_f2f32(b, nir_get_tex_src(tex, nir_tex_src_ddy));
+   } else if ((tex->op == nir_texop_tex || tex->op == nir_texop_txb) &&
+              b->shader->info.stage == MESA_SHADER_FRAGMENT) {
+      dx = nir_ddx(b, coord);
+      dy = nir_ddy(b, coord);
+   }
+
+   b->cursor = nir_after_instr(&tex->instr);
+   nir_instr *orig = nir_instr_clone(b->shader, &tex->instr);
+   nir_builder_instr_insert(b, orig);
+   nir_def *res = &nir_instr_as_tex(orig)->def;
+
+   /* A transparent black border is left to the hardware, robustness2 wants
+    * it as it is
+    */
+   nir_def *border = query_custom_border(b, tex);
+   nir_push_if(b, nir_ine_imm(b, nir_channel(b, border, 3), 0));
+   nir_def *replaced;
+   {
+      nir_def *samp = nir_build_texture_query(
+         b, tex, nir_texop_sampler_descriptor_amd, 4, nir_type_uint32, false,
+         false);
+      nir_def *size0 = nir_trim_vector(
+         b,
+         nir_build_texture_query(b, tex, nir_texop_txs, n + tex->is_array,
+                                 nir_type_int32, false, true),
+         n);
+      nir_def *levels = nir_build_texture_query(
+         b, tex, nir_texop_query_levels, 1, nir_type_int32, false, false);
+      nir_def *lo = nir_channel(b, samp, 0), *hi = nir_channel(b, samp, 1);
+      nir_def *map = nir_channel(b, samp, 2);
+      nir_def *zero = nir_imm_float(b, 0.0), *one_f = nir_imm_float(b, 1.0);
+      nir_def *unnorm = nir_i2b(b, g11_bits(b, hi, 6, 1));
+      nir_def *s0 = nir_i2f32(b, size0);
+
+      /* Vulkan LOD, unnormalized coordinates and gathers use level 0 */
+      nir_def *lod = zero;
+      if (tex->op == nir_texop_txl) {
+         lod = nir_f2f32(b, nir_get_tex_src(tex, nir_tex_src_lod));
+      } else if (dx) {
+         nir_def *sx = nir_fmul(b, dx, s0), *sy = nir_fmul(b, dy, s0);
+         nir_def *rho2 = nir_fmax(b, nir_fdot(b, sx, sx), nir_fdot(b, sy, sy));
+         lod = nir_fmul_imm(b, nir_flog2(b, rho2), 0.5);
+      }
+
+      nir_def *bias = nir_get_tex_src(tex, nir_tex_src_bias);
+      if (bias)
+         lod = nir_fadd(b, lod, nir_f2f32(b, bias));
+
+      nir_def *min_lod = nir_fmul_imm(b, nir_u2f32(b, g11_bits(b, lo, 0, 10)),
+                                      1.0 / 64.0);
+      nir_def *max_lod = nir_fmul_imm(
+         b, nir_u2f32(b, g11_bits(b, lo, 10, 10)), 1.0 / 64.0);
+      lod = nir_bcsel(b, unnorm, zero, nir_fclamp(b, lod, min_lod, max_lod));
+
+      /* Filter: magnify at LOD 0 and below. Gathers read like linear. */
+      nir_def *linear = nir_ieq_imm(
+         b,
+         nir_bcsel(b, nir_fle_imm(b, lod, 0.0), g11_bits(b, lo, 23, 2),
+                   g11_bits(b, lo, 25, 2)),
+         1);
+      if (tex->op == nir_texop_tg4)
+         linear = nir_imm_true(b);
+
+      /* Mip levels A and B blended by delta (Vulkan 16.6.6) */
+      nir_def *mip = g11_bits(b, lo, 27, 2);
+      nir_def *q = nir_fadd_imm(b, nir_i2f32(b, levels), -1.0);
+      nir_def *lc = nir_bcsel(b, nir_ieq_imm(b, mip, 0), zero,
+                              nir_fclamp(b, lod, zero, q));
+      nir_def *mip_linear = nir_ieq_imm(b, mip, 2);
+      nir_def *da = nir_bcsel(b, mip_linear, nir_ffloor(b, lc),
+                              nir_ffloor(b, nir_fadd_imm(b, lc, 0.5)));
+      nir_def *db = nir_bcsel(b, mip_linear,
+                              nir_fmin(b, nir_fadd_imm(b, da, 1.0), q), da);
+      nir_def *delta = nir_bcsel(b, mip_linear, nir_fsub(b, lc, da), zero);
+
+      /* In-image filter weight per axis, x in texels: nearest reads the
+       * texel under x, linear the two around it
+       */
+      nir_def *gather_in[2][2];
+      nir_def *inside[2];
+      for (unsigned l = 0; l < 2; ++l) {
+         nir_def *size = nir_i2f32(
+            b, nir_imax_imm(b, nir_ushr(b, size0, nir_f2u32(b, l ? db : da)),
+                            1));
+
+         inside[l] = one_f;
+         for (unsigned a = 0; a < n; ++a) {
+            nir_def *s = nir_channel(b, size, a);
+            nir_def *x = nir_channel(b, coord, a);
+            x = nir_bcsel(b, unnorm, x, nir_fmul(b, x, s));
+            if (offset)
+               x = nir_fadd(b, x, nir_i2f32(b, nir_channel(b, offset, a)));
+
+            nir_def *w_lin = nir_fsat(
+               b, nir_fmin(b, nir_fadd_imm(b, x, 0.5),
+                           nir_fsub(b, nir_fadd_imm(b, s, 0.5), x)));
+            nir_def *w_near = nir_b2f32(
+               b, nir_iand(b, nir_fge(b, x, zero), nir_flt(b, x, s)));
+            nir_def *w = nir_bcsel(b, linear, w_lin, w_near);
+
+            nir_def *border_axis =
+               nir_ieq_imm(b, g11_bits(b, a == 0 ? lo : hi, a == 0 ? 29 : 3 * (a - 1), 3), 3);
+            inside[l] = nir_fmul(b, inside[l],
+                                 nir_bcsel(b, border_axis, w, one_f));
+
+            /* Gathers: texels floor(x - 0.5) and the next */
+            if (tex->op == nir_texop_tg4 && !l && a < 2) {
+               nir_def *i0 = nir_ffloor(b, nir_fadd_imm(b, x, -0.5));
+               nir_def *i1 = nir_fadd_imm(b, i0, 1.0);
+               gather_in[a][0] = nir_ior(
+                  b, nir_inot(b, border_axis),
+                  nir_iand(b, nir_fge(b, i0, zero), nir_flt(b, i0, s)));
+               gather_in[a][1] = nir_ior(
+                  b, nir_inot(b, border_axis),
+                  nir_iand(b, nir_fge(b, i1, zero), nir_flt(b, i1, s)));
+            }
+         }
+      }
+
+      /* The hardware border is transparent black after the swizzle, so each
+       * channel adds its border component or its swizzle constant
+       */
+      bool is_float =
+         nir_alu_type_get_base_type(tex->dest_type) == nir_type_float;
+      unsigned bits = res->bit_size;
+      nir_def *one =
+         is_float ? nir_imm_floatN_t(b, 1.0, bits) : nir_imm_intN_t(b, 1, bits);
+      nir_def *zbits = nir_imm_zero(b, 1, bits);
+      nir_def *outside =
+         nir_fsub_imm(b, 1.0, nir_flrp(b, inside[0], inside[1], delta));
+      b->shader->info.flrp_lowered = false;
+
+      /* Gather order: (i0, j1), (i1, j1), (i1, j0), (i0, j0) */
+      static const unsigned ij[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
+
+      nir_def *out[4];
+      for (unsigned c = 0; c < res->num_components; ++c) {
+         unsigned ch = tex->op == nir_texop_tg4 ? tex->component : c;
+         nir_def *code = g11_bits(b, map, 3 * ch, 3);
+         nir_def *add =
+            nir_bcsel(b, nir_ult(b, code, nir_imm_int(b, 4)),
+                      nir_vector_extract(b, border, code),
+                      nir_bcsel(b, nir_ieq_imm(b, code, 5), one, zbits));
+
+         nir_def *r = nir_channel(b, res, c);
+         if (tex->op == nir_texop_tg4) {
+            nir_def *in = nir_iand(b, gather_in[0][ij[c][0]],
+                                   gather_in[1][ij[c][1]]);
+            add = nir_bcsel(b, in, zbits, add);
+            out[c] = is_float ? nir_fadd(b, r, add) : nir_iadd(b, r, add);
+         } else if (is_float) {
+            out[c] = nir_ffma(b, nir_f2fN(b, outside, bits), add, r);
+         } else {
+            out[c] = nir_iadd(b, r, nir_bcsel(b, nir_fgt_imm(b, outside, 0.5),
+                                              add, zbits));
+         }
+      }
+
+      replaced = nir_vec(b, out, res->num_components);
+   }
+   nir_pop_if(b, NULL);
+
+   nir_def_replace(&tex->def, nir_if_phi(b, replaced, res));
+   return true;
+}
+#endif
 
 static nir_def *
 query_min_lod(nir_builder *b, nir_tex_instr *tex, bool int_coords)
@@ -783,6 +1108,125 @@ should_lower_robust(const nir_intrinsic_instr *intr, const void *_)
           intr->intrinsic == nir_intrinsic_image_deref_atomic_swap;
 }
 
+#if AGX_G11
+static nir_deref_instr *
+hk_g11_dynamic_deref(nir_src src)
+{
+   nir_deref_instr *d = nir_src_as_deref(src);
+   return d && d->deref_type == nir_deref_type_array &&
+                !nir_src_is_const(d->arr.index)
+             ? d
+             : NULL;
+}
+
+static nir_src *
+hk_g11_src(nir_instr *instr, unsigned i)
+{
+   return instr->type == nir_instr_type_tex
+             ? &nir_instr_as_tex(instr)->src[i].src
+             : &nir_instr_as_intrinsic(instr)->src[i];
+}
+
+/*
+ * G11 samples from state slots fixed at compile time (hk_g11_lower_handles),
+ * so a descriptor array indexed at run time becomes a chain of accesses with
+ * constant indices. Only 16 textures fit, so indices past 16 read zero, as do
+ * indices past the array.
+ */
+static bool
+hk_g11_unroll_index(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   nir_deref_instr *d = NULL;
+   nir_def *def = NULL, *index;
+   unsigned src, len;
+
+   if (instr->type == nir_instr_type_tex) {
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      int o = nir_tex_instr_src_index(tex, nir_tex_src_texture_offset);
+      int t = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+      int s = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+      def = &tex->def;
+
+      if (o >= 0 && !nir_src_is_const(tex->src[o].src)) {
+         /* Arrayed input attachments */
+         src = o;
+         index = tex->src[o].src.ssa;
+         len = tex->texture_array_size;
+      } else if (t >= 0 && (d = hk_g11_dynamic_deref(tex->src[t].src))) {
+         src = t;
+      } else if (s >= 0 && (d = hk_g11_dynamic_deref(tex->src[s].src))) {
+         src = s;
+      } else {
+         return false;
+      }
+   } else if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_image_deref_load:
+      case nir_intrinsic_image_deref_sparse_load:
+         def = &intr->def;
+         break;
+      case nir_intrinsic_image_deref_store:
+         break;
+      default:
+         return false;
+      }
+
+      src = 0;
+      if (!(d = hk_g11_dynamic_deref(intr->src[0])))
+         return false;
+   } else {
+      return false;
+   }
+
+   if (d) {
+      index = d->arr.index.ssa;
+      len = glsl_get_length(nir_deref_instr_parent(d)->type);
+   }
+
+   len = len ? MIN2(len, 16) : 16;
+   b->cursor = nir_before_instr(instr);
+   nir_def *res = def ? nir_undef(b, def->num_components, def->bit_size) : NULL;
+
+   for (unsigned i = 0; i < len; ++i) {
+      nir_push_if(b, nir_ieq_imm(b, index, i));
+
+      nir_def *repl =
+         d ? &nir_build_deref_array_imm(b, nir_deref_instr_parent(d), i)->def
+           : nir_imm_intN_t(b, i, index->bit_size);
+
+      nir_instr *c = nir_instr_clone(b->shader, instr);
+      nir_builder_instr_insert(b, c);
+      nir_src_rewrite(hk_g11_src(c, src), repl);
+
+      /* Combined image samplers share the deref */
+      if (d && c->type == nir_instr_type_tex) {
+         nir_tex_instr *tex = nir_instr_as_tex(c);
+         for (unsigned j = 0; j < tex->num_srcs; ++j) {
+            if (tex->src[j].src.ssa == &d->def)
+               nir_src_rewrite(&tex->src[j].src, repl);
+         }
+      }
+
+      nir_pop_if(b, NULL);
+
+      if (def) {
+         nir_def *cdef = c->type == nir_instr_type_tex
+                            ? &nir_instr_as_tex(c)->def
+                            : &nir_instr_as_intrinsic(c)->def;
+         res = nir_if_phi(b, cdef, res);
+      }
+   }
+
+   if (def)
+      nir_def_replace(def, res);
+   else
+      nir_instr_remove(instr);
+
+   return true;
+}
+#endif
+
 static void
 hk_lower_nir(struct hk_device *dev, nir_shader *nir,
              const struct vk_pipeline_robustness_state *rs, bool is_multiview,
@@ -793,6 +1237,8 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    if (HK_PERF(dev, NOROBUST)) {
       rs = &vk_robustness_disabled;
    }
+
+   rs = hk_robustness(rs);
 
    const nir_opt_access_options access_options = {
       .is_vulkan = true,
@@ -814,7 +1260,14 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    if (nir->info.stage == MESA_SHADER_VERTEX) {
       if (is_multiview)
          hk_lower_multiview(nir);
+
+      if (AGX_G11)
+         hk_g11_lower_layer_vs(nir);
    }
+
+   if (AGX_G11 && nir->info.stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, hk_g11_lower_layer_fs_instr,
+               nir_metadata_control_flow, NULL);
 
    if (nir->info.stage == MESA_SHADER_TESS_EVAL) {
       NIR_PASS(_, nir, nir_lower_patch_vertices,
@@ -854,6 +1307,20 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    if ((features & HK_FEAT_CUSTOM_BORDER) && !HK_PERF(dev, NOBORDER)) {
       NIR_PASS(_, nir, agx_nir_lower_custom_border);
    }
+
+#if AGX_G11
+   if (g11_border_samples(nir) <= 32)
+      NIR_PASS(_, nir, nir_shader_tex_pass, g11_lower_border,
+               nir_metadata_none, NULL);
+
+   /* A separate sampler array may need a second round */
+   bool unrolled;
+   do {
+      unrolled = false;
+      NIR_PASS(unrolled, nir, nir_shader_instructions_pass,
+               hk_g11_unroll_index, nir_metadata_none, NULL);
+   } while (unrolled);
+#endif
 
    NIR_PASS(_, nir, hk_nir_lower_descriptors, rs, set_layout_count,
             set_layouts);
@@ -928,6 +1395,8 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
 
    NIR_PASS(_, nir, agx_nir_lower_texture);
    NIR_PASS(_, nir, agx_nir_lower_multisampled_image_store);
+   if (AGX_G11)
+      NIR_PASS(_, nir, agx_nir_lower_g11_layered_image_store);
 
    agx_preprocess_nir(nir);
 
@@ -995,6 +1464,123 @@ hk_init_link_ht(struct hk_shader *shader, mesa_shader_stage sw_stage)
    return (shader->linked.ht == NULL) ? VK_ERROR_OUT_OF_HOST_MEMORY
                                       : VK_SUCCESS;
 }
+
+#if AGX_G11
+static int
+hk_g11_slot(struct hk_g11_state *tab, uint8_t *n, unsigned max,
+            nir_intrinsic_instr *handle)
+{
+   /* hk_g11_unroll_index leaves only constant offsets */
+   uint32_t offs = 0;
+   if (nir_src_is_const(handle->src[0]))
+      offs = nir_src_as_uint(handle->src[0]);
+   else
+      mesa_logw_once("G11: dynamically indexed descriptor array");
+   uint8_t set = nir_intrinsic_desc_set(handle);
+
+   for (unsigned i = 0; i < *n; ++i) {
+      if (tab[i].set == set && tab[i].offset_B == offs)
+         return i < max ? i : -1;
+   }
+
+   if (*n >= max)
+      return -1;
+
+   tab[*n] = (struct hk_g11_state){.offset_B = offs, .set = set};
+   return (*n)++;
+}
+
+/*
+ * Give each descriptor the shader reads a texture or sampler state slot
+ * (hk_g11_bind_state fills them). The bindless handles stay for descriptor
+ * reads such as size queries; G11 samples from the slot.
+ */
+static bool
+hk_g11_lower_handles(nir_builder *b, nir_instr *instr, void *data)
+{
+   struct hk_shader_info *info = data;
+
+   if (instr->type == nir_instr_type_tex) {
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      int s = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
+      bool progress = false;
+      if (s >= 0) {
+         nir_intrinsic_instr *h = nir_src_as_intrinsic(tex->src[s].src);
+         if (h && h->intrinsic == nir_intrinsic_bindless_sampler_agx) {
+            int slot = hk_g11_slot(info->g11_samp, &info->g11_nr_samp,
+                                   HK_G11_MAX_SAMPLERS, h);
+            tex->sampler_index = 1 + MAX2(slot, 0);
+
+            /* Only sampling reads it, and the preamble would turn it into
+             * a heap index the compiler can't tell apart
+             */
+            nir_tex_instr_remove_src(tex, s);
+            progress = true;
+         }
+      }
+
+      int t = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+      if (t >= 0) {
+         int slot = hk_g11_slot(info->g11_tex, &info->g11_nr_tex,
+                                HK_G11_MAX_READ_TEXTURES,
+                                nir_src_as_intrinsic(tex->src[t].src));
+         if (slot < 0) {
+            b->cursor = nir_before_instr(instr);
+            nir_def_replace(&tex->def, nir_imm_zero(b, tex->def.num_components,
+                                                    tex->def.bit_size));
+            return true;
+         }
+
+         tex->texture_index = slot;
+
+         /* Arrayed input attachments also carry the array index, which the
+          * handle already holds
+          */
+         int o = nir_tex_instr_src_index(tex, nir_tex_src_texture_offset);
+         if (o >= 0) {
+            nir_tex_instr_remove_src(tex, o);
+            progress = true;
+         }
+      }
+
+      return progress;
+   }
+
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_bindless_image_load:
+   case nir_intrinsic_bindless_image_sparse_load:
+   case nir_intrinsic_bindless_image_store:
+      break;
+   default:
+      return false;
+   }
+
+   nir_intrinsic_instr *h = nir_src_as_intrinsic(intr->src[0]);
+   if (!h || h->intrinsic != nir_intrinsic_bindless_image_agx)
+      return false;
+
+   bool store = intr->intrinsic == nir_intrinsic_bindless_image_store;
+   int slot = hk_g11_slot(info->g11_tex, &info->g11_nr_tex,
+                          store ? HK_G11_MAX_TEXTURES : HK_G11_MAX_READ_TEXTURES,
+                          h);
+
+   b->cursor = nir_before_instr(instr);
+   if (slot < 0 && store) {
+      nir_instr_remove(instr);
+   } else if (slot < 0) {
+      nir_def_replace(&intr->def, nir_imm_zero(b, intr->def.num_components,
+                                               intr->def.bit_size));
+   } else {
+      nir_rewrite_image_intrinsic(intr, nir_imm_intN_t(b, slot, 16), false);
+   }
+
+   return true;
+}
+#endif
 
 static bool
 lower_uniforms(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -1073,6 +1659,7 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
                struct hk_shader *shader, mesa_shader_stage sw_stage, bool hw,
                nir_xfb_info *xfb_info, unsigned set_count)
 {
+   rs = hk_robustness(rs);
    unsigned nr_vbos = 0;
    bool kill_psiz = false;
 
@@ -1158,6 +1745,18 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
 
    shader->info.set_count = set_count;
 
+#if AGX_G11
+   /* Descriptor offsets must be constant to find the slot */
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_shader_instructions_pass, hk_g11_lower_handles,
+            nir_metadata_control_flow, &shader->info);
+
+   /* Spilled render targets follow the shader's textures */
+   if (sw_stage == MESA_SHADER_FRAGMENT)
+      shader->info.fs.epilog_key.rt_spill_base = shader->info.g11_nr_tex;
+#endif
+
    /* XXX: rename */
    NIR_PASS(_, nir, hk_lower_uvs_index, sw_stage, nr_vbos);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_uniforms,
@@ -1178,7 +1777,8 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
       .no_stop = nir->info.stage == MESA_SHADER_FRAGMENT,
       .has_scratch = !nir->info.internal,
       .promote_constants = true,
-      .promote_textures = true,
+      /* G11 has no bindless state for the preamble to load */
+      .promote_textures = !AGX_G11,
    };
 
    /* For now, sample shading is always dynamic. Indicate that. */
@@ -1283,10 +1883,10 @@ hk_api_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
       hk_shader_destroy(dev, shader);
    }
 
-   vk_shader_free(&dev->vk, pAllocator, &obj->vk);
-
    free(obj->debug_nir_dump);
    free(obj->debug_agx_dump);
+
+   vk_shader_free(&dev->vk, pAllocator, &obj->vk);
 }
 
 static void dump_shader_ir(
@@ -1952,6 +2552,18 @@ hk_fast_link(struct hk_device *dev, bool fragment, struct hk_shader *main,
       agx_usc_immediates(&b, &main->b.info.rodata, main->bo->va->addr);
    }
 
+#if AGX_G11
+   /* G11 takes one word for shader, registers and threadgroup memory (see
+    * agx_build_pipeline). Texture and sampler state come per draw, see
+    * hk_g11_bind_state.
+    */
+   if (!fragment) {
+      agx_usc_shader_g11(&b, agx_usc_addr(&dev->dev, s->b.bo->va->addr),
+                         s->b.nr_gprs,
+                         main->b.info.spill_stride ? AGX_G11_SPILL_TOP
+                                                   : main->b.info.local_size);
+   }
+#else
    if (s->b.uses_txf)
       agx_usc_push_packed(&b, SAMPLER, dev->dev.txf_sampler);
 
@@ -1961,6 +2573,7 @@ hk_fast_link(struct hk_device *dev, bool fragment, struct hk_shader *main,
 
    if (fragment)
       agx_usc_push_packed(&b, FRAGMENT_PROPERTIES, s->b.fragment_props);
+#endif
 
    if (main && main->b.info.has_preamble) {
       agx_usc_pack(&b, PRESHADER, cfg) {

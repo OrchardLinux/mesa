@@ -54,6 +54,20 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
    if (!util_is_power_of_two_nonzero(util_format_get_blocksize(p_format)))
       return 0;
 
+   /* A12 has no BC decoding (sampling it hangs) and no ASTC HDR, as in
+    * agx_is_format_supported
+    */
+   if (AGX_G11) {
+      const struct util_format_description *d =
+         util_format_description(p_format);
+
+      if (d->layout == UTIL_FORMAT_LAYOUT_S3TC ||
+          d->layout == UTIL_FORMAT_LAYOUT_RGTC ||
+          d->layout == UTIL_FORMAT_LAYOUT_BPTC ||
+          util_format_is_astc_hdr(p_format))
+         return 0;
+   }
+
    /* Linear block-compressed images are all sorts of problematic, not sure
     * if AGX even supports them. Don't try.
     */
@@ -67,7 +81,12 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
       /* We can sample integer formats but it doesn't make sense to linearly
        * filter them.
        */
-      if (!util_format_is_pure_integer(p_format)) {
+      if (!util_format_is_pure_integer(p_format) &&
+          !(AGX_G11 && util_format_is_float(p_format) &&
+            util_format_get_component_bits(p_format, UTIL_FORMAT_COLORSPACE_RGB,
+                                           0) == 32 &&
+            !util_format_is_depth_or_stencil(p_format))) {
+         /* G11 does not filter 32-bit float colour */
          features |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
       }
 
@@ -226,8 +245,8 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
       format = (plane == 0) ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_S8_UINT;
    }
 
-   /* Allow disabling compression for debugging */
-   if (dev->debug & AGX_DBG_NOCOMPRESS)
+   /* Allow disabling compression for debugging. G11's is not known. */
+   if ((dev->debug & AGX_DBG_NOCOMPRESS) || AGX_G11)
       return false;
 
    /* TODO: Handle compression with sparse. This should be doable but it's a bit
@@ -460,7 +479,7 @@ hk_GetPhysicalDeviceImageFormatProperties2(
       maxMipLevels = 1;
 
    VkSampleCountFlags sampleCounts = VK_SAMPLE_COUNT_1_BIT;
-   if (pImageFormatInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
+   if (!AGX_G11 && pImageFormatInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
        pImageFormatInfo->type == VK_IMAGE_TYPE_2D && ycbcr_info == NULL &&
        (features & (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
                     VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
@@ -727,6 +746,17 @@ hk_map_tiling(struct hk_device *dev, const VkImageCreateInfo *info,
       return AIL_TILING_LINEAR;
 
    case VK_IMAGE_TILING_OPTIMAL:
+      /* G11 is best tested on linear, as the GL driver picks it. Cube views
+       * of linear images can't be described, and sparse binds whole pages.
+       */
+      if (AGX_G11 && info->mipLevels == 1 && info->samples == 1 &&
+          info->imageType == VK_IMAGE_TYPE_2D &&
+          !(info->flags & (VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
+                           VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) &&
+          !vk_format_is_depth_or_stencil(info->format) &&
+          !vk_format_is_compressed(info->format))
+         return AIL_TILING_LINEAR;
+
       return AIL_TILING_GPU;
 
    case VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT:
@@ -760,11 +790,12 @@ static uint32_t
 modifier_get_score(uint64_t mod)
 {
    switch (mod) {
+   /* G11 shares linear images only, see hk_modifier_features */
    case DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED:
-      return 10;
+      return AGX_G11 ? 0 : 10;
 
    case DRM_FORMAT_MOD_APPLE_GPU_TILED:
-      return 5;
+      return AGX_G11 ? 0 : 5;
 
    case DRM_FORMAT_MOD_LINEAR:
       return 1;
@@ -999,6 +1030,12 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
    if (wsi_common_is_swapchain_image(pCreateInfo))
       return wsi_common_create_swapchain_image(&pdev->wsi_device, pCreateInfo,
                                                pImage);
+
+   /* G11 advertises one sample; its texture state has no multisampled
+    * array dimension to describe more
+    */
+   if (AGX_G11 && pCreateInfo->samples > 1)
+      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
 
    image = vk_zalloc2(&dev->vk.alloc, pAllocator, sizeof(*image), 8,
                       VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);

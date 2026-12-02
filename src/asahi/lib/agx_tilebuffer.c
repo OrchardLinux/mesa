@@ -5,6 +5,7 @@
 
 #include "agx_tilebuffer.h"
 #include <assert.h>
+#include <string.h>
 #include "util/format/u_format.h"
 #include "layout.h"
 
@@ -20,6 +21,24 @@
 
 /* Minimum tile size in pixels, architectural. */
 #define MIN_TILE_SIZE_PX (16 * 16)
+
+/*
+ * Formats G11's tile accesses handle, see agx_pack.c. F16 goes through as I16.
+ * With I32 even plain clears came out wrong; Apple's G11 blending only uses
+ * I16 and U8NORM.
+ */
+static bool
+agx_g11_tib_format(enum pipe_format format)
+{
+   switch ((enum ail_isa_format)format) {
+   case AIL_ISA_FORMAT_I16:
+   case AIL_ISA_FORMAT_F16:
+   case AIL_ISA_FORMAT_U8NORM:
+      return true;
+   default:
+      return false;
+   }
+}
 
 /* Select the largest tile size that fits */
 static uint16_t
@@ -85,6 +104,20 @@ agx_build_tilebuffer_layout(const enum pipe_format *formats, uint8_t nr_cbufs,
       bool fits = (new_offset_B <= MAX_BYTES_PER_SAMPLE) &&
                   (ALIGN_POT(new_offset_B, 8) * MIN_TILE_SIZE_PX *
                    nr_samples) <= MAX_BYTES_PER_TILE;
+      /*
+       * G11: keep render targets in memory. The block store encoding is not
+       * known, so background and fragment programs write with image stores
+       * and the end of tile program does nothing. Single-sampled targets
+       * that ld_tile can convert also go in the tilebuffer, which blends
+       * read.
+       */
+      if (AGX_G11) {
+         tib.spilled[rt] = true;
+         fits &= nr_samples == 1 && offset_B < 16 &&
+                 agx_g11_tib_format(phys);
+         tib.g11_tib[rt] = fits;
+      }
+
       if (fits) {
          tib._offset_B[rt] = offset_B;
          offset_B = new_offset_B;
@@ -106,6 +139,23 @@ agx_build_tilebuffer_layout(const enum pipe_format *formats, uint8_t nr_cbufs,
 
    agx_tilebuffer_pack_usc(&tib);
    return tib;
+}
+
+/*
+ * G11: keep render targets in memory only, without the tilebuffer copy. The
+ * copy costs every fragment a tile store, so GL turns it on only once a draw
+ * reads its render targets (agx_draw_vbo).
+ */
+void
+agx_tilebuffer_drop_g11_tib(struct agx_tilebuffer_layout *tib)
+{
+   if (!agx_g11_tib_size_B(tib))
+      return;
+
+   memset(tib->g11_tib, 0, sizeof(tib->g11_tib));
+   tib->sample_size_B = 0;
+   tib->tile_size = agx_select_tile_size(0);
+   agx_tilebuffer_pack_usc(tib);
 }
 
 /*

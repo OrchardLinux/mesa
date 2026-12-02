@@ -30,6 +30,12 @@ struct agx_linked_shader {
    /* Whether the program is a no-op and can be skipped. */
    bool no_op;
 
+   /* Whether the fragment program reads the render targets */
+   bool reads_tib;
+
+   /* Register count, for G11's combined shader word */
+   unsigned nr_gprs;
+
    /* Coefficient register bindings */
    struct agx_varyings_fs cf;
 
@@ -257,6 +263,9 @@ struct agx_fs_epilog_key {
    enum pipe_format rt_formats[8];
    uint8_t nr_samples;
    bool force_small_tile;
+
+   /* G11: keep the tilebuffer copy of render targets, see agx_tilebuffer.c */
+   bool g11_tib;
 };
 
 void agx_nir_vs_prolog(struct nir_builder *b, const void *key_);

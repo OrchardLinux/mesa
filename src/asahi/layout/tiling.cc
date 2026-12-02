@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "asahi/genxml/agx_g11.h"
 #include "util/macros.h"
 #include "layout.h"
 
@@ -55,6 +56,20 @@ ail_space_mask(unsigned x)
    return MOD_POT(0x55555555, x * x);
 }
 
+/* Spread the low bits of x over the set bits of mask */
+static uint32_t
+ail_deposit(uint32_t x, uint32_t mask)
+{
+   uint32_t out = 0;
+
+   for (uint32_t bit = 1; mask; bit <<= 1, mask &= mask - 1) {
+      if (x & bit)
+         out |= mask & -mask;
+   }
+
+   return out;
+}
+
 template <typename T, bool is_store>
 void
 memcpy_small(void *_tiled, void *_linear, const struct ail_layout *tiled_layout,
@@ -74,12 +89,26 @@ memcpy_small(void *_tiled, void *_linear, const struct ail_layout *tiled_layout,
    struct ail_tile tile_size = tiled_layout->tilesize_el[level];
    unsigned tile_area_el = tile_size.width_el * tile_size.height_el;
    unsigned tiles_per_row = DIV_ROUND_UP(stride_el, tile_size.width_el);
-   unsigned y_offs_el = ail_space_bits(MOD_POT(sy_el, tile_size.height_el))
-                        << 1;
-   unsigned x_offs_start_el =
-      ail_space_bits(MOD_POT(sx_el, tile_size.width_el));
    unsigned space_mask_x = ail_space_mask(tile_size.width_el);
    unsigned space_mask_y = ail_space_mask(tile_size.height_el) << 1;
+
+   /* G11 interleaves with Y in the low bit (checked on the phone), any extra
+    * bits of the long side of oblong tiles staying on top.
+    */
+   if (AGX_G11) {
+      unsigned side = MIN2(tile_size.width_el, tile_size.height_el);
+      unsigned top = 2 * util_logbase2(side);
+
+      space_mask_y = ail_space_mask(side) |
+                     ((tile_size.height_el / side - 1) << top);
+      space_mask_x = (ail_space_mask(side) << 1) |
+                     ((tile_size.width_el / side - 1) << top);
+   }
+
+   unsigned y_offs_el =
+      ail_deposit(MOD_POT(sy_el, tile_size.height_el), space_mask_y);
+   unsigned x_offs_start_el =
+      ail_deposit(MOD_POT(sx_el, tile_size.width_el), space_mask_x);
    unsigned log2_tile_width_el = util_logbase2(tile_size.width_el);
    unsigned log2_tile_height_el = util_logbase2(tile_size.height_el);
 
