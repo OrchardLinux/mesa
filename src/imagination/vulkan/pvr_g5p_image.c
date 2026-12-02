@@ -154,7 +154,7 @@ pvr_g5p_image_layout(struct pvr_image *image, unsigned stride_align)
        * offsets minify the block count instead, so these images take their
        * offsets from here. 4x4 grids are already powers of two (or one block):
        * ETC2/EAC and ASTC 4x4 keep upstream's offsets, which are the same. */
-      const bool pow2_blocks = !is3d && vk_format_is_compressed(image->vk.format) && (bw != 4 || bh != 4);
+      const bool pow2_blocks = vk_format_is_compressed(image->vk.format) && (bw != 4 || bh != 4);
       for (uint32_t l = 0; l < MAX2(chain, image->vk.mip_levels); l++) {
          uint32_t ew = DIV_ROUND_UP(u_minify(pw, l), bw), eh = DIV_ROUND_UP(u_minify(ph, l), bh);
          if (pow2_blocks) {
