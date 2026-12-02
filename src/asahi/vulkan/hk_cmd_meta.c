@@ -1125,6 +1125,18 @@ hk_meta_copy_image2(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
             uint32_t blocksize_B =
                util_format_get_blocksize(hk_format_to_pipe_format(canonical));
 
+            /* G11 multisampled depth and stencil: a texel per pixel holding
+             * all its samples, the layout ail gives them
+             */
+            bool g11_wide = AGX_G11 && src_image->samples > 1;
+            if (g11_wide) {
+               blocksize_B *= src_image->samples;
+               canonical = blocksize_B == 2   ? VK_FORMAT_R8G8_UINT
+                           : blocksize_B == 4 ? VK_FORMAT_R32_UINT
+                           : blocksize_B == 8 ? VK_FORMAT_R32G32_UINT
+                                              : VK_FORMAT_R32G32B32A32_UINT;
+            }
+
             bool use_dst_aspect_mask =
                vk_format_get_ycbcr_info(dst_image->format) ||
                vk_format_get_ycbcr_info(src_image->format) ||
@@ -1139,17 +1151,20 @@ hk_meta_copy_image2(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
                .key_type = VK_META_OBJECT_KEY_COPY_IMAGE_TO_BUFFER,
                .type = IMG2IMG,
                .block_size = blocksize_B,
-               .nr_samples = dst_image->samples,
+               .nr_samples = g11_wide ? 1 : dst_image->samples,
                .src_format = hk_format_to_pipe_format(canonical),
-               .dst_format = canonical_format_pipe(hk_format_to_pipe_format(
-                  aspect_format(dst_image->format, dst_aspect_mask))),
+               .dst_format =
+                  g11_wide ? hk_format_to_pipe_format(canonical)
+                           : canonical_format_pipe(hk_format_to_pipe_format(
+                                aspect_format(dst_image->format,
+                                              dst_aspect_mask))),
 
                /* TODO: MSAA path. G11's block store is not known. */
                .block_based = (dst_image->image_type != VK_IMAGE_TYPE_1D) &&
                               dst_image->samples == 1 && !AGX_G11,
             };
 
-            assert(key.nr_samples == src_image->samples);
+            assert(g11_wide || key.nr_samples == src_image->samples);
 
             VkPipelineLayout pipeline_layout;
             result = get_image_copy_pipeline_layout(
@@ -1468,6 +1483,46 @@ hk_CmdCopyImage2(VkCommandBuffer commandBuffer,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    bool gfx = hk_copy_requires_gfx(dst_image);
    VkPipelineBindPoint bind_point = hk_bind_point(gfx);
+
+   /* G11 multisampled colour is linear with a layer per sample
+    * (hk_g11_ms_layers), so copy it a byte row at a time.
+    *
+    * ponytail: byte copies, vectorize if copies get hot
+    */
+   if (hk_g11_ms_layers(src_image->vk.samples, src_image->vk.format) &&
+       hk_g11_ms_layers(dst_image->vk.samples, dst_image->vk.format)) {
+      struct ail_layout *sl = &src_image->planes[0].layout;
+      struct ail_layout *dl = &dst_image->planes[0].layout;
+      unsigned n = src_image->vk.samples;
+      unsigned bpp_B = util_format_get_blocksize(
+         hk_format_to_pipe_format(src_image->vk.format));
+
+      for (unsigned r = 0; r < pCopyImageInfo->regionCount; ++r) {
+         const VkImageCopy2 *region = &pCopyImageInfo->pRegions[r];
+         const VkImageSubresourceLayers *ss = &region->srcSubresource;
+         const VkImageSubresourceLayers *ds = &region->dstSubresource;
+         unsigned layers = vk_image_subresource_layer_count(&src_image->vk, ss);
+
+         uint64_t src = hk_image_base_address(src_image, 0) +
+                        ail_get_layer_offset_B(sl, ss->baseArrayLayer * n) +
+                        region->srcOffset.y * ail_get_linear_stride_B(sl, 0) +
+                        region->srcOffset.x * bpp_B;
+         uint64_t dst = hk_image_base_address(dst_image, 0) +
+                        ail_get_layer_offset_B(dl, ds->baseArrayLayer * n) +
+                        region->dstOffset.y * ail_get_linear_stride_B(dl, 0) +
+                        region->dstOffset.x * bpp_B;
+
+         libagx_copy_rows(
+            cmd,
+            agx_3d(region->extent.width * bpp_B, region->extent.height,
+                   layers * n),
+            AGX_BARRIER_ALL, dst, src, ail_get_linear_stride_B(dl, 0),
+            ail_get_linear_stride_B(sl, 0), dl->layer_stride_B,
+            sl->layer_stride_B);
+      }
+
+      return;
+   }
 
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, bind_point);

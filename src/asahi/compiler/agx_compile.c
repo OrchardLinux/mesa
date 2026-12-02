@@ -2295,8 +2295,11 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
       case nir_tex_src_lod:
       case nir_tex_src_bias:
          lod = index;
+         /* G11 fragment shaders take automatic LOD from derivatives */
          lod_is_zero = nir_src_is_const(instr->src[i].src) &&
-                       nir_src_as_uint(instr->src[i].src) == 0;
+                       nir_src_as_uint(instr->src[i].src) == 0 &&
+                       !(AGX_G11 && b->shader->stage == MESA_SHADER_FRAGMENT &&
+                         instr->op == nir_texop_txl);
          break;
 
       case nir_tex_src_lod_bias_min_agx:

@@ -657,7 +657,8 @@ hk_usc_upload_spilled_rt_descs(struct agx_usc_builder *b,
    desc = descs.cpu;
 
    /* G11 has no bindless access: bind them as texture state from 0, read
-    * through the txf sampler (agx_nir_lower_tilebuffer.c)
+    * through the txf sampler (agx_nir_lower_tilebuffer.c). Its txs still
+    * reads the descriptor through u0_u1.
     */
    if (AGX_G11) {
       agx_usc_pack(b, TEXTURE, cfg) {
@@ -665,8 +666,6 @@ hk_usc_upload_spilled_rt_descs(struct agx_usc_builder *b,
          cfg.count = 2 * render->color_att_count;
          cfg.buffer = descs.gpu;
       }
-
-      return;
    }
 
    /* Bind the base as u0_u1 for bindless access */

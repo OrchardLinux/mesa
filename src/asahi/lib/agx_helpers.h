@@ -176,6 +176,15 @@ agx_pack_zls_control(struct agx_zls_control_packed *packed,
 #define AGX_G11_HEAP_BUDGET   (6u << 20)
 #define AGX_G11_HEAP_INDIRECT (AGX_G11_HEAP_BUDGET / 64)
 
+/*
+ * Each draw also takes heap per tile it touches, whatever its primitive
+ * count: 400 full-screen quad draws at 1024x1024 fit, 1500 overflowed, and a
+ * WebGL test's textured ones overflowed at about 400, so 20-27 B. Charged
+ * for every tile in the draw's viewport and scissor, since coverage is not
+ * known on the CPU.
+ */
+#define AGX_G11_HEAP_TILE_B 24
+
 static inline uint64_t
 agx_g11_heap_cost(uint64_t vertices, unsigned outputs)
 {

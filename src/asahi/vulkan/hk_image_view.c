@@ -143,6 +143,12 @@ get_stencil_format(enum pipe_format format)
       return PIPE_FORMAT_S8X24_UINT;
    case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
       return PIPE_FORMAT_X32_S8X24_UINT;
+   /* G11 multisampled copies view all samples as one texel */
+   case PIPE_FORMAT_R8G8_UINT:
+   case PIPE_FORMAT_R32_UINT:
+      if (AGX_G11)
+         return format;
+      FALLTHROUGH;
    default:
       UNREACHABLE("Unsupported depth/stencil format");
    }
@@ -288,6 +294,29 @@ pack_texture(struct hk_image_view *view, unsigned view_plane,
    if (g11_2d)
       layers = 1;
 
+   /* G11 multisampling, see hk_g11_ms_layers. Colour is an array of a layer
+    * per sample. Depth and stencil keep ZLS's layout and read as a format
+    * with a channel per sample; the shader picks the channel.
+    */
+   unsigned samples = view->vk.image->samples;
+   bool g11_ms = AGX_G11 && samples > 1;
+   if (g11_ms && util_format_is_depth_or_stencil(p_format)) {
+      static const enum pipe_format wide[][2] = {
+         {PIPE_FORMAT_R32G32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT},
+         {PIPE_FORMAT_R16G16_UNORM, PIPE_FORMAT_R16G16B16A16_UNORM},
+         {PIPE_FORMAT_R8G8_UINT, PIPE_FORMAT_R8G8B8A8_UINT},
+      };
+      unsigned i = p_format == PIPE_FORMAT_Z16_UNORM ? 1
+                   : util_format_is_pure_uint(p_format) ||
+                         p_format == PIPE_FORMAT_S8_UINT
+                      ? 2
+                      : 0;
+      p_format = wide[i][samples == 4];
+      desc = util_format_description(p_format);
+      for (unsigned c = 0; c < 4; ++c)
+         out_swizzle[c] = PIPE_SWIZZLE_X + c;
+   }
+
    agx_pack(out, TEXTURE, cfg) {
       cfg.dimension = translate_image_view_type(
          view->vk.view_type, view->vk.image->samples > 1, layers > 1, usage);
@@ -355,7 +384,7 @@ pack_texture(struct hk_image_view *view, unsigned view_plane,
       }
 
       cfg.srgb = (desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB);
-      cfg.unk_mipmapped = layout->levels > 1;
+      cfg.unk_mipmapped = layout->levels > 1 && !(AGX_G11 && denom.x > 1);
       cfg.srgb_2_channel = cfg.srgb && util_format_colormask(desc) == 0x3;
 
       if (layout->compressed) {
@@ -379,7 +408,7 @@ pack_texture(struct hk_image_view *view, unsigned view_plane,
          cfg.depth = layers;
       }
 
-      if (view->vk.image->samples > 1) {
+      if (view->vk.image->samples > 1 && !g11_ms) {
          cfg.samples = agx_translate_sample_count(view->vk.image->samples);
       }
 
@@ -387,6 +416,17 @@ pack_texture(struct hk_image_view *view, unsigned view_plane,
          cfg.stride = ail_get_linear_stride_B(layout, 0) - 16;
       } else {
          cfg.page_aligned_layers = layout->page_aligned_layers;
+      }
+
+      if (g11_ms)
+         cfg.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
+
+      if (g11_ms && layout->tiling == AIL_TILING_LINEAR) {
+         cfg.address = base_addr + ail_get_layer_offset_B(layout, layer * samples);
+         cfg.depth_linear = (g11_2d ? 1 : view->vk.layer_count) * samples;
+         cfg.layer_stride_linear = layout->layer_stride_B - 0x80;
+         cfg.extended = true;
+         cfg.g11_samples_log2_sw = util_logbase2(samples);
       }
    }
 }
@@ -416,7 +456,10 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
    if (eot)
       p_format = util_format_linear(p_format);
 
-   bool msaa = view->vk.image->samples > 1;
+   /* G11 multisampled depth and stencil are written as a single-sampled
+    * image of a texel per pixel, all samples in it (hk_meta_copy_image2)
+    */
+   bool msaa = view->vk.image->samples > 1 && !AGX_G11;
    struct hk_3d denom = view_denominator(view);
 
    unsigned layers = view->vk.view_type == VK_IMAGE_VIEW_TYPE_3D
@@ -427,6 +470,41 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
    bool g11_2d = AGX_G11 && usage == HK_DESC_USAGE_EMRT;
    if (g11_2d)
       layers = 1;
+
+   /* G11 multisampled colour: the sample layers as one tall 2D image, see
+    * hk_g11_ms_layers and agx_nir_lower_tilebuffer's store_memory.
+    *
+    * ponytail: height is 14 bits, so 4x tops out at 4096 rows
+    */
+   if (hk_g11_ms_layers(image->vk.samples, image->vk.format)) {
+      agx_pack(out, PBE, cfg) {
+         cfg.dimension = AGX_TEXTURE_DIMENSION_2D;
+         cfg.layout = AGX_LAYOUT_LINEAR;
+         cfg.channels = ail_pixel_format[p_format].channels;
+         cfg.type = ail_pixel_format[p_format].type;
+         cfg.srgb = util_format_is_srgb(p_format);
+
+         for (unsigned i = 0; i < desc->nr_channels; ++i) {
+            if (desc->swizzle[i] == 0)
+               cfg.swizzle_r = i;
+            else if (desc->swizzle[i] == 1)
+               cfg.swizzle_g = i;
+            else if (desc->swizzle[i] == 2)
+               cfg.swizzle_b = i;
+            else if (desc->swizzle[i] == 3)
+               cfg.swizzle_a = i;
+         }
+
+         cfg.buffer = base_addr +
+                      ail_get_layer_offset_B(layout, layer * image->vk.samples);
+         cfg.width = layout->width_px;
+         cfg.height = layout->height_px * image->vk.samples;
+         cfg.stride = ail_get_linear_stride_B(layout, 0) - AGX_PBE_STRIDE_BIAS;
+         cfg.layers = 1;
+         cfg.levels = 1;
+      }
+      return;
+   }
 
    agx_pack(out, PBE, cfg) {
       cfg.dimension =
@@ -505,7 +583,8 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
             cfg.layers = layers;
          }
 
-         cfg.levels = image->vk.mip_levels;
+         /* A G11 uncompressed view of a compressed level is one image */
+         cfg.levels = (AGX_G11 && denom.x > 1) ? 1 : image->vk.mip_levels;
 
          if (layout->tiling == AIL_TILING_LINEAR) {
             cfg.stride =
@@ -515,7 +594,7 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
             cfg.page_aligned_layers = layout->page_aligned_layers;
          }
 
-         if (image->vk.samples > 1)
+         if (msaa)
             cfg.samples = agx_translate_sample_count(image->vk.samples);
 
          /* G11 image writes take level 0, so point at the level itself */
@@ -563,6 +642,7 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
          }
       }
    };
+
 
    /* G11 writes arrays, 3D and cubes as 2D through this buffer-like PBE, see
     * lower_g11_layered_store. The sideband gives the texel index.

@@ -110,16 +110,21 @@ static int
 agx_drm_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
                 uint32_t count)
 {
-   struct drm_asahi_vm_bind vm_bind = {
-      .num_binds = count,
-      .vm_id = dev->vm_id,
-      .userptr = (uintptr_t)ops,
-      .stride = sizeof(*ops),
-   };
+   int ret = 0;
 
-   int ret = drmIoctl(dev->fd, DRM_IOCTL_ASAHI_VM_BIND, &vm_bind);
-   if (ret) {
-      fprintf(stderr, "DRM_IOCTL_ASAHI_VM_BIND failed\n");
+   /* The A12 kernel takes at most 256 ops a call, sparse binds can be more */
+   for (uint32_t i = 0; i < count && !ret; i += 256) {
+      struct drm_asahi_vm_bind vm_bind = {
+         .num_binds = MIN2(count - i, 256),
+         .vm_id = dev->vm_id,
+         .userptr = (uintptr_t)(ops + i),
+         .stride = sizeof(*ops),
+      };
+
+      ret = drmIoctl(dev->fd, DRM_IOCTL_ASAHI_VM_BIND, &vm_bind);
+      if (ret) {
+         fprintf(stderr, "DRM_IOCTL_ASAHI_VM_BIND failed\n");
+      }
    }
 
    return ret;

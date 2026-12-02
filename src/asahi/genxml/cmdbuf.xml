@@ -326,6 +326,10 @@
     <!-- Buffer texture metadata  -->
     <field name="Buffer size (sw)" size="32" start="128" type="uint"/>
     <field name="Buffer offset (sw)" size="32" start="160" type="uint"/>
+
+    <!-- G11 multisampled colour (agx_g11_ms_layers): samples per layer, past
+         the linear layer stride -->
+    <field name="G11 samples log2 (sw)" size="2" start="190" type="uint"/>
   </struct>
 
   <enum name="Wrap">

@@ -433,6 +433,23 @@ lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr)
       access |= ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
    }
 
+   /* G11 turns coherent loads into atomics (agx_nir_lower_address.c), which
+    * must not write the read-only zero page: out of bounds reads 0 instead.
+    */
+   if (AGX_G11 && (access & ACCESS_COHERENT)) {
+      nir_def *zero = nir_imm_zero(b, intr->def.num_components,
+                                   intr->def.bit_size);
+      nir_push_if(b, valid);
+      nir_def *in = nir_load_global(
+         b, intr->def.num_components, intr->def.bit_size,
+         nir_iadd(b, intr->src[0].ssa, nir_u2u64(b, intr->src[1].ssa)),
+         .align_mul = nir_intrinsic_align_mul(intr),
+         .align_offset = nir_intrinsic_align_offset(intr), .access = access);
+      nir_pop_if(b, NULL);
+      nir_def_replace(&intr->def, nir_if_phi(b, in, zero));
+      return;
+   }
+
    nir_def *val = nir_load_global(
       b, intr->def.num_components, intr->def.bit_size,
       nir_iadd(b, base, nir_u2u64(b, offset)),
@@ -767,6 +784,55 @@ static nir_def *
 g11_bits(nir_builder *b, nir_def *x, unsigned offset, unsigned bits)
 {
    return nir_iand_imm(b, nir_ushr_imm(b, x, offset), BITFIELD_MASK(bits));
+}
+
+/*
+ * The compiler computes G11 LOD queries from derivatives (agx_nir_lower_texture)
+ * and cannot see the sampler. Clamp the level it returns to the sampler's
+ * minLod and maxLod, held as u4.6 in bits 9:0 and 19:10 of the sampler word.
+ */
+static bool
+g11_clamp_lod_query(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
+{
+   if (tex->op != nir_texop_lod)
+      return false;
+
+   b->cursor = nir_after_instr(&tex->instr);
+   nir_def *w = nir_channel(
+      b,
+      nir_build_texture_query(b, tex, nir_texop_sampler_descriptor_amd, 4,
+                              nir_type_uint32, false, false),
+      0);
+   nir_def *min_lod = nir_fmul_imm(b, nir_u2f32(b, nir_iand_imm(b, w, 0x3ff)),
+                                   1.0 / 64);
+   nir_def *max_lod = nir_fmul_imm(
+      b, nir_u2f32(b, nir_iand_imm(b, nir_ushr_imm(b, w, 10), 0x3ff)), 1.0 / 64);
+   nir_def *last = nir_fadd_imm(
+      b,
+      nir_i2f32(b, nir_build_texture_query(b, tex, nir_texop_query_levels, 1,
+                                           nir_type_int32, false, false)),
+      -1.0);
+
+   nir_def *res = nir_f2f32(b, &tex->def);
+   nir_def *level = nir_fmin(
+      b, nir_fmax(b, nir_fmin(b, nir_channel(b, res, 0), max_lod), min_lod),
+      last);
+
+   /* The mip filter (bits 28:27) picks the level: none gives 0, nearest
+    * rounds as ceil(level + 0.5) - 1. Null descriptors query 0.
+    */
+   nir_def *mip = nir_iand_imm(b, nir_ushr_imm(b, w, 27), 3);
+   nir_def *rounded = nir_fmax(
+      b, nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, level, 0.5)), -1.0),
+      nir_imm_float(b, 0.0));
+   level = nir_bcsel(b, nir_ieq_imm(b, mip, 1), rounded, level);
+   level = nir_bcsel(b, nir_ior(b, nir_ieq_imm(b, mip, 0),
+                                nir_flt_imm(b, last, 0.0)),
+                     nir_imm_float(b, 0.0), level);
+   nir_def *out = nir_f2fN(b, nir_vector_insert_imm(b, res, level, 0),
+                           tex->def.bit_size);
+   nir_def_rewrite_uses_after(&tex->def, out);
+   return true;
 }
 
 static bool
@@ -1287,6 +1353,10 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
 
    // NIR_PASS(_, nir, nir_opt_large_constants, NULL, 32);
 
+   /* Before nir_lower_memory_model drops the texel availability barriers */
+   if (AGX_G11)
+      NIR_PASS(_, nir, agx_nir_g11_coherent_image_atomics);
+
    /* Turn cache flushes into image coherency bits while we still have derefs */
    NIR_PASS(_, nir, nir_lower_memory_model);
 
@@ -1309,6 +1379,9 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    }
 
 #if AGX_G11
+   NIR_PASS(_, nir, nir_shader_tex_pass, g11_clamp_lod_query,
+            nir_metadata_control_flow, NULL);
+
    if (g11_border_samples(nir) <= 32)
       NIR_PASS(_, nir, nir_shader_tex_pass, g11_lower_border,
                nir_metadata_none, NULL);
@@ -1490,17 +1563,24 @@ hk_g11_slot(struct hk_g11_state *tab, uint8_t *n, unsigned max,
    return (*n)++;
 }
 
+struct hk_g11_handles {
+   struct hk_shader_info *info;
+   bool stores;
+};
+
 /*
  * Give each descriptor the shader reads a texture or sampler state slot
  * (hk_g11_bind_state fills them). The bindless handles stay for descriptor
- * reads such as size queries; G11 samples from the slot.
+ * reads such as size queries; G11 samples from the slot. Reads go first, in
+ * states 0-15, and image stores take the slots after them.
  */
 static bool
 hk_g11_lower_handles(nir_builder *b, nir_instr *instr, void *data)
 {
-   struct hk_shader_info *info = data;
+   struct hk_g11_handles *ctx = data;
+   struct hk_shader_info *info = ctx->info;
 
-   if (instr->type == nir_instr_type_tex) {
+   if (instr->type == nir_instr_type_tex && !ctx->stores) {
       nir_tex_instr *tex = nir_instr_as_tex(instr);
       int s = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
       bool progress = false;
@@ -1564,6 +1644,9 @@ hk_g11_lower_handles(nir_builder *b, nir_instr *instr, void *data)
       return false;
 
    bool store = intr->intrinsic == nir_intrinsic_bindless_image_store;
+   if (store != ctx->stores)
+      return false;
+
    int slot = hk_g11_slot(info->g11_tex, &info->g11_nr_tex,
                           store ? HK_G11_MAX_TEXTURES : HK_G11_MAX_READ_TEXTURES,
                           h);
@@ -1749,8 +1832,11 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
    /* Descriptor offsets must be constant to find the slot */
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_constant_folding);
-   NIR_PASS(_, nir, nir_shader_instructions_pass, hk_g11_lower_handles,
-            nir_metadata_control_flow, &shader->info);
+   for (unsigned stores = 0; stores < 2; ++stores) {
+      struct hk_g11_handles ctx = {.info = &shader->info, .stores = stores};
+      NIR_PASS(_, nir, nir_shader_instructions_pass, hk_g11_lower_handles,
+               nir_metadata_control_flow, &ctx);
+   }
 
    /* Spilled render targets follow the shader's textures */
    if (sw_stage == MESA_SHADER_FRAGMENT)

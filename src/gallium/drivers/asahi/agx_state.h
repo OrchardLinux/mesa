@@ -313,6 +313,9 @@ struct agx_uncompiled_shader {
    /* Whether the shader accesses indexed samplers via the bindless heap */
    bool uses_bindless_samplers;
 
+   /* G11: API samplers in slots 0 to 15, no txf sampler (agx_g11_samplers_from_0) */
+   bool g11_samplers_from_0;
+
    /* Set on VS, passed to FS for linkage */
    unsigned base_varying;
 

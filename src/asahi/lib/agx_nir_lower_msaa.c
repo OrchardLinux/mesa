@@ -92,6 +92,10 @@ agx_nir_wrap_per_sample_loop(nir_shader *shader, uint8_t nr_samples)
 
    /* Create a loop in the wrapped function */
    nir_loop *loop = nir_push_loop(&b);
+   /* Unrolled, G11's register allocator loses values moved into r0-r31 for
+    * image stores inside loops (agx_register_allocate g11_lower_sources)
+    */
+   loop->control = nir_loop_control_unroll;
    {
       bit = nir_load_var(&b, i);
       nir_break_if(&b, nir_uge(&b, bit, end_bit));

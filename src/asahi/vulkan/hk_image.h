@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "asahi/genxml/agx_g11.h"
 #include "asahi/layout/layout.h"
 #include "vulkan/vulkan_core.h"
 
@@ -78,6 +79,17 @@ struct hk_image {
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
+
+/*
+ * G11 multisampled colour, as in GL (agx_g11_ms_layers): a linear 2D array
+ * of single-sampled layers, layer * samples + sample. Shaders read it as an
+ * array and write it as one tall image. Depth and stencil keep ZLS's layout.
+ */
+static inline bool
+hk_g11_ms_layers(unsigned samples, VkFormat format)
+{
+   return AGX_G11 && samples > 1 && !vk_format_is_depth_or_stencil(format);
+}
 
 static inline uint64_t
 hk_image_plane_base_address(const struct hk_image_plane *plane)

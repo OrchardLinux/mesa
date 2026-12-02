@@ -621,6 +621,25 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
    if (bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SHARED))
       create_flags |= AGX_BO_SHAREABLE;
 
+   /* GPU memory is pinned and shared with the CPU. On a 4 GB phone a 16384^2
+    * WebGL canvas (1 GB colour, 1.3 GB depth/stencil) swapped everything out
+    * and got processes killed. Failing instead lets Firefox retry smaller.
+    */
+   uint64_t ram;
+   if (os_get_total_physical_memory(&ram) && nresource->layout.size_B > ram / 4) {
+      FREE(nresource);
+      return NULL;
+   }
+
+   /* G11 renders over 8192x4096 pixels wedge the firmware (the kernel rejects
+    * them), so do not make targets that big. Callers retry smaller.
+    */
+   if (AGX_G11 && (bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL)) &&
+       (uint64_t)templ->width0 * templ->height0 > 8192 * 4096) {
+      FREE(nresource);
+      return NULL;
+   }
+
    nresource->bo =
       agx_bo_create(dev, nresource->layout.size_B, 0, create_flags, label);
 
@@ -2163,8 +2182,12 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
 
    caps->query_pipeline_statistics_single = true;
 
-   caps->max_texture_2d_size = 16384;
-   caps->max_texture_cube_levels = 15; /* Max 16384x16384 */
+   /* G11 renders to 16384 wide wedge the firmware (8192x4096 works), and GL
+    * ties render and viewport size to this. A 16384^2 RGBA texture is 1 GB
+    * on a 4 GB phone anyway.
+    */
+   caps->max_texture_2d_size = AGX_G11 ? 8192 : 16384;
+   caps->max_texture_cube_levels = AGX_G11 ? 14 : 15;
    caps->max_texture_3d_levels = 12;   /* Max 2048x2048x2048 */
 
    caps->fs_coord_origin_upper_left = true;

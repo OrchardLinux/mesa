@@ -59,6 +59,12 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
             layer_count = vk_image_subresource_layer_count(&image->vk, range);
          }
 
+         /* A layer per sample, see hk_g11_ms_layers */
+         if (hk_g11_ms_layers(image->vk.samples, image->vk.format)) {
+            base_array_layer *= image->vk.samples;
+            layer_count *= image->vk.samples;
+         }
+
          enum pipe_format format = view_format ? view_format : layout->format;
          bool stencil = format == PIPE_FORMAT_S8_UINT;
 
