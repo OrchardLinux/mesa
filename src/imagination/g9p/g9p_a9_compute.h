@@ -237,6 +237,63 @@ a9_spill_shared(nir_builder *b, nir_intrinsic_instr *in, void *data)
 }
 
 
+/* spread the low 16 bits of v to the even bit positions (pvr_arch_g5p_layout.c g5p_spread()) */
+static nir_def *
+a9_spread(nir_builder *b, nir_def *v)
+{
+   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 8)), 0x00ff00ff);
+   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 4)), 0x0f0f0f0f);
+   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 2)), 0x33333333);
+   return nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 1)), 0x55555555);
+}
+
+/* An image atomic on a 32-bit 2D, 2D-array or cube storage image: no A9 image atomic is known, so it is a
+ * device atomic on the texel's address, the image's base (G9P_IMAGE_BASE) + layer * layer stride + its
+ * rectangular Morton index * 4 (pvr_arch_g5p_layout.c g5p_twiddle2d(): y in bit 0 for the shorter side's
+ * bits, the rest of the longer side above), the Morton bits and the stride from G9P_IMAGE_INFO. */
+static bool
+a9_lower_image_atomic(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   if (in->intrinsic != nir_intrinsic_image_deref_atomic && in->intrinsic != nir_intrinsic_image_deref_atomic_swap)
+      return false;
+   if (getenv("G5P_NO_IMAGE_ATOMIC"))
+      return false;
+   nir_deref_instr *deref = nir_src_as_deref(in->src[0]);
+   nir_variable *v = deref ? nir_deref_instr_get_variable(deref) : NULL;
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
+   if (!v || deref->deref_type != nir_deref_type_var || v->data.binding >= 256 || v->data.descriptor_set >= 4 ||
+       in->def.bit_size != 32 || (dim != GLSL_SAMPLER_DIM_2D && dim != GLSL_SAMPLER_DIM_CUBE))
+      return false;
+   const enum pipe_format f = v->data.image.format;
+   if (f != PIPE_FORMAT_R32_UINT && f != PIPE_FORMAT_R32_SINT && f != PIPE_FORMAT_NONE)
+      return false;
+   b->cursor = nir_before_instr(&in->instr);
+   const unsigned binding = v->data.descriptor_set << 16 | v->data.binding;
+   nir_def *c = in->src[1].ssa;
+   nir_def *x = nir_channel(b, c, 0), *y = nir_channel(b, c, 1);
+   nir_def *layer = (nir_intrinsic_image_array(in) || dim == GLSL_SAMPLER_DIM_CUBE) ? nir_channel(b, c, 2)
+                                                                                    : nir_imm_int(b, 0);
+   nir_def *info_idx = nir_vulkan_resource_index(b, 2, 32, nir_imm_int(b, 0), .desc_set = G9P_IMAGE_INFO,
+                                                 .binding = binding, .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+   nir_def *info = nir_load_ssbo(b, 2, 32, info_idx, nir_imm_int(b, 0), .align_mul = 8, .align_offset = 0);
+   nir_def *bits = nir_channel(b, info, 0), *stride = nir_channel(b, info, 1);
+   nir_def *mask = nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), bits), -1);
+   nir_def *morton = nir_ior(b, nir_ior(b, nir_ishl_imm(b, a9_spread(b, nir_iand(b, x, mask)), 1),
+                                        a9_spread(b, nir_iand(b, y, mask))),
+                             nir_ishl(b, nir_iand(b, nir_ior(b, x, y), nir_inot(b, mask)), bits));
+   nir_def *offset = nir_iadd(b, nir_imul(b, layer, stride), nir_ishl_imm(b, morton, 2));
+   nir_def *base_idx = nir_vulkan_resource_index(b, 2, 32, nir_imm_int(b, 0), .desc_set = G9P_IMAGE_BASE,
+                                                 .binding = binding, .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+   nir_def *r;
+   if (in->intrinsic == nir_intrinsic_image_deref_atomic_swap)
+      r = nir_ssbo_atomic_swap(b, 32, base_idx, offset, in->src[3].ssa, in->src[4].ssa,
+                               .atomic_op = nir_intrinsic_atomic_op(in));
+   else
+      r = nir_ssbo_atomic(b, 32, base_idx, offset, in->src[3].ssa, .atomic_op = nir_intrinsic_atomic_op(in));
+   nir_def_replace(&in->def, r);
+   return true;
+}
+
 bool g9p_a9_compile_compute(nir_shader *nir, struct g9p_shader *out, void *mem_ctx)
 {
    nir->options = &nir_options_a9;
@@ -251,6 +308,7 @@ bool g9p_a9_compile_compute(nir_shader *nir, struct g9p_shader *out, void *mem_c
             nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, a9_pack_image_store,
             nir_metadata_control_flow, NULL);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, a9_lower_image_atomic, nir_metadata_none, NULL);
    NIR_PASS(_, nir, nir_lower_alu);
    /* lower_front() already allocated and lowered shared variables. Doing
     * it again double-counts the allocation after addresses became explicit. */
