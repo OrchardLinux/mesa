@@ -153,8 +153,14 @@ pvr_g5p_image_layout(struct pvr_image *image, unsigned stride_align)
       for (uint32_t l = 0; l < MAX2(chain, image->vk.mip_levels); l++) {
          uint32_t ew = DIV_ROUND_UP(u_minify(pw, l), bw), eh = DIV_ROUND_UP(u_minify(ph, l), bh);
          if (pow2_blocks) {
-            ew = util_next_power_of_two(ew);
-            eh = util_next_power_of_two(eh);
+            /* Per side: a power-of-two block side (4, 8) divides the power-of-two texel side; any other
+             * block side (5, 6, 10, 12) takes the next power of two of ceil(level side / block side), the
+             * level side minified from the image's own size. Found on the device: ASTC 5x4..8x6 sRGB copies
+             * and samples at levels >= 1 matched only this (152 GLES3.1 cases), and no linear case changed. */
+            ew = util_is_power_of_two_nonzero(bw) ? DIV_ROUND_UP(u_minify(pw, l), bw)
+                                                  : util_next_power_of_two(DIV_ROUND_UP(u_minify(image->vk.extent.width, l), bw));
+            eh = util_is_power_of_two_nonzero(bh) ? DIV_ROUND_UP(u_minify(ph, l), bh)
+                                                  : util_next_power_of_two(DIV_ROUND_UP(u_minify(image->vk.extent.height, l), bh));
          }
          const VkDeviceSize level_size = (VkDeviceSize)cpp * ew * eh;
 
