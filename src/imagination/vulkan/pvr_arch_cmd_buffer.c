@@ -5895,6 +5895,9 @@ static inline void pvr_cmd_buffer_state_from_render_pass_inheritance(
    state->render_pass_info.subpass_idx = inheritance_info->subpass;
    state->render_pass_info.isp_userpass =
       pass->subpasses[inheritance_info->subpass].isp_userpass;
+   /* the hardware render the subpass belongs to, as vkCmdNextSubpass sets it */
+   state->render_pass_info.current_hw_subpass =
+      pass->hw_setup->subpass_map[inheritance_info->subpass].render;
 }
 
 VkResult
