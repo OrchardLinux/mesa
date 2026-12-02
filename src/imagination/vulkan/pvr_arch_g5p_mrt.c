@@ -14,6 +14,7 @@
 
 #include "util/log.h"
 #include "vk_enum_to_str.h"
+#include "vk_format.h"
 #include "vk_log.h"
 
 #include "g5p_mrt_out.h"
@@ -28,6 +29,23 @@
 #include "pvr_pass.h"
 #include "pvr_g5p_shader_dump.h"
 
+
+/* Colour formats rendered by the two-word packed-f16 fragment output (four
+ * f16 halves in o(2t)..o(2t+1), packed per target by its own PBE state).
+ * Apple's A9 compiler uses this uniform two-word per-target layout for BGRA8,
+ * RGBA8, sRGB, RGB10A2, RGBA16F, R8, RG8, R16F, RG16F and RG11B10F
+ * (gles3-tex.md §1.2; gles3-continued107.md §0.3 mixed-format MRT witness). */
+static bool
+g5p_mrt_f16_format_ok(VkFormat format)
+{
+   uint32_t key;
+   bool srgb;
+
+   return format != VK_FORMAT_R32_SFLOAT &&
+          pvr_g5p_format_pbe(format, &key, &srgb) &&
+          !pvr_g5p_raw32_kind(format) &&
+          !vk_format_is_int(format);
+}
 
 /* Two 32-bit integer targets of one format (dEQP's ShaderExecutor: a mat2xN
  * output's columns, modf's two results): the raw32 output's four words each,
@@ -71,10 +89,16 @@ PVR_PER_ARCH(g5p_mrt_pipeline_check)(struct pvr_device *device, unsigned n, cons
       if (n > 2 && pvr_g5p_raw32_kind(formats[i]))
          return G5P_REFUSE(device, "%u colour attachments of %s: %s", n, vk_Format_to_str(formats[i]),
                                G5P_MRT_RAW32_WIDE);
-      if (!pvr_g5p_mrt_format_ok(formats[i]) || formats[i] != formats[0])
-         return G5P_REFUSE(device, "colour attachment %u of %u is %s, attachment 0 %s: %s", i, n,
-                               vk_Format_to_str(formats[i]), vk_Format_to_str(formats[0]),
-                               g5p_mrt_refusal_str(G5P_MRT_MIXED_FORMATS));
+      if (n > 4) {
+         /* 5..8 compact UNORM8 targets: shader packs one homogeneous byte order */
+         if (!pvr_g5p_mrt_format_ok(formats[i]) || formats[i] != formats[0])
+            return G5P_REFUSE(device, "colour attachment %u of %u is %s, attachment 0 %s: %s", i, n,
+                              vk_Format_to_str(formats[i]), vk_Format_to_str(formats[0]),
+                              g5p_mrt_refusal_str(G5P_MRT_MIXED_FORMATS));
+      } else if (!g5p_mrt_f16_format_ok(formats[i])) {
+         return G5P_REFUSE(device, "colour attachment %u of %u is %s: not a two-word f16 MRT format", i, n,
+                           vk_Format_to_str(formats[i]));
+      }
    }
    return VK_SUCCESS;
 }
@@ -135,10 +159,17 @@ PVR_PER_ARCH(g5p_mrt_pass_check)(struct pvr_cmd_buffer *cmd_buffer,
       if (!pair && n > 2 && pvr_g5p_raw32_kind(iview[t]->vk.format))
          return G5P_REFUSE(cmd_buffer, "%u colour targets of %s: %s", n, vk_Format_to_str(iview[t]->vk.format),
                                G5P_MRT_RAW32_WIDE);
-      if (!pair && (!pvr_g5p_mrt_format_ok(iview[t]->vk.format) || iview[t]->vk.format != iview[0]->vk.format))
-         return G5P_REFUSE(cmd_buffer, "colour target %u of %u is %s, target 0 %s: %s", t, n,
-                               vk_Format_to_str(iview[t]->vk.format), vk_Format_to_str(iview[0]->vk.format),
-                               g5p_mrt_refusal_str(G5P_MRT_MIXED_FORMATS));
+      if (!pair) {
+         if (n > 4) {
+            if (!pvr_g5p_mrt_format_ok(iview[t]->vk.format) || iview[t]->vk.format != iview[0]->vk.format)
+               return G5P_REFUSE(cmd_buffer, "colour target %u of %u is %s, target 0 %s: %s", t, n,
+                                 vk_Format_to_str(iview[t]->vk.format), vk_Format_to_str(iview[0]->vk.format),
+                                 g5p_mrt_refusal_str(G5P_MRT_MIXED_FORMATS));
+         } else if (!g5p_mrt_f16_format_ok(iview[t]->vk.format)) {
+            return G5P_REFUSE(cmd_buffer, "colour target %u of %u is %s: not a two-word f16 MRT format", t, n,
+                              vk_Format_to_str(iview[t]->vk.format));
+         }
+      }
       const VkSampleCountFlagBits expected_samples = ms4 ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT;
       if (iview[t]->vk.base_mip_level || iview[t]->vk.layer_count != 1 || image->vk.samples != expected_samples)
          return G5P_REFUSE(cmd_buffer, "colour target %u of %u: mip %u, %u layers, %u samples (one level, one layer, "

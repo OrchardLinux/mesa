@@ -1432,10 +1432,10 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
    if (nt == 4 && n == 3 && g->samples != 4) {
       uint32_t key;
       bool srgb;
-      if (!g5p_pbe_key(first_format, &key, &srgb))
-         return G5P_REFUSE(cmd_buffer, "the padding target's %s key", vk_Format_to_str(first_format));
+      if (!g5p_pbe_key(VK_FORMAT_R8_UNORM, &key, &srgb))
+         return G5P_REFUSE(cmd_buffer, "the padding target's R8 key");
       g5p_pbe_encode(pbe[3], key, srgb, p->null_rt->dev_addr.addr, G5P_NULL_RT_SIDE, G5P_NULL_RT_SIDE,
-                     G5P_NULL_RT_PITCH4);
+                     G5P_NULL_RT_PITCH);
    }
    /* A render area smaller than the attachment: every tile runs the
     * background and is stored, so the tiles outside the area must load what
