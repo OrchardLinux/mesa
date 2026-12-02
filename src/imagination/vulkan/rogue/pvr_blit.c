@@ -475,6 +475,13 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
                                        region->dstSubresource.aspectMask),
                                     region->dstSubresource.aspectMask);
 
+         /* A source whose slices are addressed (not a 3D-twiddled surface,
+          * e.g. G5P's sliced 3D images): each destination slice's source
+          * slice is floor() of the depth position, from the setup's slice.
+          */
+         const pvr_dev_addr_t src_base = src_surface.dev_addr;
+         float src_depth = initial_depth_offset;
+
          for (uint32_t dst_z = min_dst_z; dst_z < max_dst_z; dst_z++) {
             struct pvr_transfer_cmd *transfer_cmd;
             VkResult result;
@@ -507,8 +514,9 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
             if (src_surface.mem_layout == PVR_MEMLAYOUT_3DTWIDDLED) {
                src_surface.z_position += z_slice_stride;
             } else {
-               src_surface.dev_addr.addr +=
-                  src_info.depthPitch * ((uint32_t)z_slice_stride);
+               src_depth += z_slice_stride;
+               const int64_t slice = (int64_t)floorf(src_depth) - (int64_t)floorf(initial_depth_offset);
+               src_surface.dev_addr.addr = src_base.addr + (int64_t)src_info.depthPitch * slice;
             }
 
             if (dst_surface.mem_layout == PVR_MEMLAYOUT_3DTWIDDLED)
