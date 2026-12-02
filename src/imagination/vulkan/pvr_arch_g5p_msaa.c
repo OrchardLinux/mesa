@@ -95,6 +95,10 @@ PVR_PER_ARCH(g5p_msaa_admit)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr
       return VK_SUCCESS;
    if (hw_render->sample_count != 4)
       return G5P_REFUSE(cmd_buffer, "%u samples (1 and 4 are built)", hw_render->sample_count);
+   /* 4x depth/stencil-only (or no-store) pass: resolved into the 16x16 null
+    * colour target in g5p_job_init(), matching the 1x null_target path. */
+   if (!hw_render->eot_surface_count)
+      return VK_SUCCESS;
 
    struct pvr_g5p_msaa_plan plan;
    if (!pvr_arch_g5p_msaa_build_plan(hw_render, &plan))

@@ -1062,7 +1062,7 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
    if (admit != VK_SUCCESS)
       return admit;
    g->samples = MAX2(hw_render->sample_count, 1);
-   if (null_target && g->samples != 1)
+   if (null_target && g->samples != 1 && g->samples != 4)
       return G5P_REFUSE(cmd_buffer, "a %u-sample render without colour attachments", g->samples);
    struct pvr_g5p_msaa_plan ms_plan = { 0 };
    if (!null_target && g->samples == 4 && !pvr_arch_g5p_msaa_build_plan(hw_render, &ms_plan))
@@ -1158,10 +1158,26 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
    if (null_target) {
       uint32_t key;
       bool srgb;
-      if (!g5p_pbe_key(VK_FORMAT_R8_UNORM, &key, &srgb))
-         return G5P_REFUSE(cmd_buffer, "the null colour target's R8 key");
-      g5p_pbe_encode(pbe[0], key, srgb, p->null_rt->dev_addr.addr, G5P_NULL_RT_SIDE, G5P_NULL_RT_SIDE,
-                     G5P_NULL_RT_PITCH);
+      if (g->samples == 4) {
+         /* 4x depth/stencil-only (or no-store) pass: resolve one 16x16 BGRA8
+          * target into null_rt (1024 bytes, 64-byte aligned), matching the
+          * hardware-proven msaa4-resolve pass shape (1c 05 EOT, PBE resolve,
+          * sample-rate clear kick). */
+         if (!g5p_pbe_key(VK_FORMAT_B8G8R8A8_UNORM, &key, &srgb))
+            return G5P_REFUSE(cmd_buffer, "the 4x null colour target's BGRA8 key");
+         g5p_pbe_encode(pbe[0], key, srgb, p->null_rt->dev_addr.addr, G5P_NULL_RT_SIDE, G5P_NULL_RT_SIDE,
+                        G5P_NULL_RT_PITCH4);
+         pvr_g5p_msaa_pbe_resolve(pbe[0]);
+         ms_pbe_halves[0] = 0;
+         ms_store_mask = 0;
+         ms_emits = 1;
+         g->msaa_resolve = true;
+      } else {
+         if (!g5p_pbe_key(VK_FORMAT_R8_UNORM, &key, &srgb))
+            return G5P_REFUSE(cmd_buffer, "the null colour target's R8 key");
+         g5p_pbe_encode(pbe[0], key, srgb, p->null_rt->dev_addr.addr, G5P_NULL_RT_SIDE, G5P_NULL_RT_SIDE,
+                        G5P_NULL_RT_PITCH);
+      }
       g->width = info->rstate->width;
       g->height = info->rstate->height;
    }
