@@ -845,6 +845,7 @@ g5p_pipeline_build(struct pvr_device *device, const VkGraphicsPipelineCreateInfo
       switch (u->kind) {
       case PCO_G5P_UPLOAD_IMAGE:
       case PCO_G5P_UPLOAD_SAMPLER:
+      case PCO_G5P_UPLOAD_FETCH_SAMPLER:
       case PCO_G5P_UPLOAD_IMAGE_SIZE:
       case PCO_G5P_UPLOAD_BLEND_CONSTANTS:
       case PCO_G5P_UPLOAD_SAMPLER_META:
@@ -906,6 +907,7 @@ g5p_pipeline_build(struct pvr_device *device, const VkGraphicsPipelineCreateInfo
       const struct pco_g5p_upload *u = &fs->uploads[i];
       bool copy = fs->num_uploads > 12 &&
                   (u->kind == PCO_G5P_UPLOAD_IMAGE || u->kind == PCO_G5P_UPLOAD_SAMPLER ||
+                   u->kind == PCO_G5P_UPLOAD_FETCH_SAMPLER ||
                    u->kind == PCO_G5P_UPLOAD_IMAGE_SIZE || u->kind == PCO_G5P_UPLOAD_BLEND_CONSTANTS ||
                    u->kind == PCO_G5P_UPLOAD_SAMPLER_META);
       if (u->common + u->dwords > ARRAY_SIZE(cpu))
@@ -2112,6 +2114,20 @@ fs_uploads(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g5p_pipeline *g, 
          copied[i] = true;
          continue;
       }
+      case PCO_G5P_UPLOAD_FETCH_SAMPLER: {
+         if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g4p)) {
+            if (u->dwords != 4)
+               return G5P_REFUSE(cmd_buffer, "A8 fetch sampler of %u dwords", u->dwords);
+            pvr_g5p_a8_fetch_sampler(out, NULL, 0);
+         } else {
+            if (u->dwords != 2)
+               return G5P_REFUSE(cmd_buffer, "A9 fetch sampler of %u dwords", u->dwords);
+            const uint64_t policy = pvr_g5p_fetch_sampler_word();
+            memcpy(out, &policy, sizeof(policy));
+         }
+         copied[i] = true;
+         continue;
+      }
       case PCO_G5P_UPLOAD_PUSH:
          /* the bytes the program reads, as they are now (a copy per draw) */
          if (u->offset + bytes > PVR_MAX_PUSH_CONSTANTS_SIZE)
@@ -2210,6 +2226,15 @@ fs_uploads(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g5p_pipeline *g, 
          break;
       }
       case PCO_G5P_UPLOAD_SAMPLER:
+         /* the A8's texelFetch drawn as a sample on a standalone SAMPLED_IMAGE has no descriptor sampler */
+         if ((u->offset & PCO_G5P_UPLOAD_SAMPLER_FETCH) && u->dwords == 4 &&
+             lb->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
+            if (u->offset & PCO_G5P_UPLOAD_SAMPLER_READ)
+               pvr_g5p_a8_read_sampler(out);
+            else
+               pvr_g5p_a8_fetch_sampler(out, NULL, (u->offset >> PCO_G5P_UPLOAD_SAMPLER_FETCH_LEVEL_SHIFT) & 0xf);
+            break;
+         }
          /* a combined descriptor's sampler is at +32 (the upload's offset),
           * a standalone sampler's at +0 */
          if (lb->type != VK_DESCRIPTOR_TYPE_SAMPLER)
