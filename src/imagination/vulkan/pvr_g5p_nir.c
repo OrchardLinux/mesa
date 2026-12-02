@@ -668,6 +668,9 @@ split_dyn_ubo(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+/* the stage being compiled's specialization constants (compile_stage()) */
+static thread_local const VkSpecializationInfo *g5p_spec_info;
+
 /* SPIR-V -> optimised NIR (the ICD's g5p_nir()) */
 static nir_shader *
 g5p_nir(const uint32_t *spv, size_t words, mesa_shader_stage stage, const char *entry)
@@ -690,8 +693,11 @@ g5p_nir(const uint32_t *spv, size_t words, mesa_shader_stage stage, const char *
       .skip_os_break_in_debug_build = true,
    };
    opts.workarounds.force_exact_glsl_fma = true;
-   nir_shader *nir = spirv_to_nir(spv, words, NULL, stage, entry, &opts,
+   struct nir_spirv_specialization *spec = vk_spec_info_to_nir_spirv(g5p_spec_info);
+   g5p_spec_info = NULL; /* consumed: a later compile on this thread brings its own */
+   nir_shader *nir = spirv_to_nir(spv, words, spec, stage, entry, &opts,
       stage == MESA_SHADER_VERTEX ? &g5p_vertex_options : &g5p_options);
+   vtn_free_specialization(spec);
    if (!nir)
       return NULL;
    return g5p_nir_prepare(nir);
@@ -1296,10 +1302,8 @@ compile_stage(const VkPipelineShaderStageCreateInfo *stage_info, bool half_outpu
       snprintf(out->refusal, sizeof(out->refusal), "a %#x stage (vertex and fragment only)", stage_info->stage);
       return false;
    }
-   if (stage_info->pSpecializationInfo && stage_info->pSpecializationInfo->mapEntryCount) {
-      snprintf(out->refusal, sizeof(out->refusal), "specialization constants");
-      return false;
-   }
+   /* specialization constants: spirv_to_nir() takes them (g5p_nir()) */
+   g5p_spec_info = stage_info->pSpecializationInfo;
 
    /* the SPIR-V words: the module's, or an inline module (maintenance5); or the driver's own NIR (an internal
     * module, vk_shader_module_handle_from_nir(): the clear quad's stages) */
