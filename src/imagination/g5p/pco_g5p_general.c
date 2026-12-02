@@ -7138,9 +7138,115 @@ lower_half_packing(nir_builder *b, nir_instr *instr, void *data)
  * the compare result of each texel; textureGatherOffsets takes the k-th
  * offset for the k-th texel. 2D and 2D arrays. Port of the A8 driver's
  * apple_lower_tg4 (iPhone 6, GLES3.1 texture.gather basic 2d passes). */
+/* A cube gather: the face of the direction (the major axis), the four
+ * texel centres of the footprint on that face, each turned back into a
+ * direction and sampled at level 0 (a centre past the face's edge is a
+ * direction into the neighbouring face). */
+static nir_def *cube_dir(nir_builder *b, nir_def *face, nir_def *sc, nir_def *tc)
+{
+   nir_def *one = nir_imm_float(b, 1.0f), *mone = nir_imm_float(b, -1.0f);
+   nir_def *nsc = nir_fneg(b, sc), *ntc = nir_fneg(b, tc);
+   /* faces 0..5: +x -x +y -y +z -z (the inverse of the face coordinate selection) */
+   nir_def *d[6] = {
+      nir_vec3(b, one, ntc, nsc), nir_vec3(b, mone, ntc, sc), nir_vec3(b, sc, one, tc),
+      nir_vec3(b, sc, mone, ntc), nir_vec3(b, sc, ntc, one), nir_vec3(b, nsc, ntc, mone),
+   };
+   nir_def *r = d[5];
+   for (int f = 4; f >= 0; f--)
+      r = nir_bcsel(b, nir_ieq_imm(b, face, f), d[f], r);
+   return r;
+}
+
+static bool lower_tg4_cube(nir_builder *b, nir_tex_instr *tex)
+{
+   const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if (ci < 0 || tex->is_array || nir_tex_instr_has_explicit_tg4_offsets(tex) ||
+       nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
+       nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
+      return false;
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *c = tex->src[ci].src.ssa;
+   nir_def *x = nir_channel(b, c, 0), *y = nir_channel(b, c, 1), *z = nir_channel(b, c, 2);
+   nir_def *ax = nir_fabs(b, x), *ay = nir_fabs(b, y), *az = nir_fabs(b, z);
+   nir_def *is_x = nir_iand(b, nir_fge(b, ax, ay), nir_fge(b, ax, az));
+   nir_def *is_y = nir_iand(b, nir_inot(b, is_x), nir_fge(b, ay, az));
+   nir_def *xpos = nir_fge_imm(b, x, 0.0f), *ypos = nir_fge_imm(b, y, 0.0f), *zpos = nir_fge_imm(b, z, 0.0f);
+   nir_def *face = nir_bcsel(b, is_x, nir_bcsel(b, xpos, nir_imm_int(b, 0), nir_imm_int(b, 1)),
+                             nir_bcsel(b, is_y, nir_bcsel(b, ypos, nir_imm_int(b, 2), nir_imm_int(b, 3)),
+                                       nir_bcsel(b, zpos, nir_imm_int(b, 4), nir_imm_int(b, 5))));
+   nir_def *ma = nir_bcsel(b, is_x, ax, nir_bcsel(b, is_y, ay, az));
+   /* sc, tc per face (the cube face selection table) */
+   nir_def *sc = nir_bcsel(b, is_x, nir_bcsel(b, xpos, nir_fneg(b, z), z),
+                           nir_bcsel(b, is_y, x, nir_bcsel(b, zpos, x, nir_fneg(b, x))));
+   nir_def *tc = nir_bcsel(b, is_x, nir_fneg(b, y),
+                           nir_bcsel(b, is_y, nir_bcsel(b, ypos, z, nir_fneg(b, z)), nir_fneg(b, y)));
+   nir_def *s = nir_fmul_imm(b, nir_fadd_imm(b, nir_fdiv(b, sc, ma), 1.0f), 0.5f);
+   nir_def *t = nir_fmul_imm(b, nir_fadd_imm(b, nir_fdiv(b, tc, ma), 1.0f), 0.5f);
+
+   unsigned nres = 0;
+   for (unsigned i = 0; i < tex->num_srcs; i++)
+      nres += tex->src[i].src_type == nir_tex_src_texture_deref || tex->src[i].src_type == nir_tex_src_sampler_deref;
+   nir_tex_instr *q = nir_tex_instr_create(b->shader, nres + 1);
+   q->op = nir_texop_txs;
+   q->sampler_dim = GLSL_SAMPLER_DIM_CUBE;
+   q->dest_type = nir_type_int32;
+   q->texture_index = tex->texture_index;
+   q->sampler_index = tex->sampler_index;
+   unsigned qn = 0;
+   for (unsigned i = 0; i < tex->num_srcs; i++)
+      if (tex->src[i].src_type == nir_tex_src_texture_deref || tex->src[i].src_type == nir_tex_src_sampler_deref)
+         q->src[qn++] = nir_tex_src_for_ssa(tex->src[i].src_type, tex->src[i].src.ssa);
+   q->src[qn++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
+   nir_def_init(&q->instr, &q->def, 2, 32);
+   nir_builder_instr_insert(b, &q->instr);
+   nir_def *size = nir_i2f32(b, nir_channel(b, &q->def, 0));
+   nir_def *i0 = nir_ffloor(b, nir_fadd_imm(b, nir_fmul(b, s, size), -0.5f));
+   nir_def *j0 = nir_ffloor(b, nir_fadd_imm(b, nir_fmul(b, t, size), -0.5f));
+   static const int d[4][2] = { { 0, 1 }, { 1, 1 }, { 1, 0 }, { 0, 0 } };
+   nir_def *chans[4];
+   for (unsigned k = 0; k < 4; k++) {
+      /* a texel past the face's edge: its centre's direction is past the edge too, and the cube sample
+       * takes it from the neighbouring face (seamless); corners stay ambiguous */
+      nir_def *i = nir_fadd_imm(b, i0, d[k][0]);
+      nir_def *j = nir_fadd_imm(b, j0, d[k][1]);
+      nir_def *ks = nir_fadd_imm(b, nir_fdiv(b, nir_fmul_imm(b, nir_fadd_imm(b, i, 0.5f), 2.0f), size), -1.0f);
+      nir_def *kt = nir_fadd_imm(b, nir_fdiv(b, nir_fmul_imm(b, nir_fadd_imm(b, j, 0.5f), 2.0f), size), -1.0f);
+      nir_def *dir = cube_dir(b, face, ks, kt);
+      unsigned nkeep = 0;
+      for (unsigned i2 = 0; i2 < tex->num_srcs; i2++)
+         nkeep += tex->src[i2].src_type != nir_tex_src_coord;
+      nir_tex_instr *tt = nir_tex_instr_create(b->shader, nkeep + 2);
+      tt->op = nir_texop_txl;
+      tt->sampler_dim = GLSL_SAMPLER_DIM_CUBE;
+      tt->is_shadow = tex->is_shadow;
+      tt->is_new_style_shadow = tex->is_shadow;
+      tt->coord_components = 3;
+      tt->dest_type = tex->dest_type;
+      tt->texture_index = tex->texture_index;
+      tt->sampler_index = tex->sampler_index;
+      tt->backend_flags = tex->backend_flags;
+      unsigned n = 0;
+      for (unsigned i2 = 0; i2 < tex->num_srcs; i2++)
+         if (tex->src[i2].src_type != nir_tex_src_coord)
+            tt->src[n++] = nir_tex_src_for_ssa(tex->src[i2].src_type, tex->src[i2].src.ssa);
+      tt->src[n++] = nir_tex_src_for_ssa(nir_tex_src_coord, dir);
+      tt->src[n++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(b, 0.0f));
+      nir_def_init(&tt->instr, &tt->def, tex->is_shadow ? 1 : 4, tex->def.bit_size);
+      nir_builder_instr_insert(b, &tt->instr);
+      chans[k] = tex->is_shadow ? nir_channel(b, &tt->def, 0) : nir_channel(b, &tt->def, tex->component);
+   }
+   nir_def_replace(&tex->def, nir_vec(b, chans, 4));
+   return true;
+}
+
 static bool lower_tg4(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
 {
-   if (tex->op != nir_texop_tg4 || tex->sampler_dim != GLSL_SAMPLER_DIM_2D || getenv("G5P_NOGATHER"))
+   if (tex->op != nir_texop_tg4 || getenv("G5P_NOGATHER"))
+      return false;
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
+      return lower_tg4_cube(b, tex);
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D)
       return false;
    const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    if (ci < 0 || nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
