@@ -1273,6 +1273,10 @@ g5p_lod_bias_capture(struct pvr_device *device, const VkGraphicsPipelineCreateIn
          *why = "the pipeline's stages are the driver's NIR (no SPIR-V kept)";
          return VK_SUCCESS;
       }
+      if (st[k]->pSpecializationInfo && st[k]->pSpecializationInfo->mapEntryCount) {
+         *why = "the pipeline's stages take specialization constants (not kept)";
+         return VK_SUCCESS;
+      }
    }
    struct pvr_g5p_lod_bias_src *src =
       vk_zalloc(&device->vk.alloc, sizeof(*src), 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
@@ -1291,7 +1295,7 @@ g5p_lod_bias_capture(struct pvr_device *device, const VkGraphicsPipelineCreateIn
       src->stage[k] = (VkPipelineShaderStageCreateInfo){ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                          .pNext = &src->module[k], .stage = st[k]->stage,
                                                          .pName = name,
-                                                         /* specialization constants are refused at creation */
+                                                         /* stages with specialization constants are not kept */
                                                          .pSpecializationInfo = NULL };
       if (!words || !name) {
          g5p_lod_bias_src_free(device, src);
