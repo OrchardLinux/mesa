@@ -10693,6 +10693,14 @@ static void pvr_insert_transparent_obj(struct pvr_cmd_buffer *const cmd_buffer,
    struct pvr_csb *csb = &sub_cmd->control_stream;
    struct pvr_suballoc_bo *ppp_bo;
 
+   /* G5P: Rogue's transparent object (its PPP state and the Rogue nop
+    * program) in an A9 control stream hangs the GPU. The A9 runs a render's
+    * draws in order, and reads of the render's own attachments (input
+    * attachments, framebuffer fetch) are not built, so there are no tags to
+    * flush for. */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p))
+      return;
+
    assert(clear.requires_pds_state);
 
    /* Patch the template. */

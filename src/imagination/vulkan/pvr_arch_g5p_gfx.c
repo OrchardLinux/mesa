@@ -2386,6 +2386,8 @@ PVR_PER_ARCH(g5p_cmd_draw)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g
    result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_GRAPHICS);
    if (result != VK_SUCCESS)
       return result;
+   /* the render has a draw (upstream's draw path, which marks it, is not taken) */
+   cs->current_sub_cmd->gfx.empty_cmd = false;
    /* Reserve one full CSB block for the next draw and end-of-pass words.
     * A G5P draw emits < 256 bytes of VDM (PPP payloads live elsewhere).
     * Counting full blocks overestimates the flattened length, including
