@@ -267,6 +267,14 @@ struct gctx {
    bool compact_vs; /* last retry: compact movable bank1 values between instructions */
    bool vs_bank0;   /* VS pressure retry: temps in bank 0, outputs in bank 1 (vs-two-bank-allocator.md) */
    bool vs_evict;   /* last VS retry: held bank-1 values move to bank 0 to keep room for bank-1-only forms */
+   /* vs_evict, inside one qualified vertex texture (vtex_lend_run()): bank-1 registers lent to the recipe; their
+    * values wait in bank 0 and return before the next instruction */
+   bool vtex_lend;
+   nir_tex_instr *vtex_tex; /* the texture whose recipe borrows them */
+   unsigned vtex_park_need; /* bank-0 registers the result's components are parked in */
+   unsigned nvtex_lent;
+   uint64_t vtex_lent_mask; /* the lent bank-1 registers: neither lent again nor evicted until returned */
+   struct { uint8_t bank1, bank0; } vtex_lent[NUM_DWORDS];
    nir_intrinsic_instr *vend_store; /* eager: the output component written by the final vend */
    unsigned vend_comp;
    /* common store */
@@ -466,6 +474,7 @@ static int alloc_bank0(struct gctx *c)
 
 static void evict_vertex_bank1_n(struct gctx *c, unsigned n, bool aligned);
 static void vs_park_bank1_def(struct gctx *c, nir_def *def, unsigned dst, unsigned n);
+static int vtex_lend_run(struct gctx *c, unsigned n);
 
 static unsigned alloc_run(struct gctx *c, unsigned n, const char *why)
 {
@@ -520,6 +529,11 @@ static unsigned alloc_run(struct gctx *c, unsigned n, const char *why)
    if (c->tex_pending) {
       tex_flush(c);
       return alloc_run(c, n, why);
+   }
+   if (c->vtex_lend) {
+      int r = vtex_lend_run(c, n);
+      if (r >= 0)
+         return r;
    }
    c->need = n;
    refuse(c, "register pressure: %s needs %u dword(s), %u of %u in use", why, n,
@@ -5390,10 +5404,111 @@ static void vertex_qualified_copy(struct gctx *c, unsigned dst, nir_def *def, un
                            vhdr(c, 0x21, src, -1, -1)), "qualified vertex texture copy");
 }
 
+/*
+ * The last vertex retry (vs_evict), a qualified vertex texture whose bank-1 recipe run (coordinates, level or
+ * derivatives, compare/offset extras, the result) finds no free run, also where evict_vertex_bank1_n() may not
+ * move a value for good (inside control flow, where another path would not take the move; a decl's register).
+ * The registers of the run are lent to the recipe for this instruction only: each held value is moved into a
+ * free bank-0 register (the move evict_vertex_bank1_n() emits) and moved back into its own bank-1 register once
+ * the result has been parked in bank 0 (vtex_return(), the bank-0-to-bank-1 move of vertex_qualified_copy()).
+ * Every value ends the instruction in the register it started in, so it is valid at any control-flow depth.
+ * Never lent: the texture's own sources, the recipe's registers, reserved and pending ones, a busy register
+ * without a value. Bank 0 must keep room for the result's parked components (vtex_park_need).
+ */
+static uint64_t vtex_source_regs(struct gctx *c, nir_tex_instr *t)
+{
+   uint64_t m = 0;
+   for (unsigned i = 0; i < t->num_srcs; i++) {
+      if (t->src[i].src_type == nir_tex_src_texture_deref || t->src[i].src_type == nir_tex_src_sampler_deref)
+         continue;
+      for (unsigned k = 0; k < t->src[i].src.ssa->num_components; k++) {
+         struct ref r = resolve_value(c, t->src[i].src.ssa, k);
+         struct val *v = V(c, r.def, r.comp);
+         if (v->held)
+            m |= BITFIELD64_BIT(v->reg);
+      }
+   }
+   return m;
+}
+
+static bool vtex_lendable(struct gctx *c, unsigned r)
+{
+   for (unsigned i = 0; i < c->nvals; i++)
+      if (c->vals[i].held && c->vals[i].reg == r)
+         return true;
+   return false; /* a busy register with no value (a pair, a persistent constant) stays */
+}
+
+static int vtex_lend_run(struct gctx *c, unsigned n)
+{
+   const uint64_t used = c->busy | c->reserved | c->tex_coord_pending | c->tex_pending;
+   const uint64_t fixed = c->reserved | c->scratch | c->tex_coord_pending | c->tex_pending | c->vtex_lent_mask |
+                          (c->vtex_tex ? vtex_source_regs(c, c->vtex_tex) : ~UINT64_C(0));
+   const unsigned free0 = util_bitcount64(~used & BITFIELD64_RANGE(VS_BANK0, NUM_DWORDS));
+   int best = -1;
+   unsigned best_cost = UINT_MAX;
+   for (unsigned r = 0; r + n <= NUM_DWORDS; r++) {
+      unsigned cost = 0;
+      bool ok = true;
+      for (unsigned k = r; k < r + n && ok; k++) {
+         if (!(used & BITFIELD64_BIT(k)))
+            continue;
+         ok = !(fixed & BITFIELD64_BIT(k)) && vtex_lendable(c, k);
+         cost++;
+      }
+      if (ok && cost < best_cost) {
+         best = r;
+         best_cost = cost;
+      }
+   }
+   if (best < 0 || c->nvtex_lent + best_cost > NUM_DWORDS || free0 < best_cost + c->vtex_park_need)
+      return -1;
+   uint8_t raw[G5P_USC_MAX];
+   u_foreach_bit64(src, BITFIELD64_RANGE(best, n) & used) {
+      int dst = alloc_bank0(c);
+      if (dst < 0)
+         refuse(c, "register pressure: no bank-0 register to lend a bank-1 register from");
+      put(c, raw, g5p_usc_move(raw, H(c, dst), H(c, src), 0, 1, 0x21), "lent bank-1 register's value into bank 0");
+      c->vtex_lent[c->nvtex_lent].bank1 = src;
+      c->vtex_lent[c->nvtex_lent].bank0 = dst;
+      c->nvtex_lent++;
+      c->vtex_lent_mask |= BITFIELD64_BIT(src);
+      c->busy &= ~BITFIELD64_BIT(src);
+   }
+   c->busy |= BITFIELD64_RANGE(best, n);
+   c->max_dword = MAX2(c->max_dword, best + n);
+   c->max_written = MAX2(c->max_written, best + n);
+   return best;
+}
+
+/* The lent registers' values back into their own bank-1 registers (vtex_lend_run()). */
+static void vtex_return(struct gctx *c)
+{
+   uint8_t raw[G5P_USC_MAX];
+   for (unsigned i = 0; i < c->nvtex_lent; i++) {
+      const unsigned b1 = c->vtex_lent[i].bank1, b0 = c->vtex_lent[i].bank0;
+      if ((c->busy | c->reserved) & BITFIELD64_BIT(b1))
+         refuse(c, "register pressure: a lent bank-1 register is still in use after the vertex texture");
+      put(c, raw, g5p_usc_move(raw, H(c, b1), H(c, b0), 1, 1, vhdr(c, 0x21, b0, -1, -1)),
+          "lent bank-1 register's value back from bank 0");
+      c->busy = (c->busy & ~BITFIELD64_BIT(b0)) | BITFIELD64_BIT(b1);
+   }
+   c->nvtex_lent = 0;
+   c->vtex_lent_mask = 0;
+}
+
 static void emit_vertex_qualified_texture(struct gctx *c, nir_tex_instr *t)
 {
    uint8_t raw[G5P_USC_MAX];
    struct tex_bind *b = tex_for(c, t);
+   /* the last vertex retry: the recipe may borrow held bank-1 registers (vtex_lend_run()) */
+   c->vtex_lend = c->vs && c->vs_bank0 && c->vs_evict;
+   c->nvtex_lent = 0;
+   c->vtex_park_need = 0;
+   c->vtex_tex = t;
+   if (c->vtex_lend)
+      for (unsigned k = 0; k < (t->is_shadow ? 1u : 4u); k++)
+         c->vtex_park_need += V(c, &t->def, k)->uses != 0;
    bool read = t->op == nir_texop_txf, array = t->is_array;
    bool compare = t->is_shadow;
    bool cube = t->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
@@ -5538,6 +5653,9 @@ static void emit_vertex_qualified_texture(struct gctx *c, nir_tex_instr *t)
             c->busy &= ~BITFIELD64_BIT(dst + k);
       }
    }
+   c->vtex_lend = false;
+   c->vtex_tex = NULL;
+   vtex_return(c);
    c->p->evidence |= PCO_G5P_EV_TEX_TYPES;
 }
 
@@ -8446,7 +8564,7 @@ static void compact_vertex_bank1(struct gctx *c)
  * cf_operand() and the vertex texture park already emit. */
 static bool evict_movable(struct gctx *c, unsigned r)
 {
-   if ((c->reserved | c->scratch | c->tex_pending | c->tex_coord_pending) & BITFIELD64_BIT(r))
+   if ((c->reserved | c->scratch | c->tex_pending | c->tex_coord_pending | c->vtex_lent_mask) & BITFIELD64_BIT(r))
       return false;
    if (!(c->busy & BITFIELD64_BIT(r)))
       return true;
@@ -8605,6 +8723,10 @@ static bool codegen(struct gctx *c)
       memset(c->decl_held, 0, c->ndecls * sizeof(*c->decl_held));
    c->stack_used = false;
    c->cf_depth = c->nexits = c->pushes = 0;
+   c->vtex_tex = NULL;
+   c->vtex_lend = false;
+   c->nvtex_lent = 0;
+   c->vtex_lent_mask = 0;
    plan_saturate(c);
    plan_bools(c);
    if (c->vs)
@@ -9504,8 +9626,19 @@ bool pco_g5p_compile_general_link(nir_shader *nir, bool half_output, const uint8
       memcpy(first, out->refusal, sizeof(first));
       const bool vs = nir->info.stage == MESA_SHADER_VERTEX;
       ok = compile_general_link(original, half_output, attrib_components, key, link, out, !vs, vs, false);
-      if (!ok && vs) /* the ladder's own reason stays the one reported */
+      if (!ok && vs) {
+         /* the ladder's own reason stays the one reported first; the eviction retry's follows it */
+         char last[sizeof(out->refusal)];
+         memcpy(last, out->refusal, sizeof(last));
          memcpy(out->refusal, first, sizeof(first));
+         const char sep[] = "; bank-1 eviction retry: ";
+         size_t len = strnlen(out->refusal, sizeof(out->refusal) - 1);
+         for (const char *s = sep; *s && len + 1 < sizeof(out->refusal); s++)
+            out->refusal[len++] = *s;
+         for (const char *s = last; *s && len + 1 < sizeof(out->refusal); s++)
+            out->refusal[len++] = *s;
+         out->refusal[len] = '\0';
+      }
    }
    if (!ok && final && strstr(out->refusal, "register pressure"))
       ok = compile_general_link(final, half_output, attrib_components, key, link, out, true, false, true);
