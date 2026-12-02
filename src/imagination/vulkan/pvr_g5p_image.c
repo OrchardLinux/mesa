@@ -138,7 +138,12 @@ pvr_g5p_image_layout(struct pvr_image *image, unsigned stride_align)
       const uint32_t pw = util_next_power_of_two(image->vk.extent.width);
       const uint32_t ph = util_next_power_of_two(image->vk.extent.height);
       /* the levels a layer holds: the whole chain when the image has levels */
-      const uint32_t chain = image->vk.mip_levels > 1 ? util_logbase2(MAX2(pw, ph)) + 1 : 1;
+      uint32_t chain = image->vk.mip_levels > 1 ? util_logbase2(MAX2(pw, ph)) + 1 : 1;
+      /* a compressed image's chain counts the levels of its own size, not of the power-of-two size: the
+       * layer stride of an ASTC 10x10 130x130 array is eight levels (one more single-block level put layer 1
+       * past where the A9 reads it) */
+      if (image->vk.mip_levels > 1 && vk_format_is_compressed(image->vk.format))
+         chain = util_logbase2(MAX2(image->vk.extent.width, image->vk.extent.height)) + 1;
       VkDeviceSize size = 0, own = 0;
 
       /* Blocks other than 4x4 (ASTC 5x4..12x12): each level's block grid is a
