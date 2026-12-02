@@ -465,6 +465,9 @@ static int alloc_bank0(struct gctx *c)
    return -1;
 }
 
+static void evict_vertex_bank1_n(struct gctx *c, unsigned n, bool aligned);
+static void vs_park_bank1_def(struct gctx *c, nir_def *def, unsigned dst, unsigned n);
+
 static unsigned alloc_run(struct gctx *c, unsigned n, const char *why)
 {
    if (c->vs && c->tex_bank0) {
@@ -494,6 +497,18 @@ static unsigned alloc_run(struct gctx *c, unsigned n, const char *why)
          c->max_dword = MAX2(c->max_dword, r + n);
          c->max_written = MAX2(c->max_written, r + n);
          return r;
+      }
+   }
+   if (c->vs && c->vs_evict && !c->cf_depth && !c->tex_bank0) {
+      evict_vertex_bank1_n(c, n, false);
+      for (unsigned r = 0; r + n <= NUM_DWORDS; r++) {
+         uint64_t mask = BITFIELD64_RANGE(r, n);
+         if (!((c->busy | c->reserved | c->tex_coord_pending | c->tex_pending) & mask)) {
+            c->busy |= mask;
+            c->max_dword = MAX2(c->max_dword, r + n);
+            c->max_written = MAX2(c->max_written, r + n);
+            return r;
+         }
       }
    }
    if (n == 1 && c->vs && c->vs_bank0) {
@@ -4013,7 +4028,7 @@ static void emit_alu_body(struct gctx *c, nir_alu_instr *a);
 
 static void emit_alu(struct gctx *c, nir_alu_instr *a)
 {
-   c->alloc_out = c->vs && c->vs_bank0 && vs_feeds_output(c, &a->def);
+   c->alloc_out = c->vs && c->vs_bank0 && !c->vs_evict && vs_feeds_output(c, &a->def);
    emit_alu_body(c, a);
    c->alloc_out = false;
 }
@@ -4672,13 +4687,37 @@ static void emit_dyn_ubo(struct gctx *c, nir_intrinsic_instr *in)
    put(c, raw, g5p_usc_wait(raw, 0), "wait");
    /* the load has completed (wait): the element's unused tail is free */
    c->busy &= ~BITFIELD64_RANGE(dst + n, loaded - n);
+   vs_park_bank1_def(c, &in->def, dst, n);
+   c->p->evidence |= PCO_G5P_EV_DYN_UBO;
+}
+
+/* Park a completed bank-1 load run in bank 0 under vs_evict so bank 1 stays
+ * open for coupled vertex texture recipes and addressed loads. */
+static void vs_park_bank1_def(struct gctx *c, nir_def *def, unsigned dst, unsigned n)
+{
+   uint8_t raw[G5P_USC_MAX];
    for (unsigned k = 0; k < n; k++) {
-      struct val *v = V(c, &in->def, k);
+      struct val *v = V(c, def, k);
+      if (c->vs && c->vs_evict) {
+         if (!v->uses) {
+            c->busy &= ~BITFIELD64_BIT(dst + k);
+            continue;
+         }
+         int parked = alloc_bank0(c);
+         if (parked >= 0) {
+            put(c, raw, g5p_usc_move(raw, H(c, parked), H(c, dst + k), 0, 1, 0x21),
+                "vertex load result to bank0");
+            c->busy &= ~BITFIELD64_BIT(dst + k);
+            v->state = VAL_REG;
+            v->reg = parked;
+            v->held = true;
+            continue;
+         }
+      }
       v->state = VAL_REG;
       v->reg = dst + k;
       v->held = true;
    }
-   c->p->evidence |= PCO_G5P_EV_DYN_UBO;
 }
 
 /* A constant-offset load from a UBO range whose contiguous span would not
@@ -4715,6 +4754,12 @@ static void emit_memory_ubo(struct gctx *c, nir_intrinsic_instr *in,
       for (pair = 0; pair + 2 <= NUM_DWORDS; pair += 2)
          if (!((c->busy | c->reserved | c->tex_coord_pending | c->tex_pending) & BITFIELD64_RANGE(pair, 2)))
             break;
+      if (pair + 2 > NUM_DWORDS && c->vs && c->vs_evict && !c->cf_depth) {
+         evict_vertex_bank1_n(c, 2, true);
+         for (pair = 0; pair + 2 <= NUM_DWORDS; pair += 2)
+            if (!((c->busy | c->reserved | c->tex_coord_pending | c->tex_pending) & BITFIELD64_RANGE(pair, 2)))
+               break;
+      }
       if (pair + 2 > NUM_DWORDS)
          refuse(c, "memory UBO load: register pressure for address pair");
       c->busy |= BITFIELD64_RANGE(pair, 2);
@@ -4740,12 +4785,7 @@ static void emit_memory_ubo(struct gctx *c, nir_intrinsic_instr *in,
       free_scratch(c);
    }
 
-   for (unsigned k = 0; k < n; k++) {
-      struct val *v = V(c, &in->def, k);
-      v->state = VAL_REG;
-      v->reg = dst + k;
-      v->held = true;
-   }
+   vs_park_bank1_def(c, &in->def, dst, n);
    c->p->evidence |= PCO_G5P_EV_DYN_UBO;
 }
 
@@ -4868,6 +4908,12 @@ static void emit_address_ssbo_load(struct gctx *c, nir_intrinsic_instr *in, unsi
    for (pair = 0; pair + 2 <= NUM_DWORDS; pair += 2)
       if (!((c->busy | c->reserved | c->tex_coord_pending | c->tex_pending) & BITFIELD64_RANGE(pair, 2)))
          break;
+   if (pair + 2 > NUM_DWORDS && c->vs && c->vs_evict && !c->cf_depth) {
+      evict_vertex_bank1_n(c, 2, true);
+      for (pair = 0; pair + 2 <= NUM_DWORDS; pair += 2)
+         if (!((c->busy | c->reserved | c->tex_coord_pending | c->tex_pending) & BITFIELD64_RANGE(pair, 2)))
+            break;
+   }
    if (pair + 2 > NUM_DWORDS)
       refuse(c, "load_ssbo: register pressure for an address pair");
    c->busy |= BITFIELD64_RANGE(pair, 2);
@@ -4887,12 +4933,7 @@ static void emit_address_ssbo_load(struct gctx *c, nir_intrinsic_instr *in, unsi
    put(c, raw, g5p_usc_wait(raw, 0), "wait");
    c->busy &= ~BITFIELD64_RANGE(pair, 2);
    free_scratch(c);
-   for (unsigned k = 0; k < n; k++) {
-      struct val *v = V(c, &in->def, k);
-      v->state = VAL_REG;
-      v->reg = dst + k;
-      v->held = true;
-   }
+   vs_park_bank1_def(c, &in->def, dst, n);
    c->p->evidence |= PCO_G5P_EV_BUFFER_LOAD;
 }
 
@@ -5050,7 +5091,7 @@ static void emit_intrinsic(struct gctx *c, nir_intrinsic_instr *in)
          break;
       unsigned g = vgrp(c, (struct ref){decl, 0, false, false});
       /* vertex: a read that an output stores goes to bank 1 */
-      c->alloc_out = c->vs && c->vs_bank0 && vs_feeds_output(c, &in->def);
+      c->alloc_out = c->vs && c->vs_bank0 && !c->vs_evict && vs_feeds_output(c, &in->def);
       unsigned dst = alloc_reg(c, -1);
       c->alloc_out = false;
       put(c, raw, g5p_usc_move(raw, H(c, dst), H(c, dv->reg), vbank(c, dst), g,
@@ -5441,7 +5482,17 @@ static void emit_vertex_qualified_texture(struct gctx *c, nir_tex_instr *t)
    if (packed >= 0)
       put(c, raw, xyz ? g5p_usc_half_immediate_xyz(raw, offset_half, packed, 1) :
                        g5p_usc_vertex_half_immediate(raw, offset_half, packed), "qualified vertex packed offset");
+   /* All SSA sources have been copied into the recipe's bank-1 scratch; release
+    * dying sources before allocating the 4-dword result run. */
+   if (c->vs_bank0) {
+      for (unsigned i = 0; i < t->num_srcs; i++)
+         for (unsigned k = 0; k < t->src[i].src.ssa->num_components; k++) {
+            struct ref r = resolve_value(c, t->src[i].src.ssa, k);
+            free_dying(c, &r, 1);
+         }
+   }
    unsigned nresult = compare ? 1 : 4;
+   c->scratch |= scratch;
    unsigned dst = alloc_bank1_run(c, nresult, "qualified vertex texture result");
    struct g5p_tex_ext x = {
       .dst_half=H(c,dst), .image_qword=b->image/2,
@@ -5460,17 +5511,10 @@ static void emit_vertex_qualified_texture(struct gctx *c, nir_tex_instr *t)
    };
    put(c, raw, g5p_usc_sample_ext(raw,&x), "qualified vertex sample/read recipe");
    put(c, raw, g5p_usc_wait(raw,0), "wait");
-   c->scratch |= scratch;
    if (c->vs_bank0) {
       /* All TPU operands have been consumed and WDF has retired the read.
-       * Release the recipe tuple and dying SSA sources before parking its
-       * results. Loop-extended last uses remain held by mark(). */
+       * Release the recipe tuple before parking its results. */
       free_scratch(c);
-      for (unsigned i = 0; i < t->num_srcs; i++)
-         for (unsigned k = 0; k < t->src[i].src.ssa->num_components; k++) {
-            struct ref r = resolve_value(c, t->src[i].src.ssa, k);
-            free_dying(c, &r, 1);
-         }
    }
    for (unsigned k=0;k<nresult;k++) {
       struct val *v=V(c,&t->def,k);
@@ -6626,6 +6670,8 @@ static void eager_outputs(struct gctx *c, int idx)
       if (c->vout[i].at == idx) {
          unsigned r = c->vs_bank0 ? vs_out_reg(c, c->vout[i].r) : reg_of(c, c->vout[i].r, "vertex output");
          put(c, raw, g5p_usc_vout(raw, H(c, r), c->vout[i].slot, vbank(c, r), false), "vertex output");
+         if (c->vs_bank0)
+            free_scratch(c);
       }
 }
 
@@ -8190,7 +8236,7 @@ static void decl_alloc(struct gctx *c, int ip)
       }
       v->state = VAL_REG;
       const bool out = c->alloc_out;
-      c->alloc_out = c->vs && c->vs_bank0 && c->decl_out[i];
+      c->alloc_out = c->vs && c->vs_bank0 && !c->vs_evict && c->decl_out[i];
       hold(c, v, alloc_reg(c, -1));
       c->alloc_out = out;
    }
@@ -8292,6 +8338,8 @@ static void emit_break(struct gctx *c, bool when_true)
 
 static void emit_if_else(struct gctx *c, nir_if *nif, bool sense)
 {
+   if (c->vs && c->vs_evict && !c->cf_depth)
+      evict_vertex_bank1_n(c, 12, false);
    stack_op(c, G5P_ST_PUSH, !sense, 1);
    c->cf_depth++;
    c->pushes++;
@@ -8345,6 +8393,8 @@ static void emit_loop(struct gctx *c, nir_loop *l)
    tex_flush(c);
    c->now = nir_loop_first_block(l)->start_ip;
    decl_alloc(c, c->now);
+   if (c->vs && c->vs_evict && !c->cf_depth)
+      evict_vertex_bank1_n(c, 12, false);
    stack_op(c, G5P_ST_LOOP, false, 2);
    unsigned first_exit = c->nexits, body = c->size, pushes = c->pushes;
    c->cf_depth++;
@@ -8414,8 +8464,8 @@ static bool evict_movable(struct gctx *c, unsigned r)
    bool owned = false;
    for (unsigned i = 0; i < c->nvals; i++)
       if (c->vals[i].held && c->vals[i].reg == r) {
-         if (c->vals[i].last <= c->now)
-            return false; /* an operand of this instruction stays where it is */
+         if (c->vals[i].decl || c->vals[i].last <= c->now)
+            return false; /* decls and operands of this instruction stay where they are */
          owned = true;
       }
    return owned; /* a busy register with no value (a pair, a persistent constant) stays */
@@ -8430,12 +8480,13 @@ static int evict_last(struct gctx *c, unsigned r)
    return last;
 }
 
-/* The aligned run of n bank-1 registers that is cheapest to free (fewest
- * moves, then the latest nearest read), or -1. */
-static int evict_run(struct gctx *c, unsigned n)
+/* The run of n bank-1 registers that is cheapest to free (fewest moves, then
+ * the latest nearest read), or -1. */
+static int evict_run(struct gctx *c, unsigned n, bool aligned)
 {
+   const unsigned step = aligned ? n : 1;
    int best = -1, best_cost = INT_MAX, best_near = -1;
-   for (unsigned r = 0; r + n <= NUM_DWORDS; r += n) {
+   for (unsigned r = 0; r + n <= NUM_DWORDS; r += step) {
       int cost = 0, near = INT_MAX;
       bool ok = true;
       for (unsigned k = r; k < r + n && ok; k++) {
@@ -8454,13 +8505,13 @@ static int evict_run(struct gctx *c, unsigned n)
    return best;
 }
 
-static void evict_vertex_bank1(struct gctx *c)
+static void evict_vertex_bank1_n(struct gctx *c, unsigned n, bool aligned)
 {
-   int run = evict_run(c, 8);
+   int run = evict_run(c, n, aligned);
    if (run < 0)
       return;
    uint8_t raw[G5P_USC_MAX];
-   u_foreach_bit64(src, BITFIELD64_RANGE(run, 8) & c->busy) {
+   u_foreach_bit64(src, BITFIELD64_RANGE(run, n) & c->busy) {
       int dst = alloc_bank0(c);
       if (dst < 0)
          return; /* bank 0 is full too: the instruction refuses as before */
@@ -8470,6 +8521,11 @@ static void evict_vertex_bank1(struct gctx *c)
             c->vals[i].reg = dst;
       c->busy &= ~BITFIELD64_BIT(src);
    }
+}
+
+static void evict_vertex_bank1(struct gctx *c)
+{
+   evict_vertex_bank1_n(c, 8, true);
 }
 
 static void emit_block(struct gctx *c, nir_block *block)
@@ -8482,7 +8538,7 @@ static void emit_block(struct gctx *c, nir_block *block)
          decl_alloc(c, c->now);
       if (c->vs && c->vs_bank0 && c->compact_vs && !c->cf)
          compact_vertex_bank1(c);
-      if (c->vs && c->vs_bank0 && c->vs_evict && !c->cf)
+      if (c->vs && c->vs_bank0 && c->vs_evict && !c->cf_depth)
          evict_vertex_bank1(c);
       switch (ins->type) {
       case nir_instr_type_alu:
@@ -9260,12 +9316,13 @@ static bool compile_general_link(nir_shader *nir, bool half_output, const uint8_
    memset(c->home, -1, c->impl->ssa_alloc * 4);
    schedule_texture_batches(c);
    if (evict) {
-      /* pco_g5p_compile_general_link()'s last vertex retry: the program's own order, temps in bank 0, attributes
-       * moved out of bank 1 where a bank-1-only form needs room (evict_vertex_bank1()) */
-      /* as the other between-instruction mover (compact_vs): straight-line programs without stores */
-      if (!c->vs || c->cf || impl_has_side_effects(c->impl))
-         refuse(c, "register pressure: bank-1 eviction is a straight-line vertex retry without stores");
-      c->vs_bank0 = c->remat = c->eager_vout = c->vs_evict = true;
+      /* pco_g5p_compile_general_link()'s last vertex retry: the program's own order, temps and outputs in bank 0,
+       * attributes and loaded values moved out of bank 1 where a bank-1-only form needs room
+       * (evict_vertex_bank1_n()) */
+      if (!c->vs || impl_has_side_effects(c->impl))
+         refuse(c, "register pressure: bank-1 eviction is a vertex retry without stores");
+      c->vs_bank0 = c->remat = c->vs_evict = true;
+      c->eager_vout = !c->cf;
       ok = two_pass(c);
       goto done;
    }
