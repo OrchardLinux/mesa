@@ -236,7 +236,17 @@ bool g9p_a9_compile_compute(nir_shader *nir, struct g9p_shader *out, void *mem_c
    NIR_PASS(_, nir, nir_lower_alu);
    /* lower_front() already allocated and lowered shared variables. Doing
     * it again double-counts the allocation after addresses became explicit. */
-   if (nir->info.shared_size > 16384) {
+   /* Shared-memory atomics in threadgroup memory (g5p_shared_atomic()'s LL/SC loop) hang the GPU; in device
+    * memory they are the storage buffer atomics that work: such a kernel takes the spill path too. */
+   bool shared_atomics = false;
+   nir_foreach_function_impl(impl, nir)
+      nir_foreach_block(block, impl)
+         nir_foreach_instr(instr, block)
+            if (instr->type == nir_instr_type_intrinsic &&
+                (nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_shared_atomic ||
+                 nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_shared_atomic_swap))
+               shared_atomics = true;
+   if (nir->info.shared_size > 16384 || (shared_atomics && nir->info.shared_size && !getenv("G5P_TG_ATOMICS"))) {
       out->shared_spill_stride = ALIGN_POT(nir->info.shared_size, 64);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, a9_spill_shared,
                nir_metadata_control_flow, &out->shared_spill_stride);
