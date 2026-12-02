@@ -4782,6 +4782,9 @@ static void stage_ssbo_store(struct gctx *c,nir_intrinsic_instr *in)
    for(unsigned i=0;i<c->nssbo;i++)if(c->ssbo_set[i]==set && c->ssbo_binding[i]==binding)base=c->ssbo_common[i];
    struct ref offset=resolve_value(c,in->src[2].ssa,0),value=resolve_value(c,in->src[0].ssa,0);
    unsigned index=reg_of(c,offset,"store_ssbo byte offset"),data=reg_of(c,value,"store_ssbo value");
+   /* a bank-0 offset or value is moved to bank 1 first (the witnessed move of a load's offset): the store's
+    * form is witnessed with every register in bank 1 */
+   if(c->vs){index=vs_bank1_index(c,index);data=vs_bank1_index(c,data);}
    if(c->vs)vs_bank1_only(c,"vertex SSBO store",index,data,-1,-1);
    unsigned pair;
    for(pair=0;pair+2<=NUM_DWORDS;pair+=2)
