@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "vk_sampler.h"
 #include "vk_enum_to_str.h"
 #include "vk_format.h"
 #include "pvr_g5p_shader_dump.h"
@@ -241,8 +242,28 @@ const char *
 PVR_PER_ARCH(g5p_pack_sampler)(const VkSamplerCreateInfo *info, struct pvr_sampler_descriptor *desc)
 {
    const bool extension = vk_find_struct_const(info->pNext, SAMPLER_YCBCR_CONVERSION_INFO) ||
-                          vk_find_struct_const(info->pNext, SAMPLER_REDUCTION_MODE_CREATE_INFO) ||
-                          vk_find_struct_const(info->pNext, SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT);
+                          vk_find_struct_const(info->pNext, SAMPLER_REDUCTION_MODE_CREATE_INFO);
+   /* The A9's sampler word clamps to a transparent black border only. A custom border colour, or a standard
+    * one other than transparent black, is sampled with that border instead: a wrong colour where the border
+    * is read, rather than no sampler (Zink aborts on one, GLES3.1 texture.border_clamp). As the A8's
+    * clamp-to-border, which samples like clamp-to-edge. */
+   VkSamplerCreateInfo approx;
+   const bool custom = vk_find_struct_const(info->pNext, SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT) ||
+                       (info->borderColor != VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK &&
+                        info->borderColor != VK_BORDER_COLOR_INT_TRANSPARENT_BLACK);
+   if (custom && !extension) {
+      static bool warned;
+      approx = *info;
+      approx.pNext = NULL;
+      approx.borderColor = vk_border_color_is_int(info->borderColor) ? VK_BORDER_COLOR_INT_TRANSPARENT_BLACK
+                                                                    : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+      if (!warned) {
+         warned = true;
+         mesa_logw("G5P: border colour %u sampled as transparent black (the A9's only border)",
+                   info->borderColor);
+      }
+      info = &approx;
+   }
    uint64_t general, single;
    const char *why;
 
