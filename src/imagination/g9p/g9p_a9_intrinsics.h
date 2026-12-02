@@ -65,13 +65,44 @@ static bool a9_shared(struct g9p_ctx *ctx, nir_intrinsic_instr *in)
 static void a9_generate_init(struct g9p_ctx *ctx, nir_function_impl *impl)
 {
    ctx->a9_barriers_remaining = 0;
+   ctx->a9_storage_images = 0;
+   ctx->a9_sampled_images = 0;
    ctx->out->a9_device_fence = false;
    if (!ctx->out->a9) return;
    unsigned n = ctx->out->local_size[0] * ctx->out->local_size[1] * ctx->out->local_size[2];
+   uint32_t st_keys[4], sm_keys[4];
+   unsigned nst = 0, nsm = 0;
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_tex) {
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            unsigned set, binding, element;
+            if (tex->op != nir_texop_txs && tex->op != nir_texop_query_levels &&
+                a9_tex_var(tex, nir_tex_src_texture_deref, &set, &binding, &element)) {
+               const uint32_t k = (set << 16) | (binding << 8) | (element & 0xff);
+               bool seen = false;
+               for (unsigned i = 0; i < nsm; i++)
+                  seen |= sm_keys[i] == k;
+               if (!seen && nsm < ARRAY_SIZE(sm_keys))
+                  sm_keys[nsm++] = k;
+            }
+            continue;
+         }
          if (instr->type != nir_instr_type_intrinsic) continue;
          nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         if (in->intrinsic == nir_intrinsic_image_deref_load ||
+             in->intrinsic == nir_intrinsic_image_deref_store) {
+            nir_deref_instr *deref = nir_src_as_deref(in->src[0]);
+            nir_variable *v = deref ? nir_deref_instr_get_variable(deref) : NULL;
+            if (v) {
+               const uint32_t k = (v->data.descriptor_set << 16) | v->data.binding;
+               bool seen = false;
+               for (unsigned i = 0; i < nst; i++)
+                  seen |= st_keys[i] == k;
+               if (!seen && nst < ARRAY_SIZE(st_keys))
+                  st_keys[nst++] = k;
+            }
+         }
          if (in->intrinsic == nir_intrinsic_barrier &&
              (nir_intrinsic_memory_modes(in) & (nir_var_mem_ssbo | nir_var_mem_global | nir_var_image)))
             ctx->out->a9_device_fence = true;
@@ -82,6 +113,8 @@ static void a9_generate_init(struct g9p_ctx *ctx, nir_function_impl *impl)
             ctx->a9_barriers_remaining++;
       }
    }
+   ctx->a9_storage_images = (uint8_t)nst;
+   ctx->a9_sampled_images = (uint8_t)nsm;
    ctx->out->a9_has_barriers = n > 32 && ctx->a9_barriers_remaining;
    if (ctx->out->a9_has_barriers) ctx->busy |= ctx->pinned |= BITFIELD64_BIT(0);
 }
@@ -344,10 +377,69 @@ static bool a9_image(struct g9p_ctx *ctx, nir_intrinsic_instr *in)
    }
    return true;
 }
+/* textureDimensions() on a storage image (nir_intrinsic_image_deref_size):
+ * reuses the CPU-computed G9P_A9_UP_SIZE block (pvr_g5p_image_size() reads the
+ * storage descriptor's A9 image state), placed in common slots not occupied by
+ * storage or sampled images. */
+static bool a9_image_size(struct g9p_ctx *ctx, nir_intrinsic_instr *in)
+{
+   if (!ctx->out->a9 || ctx->stage != MESA_SHADER_COMPUTE)
+      return false;
+   if (nir_intrinsic_image_dim(in) == GLSL_SAMPLER_DIM_BUF) {
+      a9_tex_refuse(ctx, "storage texel-buffer size query in a compute shader");
+      return false;
+   }
+   nir_deref_instr *deref = nir_src_as_deref(in->src[0]);
+   nir_variable *v = deref ? nir_deref_instr_get_variable(deref) : NULL;
+   unsigned element = 0;
+   if (!v) {
+      a9_tex_refuse(ctx, "storage image size query without a constant binding");
+      return false;
+   }
+   if (deref->deref_type == nir_deref_type_array) {
+      if (!nir_src_is_const(deref->arr.index)) {
+         a9_tex_refuse(ctx, "storage image size query with a non-constant array index");
+         return false;
+      }
+      element = nir_src_as_uint(deref->arr.index);
+   } else if (deref->deref_type != nir_deref_type_var) {
+      a9_tex_refuse(ctx, "storage image size query without a constant binding");
+      return false;
+   }
+   if (!nir_src_is_const(in->src[1])) {
+      a9_tex_refuse(ctx, "storage image size query at a non-constant level");
+      return false;
+   }
+   const unsigned level = nir_src_as_uint(in->src[1]);
+   const int common = a9_tex_upload(ctx, G9P_A9_UP_SIZE, v->data.descriptor_set, v->data.binding, element, 0, level);
+   if (common < 0)
+      return false;
+   int zero = const_reg(ctx, 0);
+   if (zero < 0 || (zero = low_reg(ctx, zero)) < 0)
+      return false;
+   const bool array_1d = nir_intrinsic_image_dim(in) == GLSL_SAMPLER_DIM_1D && nir_intrinsic_image_array(in);
+   const unsigned n = in->def.num_components;
+   int dst[4];
+   for (unsigned c = 0; c < n; c++) {
+      if (!ctx->last_use[key(&in->def, c)]) {
+         dst[c] = -1;
+         continue;
+      }
+      dst[c] = alloc_reg(ctx);
+      if (dst[c] < 0)
+         return false;
+      g9p_mov_uniform(ctx->c, dst[c], common + (array_1d && c == 1 ? 2 : c), zero);
+   }
+   release(ctx, &in->instr);
+   for (unsigned c = 0; c < n; c++)
+      ctx->reg[key(&in->def, c)] = dst[c];
+   return true;
+}
 #define G9P_A9_INTRINSICS \
    if (ctx->out->a9) { switch (intr->intrinsic) { \
    case nir_intrinsic_image_deref_atomic: case nir_intrinsic_image_deref_atomic_swap: \
       a9_tex_refuse(ctx, "image atomics unsupported on A9"); return false; \
+   case nir_intrinsic_image_deref_size: return a9_image_size(ctx, intr); \
    case nir_intrinsic_image_deref_store: case nir_intrinsic_image_deref_load: return a9_image(ctx, intr); \
    case nir_intrinsic_shared_atomic: case nir_intrinsic_shared_atomic_swap: return a9_shared_atomic(ctx, intr); \
    case nir_intrinsic_ssbo_atomic_swap: return a9_ssbo_cas(ctx, intr); \

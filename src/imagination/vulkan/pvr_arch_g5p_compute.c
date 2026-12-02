@@ -110,7 +110,7 @@ PVR_PER_ARCH(g5p_compute_pipeline_compile)(
       if (!stub) {
          mesa_logw("pvr/g5p: compute pipeline refused: %s", reason);
          result = vk_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
-                            "G5P compute: shader not supported by the backend yet");
+                            "G5P compute: %s", reason);
          goto out;
       }
       state->a9_capture_stub = true;
@@ -345,7 +345,7 @@ PVR_PER_ARCH(g5p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_suballoc_bo *uniforms_bo;
    uint32_t uniforms[2 * G9P_MAX_BUFFERS + 4 + 8 * G9P_A9_MAX_UPLOADS] = { 0 };
    uint32_t bind_data[4 * (G9P_MAX_BUFFERS + 1) + 4 + 3 * G9P_A9_MAX_UPLOADS] = { 0 };
-   uint32_t bind_code[G9P_MAX_BUFFERS + 5 + G9P_A9_MAX_UPLOADS];
+   uint32_t bind_code[G9P_MAX_BUFFERS + 8 + G9P_A9_MAX_UPLOADS];
    uint32_t kernel_data[12] = { 0 }, kernel_code[8];
    bool from_uniforms[G9P_MAX_BUFFERS] = { false };
    struct pvr_pds_upload bind, kernel;
