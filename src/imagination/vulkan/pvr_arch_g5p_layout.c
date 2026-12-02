@@ -675,12 +675,13 @@ g5p_copy(const struct pvr_rect_mapping *mapping, struct g5p_surface *src, struct
    }
 
    for (unsigned y = 0; y < dh; y++) {
-      unsigned sy = sh == dh ? y : (uint64_t)y * sh / dh;
+      /* nearest: the source texel under the destination texel's centre, floor((y + 1/2) sh / dh) */
+      unsigned sy = sh == dh ? y : (unsigned)(((2 * (uint64_t)y + 1) * sh) / (2 * (uint64_t)dh));
 
       if (m->flip_y)
          sy = sh - 1 - sy;
       for (unsigned x = 0; x < dw; x++) {
-         unsigned sx = sw == dw ? x : (uint64_t)x * sw / dw;
+         unsigned sx = sw == dw ? x : (unsigned)(((2 * (uint64_t)x + 1) * sw) / (2 * (uint64_t)dw));
 
          if (m->flip_x)
             sx = sw - 1 - sx;
