@@ -260,6 +260,11 @@ static bool a9_image(struct g9p_ctx *ctx, nir_intrinsic_instr *in)
    /* R8G8B8A8_UNORM reads back wrong this way (every channel off by up to 1.0): still refused */
    case PIPE_FORMAT_R16G16B16A16_FLOAT: case PIPE_FORMAT_R16G16_FLOAT: case PIPE_FORMAT_R16_FLOAT:
       supported = packed = in->def.num_components == 2; break;
+   case PIPE_FORMAT_R8G8B8A8_UINT: case PIPE_FORMAT_R8G8B8A8_SINT: case PIPE_FORMAT_R8G8_UINT:
+   case PIPE_FORMAT_R8G8_SINT: case PIPE_FORMAT_R8_UINT: case PIPE_FORMAT_R8_SINT:
+   case PIPE_FORMAT_R16G16B16A16_UINT: case PIPE_FORMAT_R16G16B16A16_SINT: case PIPE_FORMAT_R16G16_UINT:
+   case PIPE_FORMAT_R16G16_SINT: case PIPE_FORMAT_R16_UINT: case PIPE_FORMAT_R16_SINT:
+      supported = packed = in->def.num_components == 2 && !getenv("G5P_NO_INT_PACK"); break;
    default: break;
    }
    if (store) switch (format) {

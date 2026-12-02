@@ -5072,12 +5072,21 @@ lower_image_packed_load(nir_builder *b, nir_intrinsic_instr *in, void *data)
    if (!v)
       return false;
    unsigned comps;
+   int integer = 0; /* 1: unsigned lanes, -1: signed lanes (the integer formats' packed load) */
    switch (v->data.image.format) {
    case PIPE_FORMAT_R16G16B16A16_FLOAT: comps = 4; break;
    case PIPE_FORMAT_R16G16_FLOAT: comps = 2; break;
    case PIPE_FORMAT_R16_FLOAT: comps = 1; break;
+   case PIPE_FORMAT_R16G16B16A16_UINT: case PIPE_FORMAT_R8G8B8A8_UINT: comps = 4; integer = 1; break;
+   case PIPE_FORMAT_R16G16_UINT: case PIPE_FORMAT_R8G8_UINT: comps = 2; integer = 1; break;
+   case PIPE_FORMAT_R16_UINT: case PIPE_FORMAT_R8_UINT: comps = 1; integer = 1; break;
+   case PIPE_FORMAT_R16G16B16A16_SINT: case PIPE_FORMAT_R8G8B8A8_SINT: comps = 4; integer = -1; break;
+   case PIPE_FORMAT_R16G16_SINT: case PIPE_FORMAT_R8G8_SINT: comps = 2; integer = -1; break;
+   case PIPE_FORMAT_R16_SINT: case PIPE_FORMAT_R8_SINT: comps = 1; integer = -1; break;
    default: return false;
    }
+   if (integer && getenv("G5P_NO_INT_PACK"))
+      return false;
    if (in->def.bit_size != 32 || in->def.num_components == 2 && (in->instr.pass_flags & 1))
       return false;
    b->cursor = nir_after_instr(&in->instr);
@@ -5086,15 +5095,19 @@ lower_image_packed_load(nir_builder *b, nir_intrinsic_instr *in, void *data)
    in->num_components = 2;
    in->instr.pass_flags |= 1; /* lowered: two raw dwords */
    nir_intrinsic_set_dest_type(in, nir_type_uint32);
-   nir_def *halves[4] = {
-      half_to_f32(b, nir_iand_imm(b, nir_channel(b, &in->def, 0), 0xffff)),
-      half_to_f32(b, nir_ushr_imm(b, nir_channel(b, &in->def, 0), 16)),
-      half_to_f32(b, nir_iand_imm(b, nir_channel(b, &in->def, 1), 0xffff)),
-      half_to_f32(b, nir_ushr_imm(b, nir_channel(b, &in->def, 1), 16)),
+   nir_def *lane[4] = {
+      nir_iand_imm(b, nir_channel(b, &in->def, 0), 0xffff), nir_ushr_imm(b, nir_channel(b, &in->def, 0), 16),
+      nir_iand_imm(b, nir_channel(b, &in->def, 1), 0xffff), nir_ushr_imm(b, nir_channel(b, &in->def, 1), 16),
    };
    nir_def *rgba[4];
-   for (unsigned i = 0; i < 4; i++)
-      rgba[i] = i < comps ? halves[i] : nir_imm_float(b, i == 3 ? 1.0f : 0.0f);
+   for (unsigned i = 0; i < 4; i++) {
+      if (!integer)
+         rgba[i] = i < comps ? half_to_f32(b, lane[i]) : nir_imm_float(b, i == 3 ? 1.0f : 0.0f);
+      else if (i >= comps)
+         rgba[i] = nir_imm_int(b, i == 3 ? 1 : 0);
+      else
+         rgba[i] = integer < 0 ? nir_ishr_imm(b, nir_ishl_imm(b, lane[i], 16), 16) : lane[i];
+   }
    nir_def *res = nir_vec(b, rgba, n);
    nir_def_rewrite_uses_after(&in->def, res);
    return true;
