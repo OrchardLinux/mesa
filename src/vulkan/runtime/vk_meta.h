@@ -110,6 +110,8 @@ struct vk_meta_device {
 
    uint32_t max_bind_map_buffer_size_B;
    bool use_layered_rendering;
+   /* Blit one layer per render, through 2D views (no layered rendering) */
+   bool blit_per_layer;
    bool use_gs_for_layer;
    bool use_stencil_export;
 

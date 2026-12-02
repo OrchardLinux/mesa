@@ -660,7 +660,7 @@ st_init_pbo_helpers(struct st_context *st)
    st->pbo.rgba_only =
       screen->caps.buffer_sampler_view_rgba_only;
 
-   if (screen->caps.vs_instanceid) {
+   if (screen->caps.vs_instanceid && !screen->caps.no_layered_rendering) {
       if (screen->caps.vs_layer_viewport) {
          st->pbo.layers = true;
       } else if (screen->caps.max_geometry_output_vertices >= 3) {

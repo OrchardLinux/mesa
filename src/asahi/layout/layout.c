@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "asahi/genxml/agx_g11.h"
 #include "layout.h"
 #include "util/format/u_format.h"
 #include "util/u_math.h"
@@ -35,6 +36,18 @@ ail_initialize_linear(struct ail_layout *layout)
 struct ail_tile
 ail_get_max_tile_size(unsigned blocksize_B)
 {
+   /* G11 has the oblong tiles the other way up (AGXMetalA12
+    * Texture<G11>::sumLevelSizesTiled)
+    */
+   if (AGX_G11) {
+      switch (blocksize_B) {
+      case 2: return (struct ail_tile){64, 128};
+      case 8: return (struct ail_tile){32, 64};
+      case 32: return (struct ail_tile){16, 32};
+      default: break;
+      }
+   }
+
    /* clang-format off */
    switch (blocksize_B) {
    case  1: return (struct ail_tile) { 128, 128 };

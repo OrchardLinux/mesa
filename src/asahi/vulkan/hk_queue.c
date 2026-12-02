@@ -164,6 +164,13 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
       c->layers = 32;
    }
 
+   /* ponytail: G11 layered rendering is not known, everything is drawn to
+    * layer 0 (agx_nir_lower_uvs drops layer writes). Splitting renders per
+    * layer would cover it.
+    */
+   if (AGX_G11)
+      c->layers = 1;
+
    c->ppp_multisamplectl = cs->ppp_multisamplectl;
    c->sample_size_B = cs->tib.sample_size_B;
 
@@ -274,10 +281,9 @@ queue_submit_single(struct hk_device *dev, struct drm_asahi_submit *submit,
    if (dev->dev.is_virtio)
       u_rwlock_rdunlock(&dev->external_bos.lock);
 
-   /* XXX: don't trap */
    if (ret) {
       fprintf(stderr, "DRM_IOCTL_ASAHI_SUBMIT failed: %m\n");
-      assert(0);
+      return VK_ERROR_DEVICE_LOST;
    }
 
    return VK_SUCCESS;

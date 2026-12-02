@@ -9,12 +9,20 @@
 #include "drm-shim/drm_shim.h"
 #include "drm-uapi/asahi_drm.h"
 
+/* What the A12's agx kernel driver reports. */
 static const struct drm_asahi_params_global params = {
-   .gpu_generation = 13,
-   .gpu_variant = 'G',
-   .gpu_revision = 0,
+   .gpu_generation = 11,
+   .gpu_variant = 'P',
+   .gpu_revision = 0x11,
+   .chip_id = 0x8020,
+   .num_dies = 1,
+   .num_clusters_total = 1,
+   .num_cores_per_cluster = 4,
+   .core_masks = {0xf},
    .vm_start = 0x4000,
-   .vm_end = 0x7fffff8000ull,
+   .vm_end = 0x8000000000ull,
+   .vm_kernel_min_size = 0x4000,
+   .max_commands_per_submission = 64,
    .command_timestamp_frequency_hz = 1000000000,
 };
 

@@ -426,6 +426,9 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
    if (key->force_small_tile)
       tib.tile_size = 16 * 16;
 
+   if (!key->g11_tib)
+      agx_tilebuffer_drop_g11_tib(&tib);
+
    bool force_translucent = false;
    nir_lower_blend_options opts = {
       .scalar_blend_const = true,

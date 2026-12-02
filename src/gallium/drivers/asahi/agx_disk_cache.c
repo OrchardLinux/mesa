@@ -64,6 +64,7 @@ write_shader(struct blob *blob, const struct agx_compiled_shader *binary,
    blob_write_bytes(blob, &binary->attrib_components_read,
                     sizeof(binary->attrib_components_read));
    blob_write_bytes(blob, &binary->epilog_key, sizeof(binary->epilog_key));
+   blob_write_uint32(blob, binary->global_scratch_B);
    blob_write_uint32(blob, binary->push_range_count);
    blob_write_bytes(blob, binary->push,
                     sizeof(binary->push[0]) * binary->push_range_count);
@@ -115,6 +116,7 @@ read_shader(struct agx_screen *screen, struct blob_reader *blob,
    blob_copy_bytes(blob, &binary->attrib_components_read,
                    sizeof(binary->attrib_components_read));
    blob_copy_bytes(blob, &binary->epilog_key, sizeof(binary->epilog_key));
+   binary->global_scratch_B = blob_read_uint32(blob);
    binary->push_range_count = blob_read_uint32(blob);
    blob_copy_bytes(blob, binary->push,
                    sizeof(binary->push[0]) * binary->push_range_count);

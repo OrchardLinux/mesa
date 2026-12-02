@@ -318,7 +318,7 @@ static const nir_opt_preamble_options preamble_options = {
     * hot constants so we don't end up rematerializing all over the place.
     * 480 seems to be a sweetspot, based on a few minutes of shader-db.
     */
-   .preamble_storage_size[nir_preamble_class_general] = 480,
+   .preamble_storage_size[nir_preamble_class_general] = AGX_G11 ? 224 : 480,
 
    /* We have at least 32 texture state registers. TODO: check for more? */
    .preamble_storage_size[nir_preamble_class_image] = 32,

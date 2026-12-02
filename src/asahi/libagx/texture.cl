@@ -32,12 +32,8 @@ libagx_txs(constant struct agx_texture_packed *ptr, uint16_t lod,
    uint3 size = (uint3)(d.width, d.height, d.depth);
    lod += d.first_level;
 
-   /* Linear 2D arrays are special.
-    *
-    * TODO: Optimize this, since linear 2D arrays aren't needed for APIs and
-    * this just gets used internally for blits.
-    */
-   if (is_2d && is_array && d.layout == AGX_LAYOUT_LINEAR)
+   /* Linear arrays are special. G11 images use them, 1D included. */
+   if ((is_1d || is_2d) && is_array && d.layout == AGX_LAYOUT_LINEAR)
       size.z = d.depth_linear;
 
    /* 1D Arrays have their second component as the layer count */
@@ -133,7 +129,15 @@ libagx_twiddle_coordinates(ushort2 coord, uint16_t tile_w_px,
    uint32_t tile_mask = upsample(tile_mask_vec.y, tile_mask_vec.x);
    uint32_t coord_xy = upsample(coord.y, coord.x);
    ushort2 offs_px = as_ushort2(coord_xy & tile_mask);
+#if AGX_G11
+   /* Y in the low bit, extra bits of oblong tiles on top (ail tiling.cc) */
+   uint side = min(tile_w_px, tile_h_px);
+   uint32_t offset_within_tile_px =
+      nir_interleave(offs_px.y & (side - 1), offs_px.x & (side - 1)) +
+      ((offs_px.x | offs_px.y) / side) * side * side;
+#else
    uint32_t offset_within_tile_px = nir_interleave(offs_px.x, offs_px.y);
+#endif
 
    /* Get the coordinates of the corner of the tile */
    ushort2 tile_px = as_ushort2(coord_xy & ~tile_mask);
@@ -202,6 +206,36 @@ libagx_image_texel_address(constant const struct agx_pbe_packed *ptr,
    else
       return (d.buffer + (is_msaa ? 0 : d.level_offset_sw)) +
              (uint64_t)total_sa * bytes_per_sample_B;
+}
+
+/*
+ * Texel index for G11 writes to arrays, 3D and cubes, which go through a 2D
+ * buffer-like PBE (hk_image_view.c). Log2 of the texel size is in bits 145:147.
+ */
+uint
+libagx_g11_layered_index(constant const struct agx_pbe_packed *ptr, uint4 coord,
+                         bool is_1d)
+{
+   agx_unpack(NULL, ptr, PBE, d);
+
+   uint log2_B = (((constant uint *)ptr)[4] >> 17) & 7;
+   uint px = is_1d ? coord.x
+                   : libagx_twiddle_coordinates(convert_ushort2(coord.xy),
+                                                d.tile_width_sw, d.tile_height_sw,
+                                                d.aligned_width_msaa_sw);
+
+   return px + coord[is_1d ? 1 : 2] * (d.layer_stride_sw >> log2_B);
+}
+
+uint64_t
+libagx_g11_layered_address(constant const struct agx_pbe_packed *ptr,
+                           uint4 coord, bool is_1d)
+{
+   agx_unpack(NULL, ptr, PBE, d);
+
+   uint log2_B = (((constant uint *)ptr)[4] >> 17) & 7;
+   uint index = libagx_g11_layered_index(ptr, coord, is_1d);
+   return d.buffer + ((uint64_t)index << log2_B);
 }
 
 uint64_t

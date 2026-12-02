@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "asahi/genxml/agx_g11.h"
 #include "asahi/isa/agx_minifloat.h"
 #include "compiler/nir/nir.h"
 #include "util/bitset.h"
@@ -24,7 +25,8 @@ extern "C" {
 #define AGX_NUM_REGS (256)
 
 /* u0-u255 inclusive, as pairs of 16-bits */
-#define AGX_NUM_UNIFORMS (512)
+/* G11 uniforms past 255 need an encoding we do not know */
+#define AGX_NUM_UNIFORMS (AGX_G11 ? 256 : 512)
 
 /* Semi-arbitrary limit for spill slot allocation */
 #define AGX_NUM_MODELED_REGS_LOG2 (11)

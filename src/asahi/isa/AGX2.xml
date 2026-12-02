@@ -1103,7 +1103,7 @@
   </group>
 
   <ins name="stop" length="2">
-    <exact bit="0:15">0000000010001000</exact>
+    <exact bit="0:15">0000000100001000</exact>
   </ins>
 
   <ins name="trap" length="2">

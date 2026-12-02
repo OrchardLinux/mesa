@@ -37,7 +37,11 @@ struct hk_sampled_image_descriptor {
 
    /* This is only used for txf, it can be separate from the other stuff */
    uint16_t min_lod_uint16;
-   uint16_t pad;
+
+   /* G11 border emulation: for each channel, 3 bits of the border component
+    * it reads, or 4 for constant 0 and 5 for constant 1 (g11_lower_border)
+    */
+   uint16_t border_map;
    /* TODO: This should probably be a heap! */
    uint32_t border[4];
    uint8_t pad2[4];

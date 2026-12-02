@@ -41,9 +41,9 @@ agx_instr_accepts_uniform(enum agx_opcode op, unsigned src_index,
    case AGX_OPCODE_ATOMIC:
       return src_index == 1 && !high;
    case AGX_OPCODE_LOCAL_LOAD:
-      return src_index == 0;
+      return !AGX_G11 && src_index == 0;
    case AGX_OPCODE_LOCAL_STORE:
-      return src_index == 1;
+      return !AGX_G11 && src_index == 1;
    case AGX_OPCODE_IMAGE_WRITE:
       return src_index == 3;
    case AGX_OPCODE_BLOCK_IMAGE_STORE:

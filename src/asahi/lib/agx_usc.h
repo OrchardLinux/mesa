@@ -65,6 +65,54 @@ agx_usc_shared(struct agx_usc_builder *b, uint16_t local_size,
    }
 }
 
+#if AGX_G11
+/* G11: the shader with its registers and threadgroup memory, in one word. */
+static inline void
+agx_usc_shader_g11(struct agx_usc_builder *b, uint32_t code, unsigned nr_gprs,
+                   unsigned shared_size)
+{
+   agx_usc_pack(b, SHADER_G11, cfg) {
+      cfg.code = code;
+      cfg.register_count = nr_gprs;
+      cfg.uses_shared_memory = shared_size > 0;
+      cfg.bytes_per_threadgroup = shared_size ? shared_size + 16 : 65536;
+   }
+}
+
+/*
+ * G11 fragment programs describe the tilebuffer in the same word, as Metal's
+ * LoadShader::setFragmentImageBlockData does: bytes per pixel in 8-byte units
+ * at 35:32, the tile layout at 31:26 (47 for 32x32 tiles, 63 for 32x16, 54
+ * for 16x16), and the tile's bytes in 256-byte units at 23:16 with bit 8.
+ * sample_size_B is 0 without a tilebuffer.
+ *
+ * ponytail: single sample only, as agx_build_tilebuffer_layout allows
+ */
+static inline void
+agx_usc_shader_g11_frag(struct agx_usc_builder *b, uint32_t code,
+                        unsigned nr_gprs, unsigned sample_size_B,
+                        unsigned tile_size)
+{
+   void *word = b->head;
+   uint64_t w;
+
+   agx_usc_shader_g11(b, code, nr_gprs, 0);
+   memcpy(&w, word, 8);
+   w &= ~(BITFIELD64_BIT(8) | BITFIELD64_RANGE(16, 20));
+
+   unsigned layout = tile_size == 32 * 32 ? 47 : tile_size == 32 * 16 ? 63 : 54;
+   unsigned size_B = ALIGN_POT(sample_size_B, 8) * tile_size;
+
+   w |= (uint64_t)layout << 26;
+   if (size_B) {
+      w |= BITFIELD64_BIT(8) | ((uint64_t)DIV_ROUND_UP(size_B, 256) << 16) |
+           ((uint64_t)((sample_size_B / 8) & 0xf) << 32);
+   }
+
+   memcpy(word, &w, 8);
+}
+#endif
+
 static inline void
 agx_usc_immediates(struct agx_usc_builder *b, const struct agx_rodata *ro,
                    uint64_t base_addr)

@@ -34,6 +34,12 @@ hk_modifier_features(const struct agx_device *dev, uint64_t mod,
       return 0;
    }
 
+   /* G11 shares linear images only, as its GL driver does (the display scans
+    * nothing else, and other layouts are not shared with compositors)
+    */
+   if (AGX_G11 && mod != DRM_FORMAT_MOD_LINEAR)
+      return 0;
+
    /* Don't advertise compression for the uncompressable */
    if (mod == DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED &&
        !hk_can_compress_format(dev, vk_format))

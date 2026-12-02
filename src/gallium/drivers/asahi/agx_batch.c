@@ -126,6 +126,8 @@ agx_batch_init(struct agx_context *ctx,
 
    batch->clear = 0;
    batch->draw = 0;
+   batch->g11_heap_B = 0;
+   batch->g11_tib = false;
    batch->load = 0;
    batch->resolve = 0;
    batch->feedback = 0;

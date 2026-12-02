@@ -41,7 +41,8 @@ agx_ppp_update_size(struct AGX_PPP_HEADER *present)
       size += present->viewport_count * AGX_REGION_CLIP_LENGTH;
 
    if (present->viewport) {
-      size += AGX_VIEWPORT_CONTROL_LENGTH +
+      /* G11 has no viewport control word (AGXMetalA12 setViewports) */
+      size += (AGX_G11 ? 0 : AGX_VIEWPORT_CONTROL_LENGTH) +
               (present->viewport_count * AGX_VIEWPORT_LENGTH);
    }
 
@@ -140,6 +141,29 @@ agx_ppp_fini(uint8_t **out, struct agx_ppp_update *ppp)
       cfg.pointer_lo = (uint32_t)ppp->gpu_base;
       cfg.size_words = size_words;
    };
+
+   *out += AGX_PPP_STATE_LENGTH;
+}
+
+/*
+ * G11 takes PPP state in blocks of one state group each, as AGXMetalA12's
+ * RenderContext<G11>::encodeAndEmitRenderState emits it. Header bits:
+ * fragment control, front face, front stencil, back face, back stencil 0-4,
+ * depth bias/scissor 5, fragment shader 7-8, region clip 10, viewport 11,
+ * viewport count 15:12, W clamp 16, output select 17, varying counts 32
+ * and 16 18-19, cull 21. T holds count words.
+ */
+static inline void
+agx_g11_ppp_emit(uint8_t **out, struct agx_ptr T, const uint32_t *words,
+                 unsigned count)
+{
+   memcpy(T.cpu, words, count * 4);
+
+   agx_pack(*out, PPP_STATE, cfg) {
+      cfg.pointer_hi = T.gpu >> 32;
+      cfg.pointer_lo = (uint32_t)T.gpu;
+      cfg.size_words = count;
+   }
 
    *out += AGX_PPP_STATE_LENGTH;
 }

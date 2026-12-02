@@ -41,7 +41,11 @@ agx_opt_compact_constants(agx_context *ctx)
             /* Try to compact to f16 */
             uint16_t compact = _mesa_float_to_half(uif(I->imm));
 
-            if (I->imm == fui(_mesa_half_to_float(compact))) {
+            /* G11 flushes half denormal sources to zero */
+            bool denorm = !(compact & 0x7c00) && (compact & 0x3ff);
+
+            if (I->imm == fui(_mesa_half_to_float(compact)) &&
+                !(AGX_G11 && denorm)) {
                I->dest[0].size = AGX_SIZE_16;
                I->imm = compact;
                BITSET_SET(replaced, v);

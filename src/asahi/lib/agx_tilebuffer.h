@@ -35,6 +35,11 @@ struct agx_tilebuffer_layout {
    /* Which render targets are spilled. */
    bool spilled[AGX_MAX_RENDER_TARGETS];
 
+   /* G11: spilled render targets also kept in the tilebuffer, for blending.
+    * Fragment programs write both, see agx_nir_lower_tilebuffer.c.
+    */
+   bool g11_tib[AGX_MAX_RENDER_TARGETS];
+
    /* Offset into the sample of each render target. If a render target is
     * spilled, its offset is UNDEFINED. Use agx_tilebuffer_offset_B to access.
     */
@@ -74,9 +79,34 @@ static inline uint8_t
 agx_tilebuffer_offset_B(struct agx_tilebuffer_layout *layout, unsigned rt)
 {
    assert(rt < AGX_MAX_RENDER_TARGETS);
-   assert(!layout->spilled[rt] && "precondition");
+   assert((!layout->spilled[rt] || layout->g11_tib[rt]) && "precondition");
 
    return layout->_offset_B[rt];
+}
+
+/* G11 bytes per pixel in the tilebuffer, 0 when only memory is used */
+static inline unsigned
+agx_g11_tib_size_B(const struct agx_tilebuffer_layout *layout)
+{
+   for (unsigned rt = 0; rt < AGX_MAX_RENDER_TARGETS; ++rt) {
+      if (layout->g11_tib[rt])
+         return layout->sample_size_B;
+   }
+
+   return 0;
+}
+
+/* G11: whether every render target is also in the tilebuffer */
+static inline bool
+agx_g11_tib_all(const struct agx_tilebuffer_layout *layout)
+{
+   for (unsigned rt = 0; rt < AGX_MAX_RENDER_TARGETS; ++rt) {
+      if (layout->logical_format[rt] != PIPE_FORMAT_NONE &&
+          !layout->g11_tib[rt])
+         return false;
+   }
+
+   return true;
 }
 
 static inline bool
@@ -93,6 +123,8 @@ agx_tilebuffer_spills(struct agx_tilebuffer_layout *layout)
 struct agx_tilebuffer_layout
 agx_build_tilebuffer_layout(const enum pipe_format *formats, uint8_t nr_cbufs,
                             uint8_t nr_samples, bool layered);
+
+void agx_tilebuffer_drop_g11_tib(struct agx_tilebuffer_layout *tib);
 
 void agx_tilebuffer_set_samples(struct agx_tilebuffer_layout *tib,
                                 unsigned nr_samples);

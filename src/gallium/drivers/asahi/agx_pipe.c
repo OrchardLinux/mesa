@@ -144,8 +144,10 @@ agx_resource_setup(struct agx_device *dev, struct agx_resource *nresource)
       .format = templ->format,
       .width_px = templ->width0,
       .height_px = templ->height0,
-      .depth_px = templ->depth0 * templ->array_size,
-      .sample_count_sa = MAX2(templ->nr_samples, 1),
+      .depth_px = templ->depth0 * templ->array_size *
+                  (agx_g11_ms_layers(templ) ? templ->nr_samples : 1),
+      .sample_count_sa =
+         agx_g11_ms_layers(templ) ? 1 : MAX2(templ->nr_samples, 1),
       .levels = templ->last_level + 1,
       .writeable_image = templ->bind & PIPE_BIND_SHADER_IMAGE,
 
@@ -345,7 +347,7 @@ agx_linear_allowed(const struct agx_resource *pres)
 
    /* Multisampling not allowed with linear */
    if (pres->base.nr_samples > 1)
-      return false;
+      return agx_g11_ms_layers(&pres->base);
 
    /* Block compression not allowed with linear */
    if (util_format_is_compressed(pres->base.format))
@@ -369,7 +371,8 @@ agx_linear_allowed(const struct agx_resource *pres)
    case PIPE_TEXTURE_2D:
    case PIPE_TEXTURE_2D_ARRAY:
    case PIPE_TEXTURE_RECT:
-      if (pres->base.bind & PIPE_BIND_SHADER_IMAGE)
+      /* G11 has no image atomics, so its images can be linear */
+      if ((pres->base.bind & PIPE_BIND_SHADER_IMAGE) && !AGX_G11)
          return false;
 
       break;
@@ -400,6 +403,10 @@ agx_twiddled_allowed(const struct agx_resource *pres)
 static bool
 agx_compression_allowed(const struct agx_resource *pres)
 {
+   /* G11 compression is not known */
+   if (AGX_G11)
+      return false;
+
    /* Allow disabling compression for debugging */
    if (agx_device(pres->base.screen)->debug & AGX_DBG_NOCOMPRESS) {
       rsrc_debug(pres, "No compression: disabled\n");
@@ -455,7 +462,9 @@ agx_select_best_modifier(const struct agx_resource *pres)
    /* Prefer linear for staging resources, which should be as fast as possible
     * to write from the CPU.
     */
-   if (agx_linear_allowed(pres) && pres->base.usage == PIPE_USAGE_STAGING)
+   /* G11 too, where linear is the best tested */
+   if (agx_linear_allowed(pres) &&
+       (pres->base.usage == PIPE_USAGE_STAGING || AGX_G11))
       return DRM_FORMAT_MOD_LINEAR;
 
    /* For SCANOUT or SHARED resources with no explicit modifier selection, force
@@ -518,6 +527,13 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
       nresource->base.bind |= PIPE_BIND_SHADER_IMAGE;
    }
 
+   /* Scanout buffers come from the display (see kmsro), linear */
+   bool ro_dumb = dev->ro && (templ->bind & PIPE_BIND_SCANOUT) &&
+                  dev->ro->create_for_resource ==
+                     renderonly_create_kms_dumb_buffer_for_resource;
+   if (ro_dumb)
+      nresource->modifier = DRM_FORMAT_MOD_LINEAR;
+
    nresource->mipmapped = (templ->last_level > 0);
 
    assert(templ->format != PIPE_FORMAT_Z24X8_UNORM &&
@@ -528,7 +544,33 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
 
    pipe_reference_init(&nresource->base.reference, 1);
 
+   struct winsys_handle dumb = {0};
+   if (ro_dumb) {
+      nresource->scanout =
+         renderonly_scanout_for_resource(&nresource->base, dev->ro, &dumb);
+      if (!nresource->scanout) {
+         FREE(nresource);
+         return NULL;
+      }
+
+      nresource->layout.linear_stride_B = dumb.stride;
+   }
+
    ail_make_miptree(&nresource->layout);
+
+   if (ro_dumb) {
+      nresource->bo = agx_bo_import(dev, dumb.handle);
+      close(dumb.handle);
+
+      if (!nresource->bo) {
+         renderonly_scanout_destroy(nresource->scanout, dev->ro);
+         FREE(nresource);
+         return NULL;
+      }
+
+      agx_resource_debug(nresource, "New (display): ");
+      return &nresource->base;
+   }
 
    /* Fail Piglit's obnoxious allocations */
    if (nresource->layout.size_B >= (1ull << 32)) {
@@ -1994,7 +2036,8 @@ agx_init_compute_caps(struct pipe_screen *pscreen)
 
    caps->subgroup_sizes = 32;
    caps->max_variable_threads_per_block = 1024;
-   caps->max_subgroups = caps->max_variable_threads_per_block / 32;
+   /* G11 has no SIMD-group operations (simd_iadd kills the thread). */
+   caps->max_subgroups = AGX_G11 ? 0 : caps->max_variable_threads_per_block / 32;
 }
 
 static void
@@ -2054,9 +2097,11 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->indep_blend_enable = true;
    caps->indep_blend_func = true;
    caps->uma = true;
-   caps->texture_float_linear = true;
+   /* G11 does not filter 32-bit float */
+   caps->texture_float_linear = !AGX_G11;
    caps->texture_half_float_linear = true;
-   caps->texture_mirror_clamp_to_edge = true;
+   /* G11's wrap modes stop at clamp to border (AGXMetalA12) */
+   caps->texture_mirror_clamp_to_edge = !AGX_G11;
    caps->shader_array_components = true;
    caps->packed_uniforms = true;
    caps->quads_follow_provoking_vertex_convention = true;
@@ -2184,11 +2229,14 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
       BITFIELD_BIT(MESA_PRIM_TRIANGLES_ADJACENCY) |
       BITFIELD_BIT(MESA_PRIM_TRIANGLE_STRIP_ADJACENCY) |
       BITFIELD_BIT(MESA_PRIM_PATCHES);
-
    caps->map_unsynchronized_thread_safe = true;
 
-   caps->vs_layer_viewport = true;
-   caps->tes_layer_viewport = true;
+   /* G11 binds render targets at their first layer, see
+    * agx_upload_spilled_rt_descriptors
+    */
+   caps->vs_layer_viewport = !AGX_G11;
+   caps->tes_layer_viewport = !AGX_G11;
+   caps->no_layered_rendering = AGX_G11;
 
    caps->context_priority_mask =
       PIPE_CONTEXT_PRIORITY_LOW | PIPE_CONTEXT_PRIORITY_MEDIUM |
@@ -2254,6 +2302,18 @@ agx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
 
       if (!ail_is_valid_pixel_format(tex_format))
          return false;
+
+      /* A12 has no BC decoding (S3TC sampling hangs it) and no ASTC HDR */
+      if (AGX_G11) {
+         const struct util_format_description *d =
+            util_format_description(tex_format);
+
+         if (d->layout == UTIL_FORMAT_LAYOUT_S3TC ||
+             d->layout == UTIL_FORMAT_LAYOUT_RGTC ||
+             d->layout == UTIL_FORMAT_LAYOUT_BPTC ||
+             util_format_is_astc_hdr(tex_format))
+            return false;
+      }
 
       /* RGB32, luminance/alpha/intensity emulated for texture buffers only */
       if ((ent.channels == AGX_CHANNELS_R32G32B32_EMULATED ||

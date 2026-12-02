@@ -100,6 +100,11 @@ struct hk_root_descriptor_table {
          uint16_t rasterization_stream;
          uint16_t _pad6;
 
+         /* G11: layer of the render this draw is recorded into, see
+          * hk_g11_layer_cs
+          */
+         uint32_t g11_layer;
+
          /* Mapping from varying slots written by the last vertex stage to UVS
           * indices. This mapping must be compatible with the fragment shader.
           */
@@ -201,6 +206,17 @@ struct hk_rendering_state {
 
    struct agx_tilebuffer_layout tilebuffer;
    struct hk_render_registers cr;
+
+   /* G11 has no layered rendering: a layered or multiview render is one
+    * render per layer, each draw recorded into all of them (hk_g11_layer_cs).
+    * g11_layers is 0 otherwise.
+    */
+   uint32_t g11_layers, g11_layer;
+   uint64_t g11_rt_stride_B[HK_MAX_RTS], g11_z_stride_B, g11_s_stride_B;
+   struct hk_cs *g11_cs[HK_G11_MAX_LAYERS];
+
+   /* G11: render targets have a tilebuffer copy, see hk_g11_tib_on */
+   bool g11_tib;
 };
 
 struct hk_index_buffer_state {
@@ -268,6 +284,9 @@ struct hk_graphics_state {
        */
       uint16_t index;
    } occlusion;
+
+   /* G11 vertex state token header, repeated before indexed draws */
+   uint32_t g11_vs_header;
 
    /* Fast linked shader data structures */
    uint64_t varyings;
@@ -358,6 +377,9 @@ struct hk_cs {
 
    /* Whether there is more than just the root chunk */
    bool stream_linked;
+
+   /* Estimated G11 tiler heap use, see agx_g11_heap_cost */
+   uint64_t g11_heap_B;
 
    /* Whether the sampler heap is required. Although we always must maintain the
     * heap for correctness, it's often not necessary since we can push lots of
@@ -712,12 +734,18 @@ hk_cmd_buffer_end_compute(struct hk_cmd_buffer *cmd)
 void hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd);
 
 static void
-hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
+hk_cmd_buffer_end_graphics_cs(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
-   struct hk_cs *cs = cmd->current_cs.gfx;
-
-   if (cs && cs->stats.cmds == 0) {
+   /* An empty layer of a G11 layered render still clears in its background
+    * program: replacing it with image clears would land after the other
+    * layers' renders.
+    */
+   if (cs && cs->stats.cmds == 0 && !cmd->state.gfx.render.g11_layers) {
+      cmd->current_cs.gfx = cs;
       hk_optimize_empty_vdm(cmd);
+   } else if (cs && cs->stats.cmds == 0 && !cs->cr.process_empty_tiles) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
    } else if (cs) {
       /* Scissor and depth bias arrays are staged to dynamic arrays on the
        * CPU. When we end the control stream, they're done growing and are
@@ -732,7 +760,22 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
       /* TODO: maybe free scissor/depth_bias now? */
       cs->current = agx_vdm_terminate(cs->current);
    }
+}
 
+static void
+hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
+{
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+
+   /* End every layer's render, see hk_g11_layer_cs */
+   for (unsigned l = 0; l < render->g11_layers; ++l) {
+      if (render->g11_cs[l] && render->g11_cs[l] != cmd->current_cs.gfx)
+         hk_cmd_buffer_end_graphics_cs(cmd, render->g11_cs[l]);
+
+      render->g11_cs[l] = NULL;
+   }
+
+   hk_cmd_buffer_end_graphics_cs(cmd, cmd->current_cs.gfx);
    cmd->current_cs.gfx = NULL;
 
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.pre_gfx);
@@ -796,6 +839,17 @@ void hk_cmd_bind_compute_shader(struct hk_cmd_buffer *cmd,
 void hk_cmd_bind_vertex_buffer(struct hk_cmd_buffer *cmd, uint32_t vb_idx,
                                struct hk_addr_range addr_range);
 
+#if AGX_G11
+/* Texture and sampler state a G11 shader binds, see hk_g11_bind_state */
+struct hk_g11_counts {
+   unsigned textures, samplers;
+};
+
+struct hk_shader;
+struct hk_g11_counts hk_g11_counts(struct hk_cmd_buffer *cmd,
+                                   struct hk_shader *s, bool spilled);
+#endif
+
 static inline struct hk_descriptor_state *
 hk_get_descriptors_state(struct hk_cmd_buffer *cmd,
                          VkPipelineBindPoint bind_point)
@@ -815,6 +869,9 @@ void hk_cmd_buffer_flush_push_descriptors(struct hk_cmd_buffer *cmd,
 
 void hk_meta_resolve_rendering(struct hk_cmd_buffer *cmd,
                                const VkRenderingInfo *pRenderingInfo);
+
+void hk_rt_descs(struct hk_cmd_buffer *cmd, unsigned rt,
+                 struct agx_texture_packed out[2]);
 
 uint64_t hk_cmd_buffer_upload_root(struct hk_cmd_buffer *cmd,
                                    VkPipelineBindPoint bind_point);
@@ -852,7 +909,17 @@ hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    uint32_t usc = hk_upload_usc_words(cmd, s, s->only_linked);
 
    hk_reserve_scratch(cmd, cs, s);
+
+#if AGX_G11
+   /* Texture and sampler state per dispatch, see hk_g11_bind_state */
+   struct agx_shader_info info = s->b.info;
+   struct hk_g11_counts n = hk_g11_counts(cmd, s, false);
+   info.texture_state_count = n.textures;
+   info.sampler_state_count = n.samplers;
+   hk_dispatch_with_usc(dev, cs, &info, usc, grid, local_size);
+#else
    hk_dispatch_with_usc(dev, cs, &s->b.info, usc, grid, local_size);
+#endif
 }
 
 void hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,

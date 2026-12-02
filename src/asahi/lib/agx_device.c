@@ -541,7 +541,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
    }
    assert(params_size >= sizeof(dev->params));
 
-   assert(dev->params.gpu_generation >= 13);
+   assert(dev->params.gpu_generation >= (AGX_G11 ? 11 : 13));
    const char *variant = " Unknown";
    switch (dev->params.gpu_variant) {
    case 'G':
@@ -557,10 +557,15 @@ agx_open_device(void *memctx, struct agx_device *dev)
       variant = " Ultra";
       break;
    }
-   snprintf(dev->name, sizeof(dev->name), "Apple M%d%s (G%d%c %02X)",
-            dev->params.gpu_generation - 12, variant,
-            dev->params.gpu_generation, dev->params.gpu_variant,
-            dev->params.gpu_revision + 0xA0);
+   if (dev->params.gpu_generation == 11) {
+      snprintf(dev->name, sizeof(dev->name), "Apple A12 (G11%c %02X)",
+               dev->params.gpu_variant, dev->params.gpu_revision);
+   } else {
+      snprintf(dev->name, sizeof(dev->name), "Apple M%d%s (G%d%c %02X)",
+               dev->params.gpu_generation - 12, variant,
+               dev->params.gpu_generation, dev->params.gpu_variant,
+               dev->params.gpu_revision + 0xA0);
+   }
 
    /* We need a large chunk of VA space carved out for robustness. Hardware
     * loads can shift an i32 by up to 2, for a total shift of 4. If the base
@@ -647,7 +652,10 @@ agx_open_device(void *memctx, struct agx_device *dev)
 
    simple_mtx_init(&dev->vma_lock, mtx_plain);
    util_vma_heap_init(&dev->main_heap, user_start, user_size);
-   util_vma_heap_init(&dev->usc_heap, dev->shader_base, shader_size);
+   /* G11: keep USC address 0 free, jobs with bad state fetch from there. */
+   uint64_t usc_skip = AGX_G11 ? 16384 : 0;
+   util_vma_heap_init(&dev->usc_heap, dev->shader_base + usc_skip,
+                      shader_size - usc_skip);
 
    /* Capture heap overlap with main heap and is allocated in reverse */
    util_vma_heap_init(&dev->capture_heap, user_start, user_size);

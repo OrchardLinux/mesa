@@ -30,6 +30,7 @@
 #include "util/disk_cache.h"
 #include "util/hash_table.h"
 #include "util/rwlock.h"
+#include "util/u_dynarray.h"
 #include "util/u_range.h"
 #include "agx_bg_eot.h"
 #include "agx_helpers.h"
@@ -168,6 +169,9 @@ struct PACKED agx_draw_uniforms {
     * indices. This mapping must be compatible with the fragment shader.
     */
    uint16_t uvs_index[VARYING_SLOT_MAX];
+
+   /* G11: this dispatch's private memory, global_scratch_B per thread */
+   uint64_t scratch_base;
 };
 
 struct PACKED agx_stage_uniforms {
@@ -223,6 +227,9 @@ struct agx_compiled_shader {
    /* Mapped executable memory */
    struct agx_bo *bo;
 
+   /* G11: bytes of private memory per thread, kept in global memory */
+   unsigned global_scratch_B;
+
    /* Uniforms the driver must push */
    unsigned push_range_count;
    struct agx_push_range push[AGX_MAX_PUSH_RANGES];
@@ -240,6 +247,13 @@ struct agx_compiled_shader {
    /* Auxiliary programs, or NULL if not used */
    struct agx_compiled_shader *gs_count, *pre_gs;
    struct agx_compiled_shader *gs_copy;
+
+   /* G11: the copy program before its varying slots are known, and every
+    * variant compiled from it, one per fragment shader flat/linear masks
+    */
+   nir_shader *gs_copy_nir;
+   struct util_dynarray gs_copies;
+   uint64_t flat, linear;
 
    struct poly_gs_info gs;
 
@@ -389,6 +403,12 @@ struct agx_batch {
    uint32_t clear, draw, load, resolve, feedback;
    bool initialized;
 
+   /* Estimated G11 tiler heap use, see agx_g11_heap_cost */
+   uint64_t g11_heap_B;
+
+   /* G11: render targets have a tilebuffer copy, see agx_draw_vbo */
+   bool g11_tib;
+
    uint64_t uploaded_clear_color[PIPE_MAX_COLOR_BUFS];
    double clear_depth;
    unsigned clear_stencil;
@@ -404,6 +424,9 @@ struct agx_batch {
    /* Current varyings linkage structures */
    uint32_t varyings;
    struct agx_varyings_vs linked_varyings;
+
+   /* G11: header of the last vertex state token, repeated by restart tokens */
+   uint32_t g11_vs_header;
 
    struct agx_draw_uniforms uniforms;
    struct agx_stage_uniforms stage_uniforms[MESA_SHADER_STAGES];
@@ -478,6 +501,9 @@ struct agx_blend {
 
    /* PIPE_CLEAR_* bitmask corresponding to this blend state */
    uint32_t store;
+
+   /* Render targets the blend or mask reads back */
+   uint8_t reads;
 };
 
 struct asahi_vs_shader_key {
@@ -499,7 +525,8 @@ struct agx_vertex_elements {
 struct asahi_fs_shader_key {
    enum pipe_format rt_formats[PIPE_MAX_COLOR_BUFS];
    uint8_t nr_samples;
-   bool padding[7];
+   bool g11_tib;
+   bool padding[6];
 };
 static_assert(sizeof(struct asahi_fs_shader_key) == 40, "no holes");
 
@@ -940,6 +967,21 @@ static inline struct agx_resource *
 agx_resource(struct pipe_resource *pctx)
 {
    return (struct agx_resource *)pctx;
+}
+
+/*
+ * G11 multisampled reads and writes are not known, so its multisampled colour
+ * buffers are linear 2D arrays with a layer per sample: sampled as arrays,
+ * written as one tall 2D image (agx_nir_lower_tilebuffer.c). Depth and stencil
+ * keep the hardware layout for ZLS, with a pixel's samples side by side, and
+ * are sampled as a one-layer array of a format that holds them all as
+ * channels (agx_pack_texture, agx_nir_lower_texture.c).
+ */
+static inline bool
+agx_g11_ms_layers(const struct pipe_resource *p)
+{
+   return AGX_G11 && p->nr_samples > 1 &&
+          !util_format_is_depth_or_stencil(p->format);
 }
 
 static inline bool

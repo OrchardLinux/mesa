@@ -79,6 +79,10 @@ hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
          agx_translate_sampler_state_count(info->sampler_state_count, false);
       cfg.uniform_register_count = info->push_count;
       cfg.preshader_register_count = info->nr_preamble_gprs;
+
+      /* G11 loads no samplers without textures, see hk_fast_link */
+      if (AGX_G11 && !info->texture_state_count)
+         cfg.sampler_state_register_count = 0;
    }
 
    hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, local_size);

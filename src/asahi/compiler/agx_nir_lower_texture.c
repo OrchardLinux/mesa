@@ -8,6 +8,7 @@
 
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "asahi/genxml/agx_g11.h"
 #include "agx_nir.h"
 #include "agx_nir_texture.h"
 #include "glsl_types.h"
@@ -50,10 +51,29 @@ fence_image(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 }
 
+/*
+ * G11 has no bindless texture state, so its textures stay in state registers
+ * and descriptors are found from the index (see agx_nir_lower_bindings).
+ */
+static nir_def *
+descriptor_for_index(nir_builder *b, nir_def *index)
+{
+   return nir_load_from_texture_handle_agx(
+      b, nir_load_texture_handle_agx(b, nir_u2u32(b, index)));
+}
+
 static nir_def *
 texture_descriptor_ptr(nir_builder *b, nir_tex_instr *tex)
 {
    int handle_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+
+   if (AGX_G11 && handle_idx < 0) {
+      int offs_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_offset);
+      return descriptor_for_index(b, offs_idx >= 0
+                                        ? tex->src[offs_idx].src.ssa
+                                        : nir_imm_int(b, tex->texture_index));
+   }
+
    assert(handle_idx >= 0 && "must be bindless");
    return nir_load_from_texture_handle_agx(b, tex->src[handle_idx].src.ssa);
 }
@@ -201,6 +221,63 @@ lower_buffer_texture(nir_builder *b, nir_tex_instr *tex)
  * requires the index to be a clamped integer. Lower tex_src_coord into
  * tex_src_backend1 for array textures by type-converting and clamping.
  */
+/*
+ * G11 loads sample in pixel coordinates, which ignore mip levels, so a txf
+ * above level 0 becomes a txl at the texel centre in normalized coordinates,
+ * through AGX_G11_TXF_LOD_SAMPLER (mip nearest, normalized).
+ */
+static void
+g11_txf_to_txl(nir_builder *b, nir_tex_instr *tex)
+{
+   int lod_idx = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   nir_def *lod = nir_u2u32(b, tex->src[lod_idx].src.ssa);
+   nir_def *coord = nir_steal_tex_src(tex, nir_tex_src_coord);
+   nir_def *offset = nir_steal_tex_src(tex, nir_tex_src_offset);
+   nir_def *size = nir_build_texture_query(b, tex, nir_texop_txs,
+                                           tex->coord_components,
+                                           nir_type_int32, false, true);
+   unsigned spatial = tex->coord_components - (tex->is_array ? 1 : 0);
+   nir_def *c[4];
+
+   for (unsigned i = 0; i < tex->coord_components; ++i) {
+      nir_def *x = nir_i2i32(b, nir_channel(b, coord, i));
+
+      if (i < spatial) {
+         if (offset)
+            x = nir_iadd(b, x, nir_i2i32(b, nir_channel(b, offset, i)));
+
+         nir_def *n = nir_imax(b, nir_ushr(b, nir_channel(b, size, i), lod),
+                               nir_imm_int(b, 1));
+         c[i] = nir_fdiv(b, nir_fadd_imm(b, nir_i2f32(b, x), 0.5f),
+                         nir_i2f32(b, n));
+      } else {
+         c[i] = nir_i2f32(b, x);
+      }
+   }
+
+   /* The sampler clamps the level and the layer: a level or layer out of
+    * bounds moves the texel out of bounds instead, to read the zero border
+    */
+   nir_def *levels = nir_build_texture_query(b, tex, nir_texop_query_levels, 1,
+                                             nir_type_int32, false, false);
+   nir_def *valid = nir_ult(b, lod, levels);
+
+   if (tex->is_array) {
+      unsigned l = tex->coord_components - 1;
+      valid = nir_iand(b, valid, nir_ult(b, nir_i2i32(b, nir_channel(b, coord, l)),
+                                         nir_channel(b, size, l)));
+   }
+
+   c[0] = nir_bcsel(b, valid, c[0], nir_imm_float(b, -1.0f));
+
+   tex->op = nir_texop_txl;
+   tex->sampler_index = AGX_G11_TXF_LOD_SAMPLER - 1; /* +1 below for txf */
+   lod_idx = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   nir_src_rewrite(&tex->src[lod_idx].src, nir_i2f16(b, lod)); /* 16-bit, as legalized */
+   nir_tex_instr_add_src(tex, nir_tex_src_coord,
+                         nir_vec(b, c, tex->coord_components));
+}
+
 static bool
 lower_regular_texture(nir_builder *b, nir_instr *instr, UNUSED void *data)
 {
@@ -219,6 +296,51 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, UNUSED void *data)
    /* Don't lower twice */
    if (nir_tex_instr_src_index(tex, nir_tex_src_backend1) >= 0)
       return false;
+
+   /* Vulkan on G11 has no multisampled images (hk_CreateImage), so arrays
+    * only come with null descriptors: read sample 0
+    */
+   if (AGX_G11 && tex->op == nir_texop_txf_ms && tex->is_array) {
+      nir_steal_tex_src(tex, nir_tex_src_ms_index);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   }
+
+   /* A sample per layer for colour, per channel of a one-layer array for
+    * depth and stencil: see agx_g11_ms_layers
+    */
+   if (AGX_G11 && tex->op == nir_texop_txf_ms) {
+      nir_def *xy = nir_steal_tex_src(tex, nir_tex_src_coord);
+      nir_def *s = nir_i2iN(b, nir_steal_tex_src(tex, nir_tex_src_ms_index),
+                            xy->bit_size);
+
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->is_array = true;
+      tex->coord_components = 3;
+
+      nir_def *layers = nir_channel(
+         b, nir_build_texture_query(b, tex, nir_texop_txs, 3, nir_type_int32,
+                                    false, true),
+         2);
+      nir_def *per_layer = nir_ugt_imm(b, nir_u2u32(b, layers), 1);
+
+      nir_tex_instr_add_src(
+         tex, nir_tex_src_coord,
+         nir_vec3(b, nir_channel(b, xy, 0), nir_channel(b, xy, 1),
+                  nir_bcsel(b, per_layer, s, nir_imm_intN_t(b, 0, s->bit_size))));
+
+      b->cursor = nir_after_instr(&tex->instr);
+      nir_def *res = nir_bcsel(
+         b, per_layer, &tex->def,
+         nir_replicate(b, nir_vector_extract(b, &tex->def, s),
+                       tex->def.num_components));
+      nir_def_rewrite_uses_after(&tex->def, res);
+      b->cursor = nir_before_instr(&tex->instr);
+   }
+
+   if (AGX_G11 && tex->op == nir_texop_txf && has_nonzero_lod(tex))
+      g11_txf_to_txl(b, tex);
 
    /* Get the coordinates */
    nir_def *coord = nir_steal_tex_src(tex, nir_tex_src_coord);
@@ -417,6 +539,13 @@ txs_for_image(nir_builder *b, nir_intrinsic_instr *intr,
    return res;
 }
 
+/* See lower_g11_layered_store */
+static bool
+agx_g11_layered_store(enum glsl_sampler_dim dim, bool array)
+{
+   return array || dim == GLSL_SAMPLER_DIM_3D || dim == GLSL_SAMPLER_DIM_CUBE;
+}
+
 static nir_def *
 image_texel_address(nir_builder *b, nir_intrinsic_instr *intr,
                     bool return_index)
@@ -440,6 +569,14 @@ image_texel_address(nir_builder *b, nir_intrinsic_instr *intr,
    bool layered = nir_intrinsic_image_array(intr) ||
                   (dim == GLSL_SAMPLER_DIM_CUBE) ||
                   (dim == GLSL_SAMPLER_DIM_3D);
+
+   /* G11 layered images have a buffer-like PBE, see lower_g11_layered_store */
+   if (AGX_G11 && !return_index &&
+       agx_g11_layered_store(dim, nir_intrinsic_image_array(intr))) {
+      return libagx_g11_layered_address(
+         b, desc_address, nir_pad_vec4(b, nir_u2u32(b, coord)),
+         nir_imm_bool(b, dim == GLSL_SAMPLER_DIM_1D));
+   }
 
    if (dim == GLSL_SAMPLER_DIM_BUF && return_index) {
       return nir_channel(b, coord, 0);
@@ -528,8 +665,12 @@ lower_image_load_robustness(nir_builder *b, nir_intrinsic_instr *intr)
    nir_def *layer = nir_channel(b, coord, lidx);
 
    /* image_load is effectively the same as txf, reuse the txf lower */
+   nir_def *desc = intr->intrinsic == nir_intrinsic_image_load
+                      ? descriptor_for_index(b, intr->src[0].ssa)
+                      : nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
+
    nir_def *replaced = libagx_lower_txf_robustness(
-      b, nir_load_from_texture_handle_agx(b, intr->src[0].ssa),
+      b, desc,
       nir_imm_bool(b, false /* lower LOD */), lod,
       nir_imm_bool(b, false /* lower min LOD */), lod,
       nir_imm_bool(b, true /* lower layer */), layer, nir_channel(b, coord, 0));
@@ -635,16 +776,26 @@ lower_robustness(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
    nir_def *deref = intr->src[0].ssa;
    nir_def *coord = intr->src[1].ssa;
 
+   bool store = intr->intrinsic == nir_intrinsic_image_deref_store;
+   bool g11_layered = AGX_G11 && store && agx_g11_layered_store(dim, array);
+
    if (dim != GLSL_SAMPLER_DIM_BUF &&
-       !(dim == GLSL_SAMPLER_DIM_MS &&
-         intr->intrinsic == nir_intrinsic_image_deref_store))
+       !(dim == GLSL_SAMPLER_DIM_MS && store) && !g11_layered)
       return false;
 
    /* Bounds check the coordinate */
    nir_def *size =
-      nir_image_deref_size(b, size_components, 32, deref, nir_imm_int(b, 0),
+      nir_image_deref_size(b, size_components - (dim == GLSL_SAMPLER_DIM_CUBE && !array),
+                           32, deref, nir_imm_int(b, 0),
                            .image_dim = dim, .image_array = array);
-   nir_def *oob = nir_bany(b, nir_uge(b, coord, size));
+   /* Cube sizes count cubes, not faces */
+   if (dim == GLSL_SAMPLER_DIM_CUBE && !array)
+      size = nir_vec3(b, nir_channel(b, size, 0), nir_channel(b, size, 1),
+                      nir_imm_int(b, 6));
+   else if (dim == GLSL_SAMPLER_DIM_CUBE)
+      size = nir_vector_insert_imm(b, size, nir_imul_imm(b, nir_channel(b, size, 2), 6), 2);
+
+   nir_def *oob = nir_bany(b, nir_uge(b, nir_trim_vector(b, coord, size_components), size));
 
    /* Bounds check the sample */
    if (dim == GLSL_SAMPLER_DIM_MS) {
@@ -663,7 +814,7 @@ lower_robustness(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
     * This ensures the resulting hardware coordinate is definitely
     * out-of-bounds, giving hardware-level robustness2 behaviour.
     */
-   unsigned c = size_components - 1;
+   unsigned c = g11_layered ? 0 : size_components - 1;
    nir_def *r =
       nir_bcsel(b, oob, nir_imm_int(b, 0xFFF0), nir_channel(b, coord, c));
 
@@ -706,6 +857,59 @@ agx_nir_lower_texture_early(nir_shader *s, bool support_lod_bias)
    return progress;
 }
 
+/*
+ * G11 has no LOD query: compute the LOD from coordinate derivatives. The
+ * sampler's LOD bias and clamps are not applied.
+ */
+static bool
+g11_lower_lod_query(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
+{
+   if (tex->op != nir_texop_lod)
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+   bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
+   unsigned n = tex->coord_components; /* no layer for LOD queries */
+   int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   nir_def *p = nir_trim_vector(b, tex->src[c].src.ssa, n);
+
+   nir_def *size = nir_i2f32(
+      b, nir_build_texture_query(b, tex, nir_texop_txs,
+                                 (cube ? 2 : n) + tex->is_array,
+                                 nir_type_int32, false, true));
+
+   if (cube) {
+      /* Face coordinates span [-1, 1] over the face width */
+      nir_def *m = nir_fmax(b, nir_fabs(b, nir_channel(b, p, 0)),
+                            nir_fmax(b, nir_fabs(b, nir_channel(b, p, 1)),
+                                     nir_fabs(b, nir_channel(b, p, 2))));
+      p = nir_fmul(b, p, nir_frcp(b, m));
+      size = nir_fmul_imm(b, nir_replicate(b, nir_channel(b, size, 0), 3), 0.5);
+   } else {
+      size = nir_trim_vector(b, size, n);
+   }
+
+   nir_def *dx = nir_fmul(b, nir_ddx(b, p), size);
+   nir_def *dy = nir_fmul(b, nir_ddy(b, p), size);
+   nir_def *rho2 = nir_fmax(b, nir_fdot(b, dx, dx), nir_fdot(b, dy, dy));
+   nir_def *lod = nir_fmul_imm(b, nir_flog2(b, rho2), 0.5);
+
+   nir_def *levels = nir_i2f32(
+      b, nir_build_texture_query(b, tex, nir_texop_query_levels, 1,
+                                 nir_type_int32, false, false));
+   nir_def *level =
+      nir_fmin(b, nir_fmax(b, lod, nir_imm_float(b, 0.0)),
+               nir_fadd_imm(b, levels, -1.0));
+
+   /* Null descriptors have no size and query zero */
+   nir_def *res = nir_vec2(b, level, lod);
+   res = nir_bcsel(b, nir_feq_imm(b, nir_channel(b, size, 0), 0.0),
+                   nir_imm_vec2(b, 0.0, 0.0), res);
+
+   nir_def_replace(&tex->def, nir_f2fN(b, res, tex->def.bit_size));
+   return true;
+}
+
 bool
 agx_nir_lower_texture(nir_shader *s)
 {
@@ -743,6 +947,10 @@ agx_nir_lower_texture(nir_shader *s)
     * 16-bit multisample indices) but before lowering queries (as the lowering
     * generates txs for array textures).
     */
+   if (AGX_G11)
+      NIR_PASS(progress, s, nir_shader_tex_pass, g11_lower_lod_query,
+               nir_metadata_control_flow, NULL);
+
    NIR_PASS(progress, s, nir_shader_instructions_pass, lower_regular_texture,
             nir_metadata_none, NULL);
    NIR_PASS(progress, s, nir_shader_instructions_pass, lower_tex_crawl,
@@ -771,6 +979,48 @@ lower_multisampled_store(nir_builder *b, nir_intrinsic_instr *intr,
    nir_intrinsic_set_image_dim(intr, GLSL_SAMPLER_DIM_2D);
    nir_intrinsic_set_image_array(intr, false);
    return true;
+}
+
+/*
+ * G11's image write to arrays, 3D and cubes ends the thread. Write them as 2D
+ * through a buffer-like PBE (hk_image_view.c) at the texel's index. An
+ * out-of-bounds write has x = 0xFFF0 from lower_robustness.
+ */
+static bool
+lower_g11_layered_store(nir_builder *b, nir_intrinsic_instr *intr,
+                        UNUSED void *data)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+
+   if (intr->intrinsic != nir_intrinsic_bindless_image_store ||
+       !agx_g11_layered_store(nir_intrinsic_image_dim(intr),
+                              nir_intrinsic_image_array(intr)))
+      return false;
+
+   nir_def *coord = nir_u2u32(b, intr->src[1].ssa);
+   nir_def *desc = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
+   bool is_1d = nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_1D;
+   nir_def *index = libagx_g11_layered_index(b, desc, nir_pad_vec4(b, coord),
+                                             nir_imm_bool(b, is_1d));
+   nir_def *coord2d = coords_for_buffer_texture(b, index);
+
+   nir_src_rewrite(&intr->src[1], nir_pad_vector(b, coord2d, 4));
+   nir_intrinsic_set_image_dim(intr, GLSL_SAMPLER_DIM_2D);
+   nir_intrinsic_set_image_array(intr, false);
+
+   /* The 2D write is not clipped to the image, skip it */
+   nir_instr_remove(&intr->instr);
+   nir_push_if(b, nir_ult_imm(b, nir_channel(b, coord, 0), 0x4000));
+   nir_builder_instr_insert(b, &intr->instr);
+   nir_pop_if(b, NULL);
+   return true;
+}
+
+bool
+agx_nir_lower_g11_layered_image_store(nir_shader *s)
+{
+   return nir_shader_intrinsics_pass(s, lower_g11_layered_store,
+                                     nir_metadata_none, NULL);
 }
 
 bool

@@ -42,6 +42,17 @@ lower(nir_builder *b, nir_instr *instr, void *data)
    bool *uses_bindless_samplers = data;
    bool progress = false;
    bool force_bindless = agx_nir_needs_texture_crawl(instr);
+
+   /* G11 has no bindless texture state, so only queries, which never reach
+    * the hardware, go bindless. The rest find their descriptor from the
+    * index, see agx_nir_lower_texture.
+    */
+   if (AGX_G11 && force_bindless) {
+      force_bindless =
+         instr->type == nir_instr_type_intrinsic
+            ? nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_image_load
+            : nir_tex_instr_is_query(nir_instr_as_tex(instr));
+   }
    b->cursor = nir_before_instr(instr);
 
    if (instr->type == nir_instr_type_intrinsic) {

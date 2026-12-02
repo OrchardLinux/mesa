@@ -123,7 +123,8 @@ agx_build_background_shader(struct agx_bg_eot_cache *cache,
 
       unsigned nr = util_format_get_nr_components(key->tib.logical_format[rt]);
       bool msaa = key->tib.nr_samples > 1;
-      bool layered = key->tib.layered;
+      /* G11 binds the render target's first layer, see hk_g11_layer_cs */
+      bool layered = key->tib.layered && !AGX_G11;
       assert(nr > 0);
 
       nir_store_output(
@@ -131,7 +132,9 @@ agx_build_background_shader(struct agx_bg_eot_cache *cache,
          nir_imm_int(&b, 0), .write_mask = BITFIELD_MASK(nr),
          .src_type = nir_type_uint32,
          .io_semantics.location = FRAG_RESULT_DATA0 + rt,
-         .io_semantics.num_slots = 1);
+         .io_semantics.num_slots = 1,
+         /* G11: a reload only fills the tilebuffer, see agx_nir_lower_tilebuffer */
+         .io_semantics.fb_fetch_output = key->op[rt] == AGX_BG_LOAD);
 
       b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0 + rt);
    }
@@ -257,8 +260,12 @@ agx_get_precompiled_locked(struct agx_bg_eot_cache *cache, unsigned program)
 
    /* Bake launch */
    agx_pack(&p->b.launch, CDM_LAUNCH_WORD_0, cfg) {
-      cfg.texture_state_register_count = 8 /* same encoding as 0 */;
-      cfg.sampler_state_register_count = 1;
+      /* G11 loads the counted states from USC address 0 when the USC has no
+       * texture or sampler words, and precompiled kernels push none.
+       */
+      cfg.texture_state_register_count = AGX_G11 ? 0 : 8 /* same as 0 */;
+      cfg.sampler_state_register_count =
+         AGX_G11 ? AGX_SAMPLER_STATES_0 : AGX_SAMPLER_STATES_4_COMPACT;
       cfg.uniform_register_count = info->push_count;
       cfg.preshader_register_count = info->nr_preamble_gprs;
    }
@@ -269,9 +276,13 @@ agx_get_precompiled_locked(struct agx_bg_eot_cache *cache, unsigned program)
 
    agx_usc_immediates(&b, &info->rodata, p->ptr);
 
-   if (info->uses_txf)
+   if (info->uses_txf && !AGX_G11)
       agx_usc_push_packed(&b, SAMPLER, cache->dev->txf_sampler);
 
+#if AGX_G11
+   agx_usc_shader_g11(&b, agx_usc_addr(cache->dev, p->ptr + info->main_offset),
+                      info->nr_gprs, info->local_size);
+#else
    agx_usc_shared(&b, info->local_size, info->imageblock_stride, 0);
 
    agx_usc_pack(&b, SHADER, cfg) {
@@ -283,6 +294,7 @@ agx_get_precompiled_locked(struct agx_bg_eot_cache *cache, unsigned program)
       cfg.register_count = info->nr_gprs;
       cfg.spill_size = 0;
    }
+#endif
 
    if (info->nr_preamble_gprs) {
       agx_usc_pack(&b, PRESHADER, cfg) {

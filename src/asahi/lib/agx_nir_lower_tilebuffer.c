@@ -68,6 +68,17 @@ store_tilebuffer(nir_builder *b, struct agx_tilebuffer_layout *tib,
       value = nir_u2u16(b, value);
    }
 
+   /* G11 tile accesses take 16-bit registers below I32, and store F16 as
+    * I16: its F16 does not round trip.
+    */
+   if (AGX_G11 && format != PIPE_FORMAT_R32_UINT && value->bit_size == 32) {
+      value = util_format_is_pure_integer(logical_format) ? nir_u2u16(b, value)
+                                                          : nir_f2f16(b, value);
+   }
+
+   if (AGX_G11 && format == PIPE_FORMAT_R16_FLOAT)
+      format = PIPE_FORMAT_R16_UINT;
+
    if (!samples)
       samples = nir_imm_intN_t(b, ALL_SAMPLES, 16);
 
@@ -102,6 +113,21 @@ load_tilebuffer(nir_builder *b, struct agx_tilebuffer_layout *tib,
 {
    unsigned comps = util_format_get_nr_components(logical_format);
    bool f16 = (format == PIPE_FORMAT_R16_FLOAT);
+
+   /* G11 tile accesses take 16-bit registers below I32 */
+   if (AGX_G11 && format != PIPE_FORMAT_R32_UINT && bit_size == 32) {
+      bool integer = util_format_is_pure_integer(logical_format);
+      nir_def *res = nir_load_local_pixel_agx(
+         b, MIN2(load_comps, comps), 16, nir_imm_intN_t(b, ALL_SAMPLES, 16),
+         .base = agx_tilebuffer_offset_B(tib, rt),
+         .format = f16 ? PIPE_FORMAT_R16_UINT : format);
+
+      res = integer ? nir_u2u32(b, res) : nir_f2f32(b, res);
+      if (f16)
+         res = nir_fsat_to_format(b, res, logical_format);
+      res = nir_sign_extend_if_sint(b, res, logical_format);
+      return nir_pad_vector(b, res, load_comps);
+   }
 
    /* Don't load with F16 */
    if (f16)
@@ -166,11 +192,89 @@ image_coords(nir_builder *b)
    return nir_vector_insert_imm(b, xy__, nir_load_layer_id(b), 2);
 }
 
+/*
+ * G11 has no bindless texture state: reach the render target's descriptors
+ * through their state registers (texture at base + 2 rt, PBE after it).
+ * They are bound as 2D (see agx_upload_spilled_rt_descriptors), and a G11
+ * access with another dimension does nothing. The image write takes 32-bit
+ * data.
+ *
+ * Multisampled render targets are 2D arrays of a layer per sample
+ * (agx_g11_ms_layers): read as arrays, written as one tall 2D image, a layer
+ * under the other.
+ *
+ * ponytail: one layer, single-sampled writes rely on the PBE's bounds
+ */
+static nir_def *
+g11_rt_coords(nir_builder *b)
+{
+   return nir_pad_vec4(b, nir_u2u32(b, nir_load_pixel_coord(b)));
+}
+
+static nir_def *
+g11_rt_sample(nir_builder *b, unsigned nr_samples, nir_def *samples,
+              nir_def **cond)
+{
+   nir_def *sample;
+   dim_for_rt(b, nr_samples, &sample);
+
+   nir_def *coverage = nir_load_sample_mask(b);
+   if (samples != NULL)
+      coverage = nir_iand(b, coverage, nir_u2u32(b, samples));
+
+   *cond = nir_ine_imm(
+      b, nir_ubitfield_extract(b, coverage, nir_u2u32(b, sample), nir_imm_int(b, 1)),
+      0);
+   return nir_u2u32(b, sample);
+}
+
 static void
 store_memory(nir_builder *b, unsigned bindless_base, unsigned nr_samples,
              enum pipe_format format, unsigned rt, nir_def *value,
              nir_def *samples)
 {
+   if (AGX_G11) {
+      if (value->bit_size == 16) {
+         value = util_format_is_pure_sint(format)   ? nir_i2i32(b, value)
+                 : util_format_is_pure_uint(format) ? nir_u2u32(b, value)
+                                                    : nir_f2f32(b, value);
+      }
+
+      nir_def *coords = g11_rt_coords(b);
+      nir_def *cond = NULL;
+
+      if (nr_samples > 1) {
+         nir_def *sample = g11_rt_sample(b, nr_samples, samples, &cond);
+         nir_def *h = nir_channel(
+            b,
+            nir_txs(b, .texture_index = bindless_base + (2 * rt),
+                    .dim = GLSL_SAMPLER_DIM_2D, .is_array = true,
+                    .dest_type = nir_type_int32),
+            1);
+
+         /* Background programs run for the whole tile, past the bottom edge
+          * into the next sample's layer
+          */
+         nir_def *y = nir_channel(b, coords, 1);
+         cond = nir_iand(b, cond, nir_ult(b, y, h));
+         coords = nir_vector_insert_imm(
+            b, coords, nir_iadd(b, y, nir_imul(b, sample, h)), 1);
+      }
+
+      nir_begin_invocation_interlock(b);
+      if (cond)
+         nir_push_if(b, cond);
+
+      nir_image_store(b, nir_imm_intN_t(b, bindless_base + (2 * rt) + 1, 16),
+                      coords, nir_undef(b, 1, 32), value,
+                      nir_imm_intN_t(b, 0, 16), .image_dim = GLSL_SAMPLER_DIM_2D,
+                      .format = format, .src_type = nir_type_uint32);
+
+      if (cond)
+         nir_pop_if(b, NULL);
+      return;
+   }
+
    nir_def *image = handle_for_rt(b, bindless_base, rt, true);
    nir_def *tex_image = handle_for_rt(b, bindless_base, rt, false);
    nir_def *zero = nir_imm_intN_t(b, 0, 16);
@@ -230,6 +334,39 @@ load_memory(nir_builder *b, unsigned bindless_base, unsigned nr_samples,
             uint8_t comps, uint8_t bit_size, unsigned rt,
             enum pipe_format format)
 {
+   if (AGX_G11) {
+      nir_def *coords = g11_rt_coords(b);
+
+      /* Background programs run for the whole tile: clamp to the image, a
+       * linear one ends right after its last row (read fault on 1D images).
+       * They are internal and lower the txs later. A GL shader reading the
+       * framebuffer is in bounds and gets no texture lowering after this.
+       */
+      if (b->shader->info.internal) {
+         nir_def *size = nir_txs(b, .texture_index = bindless_base + (2 * rt),
+                                 .dim = GLSL_SAMPLER_DIM_2D,
+                                 .is_array = nr_samples > 1,
+                                 .dest_type = nir_type_int32);
+         nir_def *max = nir_iadd_imm(b, nir_trim_vector(b, size, 2), -1);
+         coords = nir_pad_vec4(
+            b, nir_umin(b, nir_trim_vector(b, coords, 2), max));
+      }
+
+      if (nr_samples > 1) {
+         nir_def *sample;
+         dim_for_rt(b, nr_samples, &sample);
+         coords = nir_vector_insert_imm(b, coords, nir_u2u32(b, sample), 2);
+      }
+
+      nir_begin_invocation_interlock(b);
+      return nir_image_load(b, comps, bit_size,
+                            nir_imm_int(b, bindless_base + (2 * rt)), coords,
+                            nir_undef(b, 1, 32), nir_imm_int(b, 0),
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .image_array = nr_samples > 1, .format = format,
+                            .access = ACCESS_IN_BOUNDS);
+   }
+
    nir_def *image = handle_for_rt(b, bindless_base, rt, false);
    nir_def *zero = nir_imm_intN_t(b, 0, 16);
    nir_def *lod = zero;
@@ -314,7 +451,16 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       /* Trim to format as required by hardware */
       value = nir_trim_vector(b, intr->src[0].ssa, comps);
 
-      if (tib->spilled[rt]) {
+      /* G11 keeps a copy in the tilebuffer for blending */
+      if (tib->g11_tib[rt]) {
+         store_tilebuffer(b, tib, format, logical_format, rt, value,
+                          ctx->write_samples, write_mask);
+      }
+
+      /* Background reloads (fb_fetch_output, agx_bg_eot.c) only fill G11's
+       * tilebuffer: writing memory back would race the draws.
+       */
+      if (tib->spilled[rt] && !(tib->g11_tib[rt] && sem.fb_fetch_output)) {
          store_memory(b, ctx->bindless_base, tib->nr_samples, logical_format,
                       rt, value, ctx->write_samples);
          ctx->any_memory_stores = true;
@@ -331,6 +477,11 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
        */
       if (logical_format == PIPE_FORMAT_NONE) {
          def = nir_undef(b, intr->num_components, bit_size);
+      } else if (tib->g11_tib[rt]) {
+         *(ctx->translucent) = true;
+
+         def = load_tilebuffer(b, tib, intr->num_components, bit_size, rt,
+                               format, logical_format);
       } else if (tib->spilled[rt]) {
          *(ctx->translucent) = true;
 

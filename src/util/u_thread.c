@@ -86,6 +86,16 @@ int u_thread_create(thrd_t *thrd, int (*routine)(void *), void *param)
     */
    sigdelset(&new_set, SIGSEGV);
    pthread_sigmask(SIG_BLOCK, &new_set, &saved_set);
+#if DETECT_OS_LINUX && !defined(__GLIBC__)
+   /* musl gives threads 128 KiB of stack, which the compilers overflow on
+    * large shaders. Use glibc's 8 MiB.
+    */
+   pthread_attr_t attr;
+   pthread_attr_init(&attr);
+   pthread_attr_setstacksize(&attr, 8 << 20);
+   pthread_setattr_default_np(&attr);
+   pthread_attr_destroy(&attr);
+#endif
    ret = thrd_create(thrd, thread_routine, paramp);
    pthread_sigmask(SIG_SETMASK, &saved_set, NULL);
 #else

@@ -111,8 +111,19 @@ shrink_dest_to_read_mask(nir_def *def, bool shrink_start)
    int last_bit = util_last_bit(mask);
    int first_bit = shrink_start ? (ffs(mask) - 1) : 0;
 
-   const unsigned comps = last_bit - first_bit;
-   const unsigned rounded = round_up_components_no_vec5(comps);
+   unsigned comps = last_bit - first_bit;
+   unsigned rounded = round_up_components_no_vec5(comps);
+
+   /* Moving the start and then rounding up can read past the end of the
+    * original access, e.g. components 1-7 of a vec8 becoming an 8-wide load
+    * one component later. Without soft faults that can fault, so keep the
+    * start instead.
+    */
+   if (first_bit + rounded > def->num_components) {
+      first_bit = 0;
+      comps = last_bit;
+      rounded = round_up_components_no_vec5(comps);
+   }
 
    if ((def->num_components > rounded) || first_bit > 0) {
       def->num_components = rounded;

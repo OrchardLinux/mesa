@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "asahi/genxml/agx_g11.h"
 #include "compiler/nir/nir.h"
 #include "util/shader_stats.h"
 #include "util/u_dynarray.h"
@@ -77,6 +78,11 @@ struct agx_rodata {
    uint16_t size_16;
 };
 
+/* Top of the G11 spill area: the 32 KB window less the 16 bytes that
+ * agx_usc_shader_g11 adds to the threadgroup memory size.
+ */
+#define AGX_G11_SPILL_TOP (32768 - 16)
+
 struct agx_shader_info {
    mesa_shader_stage stage;
    uint32_t binary_size;
@@ -94,6 +100,11 @@ struct agx_shader_info {
 
    /* Scratch memory allocation in bytes for main/preamble respectively */
    unsigned scratch_size, preamble_scratch_size;
+
+   /* G11: bytes of threadgroup memory per thread for register spills, at the
+    * top of the window, see agx_lower_spill.c.
+    */
+   unsigned spill_stride;
 
    /* Size in bytes of the main sahder */
    unsigned main_size;
@@ -368,6 +379,8 @@ static const nir_shader_compiler_options agx_nir_options = {
    .lower_fminmax_signed_zero = true,
    .lower_fdph = true,
    .lower_ffract = true,
+   /* G11 has floor but no ceil; trunc and roundeven are in lower_g11_alu. */
+   .lower_fceil = AGX_G11,
    .lower_pack_half_2x16 = true,
    .lower_pack_unorm_2x16 = true,
    .lower_pack_snorm_2x16 = true,
@@ -395,10 +408,13 @@ static const nir_shader_compiler_options agx_nir_options = {
    .lower_int64_options =
       (nir_lower_int64_options) ~(nir_lower_iadd64 | nir_lower_imul_2x32_64),
    .lower_doubles_options = (nir_lower_doubles_options)(~0),
+   /* G11's iter and st_vary take immediate indices only */
    .support_indirect_inputs = BITFIELD_BIT(MESA_SHADER_TESS_CTRL) |
                               BITFIELD_BIT(MESA_SHADER_TESS_EVAL) |
-                              BITFIELD_BIT(MESA_SHADER_FRAGMENT),
-   .support_indirect_outputs = (uint8_t)BITFIELD_MASK(MESA_SHADER_STAGES),
+                              (AGX_G11 ? 0 : BITFIELD_BIT(MESA_SHADER_FRAGMENT)),
+   .support_indirect_outputs =
+      (uint8_t)(BITFIELD_MASK(MESA_SHADER_STAGES) &
+                ~(AGX_G11 ? BITFIELD_BIT(MESA_SHADER_VERTEX) : 0)),
    .max_samples = 4,
    .lower_fquantize2f16 = true,
    .compact_arrays = true,

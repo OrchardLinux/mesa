@@ -88,7 +88,10 @@ struct pipe_screen *kmsro_drm_screen_create(int kms_fd,
 
       if (strcmp(render_dev_name, "asahi") == 0) {
 #if defined(GALLIUM_ASAHI)
-         ro->create_for_resource = renderonly_create_gpu_import_for_resource;
+         /* G11's display pipe scans contiguous memory only, so the display
+          * allocates scanout buffers and the GPU imports them.
+          */
+         ro->create_for_resource = renderonly_create_kms_dumb_buffer_for_resource;
          screen = asahi_drm_screen_create_renderonly(ro->gpu_fd, ro, config);
 #endif
       }
