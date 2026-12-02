@@ -810,8 +810,11 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
          goto err_unsupported_format;
       }
 
-      /* Block compressed with 3D layout not supported */
-      if (vk_format_is_block_compressed(info->format)) {
+      /* Block compressed with 3D layout not supported (G5P: a 3D image is
+       * a 2D array of its slices, each a 2D chain, compressed ones too)
+       */
+      if (vk_format_is_block_compressed(info->format) &&
+          !PVR_HAS_FEATURE(&pdevice->dev_info, apple_g5p)) {
          result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
          goto err_unsupported_format;
       }
