@@ -958,6 +958,14 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
    unsigned v;
 
    memset(g, 0, sizeof(*g));
+   /* No colour target, no depth/stencil attachment and no draw: the render changes no memory. Not run (such
+    * an empty null-target render hung the A9: a pass whose only colour attachment is not stored, e.g. one a
+    * later subpass reads as an input attachment). */
+   if (null_target && hw_render->ds_attach_idx == VK_ATTACHMENT_UNUSED && sub_cmd->empty_cmd &&
+       !getenv("G5P_RUN_EMPTY")) {
+      g->noop = true;
+      return VK_SUCCESS;
+   }
    /* three targets: Apple's 4-target pass with a fourth that stores to the null target (admitted by
     * pvr_arch_g5p_mrt_pass_check(): one 8-bit RGBA format; the program writes it zeros, pvr_g5p_nir.c) */
    const unsigned nt = n == 3 ? 4 : n;
@@ -1312,7 +1320,10 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
    bool load = partial || (!null_target && sub_cmd->barrier_load);
    if (sub_cmd->barrier_load && !null_target && n != 1)
       return G5P_REFUSE(cmd_buffer, "VDM continuation needs one loadable colour target");
-   for (unsigned i = 0; i < hw_render->color_init_count; i++) {
+   /* A render without colour targets stores no colour: a colour attachment's LOAD or CLEAR there (one that
+    * only a later subpass of the same render reads, its store op not storing) has nothing to act on. Taken,
+    * it ran the background LOAD / empty tiles against the null target, and the render hung. */
+   for (unsigned i = 0; i < (null_target ? 0 : hw_render->color_init_count); i++) {
       const unsigned t = i; /* color_init follows the EOT surfaces' order */
       if (partial && !sub_cmd->barrier_load && hw_render->color_init[i].op == VK_ATTACHMENT_LOAD_OP_CLEAR)
          return G5P_REFUSE(cmd_buffer, "a CLEAR of colour attachment %u in a partial render area (%d,%d %ux%u of "
@@ -1550,7 +1561,7 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
     * (don't-care: undefined). A CLEAR must still reach empty tiles.
     */
    bool keep = g->msaa_resolve || getenv("G5P_ALL_TILES");
-   for (unsigned i = 0; i < hw_render->color_init_count; i++)
+   for (unsigned i = 0; i < (null_target ? 0 : hw_render->color_init_count); i++)
       keep |= hw_render->color_init[i].op == VK_ATTACHMENT_LOAD_OP_CLEAR;
    for (unsigned i = 0; i < hw_render->eot_surface_count; i++)
       keep |= hw_render->eot_surfaces[i].need_resolve;
