@@ -132,6 +132,24 @@ a9_pack_image_store(nir_builder *b, nir_intrinsic_instr *in, void *data)
       lo = nir_pack_half_2x16(b, nir_vec2(b, nir_channel(b, value, 0), nir_imm_float(b, 0)));
       value = nir_vec2(b, lo, hi);
       break;
+   /* integer channels of 8 and 16 bits: four 16-bit lanes in the two words, as the f16 formats above (the
+    * store converts a lane to the format's channel) */
+   case PIPE_FORMAT_R8G8B8A8_UINT: case PIPE_FORMAT_R8G8B8A8_SINT:
+   case PIPE_FORMAT_R16G16B16A16_UINT: case PIPE_FORMAT_R16G16B16A16_SINT:
+      hi = nir_ior(b, nir_iand_imm(b, nir_channel(b, value, 2), 0xffff),
+                   nir_ishl_imm(b, nir_channel(b, value, 3), 16));
+      FALLTHROUGH;
+   case PIPE_FORMAT_R8G8_UINT: case PIPE_FORMAT_R8G8_SINT:
+   case PIPE_FORMAT_R16G16_UINT: case PIPE_FORMAT_R16G16_SINT:
+      lo = nir_ior(b, nir_iand_imm(b, nir_channel(b, value, 0), 0xffff),
+                   nir_ishl_imm(b, nir_channel(b, value, 1), 16));
+      value = nir_vec2(b, lo, hi);
+      break;
+   case PIPE_FORMAT_R8_UINT: case PIPE_FORMAT_R8_SINT:
+   case PIPE_FORMAT_R16_UINT: case PIPE_FORMAT_R16_SINT:
+      lo = nir_iand_imm(b, nir_channel(b, value, 0), 0xffff);
+      value = nir_vec2(b, lo, hi);
+      break;
    default:
       return false; /* a9_image() records the format by name */
    }
