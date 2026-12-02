@@ -477,8 +477,10 @@ g5p_check_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo *c
       memcpy(g5p_rp_record->cfs, cfs, sizeof(cfs));
    }
 
-   if (s->shader_stages != (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT) || s->ts)
-      return G5P_REFUSE(device, "shader stages %#x (a vertex and a fragment shader)", s->shader_stages);
+   if ((s->shader_stages != (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT) &&
+        s->shader_stages != VK_SHADER_STAGE_VERTEX_BIT) || s->ts)
+      return G5P_REFUSE(device, "shader stages %#x (a vertex shader, with or without a fragment shader)",
+                        s->shader_stages);
    if (s->rs && s->rs->polygon_mode != VK_POLYGON_MODE_FILL && !pvr_g5p_polygon_mode_enabled())
       return G5P_REFUSE(device, "polygon mode %d", s->rs->polygon_mode);
    /* depth clip and clamp: the draw judges them with its viewport and bias
@@ -561,9 +563,20 @@ g5p_check_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo *c
     */
    key->last_read_groups = true;
    key->fuse_ffma = pco_g5p_fuse_ffma();
-   const char *why = pvr_arch_g5p_blend_fs_key(s, colors, key);
-   if (why)
-      return G5P_REFUSE(device, "colour blend state: %s", why);
+   const bool has_fs = (s->shader_stages & VK_SHADER_STAGE_FRAGMENT_BIT) != 0;
+   if (has_fs) {
+      const char *why = pvr_arch_g5p_blend_fs_key(s, colors, key);
+      if (why)
+         return G5P_REFUSE(device, "colour blend state: %s", why);
+   } else {
+      /* Vertex-only pipeline (depth/stencil-only shadow pass or rasterizer
+       * discard): blend state is ignored and no colour is written. */
+      key->blend = false;
+      key->write_mask = 0;
+      key->color_targets = colors > 1 ? colors : 0;
+      if (colors > 1 && colors <= 4)
+         key->mrt_blend_state = true;
+   }
    /* three colour targets compile as four: the fourth (the pass's null target) is written zeros */
    if (colors == 3)
       key->color_targets = 4;
@@ -593,9 +606,10 @@ g5p_check_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo *c
       key->a8_packed_word = true;
    if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p) && colors == 1 && cf == VK_FORMAT_R32_SFLOAT)
       key->color_output = PCO_G5P_COLOR_F32;
-   /* no colour attachment: the program writes no colour (the no-colour ISP form: depth/stencil only, a
-    * discarding program still runs for its feedback) */
-   if (!colors)
+   /* no colour attachment or no fragment shader: the program writes no colour
+    * (the no-colour ISP form: tag_write_disable, upass 0, depth/stencil only;
+    * a discarding fragment program still runs for its feedback) */
+   if (!colors || !has_fs)
       key->write_mask = 0;
    /* Apple's masked form (discarding and non-discarding shaders under write mask RGB,
     * no blending, BGRA8: kill mode 1 / 0, A none, B 7 -> FAST_PUNCH_THROUGH / OPAQUE, output mask 7; the program
@@ -731,8 +745,8 @@ g5p_pipeline_build(struct pvr_device *device, const VkGraphicsPipelineCreateInfo
       else
          return G5P_REFUSE(device, "shader stage %#x", st->stage);
    }
-   if (!vs_info || !fs_info)
-      return G5P_REFUSE(device, "a pipeline without a vertex and a fragment shader");
+   if (!vs_info)
+      return G5P_REFUSE(device, "a pipeline without a vertex shader");
 
    /* the vertex input layout: the fetches, and the registers the vertex program reads them from
     * (pvr_g5p_vertex.h) */
@@ -749,7 +763,16 @@ g5p_pipeline_build(struct pvr_device *device, const VkGraphicsPipelineCreateInfo
    const uint32_t dump_samples = g->samples;
    const struct pvr_g5p_dump_blob fs_blobs[] = { { "fs_key", &key, sizeof(key) },
                                                  { "samples", &dump_samples, sizeof(dump_samples) } };
-   if (!pvr_g5p_compile_stage(fs_info, true, g->samples, NULL, &key, NULL, fs)) {
+   if (!fs_info) {
+      /* Vertex-only pipeline (depth/stencil-only or rasterizer-discard):
+       * compile the minimal stub with write_mask = 0 so the backend emits the
+       * empty no-colour program (0 varyings, 0 uploads) and ISP sets
+       * tag_write_disable = 1, upass = 0. */
+      const VkPipelineShaderStageCreateInfo *empty_fs =
+         pvr_g5p_stub_stage(VK_SHADER_STAGE_FRAGMENT_BIT, &fs_stub_info, &fs_stub_module);
+      if (!pvr_g5p_compile_stage(empty_fs, true, g->samples, NULL, &key, NULL, fs))
+         return G5P_REFUSE(device, "depth-only fragment program: %s", fs->refusal);
+   } else if (!pvr_g5p_compile_stage(fs_info, true, g->samples, NULL, &key, NULL, fs)) {
       const bool stub = pvr_g5p_capture_stub();
       pvr_g5p_shader_dump(fs_info, create_info->layout, "frag", fs_blobs, ARRAY_SIZE(fs_blobs),
                           stub ? "STUB" : "REFUSE", fs->refusal);
