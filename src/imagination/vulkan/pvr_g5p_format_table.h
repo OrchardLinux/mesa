@@ -149,9 +149,9 @@ static const struct pvr_g5p_format pvr_g5p_format_table[] = {
    G5P_FMT(R16G16_SFLOAT, 4, false, G5P_SF | G5P_RT | PVR_G5P_FMT_STORAGE, G5P1B, 0x223, G5P_SEL_RG01),
    G5P_FMT(R16G16B16A16_SFLOAT, 8, false, G5P_SF | G5P_RT | PVR_G5P_FMT_STORAGE, G5P1B, 0x232, G5P_SEL_RGBA),
    /* 32-bit float (fmt-r32f, t12-t13): the A9 does not filter 32-bit float */
-   G5P_FMT(R32_SFLOAT, 4, false, G5P_S | PVR_G5P_FMT_STORAGE, G5P1B, 0x221, G5P_SEL_R001),
-   G5P_FMT(R32G32_SFLOAT, 8, false, G5P_S, G5P1B, 0x231, G5P_SEL_RG01),
-   G5P_FMT(R32G32B32A32_SFLOAT, 16, false, G5P_S | PVR_G5P_FMT_STORAGE, G5P1B, 0x238, G5P_SEL_RGBA),
+   G5P_FMT(R32_SFLOAT, 4, false, G5P_S | PVR_G5P_FMT_STORAGE | PVR_G5P_FMT_RENDER, G5P1B, 0x221, G5P_SEL_R001),
+   G5P_FMT(R32G32_SFLOAT, 8, false, G5P_S | PVR_G5P_FMT_RENDER, G5P1B, 0x231, G5P_SEL_RG01),
+   G5P_FMT(R32G32B32A32_SFLOAT, 16, false, G5P_S | PVR_G5P_FMT_STORAGE | PVR_G5P_FMT_RENDER, G5P1B, 0x238, G5P_SEL_RGBA),
    /* packed float (t14-t15). Apple packs RG11B10F in a 66-byte program; the
     * PBE packs it from the two-word program's f16 too, exactly. */
    G5P_FMT(B10G11R11_UFLOAT_PACK32, 4, false, G5P_SF | G5P_RT, G5P1B, 0x225, G5P_SEL_RGB1),

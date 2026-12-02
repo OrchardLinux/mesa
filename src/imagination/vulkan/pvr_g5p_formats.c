@@ -92,6 +92,17 @@ pvr_g5p_format_pbe(VkFormat format, uint32_t *key, bool *srgb)
       *srgb = f->srgb;
       return true;
    }
+   /* a 32-bit float target is stored by the raw pass as the UINT format's bits */
+   const VkFormat raw = format == VK_FORMAT_R32_SFLOAT ? VK_FORMAT_R32_UINT :
+                        format == VK_FORMAT_R32G32_SFLOAT ? VK_FORMAT_R32G32_UINT :
+                        format == VK_FORMAT_R32G32B32A32_SFLOAT ? VK_FORMAT_R32G32B32A32_UINT : VK_FORMAT_UNDEFINED;
+   if (raw != VK_FORMAT_UNDEFINED && !g5p_usc_g4p) {
+      uint32_t k;
+      bool unused;
+      if (!pvr_g5p_format_pbe_key(format, row_probe(format), &k, &unused))
+         return false;
+      return pvr_g5p_format_pbe_key(raw, true, key, srgb);
+   }
    return pvr_g5p_format_pbe_key(format, row_probe(format), key, srgb);
 }
 

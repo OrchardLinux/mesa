@@ -218,8 +218,12 @@ static void pvr_setup_transfer_surface(struct pvr_device *device,
    surface->height = height;
    surface->depth = depth;
 
-   assert(info.rowPitch % vk_format_get_blocksize(format) == 0);
-   surface->stride = info.rowPitch / vk_format_get_blocksize(format);
+   /* One aspect of a combined depth/stencil format: the layout is that aspect's, so is its texel size */
+   const uint32_t bpp = vk_format_is_depth_or_stencil(format) && util_bitcount(aspect_mask) == 1
+                           ? vk_format_get_blocksize(vk_format_get_aspect_format(format, aspect_mask))
+                           : vk_format_get_blocksize(format);
+   assert(info.rowPitch % bpp == 0);
+   surface->stride = info.rowPitch / bpp;
 
    surface->vk_format = format;
    surface->mem_layout = image->memlayout;

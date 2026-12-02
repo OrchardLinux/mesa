@@ -543,6 +543,7 @@ static inline bool pvr_g5p_packed_is_signed(VkFormat format)
 /* The 32-bit integer colour targets the raw32 output renders (pco_g5p's PCO_G5P_COLOR_UINT32/SINT32: four raw
  * output words, no f16 conversion): 1 unsigned, 2 signed, 0 any other format. The PBE stores the target's own
  * channels (one, two or four 32-bit words of a pixel) from the first output words. */
+extern bool g5p_usc_g4p; /* g5p_usc.h */
 static inline unsigned
 pvr_g5p_raw32_kind(VkFormat format)
 {
@@ -551,6 +552,11 @@ pvr_g5p_raw32_kind(VkFormat format)
    case VK_FORMAT_R32G32_UINT:
    case VK_FORMAT_R32G32B32A32_UINT:
       return 1;
+   /* 32-bit float targets: the same raw words, stored as the UINT format's bits (pvr_g5p_format_pbe()) */
+   case VK_FORMAT_R32_SFLOAT:
+   case VK_FORMAT_R32G32_SFLOAT:
+   case VK_FORMAT_R32G32B32A32_SFLOAT:
+      return g5p_usc_g4p ? 0 : 1; /* the A8 renders R32F as a float pass */
    case VK_FORMAT_R32_SINT:
    case VK_FORMAT_R32G32_SINT:
    case VK_FORMAT_R32G32B32A32_SINT:
