@@ -152,7 +152,7 @@ static inline struct g9p_cdm_record g9p_cdm_kernel(uint32_t k0, uint32_t data, u
 						   uint32_t threads, uint32_t tg_alloc)
 {
 	struct g9p_cdm_record r = { { k0, data, code, gx - 1, gy - 1, gz - 1,
-				      (threads % 32) << 27 | tg_alloc, (threads - 1) << 20 } };
+				      (threads < 32 ? threads : 0) << 27 | tg_alloc, (threads - 1) << 20 } };
 
 	return r;
 }
