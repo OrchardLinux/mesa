@@ -764,7 +764,8 @@ compile_stage(struct pvr_device *device, nir_shader *nir,
               const VkPipelineShaderStageCreateInfo *stage,
               const struct g9p_vertex_attrib *attribs, int frag_coord_slot, bool point_coord,
               const nir_lower_blend_options *blend, const struct g9p_coverage *coverage,
-              const struct g9p_target *targets, struct g9p_shader *out, bool point_size, void *mem_ctx)
+              const struct g9p_target *targets, bool zs_attachment, struct g9p_shader *out,
+              bool point_size, void *mem_ctx)
 {
    bool ok, capture_ok = false;
    /* G9P_CAPTURE: the shader as the backend got it, kept for a refusal (g9p_replay) */
@@ -774,7 +775,8 @@ compile_stage(struct pvr_device *device, nir_shader *nir,
       ok = g9p_compile_vertex(nir, attribs, frag_coord_slot, point_coord, out, point_size,
                               mem_ctx);
    else
-      ok = g9p_compile_fragment(nir, frag_coord_slot, blend, coverage, targets, out, mem_ctx);
+      ok = g9p_compile_fragment(nir, frag_coord_slot, blend, coverage, targets, zs_attachment, out,
+                                mem_ctx);
    /* G9P_CAPTURE_REGS=N: also the shaders that compiled to N registers or more */
    if (ok && capture && getenv("G9P_CAPTURE_REGS") &&
        out->num_regs >= (unsigned)atoi(getenv("G9P_CAPTURE_REGS")))
@@ -787,6 +789,7 @@ compile_stage(struct pvr_device *device, nir_shader *nir,
          .point_size = point_size,
          .has_blend = blend != NULL,
          .has_coverage = coverage != NULL,
+         .zs_attachment = zs_attachment,
       };
 
       if (attribs)
@@ -1067,17 +1070,21 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
       /* no attachment: as for BGRA8, the first target's programs stay valid */
       if (!targets[0].present && !targets[1].present && !targets[2].present && !targets[3].present)
          targets[0] = (struct g9p_target){ true, G9P_OUTPUT_HALF2, false, false };
+      const bool zs_attachment =
+         vk_state->rp && (vk_state->rp->depth_attachment_format != VK_FORMAT_UNDEFINED ||
+                          vk_state->rp->stencil_attachment_format != VK_FORMAT_UNDEFINED);
+
       result = compile_stage(device, fs_nir, fs_info, NULL, slot, false,
-                             blend_options(vk_state, &blend) ? &blend : NULL, coverage_ptr, targets, &fs, false,
-                             mem_ctx);
+                             blend_options(vk_state, &blend) ? &blend : NULL, coverage_ptr, targets,
+                             zs_attachment, &fs, false, mem_ctx);
       if (result == VK_SUCCESS)
          result = compile_stage(device, vs_nir, vs_info, attribs,
-                                fs.uses_frag_coord ? (int)slot : -1, fs.uses_point_coord, NULL, NULL, NULL, &vs,
+                                fs.uses_frag_coord ? (int)slot : -1, fs.uses_point_coord, NULL, NULL, NULL, false, &vs,
                                 point_size, mem_ctx);
       for (unsigned v = 1; result == VK_SUCCESS && vs_views[1] && v < PVR_MAX_MULTIVIEW; v++) {
          result = compile_stage(device, vs_views[v], vs_info, attribs,
                                 fs.uses_frag_coord ? (int)slot : -1, fs.uses_point_coord, NULL, NULL, NULL,
-                                &vs_view[v], point_size, mem_ctx);
+                                false, &vs_view[v], point_size, mem_ctx);
          if (result == VK_SUCCESS)
             vs.num_regs = MAX2(vs.num_regs, vs_view[v].num_regs);
       }
@@ -1193,6 +1200,7 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
    state->straight_samples = fs.straight_samples;
    state->writes_coverage = fs.writes_coverage;
    state->uses_fbfetch = fs.uses_fbfetch;
+   state->punch_fbfetch = fs.punch_fbfetch;
    /*
     * Whole blocks of 4: 17 and 18 registers drew wrong values with the field
     * in VDM_STATE5 covering them, 20 did not (dEQP vertex shaders).
@@ -2272,7 +2280,7 @@ g9p_ds_draw_isp(const struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_gr
 {
    const struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
    const struct pvr_renderpass_hwsetup_render *hw = g9p_current_hw_render(info);
-   const unsigned pass = state->uses_fbfetch && !state->writes_coverage ? 1u : state->writes_depth ? 5u : state->uses_discard ? 4u : 0u;
+   const unsigned pass = state->uses_fbfetch && !state->writes_coverage && !(state->punch_fbfetch && state->uses_discard) ? 1u : state->writes_depth ? 5u : state->uses_discard ? 4u : 0u;
 
    if (!hw || hw->ds_attach_idx == VK_ATTACHMENT_UNUSED ||
        !vk_format_has_stencil(info->attachments[hw->ds_attach_idx]->vk.format))
@@ -2682,7 +2690,7 @@ emit_draw(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics_state
     */
    /* a shader's depth (iOS `fragdepth`): pass 5, and bit 20 of the ISPA words off */
    /* a written coverage with tile reads: punch-through, or the samples it drops are lost */
-   pass = state->uses_fbfetch && !state->writes_coverage ? 1u : state->writes_depth ? 5u : state->uses_discard ? 4u : 0u;
+   pass = state->uses_fbfetch && !state->writes_coverage && !(state->punch_fbfetch && state->uses_discard) ? 1u : state->writes_depth ? 5u : state->uses_discard ? 4u : 0u;
    const uint32_t obj = g9p_isp_objtype(&cmd_buffer->vk.dynamic_graphics_state) << 28 |
                         g9p_isp_line_width(&cmd_buffer->vk.dynamic_graphics_state) << 8;
 

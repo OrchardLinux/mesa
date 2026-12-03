@@ -231,6 +231,11 @@ struct g9p_shader {
    bool writes_coverage;
    bool uses_fbfetch;
    /*
+    * Fragment: reads the tile and may discard, with a depth/stencil attachment:
+    * the punch-through pass type, so a discarded pixel writes no depth or stencil
+    */
+   bool punch_fbfetch;
+   /*
     * Fragment: premultiplied source-over blended at the end with Apple's
     * half-precision sequence (g9p_blend_src_over()) instead of
     * nir_lower_blend's f32 code
@@ -297,8 +302,8 @@ struct g9p_coverage {
 
 bool g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
                           const nir_lower_blend_options *blend, const struct g9p_coverage *coverage,
-                          const struct g9p_target targets[G9P_MAX_TARGETS], struct g9p_shader *out,
-                          void *mem_ctx);
+                          const struct g9p_target targets[G9P_MAX_TARGETS], bool zs_attachment,
+                          struct g9p_shader *out, void *mem_ctx);
 
 /*
  * A shader the backend refused, with what its compile was given, for replaying it offline
@@ -312,6 +317,7 @@ struct g9p_capture_args {
    nir_lower_blend_options blend;
    struct g9p_coverage coverage;
    struct g9p_target targets[G9P_MAX_TARGETS];
+   uint8_t zs_attachment;
 };
 
 #define G9P_CAPTURE_MAGIC 0x43503947u /* "G9PC" */

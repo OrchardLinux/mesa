@@ -49,8 +49,8 @@ replay(const char *path)
          break;
       case MESA_SHADER_FRAGMENT:
          ok = g9p_compile_fragment(nir, args.frag_coord_slot, args.has_blend ? &args.blend : NULL,
-                                   args.has_coverage ? &args.coverage : NULL, args.targets, &out,
-                                   mem_ctx);
+                                   args.has_coverage ? &args.coverage : NULL, args.targets, args.zs_attachment,
+                                   &out, mem_ctx);
          break;
       default:
          ok = g9p_compile_compute(nir, &out, mem_ctx);

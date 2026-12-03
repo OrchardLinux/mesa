@@ -6542,8 +6542,8 @@ layer_id_zero(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 bool
 g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
                      const nir_lower_blend_options *blend, const struct g9p_coverage *coverage,
-                     const struct g9p_target targets[G9P_MAX_TARGETS], struct g9p_shader *out,
-                     void *mem_ctx)
+                     const struct g9p_target targets[G9P_MAX_TARGETS], bool zs_attachment,
+                     struct g9p_shader *out, void *mem_ctx)
 {
    /* Targets past what a pixel holds are no part of its output */
    struct g9p_target live[G9P_MAX_TARGETS];
@@ -6602,8 +6602,16 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
                nir_metadata_control_flow, NULL);
    }
    out->uses_fbfetch = nir->info.fs.uses_fbfetch_output || out->native_blend;
-   if (out->uses_fbfetch)
+   /*
+    * With a depth/stencil attachment the discards stay: a select keeps the
+    * tile's colour, but the pixel would still write its depth and stencil
+    * (our GLES 3 multi-target test: a blended draw's discarded pixels hid
+    * the later draws behind them). Such a shader runs as punch-through
+    * (punch_fbfetch), where the hardware discard works with tile reads.
+    */
+   if (out->uses_fbfetch && !zs_attachment)
       NIR_PASS(_, nir, discards_to_select, out->native_blend);
+   out->punch_fbfetch = out->uses_fbfetch && zs_attachment;
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_fb_fetch_instr, nir_metadata_control_flow,
             out);
    nir_shader *copy = nir_shader_clone(mem_ctx, nir);
