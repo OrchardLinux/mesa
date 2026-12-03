@@ -137,6 +137,7 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
    nir_shader *capture = getenv("G9P_CAPTURE") ? nir_shader_clone(mem_ctx, nir) : NULL;
 
    if (!g9p_compile_compute(nir, &shader, mem_ctx)) {
+      mesa_loge("G9P: compute shader not supported by the backend yet");
       if (capture)
          g9p_capture_failure(capture, &(struct g9p_capture_args){ .stage = MESA_SHADER_COMPUTE });
       result = vk_errorf(device, VK_ERROR_UNKNOWN,
@@ -155,6 +156,8 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
    const uint32_t threads =
       shader.local_size[0] * shader.local_size[1] * shader.local_size[2];
    if ((ALIGN_POT(MAX2(shader.num_regs, 1), 8) + 16) * threads > 40 * 256) {
+      mesa_loge("G9P: %u invocations of %u registers each do not fit the USC", threads,
+                shader.num_regs);
       result = vk_errorf(device, VK_ERROR_UNKNOWN,
                          "G9P: %u invocations of %u registers each do not fit the USC",
                          threads, shader.num_regs);

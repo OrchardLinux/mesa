@@ -723,6 +723,22 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
    if (result != VK_SUCCESS)
       return result;
 
+   /*
+    * G9P: a compute job queued while another runs hangs the A10's firmware
+    * (two or three dispatches with barriers between them in one submission:
+    * "hang: compute job 1"), though the job waits for the one before it.
+    * The CPU waits for the previous compute job first.
+    */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) &&
+       queue->last_job_signal_sync[PVR_JOB_TYPE_COMPUTE]) {
+      result = vk_sync_wait(&device->vk, queue->last_job_signal_sync[PVR_JOB_TYPE_COMPUTE], 0,
+                            VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      if (result != VK_SUCCESS) {
+         vk_sync_destroy(&device->vk, sync);
+         return result;
+      }
+   }
+
    result = pvr_arch_compute_job_submit(
       queue->compute_ctx,
       sub_cmd,

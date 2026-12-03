@@ -11179,6 +11179,18 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
           *     anything new.
           */
          PVR_G5P_HOOK(compute_barrier)
+         /*
+          * G9P: Rogue's data fence and fence kernel crash the A10's firmware
+          * (two dispatches with a barrier between them in one job): the job
+          * ends here, and the next dispatch starts one after it
+          */
+         if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
+            VkResult result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+
+            if (result != VK_SUCCESS)
+               pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+            break;
+         }
          /* Issue Data Fence, Wait for Data Fence (IDFWDF) makes the PDS wait
           * for data.
           */
