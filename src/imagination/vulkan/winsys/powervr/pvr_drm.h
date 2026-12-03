@@ -32,6 +32,7 @@
 #include "vk_drm_syncobj.h"
 #include "util/macros.h"
 #include "util/rwlock.h"
+#include "util/simple_mtx.h"
 #include "util/sparse_array.h"
 
 /* Identify job out-fences without inspecting ordinary poll waits. */
@@ -104,7 +105,21 @@ struct pvr_drm_winsys {
    struct pvr_winsys_vma *general_vma;
 
    uint32_t vm_context;
+
+   /* G5P submit reuse (PVR_G5P_REUSE, default on): a null job's merge
+    * syncobj is reset and kept instead of created and destroyed per job
+    * (pvr_drm_job_null.c). The dirty ones are reset together.
+    */
+   bool g5p_reuse;
+   struct {
+      simple_mtx_t lock;
+      uint32_t clean[16], dirty[16];
+      uint32_t nclean, ndirty;
+   } tmp_syncobjs;
 };
+
+uint32_t pvr_drm_tmp_syncobj_get(struct pvr_drm_winsys *ws, int *err_out);
+void pvr_drm_tmp_syncobj_put(struct pvr_drm_winsys *ws, uint32_t syncobj);
 
 #define PVR_DRM_CAP_RETRY_ENOMEM DRM_PVR_CAP_RETRY_ENOMEM
 #define PVR_DRM_CAP_BO_MADVISE DRM_PVR_CAP_BO_MADVISE

@@ -486,7 +486,8 @@ VkResult pvr_drm_winsys_render_submit(
    const struct pvr_drm_winsys_rt_dataset *drm_rt_dataset =
       to_pvr_drm_winsys_rt_dataset(submit_info->rt_dataset);
 
-   struct drm_pvr_sync_op geom_sync_ops[2], pr_sync_ops[1], frag_sync_ops[3];
+   /* one more each for a stamp (pvr_winsys_stamp) */
+   struct drm_pvr_sync_op geom_sync_ops[3], pr_sync_ops[2], frag_sync_ops[4];
    unsigned num_geom_syncs = 0, num_pr_syncs = 0, num_frag_syncs = 0;
    uint32_t geom_to_pr_syncobj;
 
@@ -617,6 +618,25 @@ VkResult pvr_drm_winsys_render_submit(
             .value = 0,
          };
       }
+   }
+
+   /* The stamp: signalled by the submission's last job, so its point is
+    * reached only when every job of this submission (and, as the timeline's
+    * points only grow, of every earlier stamped one) has completed. */
+   if (submit_info->stamp.syncobj) {
+      const struct drm_pvr_sync_op stamp = {
+         .handle = submit_info->stamp.syncobj,
+         .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL | DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+         .value = submit_info->stamp.point,
+      };
+
+      assert(submit_info->stamp.point);
+      if (submit_info->has_fragment_job)
+         frag_sync_ops[num_frag_syncs++] = stamp;
+      else if (pr_state->fw_stream_len)
+         pr_sync_ops[num_pr_syncs++] = stamp;
+      else
+         geom_sync_ops[num_geom_syncs++] = stamp;
    }
 
    jobs_args[0].sync_ops.count = num_geom_syncs;
