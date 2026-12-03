@@ -5299,21 +5299,33 @@ lower_txf(nir_builder *b, nir_tex_instr *tex, void *data)
    b->cursor = nir_before_instr(&tex->instr);
    lod = li >= 0 ? tex->src[li].src.ssa : nir_imm_int(b, 0);
    size = nir_get_texture_size(b, tex);
-   coord = nir_i2f32(b, tex->src[ci].src.ssa);
+   /*
+    * Robust image access: a texel outside the level reads 0, where the
+    * sample would wrap or clamp to one inside (Zink bounds the level itself)
+    */
+   nir_def *icoord = tex->src[ci].src.ssa, *inside = nir_imm_true(b);
+   coord = nir_i2f32(b, icoord);
    for (unsigned c = 0; c < n; c++) {
       nir_def *level_size = nir_imax_imm(b, nir_ishr(b, nir_channel(b, size, c), lod), 1);
 
+      inside = nir_iand(b, inside, nir_ult(b, nir_channel(b, icoord, c), level_size));
       comps[c] = nir_fdiv(b, nir_fadd_imm(b, nir_channel(b, coord, c), 0.5),
                           nir_i2f32(b, level_size));
    }
-   if (tex->is_array)
+   if (tex->is_array) {
+      inside = nir_iand(b, inside, nir_ult(b, nir_channel(b, icoord, n), nir_channel(b, size, n)));
       comps[n] = nir_channel(b, coord, n);
+   }
    nir_src_rewrite(&tex->src[ci].src, nir_vec(b, comps, tex->coord_components));
    if (li >= 0)
       nir_src_rewrite(&tex->src[li].src, nir_i2f32(b, lod));
    else
       nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_imm_float(b, 0.0f));
    tex->op = nir_texop_txl;
+   b->cursor = nir_after_instr(&tex->instr);
+   nir_def *robust = nir_bcsel(b, inside, &tex->def, nir_imm_zero(b, tex->def.num_components,
+                                                                   tex->def.bit_size));
+   nir_def_rewrite_uses_after(&tex->def, robust);
    return true;
 }
 

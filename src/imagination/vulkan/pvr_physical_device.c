@@ -1319,6 +1319,15 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       supported_extensions.EXT_color_write_enable = false;
    pvr_physical_device_get_supported_features(&pdevice->dev_info,
                                               &supported_features);
+   /*
+    * G9P: a texel fetch outside its level reads 0 (lower_txf()), and there
+    * are no storage images yet, so image accesses are robust. With robust
+    * buffer access, Zink then offers GL_KHR_robustness.
+    */
+   if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p)) {
+      supported_extensions.EXT_image_robustness = true;
+      supported_features.robustImageAccess = true;
+   }
    if (!pvr_physical_device_get_properties(pdevice, &supported_properties)) {
       result = vk_errorf(instance,
                          VK_ERROR_INITIALIZATION_FAILED,
