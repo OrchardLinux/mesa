@@ -6282,17 +6282,33 @@ discards_to_if(nir_shader *nir)
  * Discards left inside control flow (nested, or with more around them):
  * each sets a flag instead, and one discard_if on it ends the shader. The
  * shader runs on for such pixels, which only matters for side effects
- * (none in the shaders seen so far).
+ * (none in the shaders seen so far). A shader with more than one discard
+ * folds every one of them into the flag: two hardware discards in a shader
+ * kill pixels where neither condition holds (measured: an opaque,
+ * depth-tested draw whose shader had a uniform's discard and a texture's,
+ * neither taken, lost about 90% of its pixels in random tiles; either one
+ * alone drew every pixel).
  */
 static bool
 discards_to_flag(nir_shader *nir)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_variable *flag = NULL;
+   unsigned num_discards = 0;
    nir_builder b;
 
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             (nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_demote ||
+              nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_terminate ||
+              nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_demote_if ||
+              nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_terminate_if))
+            num_discards++;
+      }
+   }
    nir_foreach_block_safe(block, impl) {
-      if (block->cf_node.parent->type == nir_cf_node_function)
+      if (block->cf_node.parent->type == nir_cf_node_function && num_discards < 2)
          continue;
       nir_foreach_instr_safe(instr, block) {
          nir_intrinsic_instr *intr;
