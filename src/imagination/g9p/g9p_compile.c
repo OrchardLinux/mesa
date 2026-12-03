@@ -4950,7 +4950,15 @@ lower_coverage(nir_shader *nir, const struct g9p_coverage *coverage)
    if (alpha) {
       nir_def *enabled = nir_load_ubo(&b, 1, 32, index, nir_imm_int(&b, 4), .align_mul = 4, .range = 8);
       nir_def *n = nir_f2u32(&b, nir_fadd_imm(&b, nir_fmul_imm(&b, nir_fsat(&b, alpha), 4.0f), 0.5f));
-      nir_def *by_alpha = nir_iadd_imm(&b, nir_ishl(&b, nir_imm_int(&b, 1), n), -1);
+      /*
+       * a nested set, samples 0, 3, 1 and 2 in turn: two kept are a diagonal pair
+       * (G9P_POSITIONS_4X), as the GLES driver kept them and eglcoverage expects
+       */
+      nir_def *by_alpha = nir_bcsel(&b, nir_ieq_imm(&b, n, 0), nir_imm_int(&b, 0x0),
+                          nir_bcsel(&b, nir_ieq_imm(&b, n, 1), nir_imm_int(&b, 0x1),
+                          nir_bcsel(&b, nir_ieq_imm(&b, n, 2), nir_imm_int(&b, 0x9),
+                          nir_bcsel(&b, nir_ieq_imm(&b, n, 3), nir_imm_int(&b, 0xb),
+                                    nir_imm_int(&b, 0xf)))));
 
       mask = nir_iand(&b, mask, nir_bcsel(&b, nir_ine_imm(&b, enabled, 0), by_alpha, nir_imm_int(&b, ~0)));
    }
