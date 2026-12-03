@@ -391,8 +391,13 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
       else
          flags &= ~(VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
                     VK_FORMAT_FEATURE_2_BLIT_DST_BIT);
-      /* blends read the tile as f16: not integers or 32-bit channels */
-      if (g9p_format_renderable(vk_format) && g9p_format_filterable(vk_format))
+      /*
+       * blends read the tile as f16, or a 32-bit float target's own words
+       * (lower_fb_fetch_instr(): raw targets keep their bits): not integers
+       */
+      if (g9p_format_renderable(vk_format) &&
+          (g9p_format_filterable(vk_format) || vk_format == VK_FORMAT_R32_SFLOAT ||
+           vk_format == VK_FORMAT_R32G32_SFLOAT || vk_format == VK_FORMAT_R32G32B32A32_SFLOAT))
          flags |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT;
       else
          flags &= ~VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT;
