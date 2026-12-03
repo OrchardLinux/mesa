@@ -5,7 +5,7 @@
  */
 
 /*
- * Clear fold (A7/A8/A9, G5P): a render that draws nothing is not submitted
+ * Clear fold (A8/A9, G5P; not the A7's apple_g3 path): a render that draws nothing is not submitted
  * when a later render in the same vkQueueSubmit batch re-initialises (load
  * op CLEAR or DONT_CARE) everything it stores, over the same subresources
  * and at least its render area, and nothing in between can read what it
@@ -36,9 +36,14 @@
  *    end state, which the overwriting render defines;
  *  - events (host-visible mid-batch) and secondary command buffers stop it.
  *
- * The skipped render is treated like a refused one (pvr_arch_queue.c): no
- * job, no syncs. Barriers recorded before it keep their waits for the next
- * job of each stage, so ordering only becomes more conservative.
+ * The skipped render submits no job, but its syncs are kept exact
+ * (pvr_arch_queue.c): when barriers before it left waits for the next
+ * geometry or fragment job, null jobs (syncobj transfers, no CPU wait)
+ * stand in for its two jobs, signalling after those waits and after the
+ * jobs before it, as its jobs would have. A later barrier whose source is
+ * the fragment stage then still covers what the skipped render waited for
+ * (Vulkan chains dependencies through stages, not through commands).
+ * Without pending waits nothing is submitted at all.
  *
  * PVR_CLEAR_FOLD=0 turns it off (default on). PVR_DEBUG=pass_log prints a K
  * line per clear-only render with the decision (pvr_pass_log.h).
@@ -73,7 +78,7 @@ enum pvr_clear_fold_kind {
 enum pvr_clear_fold_why {
    PVR_CLEAR_FOLD_OK = 0,      /* a candidate (record time) / folded (submit time) */
    PVR_CLEAR_FOLD_WHY_DRAWS,   /* it draws or clears with vkCmdClearAttachments: not a clear-only render */
-   PVR_CLEAR_FOLD_WHY_SPLIT,   /* suspend/resume, a split render, several subpasses, multiview, geometry only */
+   PVR_CLEAR_FOLD_WHY_SPLIT,   /* suspend/resume, a split render, several subpasses or layers, multiview */
    PVR_CLEAR_FOLD_WHY_QUERY,   /* a query is active */
    PVR_CLEAR_FOLD_WHY_RESOLVE, /* it resolves */
    PVR_CLEAR_FOLD_WHY_IMAGE,   /* it stores a linear-tiling or external image */
@@ -111,6 +116,7 @@ struct pvr_clear_fold_ev {
    bool overwriter; /* RENDER: one whole render whose load ops apply (may re-initialise attachments) */
    bool opaque;     /* RENDER: names more attachments than listed */
    uint8_t natt;
+   uint16_t layers;         /* RENDER: layers rendered (framebuffer layers / layerCount; 0: unknown) */
    struct pvr_sub_cmd *sub; /* RENDER */
    VkRect2D area;           /* RENDER: the render area */
    uint64_t start, end;     /* TAINT: the image's range */

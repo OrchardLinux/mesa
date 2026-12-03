@@ -1890,7 +1890,8 @@ pvr_clear_fold_note_render(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
       subpass = &info->pass->subpasses[0];
    ev->sub = sub;
    ev->area = info->render_area;
-   ev->overwriter = one_render && hw && !gfx->multiview_enabled;
+   ev->layers = info->rstate ? (uint16_t)MIN2(info->rstate->layers, UINT16_MAX) : 0;
+   ev->overwriter = one_render && hw && !gfx->multiview_enabled && ev->layers >= 1;
 
    for (uint32_t t = 0; hw && t < hw->eot_surface_count; t++)
       resolves |= hw->eot_surfaces[t].need_resolve;
@@ -1963,7 +1964,8 @@ pvr_clear_fold_note_render(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
 
    if (!gfx->empty_cmd)
       why = PVR_CLEAR_FOLD_WHY_DRAWS;
-   else if (sub->is_suspend || sub->is_resume || gfx->barrier_load || gfx->barrier_store || !ev->overwriter)
+   else if (sub->is_suspend || sub->is_resume || gfx->barrier_load || gfx->barrier_store || !ev->overwriter ||
+            ev->layers != 1)
       why = PVR_CLEAR_FOLD_WHY_SPLIT;
    else if (gfx->has_query || gfx->query_pool)
       why = PVR_CLEAR_FOLD_WHY_QUERY;

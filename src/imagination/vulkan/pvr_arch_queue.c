@@ -1351,6 +1351,7 @@ struct pvr_suspended_data {
 struct pvr_clear_fold_skip {
    uint32_t cb;
    const struct pvr_sub_cmd *sub;
+   uint32_t by; /* the overwriting render's pass log serial (0: it stores nothing) */
 };
 
 static inline struct pvr_cmd_buffer *
@@ -1463,33 +1464,69 @@ pvr_clear_fold_plan(struct pvr_device *device, const struct vk_queue_submit *sub
             why = PVR_CLEAR_FOLD_WHY_REFUSED;
          if (why == PVR_CLEAR_FOLD_OK)
             why = pvr_clear_fold_scan(submit, i, j, &by);
-         if (pvr_pass_log_enabled()) {
-            if (why == PVR_CLEAR_FOLD_OK)
-               pvr_pass_log_printf("K pass=%u fold=1 by=%u", e->sub->gfx.pass_log_serial, by);
-            else
-               pvr_pass_log_printf("K pass=%u fold=0 why=%s", e->sub->gfx.pass_log_serial,
-                                   pvr_clear_fold_why_str(why));
-         }
          if (why == PVR_CLEAR_FOLD_OK) {
             struct pvr_clear_fold_skip *skip = util_dynarray_grow(skips, struct pvr_clear_fold_skip, 1);
 
-            /* out of memory: the render simply runs */
+            /* out of memory: the render simply runs (and logs nothing) */
             if (skip)
-               *skip = (struct pvr_clear_fold_skip){ i, e->sub };
+               *skip = (struct pvr_clear_fold_skip){ i, e->sub, by };
+            /* the K line of a fold is printed where it is skipped (pvr_clear_fold_skip_syncs()) */
+         } else if (pvr_pass_log_enabled()) {
+            pvr_pass_log_printf("K pass=%u fold=0 why=%s", e->sub->gfx.pass_log_serial,
+                                pvr_clear_fold_why_str(why));
          }
       }
    }
 }
 
-static bool
+static const struct pvr_clear_fold_skip *
 pvr_clear_fold_skipped(const struct util_dynarray *skips, uint32_t cb, const struct pvr_sub_cmd *sub)
 {
    if (!skips)
-      return false;
+      return NULL;
    util_dynarray_foreach (skips, const struct pvr_clear_fold_skip, s)
       if (s->cb == cb && s->sub == sub)
-         return true;
-   return false;
+         return s;
+   return NULL;
+}
+
+/*
+ * A folded render's jobs are not submitted, but what they would have signalled is kept: its geometry
+ * job after the waits barriers left for the next geometry job and after the geometry jobs before it,
+ * its fragment job after those, the fragment waits and the fragment jobs before it. Null jobs (syncobj
+ * transfers, no CPU wait) stand in for them when there are waits; a later barrier sourced from the
+ * fragment stage then still covers them, as Vulkan's stage chaining requires. Without pending waits
+ * the last syncs already are what the render's would have covered (for a barrier's purposes).
+ */
+static VkResult
+pvr_clear_fold_skip_syncs(struct pvr_device *device, struct pvr_queue *queue, const struct pvr_clear_fold_skip *skip)
+{
+   struct vk_sync *gw = queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM];
+   struct vk_sync *fw = queue->next_job_wait_sync[PVR_JOB_TYPE_FRAG];
+   struct vk_sync *g = NULL, *t = NULL, *f = NULL;
+   VkResult result;
+
+   if (gw) {
+      result = g5p_merge_syncs(device, queue->last_job_signal_sync[PVR_JOB_TYPE_GEOM], gw, &g);
+      if (result != VK_SUCCESS)
+         return result;
+      pvr_update_job_syncs(device, queue, g, PVR_JOB_TYPE_GEOM);
+   }
+   if (gw || fw) {
+      /* g is now last_job_signal_sync[GEOM] (still owned by the queue) */
+      result = g5p_merge_syncs(device, fw, g, &t);
+      if (result != VK_SUCCESS)
+         return result;
+      result = g5p_merge_syncs(device, queue->last_job_signal_sync[PVR_JOB_TYPE_FRAG], t, &f);
+      pvr_g5p_sync_put(device, t);
+      if (result != VK_SUCCESS)
+         return result;
+      pvr_update_job_syncs(device, queue, f, PVR_JOB_TYPE_FRAG);
+   }
+   if (pvr_pass_log_enabled())
+      pvr_pass_log_printf("K pass=%u fold=1 by=%u syncs=%u", skip->sub->gfx.pass_log_serial, skip->by,
+                          (gw ? 1u : 0u) | (fw ? 2u : 0u));
+   return VK_SUCCESS;
 }
 
 static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
@@ -1510,10 +1547,11 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
       case PVR_SUB_CMD_TYPE_GRAPHICS: {
          /* a clear-only render a later render of this batch overwrites (pvr_clear_fold.h): not submitted,
           * as a refused one. It is never a suspend or resume. */
-         if (pvr_clear_fold_skipped(fold_skips, fold_cb, sub_cmd)) {
+         const struct pvr_clear_fold_skip *fold = pvr_clear_fold_skipped(fold_skips, fold_cb, sub_cmd);
+         if (fold) {
             suspended_data->rts = NULL;
             suspended_data->query_pool = NULL;
-            result = VK_SUCCESS;
+            result = pvr_clear_fold_skip_syncs(device, queue, fold);
             break;
          }
          /* a refused render pass (pvr_arch_cmd_buffer.c): nothing to submit */
