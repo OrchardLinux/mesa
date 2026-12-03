@@ -547,7 +547,7 @@ g9p_hw_overflow(const struct pvr_render_pass_info *info, const struct pvr_render
 
    for (unsigned t = 0; hw && t < MIN2(hw->eot_surface_count, 8); t++) {
       outputs[t] = g9p_format_output(info->attachments[hw->eot_surfaces[t].attachment_idx]->vk.format);
-      present |= BITFIELD_BIT(t);
+      present |= hw->eot_surfaces[t].need_resolve ? 0 : BITFIELD_BIT(t);
    }
    return g9p_overflow_targets(outputs, present);
 }
@@ -600,10 +600,39 @@ g9p_render_words(const struct pvr_render_pass_info *info,
    unsigned words = 0;
 
    for (unsigned t = 0; hw && t < MIN2(hw->eot_surface_count, first); t++) {
-      if (!(overflow >> t & 1))
+      if (!(overflow >> t & 1) && !hw->eot_surfaces[t].need_resolve)
          words += g9p_output_words(g9p_format_output(info->attachments[hw->eot_surfaces[t].attachment_idx]->vk.format));
    }
    return words;
+}
+
+/*
+ * A resolve's end-of-tile surface (a multisampled target stored once more,
+ * resolved): no words of its own in the tile, its source's. The surface whose
+ * words surface @t stores.
+ */
+static unsigned
+g9p_words_surface(const struct pvr_renderpass_hwsetup_render *hw, unsigned t)
+{
+   if (!hw->eot_surfaces[t].need_resolve)
+      return t;
+   for (unsigned s = 0; s < hw->eot_surface_count; s++) {
+      if (!hw->eot_surfaces[s].need_resolve &&
+          hw->eot_surfaces[s].attachment_idx == hw->eot_surfaces[t].src_attachment_idx)
+         return s;
+   }
+   return t;
+}
+
+/* Colour attachment @j's end-of-tile surface: the j-th that is not a resolve, or -1 */
+static int
+g9p_colour_surface(const struct pvr_renderpass_hwsetup_render *hw, unsigned j)
+{
+   for (unsigned t = 0; hw && t < hw->eot_surface_count; t++) {
+      if (!hw->eot_surfaces[t].need_resolve && j-- == 0)
+         return t;
+   }
+   return -1;
 }
 
 /* Target @t's words from the common store, the others as they are in the tile */
@@ -2003,7 +2032,8 @@ buffer_addrs(struct pvr_cmd_buffer *cmd_buffer, unsigned n, const unsigned (*set
       } else if (set == G9P_OVERFLOW_TARGETS) {
          const struct pvr_render_pass_info *info = &cs->render_pass_info;
          const struct pvr_renderpass_hwsetup_render *hw = g9p_current_hw_render(info);
-         const struct pvr_image_view *v = info->attachments[hw->eot_surfaces[binding].attachment_idx];
+         const int surface = g9p_colour_surface(hw, binding);
+         const struct pvr_image_view *v = info->attachments[hw->eot_surfaces[surface >= 0 ? surface : binding].attachment_idx];
          const struct pvr_image *im = pvr_image_view_get_image(v);
          const struct pvr_image_plane *pl = pvr_single_plane_const(im);
          const uint64_t addr = im->dev_addr.addr + pl->offset + pl->mip_levels[v->vk.base_mip_level].offset +
@@ -3404,14 +3434,15 @@ PVR_PER_ARCH(g9p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer, uint32_t 
    {
       const struct pvr_renderpass_hwsetup_render *hw = g9p_current_hw_render(info);
 
-      if (hw && colour->colorAttachment < hw->eot_surface_count &&
-          (g9p_hw_overflow(info, hw) >> colour->colorAttachment & 1)) {
-         g9p_fill_target(cmd_buffer, info->attachments[hw->eot_surfaces[colour->colorAttachment].attachment_idx],
+      const int surface = g9p_colour_surface(hw, colour->colorAttachment);
+
+      if (surface >= 0 && (g9p_hw_overflow(info, hw) >> surface & 1)) {
+         g9p_fill_target(cmd_buffer, info->attachments[hw->eot_surfaces[surface].attachment_idx],
                          colour->clearValue.color.uint32);
          return VK_SUCCESS;
       }
-      if (hw && colour->colorAttachment < hw->eot_surface_count) {
-         const unsigned t = colour->colorAttachment;
+      if (surface >= 0) {
+         const unsigned t = surface;
          const VkFormat format = info->attachments[hw->eot_surfaces[t].attachment_idx]->vk.format;
 
          if (hw->eot_surface_count > 1) {
@@ -3724,6 +3755,9 @@ g9p_background_mrt(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_render_pa
    for (unsigned t = 0; t < n; t++) {
       const uint32_t idx = hw->eot_surfaces[t].attachment_idx;
 
+      /* a resolve has no words of its own (g9p_words_surface()) */
+      if (hw->eot_surfaces[t].need_resolve)
+         continue;
       for (unsigned j = 0; j < hw->color_init_count; j++)
          loads |= (hw->color_init[j].index == idx && hw->color_init[j].op == VK_ATTACHMENT_LOAD_OP_LOAD) << t;
    }
@@ -3745,6 +3779,11 @@ g9p_background_mrt(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_render_pa
       const struct pvr_image_view *v = info->attachments[idx];
       const enum g9p_output o = g9p_format_output(v->vk.format);
       const unsigned w = g9p_output_words(o);
+
+      if (hw->eot_surfaces[t].need_resolve) {
+         key |= (uint64_t)1 << (20 + t);
+         continue;
+      }
 
       key |= (uint64_t)(o | (loads >> t & 1) << 3) << (4 * t);
       at[t] = tmp;
@@ -3780,6 +3819,9 @@ g9p_background_mrt(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_render_pa
 
       for (unsigned t = 0; t < n; t++) {
          const unsigned w = g9p_output_words(g9p_format_output(info->attachments[hw->eot_surfaces[t].attachment_idx]->vk.format));
+
+         if (hw->eot_surfaces[t].need_resolve)
+            continue;
 
          for (unsigned k = 0; k < w; k++)
             g9p_alu2(c, G9P_OR, base + k, at[t] + k, at[t] + k, false);
@@ -3949,7 +3991,7 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
                              pl->mip_levels[v->vk.base_mip_level].pitch, v->vk.format);
             if (im->vk.samples == 4)
                image[8 * t] = (image[8 * t] & ~0xfu) | 0x0c;
-            image[8 * t + 6] = 2 * g9p_render_words(info, hw_render, t);
+            image[8 * t + 6] = 2 * g9p_render_words(info, hw_render, g9p_words_surface(hw_render, t));
             image[8 * t - 1] = 0xffffffff;
          }
          job->g9p.width = iview->vk.extent.width;
