@@ -1328,6 +1328,13 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
    if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p)) {
       supported_extensions.EXT_image_robustness = true;
       supported_features.robustImageAccess = true;
+      /*
+       * G9P: a subpass load reads the colour attachment from the tile, as
+       * blending does (lower_subpass_load()), in the order the draws were
+       * given, so Zink offers framebuffer fetch and advanced blending
+       */
+      supported_extensions.KHR_dynamic_rendering_local_read = true;
+      supported_features.dynamicRenderingLocalRead = true;
    }
    if (!pvr_physical_device_get_properties(pdevice, &supported_properties)) {
       result = vk_errorf(instance,

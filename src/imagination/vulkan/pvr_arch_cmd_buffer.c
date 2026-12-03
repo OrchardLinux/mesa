@@ -11215,6 +11215,14 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
          if (!render_pass)
             break;
 
+         /*
+          * G9P: a fragment shader's tile reads see the draws before it in
+          * order (lower_subpass_load()); Rogue's transparent object is not an
+          * A10 draw
+          */
+         if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p))
+            break;
+
          assert(current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS);
 
          /* Flush all fragment work up to this point. */

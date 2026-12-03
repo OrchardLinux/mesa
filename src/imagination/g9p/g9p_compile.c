@@ -5289,6 +5289,38 @@ lower_image_packed_load(nir_builder *b, nir_intrinsic_instr *in, void *data)
 }
 
 /*
+ * Framebuffer fetch through input attachments (VK_KHR_dynamic_rendering_local_read,
+ * Zink's fbfetch): a subpass load of input attachment i reads colour attachment
+ * i from the tile, as blending does (lower_fb_fetch_instr()); @data: the outputs'
+ * bases by colour attachment
+ */
+static bool
+lower_subpass_load(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const int *base = data;
+
+   if (intr->intrinsic != nir_intrinsic_image_deref_input_attachment_load ||
+       nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_SUBPASS)
+      return false;
+   /* the input attachment index; the identity map to colour attachments */
+   const unsigned i = nir_intrinsic_base(intr);
+
+   b->cursor = nir_before_instr(&intr->instr);
+   if (i >= G9P_MAX_TARGETS || base[i] < 0) {
+      nir_def_replace(&intr->def, nir_imm_zero(b, intr->def.num_components, intr->def.bit_size));
+      return true;
+   }
+   nir_def *v = nir_load_output(b, 4, 32, nir_imm_int(b, 0), .base = base[i], .component = 0,
+                                .dest_type = nir_intrinsic_dest_type(intr),
+                                .io_semantics.location = FRAG_RESULT_DATA0 + i,
+                                .io_semantics.num_slots = 1);
+
+   nir_def_replace(&intr->def, nir_trim_vector(b, v, intr->def.num_components));
+   b->shader->info.fs.uses_fbfetch_output = true;
+   return true;
+}
+
+/*
  * textureGather (tg4) of 2D textures and arrays: the four texels of the
  * bilinear footprint, each sampled at its centre at level 0, in the order
  * (i0, j1), (i1, j1), (i1, j0), (i0, j0). The sampler's wrap applies to
@@ -7138,7 +7170,19 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
    NIR_PASS(_, nir, discards_to_flag);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_centroid, nir_metadata_control_flow, NULL);
    find_flat_varyings(nir, out);
-   lower_io(nir);
+   {
+      /* the colour outputs present: lower_io() makes a location the base */
+      int base[G9P_MAX_TARGETS] = { -1, -1, -1, -1 };
+
+      nir_foreach_shader_out_variable(var, nir) {
+         if (var->data.location >= FRAG_RESULT_DATA0 &&
+             var->data.location < FRAG_RESULT_DATA0 + G9P_MAX_TARGETS)
+            base[var->data.location - FRAG_RESULT_DATA0] = var->data.location;
+      }
+      lower_io(nir);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_subpass_load, nir_metadata_control_flow,
+               base);
+   }
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_overflow_target, nir_metadata_control_flow, (void *)targets);
    if (coverage)
       lower_coverage(nir, coverage);
