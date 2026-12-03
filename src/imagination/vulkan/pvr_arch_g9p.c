@@ -183,16 +183,13 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
    }
 
    /*
-    * A workgroup's tasks are resident together. Measured on the A10: 256
-    * invocations of 19 registers (allocated in eights, so 24) run, 512
-    * invocations hang the GPU even at 10 registers. The device limit is 256
-    * invocations; refuse a pipeline whose registers go past what was seen to
-    * run (40 per invocation, counting the 16 unified ones, at 256) instead of
-    * hanging.
+    * A workgroup's tasks are resident together, and too many registers for
+    * them hang the GPU (g9p_compute_max_tasks()). 512 invocations hang even at
+    * 10 registers: the device limit is 256.
     */
    const uint32_t threads =
       shader.local_size[0] * shader.local_size[1] * shader.local_size[2];
-   if ((ALIGN_POT(MAX2(shader.num_regs, 1), 8) + 16) * threads > 40 * 256) {
+   if (DIV_ROUND_UP(threads, 32) > g9p_compute_max_tasks(shader.num_regs)) {
       mesa_loge("G9P: %u invocations of %u registers each do not fit the USC", threads,
                 shader.num_regs);
       result = vk_errorf(device, VK_ERROR_UNKNOWN,
@@ -440,7 +437,7 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
          G9P_CDM_KERNEL_REGS(state->num_regs) | G9P_CDM_ANY_CLUSTER | G9P_CDM_FENCE |
             G9P_CDM_DATA_BLOCKS(G9P_KERNEL_DATA_DWORDS / 4),
          kernel.data_offset, kernel.code_offset, group_count[0], group_count[1],
-         group_count[2], threads, tg_alloc);
+         group_count[2], g9p_compute_hw_threads(threads), tg_alloc);
 
       pvr_csb_set_relocation_mark(csb);
       emit_record(csb, &bind_rec);

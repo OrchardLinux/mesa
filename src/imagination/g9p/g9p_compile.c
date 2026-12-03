@@ -5850,9 +5850,13 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
          ctx.reserve_st_low = true;
          continue;
       }
-      /* A9 compute parks values above its bank-1 limit in bank 0. */
-      if (!ctx.oom || (stage == MESA_SHADER_COMPUTE && !(out->a9)) ||
-          g9p_no_homes)
+      /*
+       * A9 compute parks values above its bank-1 limit in bank 0. A10 compute parks them
+       * above r31 as graphics code does: measured up to r95 (93 registers) at 64
+       * invocations. The pipeline refuses workgroups too large for the registers
+       * (g9p_compute_max_tasks()).
+       */
+      if (!ctx.oom || g9p_no_homes)
          return backend_failure(out, &ctx);
       stuck = ctx.oom_ip == last_oom_ip ? stuck + 1 : 0;
       last_oom_ip = ctx.oom_ip;

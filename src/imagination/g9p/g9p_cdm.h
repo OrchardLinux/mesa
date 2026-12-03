@@ -157,6 +157,34 @@ static inline struct g9p_cdm_record g9p_cdm_kernel(uint32_t k0, uint32_t data, u
 	return r;
 }
 
+/*
+ * The threads a kernel record launches for a workgroup of @threads: past one
+ * task, whole tasks of 32, as the A9 launches them (g5p_cdm_workgroup_threads()).
+ * The program's prologue turns off the lanes past the workgroup (g9p_prologue()
+ * compares the index with the count in the common store). Measured on the A10
+ * with 64 workgroups: launched as they were, groups past 128 invocations and 8
+ * past a multiple of 16 (136, 152 ... 248) hung the GPU, and with registers
+ * above r31 so did 40, 56 and 72. As whole tasks every size tested ran.
+ */
+static inline uint32_t g9p_compute_hw_threads(uint32_t threads)
+{
+	return threads > 32 ? (threads + 31) & ~31u : threads;
+}
+
+/*
+ * The most tasks of 32 a workgroup of programs of @regs registers may have.
+ * Measured on the A10 with 64 workgroups of whole tasks, registers in eights:
+ * 24 ran at 256 invocations, 40 at 160 (192 hung one run in two), 48 and 64 at
+ * 128 (48 hung at 160), 72 to 96 at 64 (72 hung at 96). 32 is not measured
+ * and keeps the 192 invocations the earlier rule allowed.
+ */
+static inline unsigned g9p_compute_max_tasks(unsigned regs)
+{
+	const unsigned r = (regs + 7) & ~7u;
+
+	return r <= 24 ? 8 : r <= 32 ? 6 : r <= 40 ? 5 : r <= 64 ? 4 : r <= 96 ? 2 : 1;
+}
+
 /* --- Internal programs and the end of a compute pass --------------------- */
 
 /*
