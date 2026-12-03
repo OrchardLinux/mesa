@@ -196,13 +196,43 @@ static void summary_locked(struct pvr_bo_log *log, const char *why, bool tables)
    }
 
    uint64_t images = 0, total = 0, tight = 0;
+   uint64_t buffers = 0, buf_size = 0, buf_req = 0;
+   const uint64_t page = log->device->ws->page_size;
    hash_table_foreach (log->bindings, h) {
       const struct pvr_bo_log_binding *b = h->data;
       if (b->image) {
          images++;
          total += b->size;
          tight += b->tight;
+      } else {
+         /* what GetBufferMemoryRequirements2 asks for: whole 16 KiB pages */
+         uint64_t req = b->size;
+         if (req % page == 0 || req % page > page - PVR_BUFFER_MEMORY_PADDING_SIZE)
+            req += PVR_BUFFER_MEMORY_PADDING_SIZE;
+         buffers++;
+         buf_size += b->size;
+         buf_req += align64(req, page);
       }
+   }
+   /* Every live buffer binding, all sizes: the bytes its page-granular
+    * memory requirement adds inside the memory it is bound to */
+   mesa_logi("pvr bo summary-bufpad buffers=%" PRIu64 " size_kib=%" PRIu64
+             " req_kib=%" PRIu64 " pad_kib=%" PRIu64 "\n",
+             buffers, buf_size >> 10, buf_req >> 10, (buf_req - buf_size) >> 10);
+   {
+      struct pvr_device *dev = log->device;
+      simple_mtx_lock(&dev->rt_cache_mtx);
+      const uint64_t rt_count = dev->rt_dataset_cache_count;
+      const uint64_t rt_bytes = dev->rt_dataset_cache_bytes;
+      const uint64_t rt_trimmed = dev->rt_dataset_trimmed;
+      simple_mtx_unlock(&dev->rt_cache_mtx);
+      /* PVR_MEM_RT_TRIM: the idle render-target dataset cache and how many
+       * datasets were freed for age */
+      mesa_logi("pvr bo summary-memcut"
+                " rt_trim=%u rt_trim_ms=%u rt_cache=%" PRIu64
+                " rt_cache_kib=%" PRIu64 " rt_trimmed=%" PRIu64 "\n",
+                dev->mem_cut.rt_trim, dev->mem_cut.rt_trim_ms,
+                rt_count, rt_bytes >> 10, rt_trimmed);
    }
    mesa_logi("pvr bo summary-zls passes=%" PRIu64 " load=%" PRIu64 " store=%" PRIu64 " neither=%" PRIu64
              " (renders with a depth/stencil attachment; neither: memory a lazy allocation would never commit)\n",
@@ -271,11 +301,13 @@ static void summary_locked(struct pvr_bo_log *log, const char *why, bool tables)
       const struct pvr_bo_log_entry *e = largest[i];
       const struct pvr_bo_log_binding *bound[4] = { 0 };
       unsigned count = 0;
+      uint64_t bound_bytes = 0;
       hash_table_foreach (log->bindings, h) {
          const struct pvr_bo_log_binding *b = h->data;
          if (b->memory != keys[i])
             continue;
          count++;
+         bound_bytes += b->size;
          for (unsigned j = 0; j < ARRAY_SIZE(bound); j++) {
             if (!bound[j] || b->size > bound[j]->size) {
                for (unsigned k = ARRAY_SIZE(bound) - 1; k > j; k--)
@@ -295,9 +327,12 @@ static void summary_locked(struct pvr_bo_log *log, const char *why, bool tables)
       if (count > ARRAY_SIZE(bound))
          snprintf(descriptions + used, sizeof(descriptions) - used,
                   ";+%u", count - (unsigned)ARRAY_SIZE(bound));
+      /* bound_kib/bindings: every live binding of the memory, all sizes (how
+       * full a suballocator's block is; aliased bindings count twice) */
       mesa_logi("pvr bo live kind=%s size_kib=%" PRIu64
-                " tag=%s heap=%s thread=%s bound=%s",
-                e->kind, e->size >> 10, e->tag, e->heap, e->thread, descriptions);
+                " tag=%s heap=%s thread=%s bound_kib=%" PRIu64 " bindings=%u bound=%s",
+                e->kind, e->size >> 10, e->tag, e->heap, e->thread,
+                bound_bytes >> 10, count, descriptions);
    }
 
 }
