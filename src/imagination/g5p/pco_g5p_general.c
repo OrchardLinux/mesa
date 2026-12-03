@@ -267,6 +267,7 @@ struct gctx {
    bool compact_vs; /* last retry: compact movable bank1 values between instructions */
    bool vs_bank0;   /* VS pressure retry: temps in bank 0, outputs in bank 1 (vs-two-bank-allocator.md) */
    bool vs_evict;   /* last VS retry: held bank-1 values move to bank 0 to keep room for bank-1-only forms */
+   bool evict_ladder; /* the retry after it: the whole ladder again, vs_evict in every two-bank attempt */
    /* vs_evict, inside one qualified vertex texture (vtex_lend_run()): bank-1 registers lent to the recipe; their
     * values wait in bank 0 and return before the next instruction */
    bool vtex_lend;
@@ -8881,6 +8882,8 @@ static bool two_pass(struct gctx *c)
    for (unsigned i = 0; i < c->impl->ssa_alloc * 4; i++)
       c->lastput[i] = -1;
    c->klast[0] = c->klast[1] = c->klast[2] = -1;
+   if (c->evict_ladder)
+      c->vs_evict = c->vs && c->vs_bank0;
    /* Control flow always takes Apple's last-read groups (a read inside a
     * loop is never the last), and the count pass places the mask stack. */
    if (!c->vs && !(c->key->last_read_groups || c->cf))
@@ -9294,7 +9297,8 @@ bool pco_g5p_compile_general_key(nir_shader *nir, bool half_output, const uint8_
 
 static bool compile_general_link(nir_shader *nir, bool half_output, const uint8_t *attrib_components,
                                   const struct pco_g5p_fs_key *key, const struct pco_g5p_vs_link *link,
-                                  struct pco_g5p_program *out, bool preserve_cf, bool evict, bool last)
+                                  struct pco_g5p_program *out, bool preserve_cf, bool evict, bool last,
+                                  bool evict_ladder)
 {
    static const struct pco_g5p_fs_key default_key = {.write_mask = 0xf};
    memset(out, 0, sizeof(*out));
@@ -9426,6 +9430,13 @@ static bool compile_general_link(nir_shader *nir, bool half_output, const uint8_
       refuse(c, "out of memory");
    memset(c->home, -1, c->impl->ssa_alloc * 4);
    schedule_texture_batches(c);
+   if (evict_ladder) {
+      /* pco_g5p_compile_general_link()'s retry after the eviction retry: every two-bank attempt below evicts
+       * (two_pass()), in the program's own order and in the orders the ladder makes */
+      if (!c->vs || impl_has_side_effects(c->impl))
+         refuse(c, "register pressure: bank-1 eviction is a vertex retry without stores");
+      c->evict_ladder = true;
+   }
    if (evict) {
       /* pco_g5p_compile_general_link()'s last vertex retry: the program's own order, temps and outputs in bank 0,
        * attributes and loaded values moved out of bank 1 where a bank-1-only form needs room
@@ -9596,6 +9607,20 @@ done:
    return ok;
 }
 
+/* out->refusal = @first, then @sep and the refusal now in out->refusal (cut at the buffer's end) */
+static void follow_refusal(struct pco_g5p_program *out, const char *first, const char *sep)
+{
+   char last[sizeof(out->refusal)];
+   memcpy(last, out->refusal, sizeof(last));
+   memcpy(out->refusal, first, sizeof(out->refusal));
+   size_t len = strnlen(out->refusal, sizeof(out->refusal) - 1);
+   for (const char *s = sep; *s && len + 1 < sizeof(out->refusal); s++)
+      out->refusal[len++] = *s;
+   for (const char *s = last; *s && len + 1 < sizeof(out->refusal); s++)
+      out->refusal[len++] = *s;
+   out->refusal[len] = '\0';
+}
+
 bool pco_g5p_compile_general_link(nir_shader *nir, bool half_output, const uint8_t *attrib_components,
                                   const struct pco_g5p_fs_key *key, const struct pco_g5p_vs_link *link,
                                   struct pco_g5p_program *out)
@@ -9608,6 +9633,13 @@ bool pco_g5p_compile_general_link(nir_shader *nir, bool half_output, const uint8
     * from its own order, before the scheduling retries reordered it, with the
     * attributes moved out of bank 1 where a bank-1-only form needs room
     * (evict_vertex_bank1()). Programs that compile today never get there. */
+   /* A vertex program the eviction retry refused too goes through the whole
+    * ladder once more with the eviction in every two-bank attempt, so also in
+    * the orders the scheduling retries make. In its own order the evicted
+    * values can fill bank 0 before the program ends (Google Maps: bank 0 full,
+    * bank 1 free only in scattered registers, at a qualified vertex texture);
+    * the pressure-driven order holds fewer values at once. Programs that
+    * compile today never get there either. */
    /* A fragment program every attempt below refused for pressure is compiled
     * a last time (compile_general_link()'s last): its own control flow with
     * the if/else chains' phi webs coalesced, and the registers above r31
@@ -9617,7 +9649,8 @@ bool pco_g5p_compile_general_link(nir_shader *nir, bool half_output, const uint8
    const bool fs = nir->info.stage == MESA_SHADER_FRAGMENT;
    const bool fs_cf = fs && cf_left(nir);
    nir_shader *original = fs_cf || nir->info.stage == MESA_SHADER_VERTEX ? nir_shader_clone(NULL, nir) : NULL;
-   bool ok = compile_general_link(nir, half_output, attrib_components, key, link, out, false, false, fs && !fs_cf);
+   bool ok = compile_general_link(nir, half_output, attrib_components, key, link, out, false, false, fs && !fs_cf,
+                                  false);
    nir_shader *final = NULL;
    if (!ok && fs_cf && strstr(out->refusal, "register pressure"))
       final = nir_shader_clone(NULL, original);
@@ -9625,23 +9658,21 @@ bool pco_g5p_compile_general_link(nir_shader *nir, bool half_output, const uint8
       char first[sizeof(out->refusal)];
       memcpy(first, out->refusal, sizeof(first));
       const bool vs = nir->info.stage == MESA_SHADER_VERTEX;
-      ok = compile_general_link(original, half_output, attrib_components, key, link, out, !vs, vs, false);
+      nir_shader *again = vs ? nir_shader_clone(NULL, original) : NULL;
+      ok = compile_general_link(original, half_output, attrib_components, key, link, out, !vs, vs, false, false);
       if (!ok && vs) {
-         /* the ladder's own reason stays the one reported first; the eviction retry's follows it */
-         char last[sizeof(out->refusal)];
-         memcpy(last, out->refusal, sizeof(last));
-         memcpy(out->refusal, first, sizeof(first));
-         const char sep[] = "; bank-1 eviction retry: ";
-         size_t len = strnlen(out->refusal, sizeof(out->refusal) - 1);
-         for (const char *s = sep; *s && len + 1 < sizeof(out->refusal); s++)
-            out->refusal[len++] = *s;
-         for (const char *s = last; *s && len + 1 < sizeof(out->refusal); s++)
-            out->refusal[len++] = *s;
-         out->refusal[len] = '\0';
+         /* the ladder's own reason stays the one reported first; the eviction retry's follows it, then the
+          * eviction ladder's */
+         follow_refusal(out, first, "; bank-1 eviction retry: ");
+         memcpy(first, out->refusal, sizeof(first));
+         ok = compile_general_link(again, half_output, attrib_components, key, link, out, false, false, false, true);
+         if (!ok)
+            follow_refusal(out, first, "; eviction ladder: ");
       }
+      ralloc_free(again);
    }
    if (!ok && final && strstr(out->refusal, "register pressure"))
-      ok = compile_general_link(final, half_output, attrib_components, key, link, out, true, false, true);
+      ok = compile_general_link(final, half_output, attrib_components, key, link, out, true, false, true, false);
    ralloc_free(final);
    ralloc_free(original);
    return ok;
