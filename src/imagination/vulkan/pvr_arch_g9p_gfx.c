@@ -1091,10 +1091,12 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
       }
       /* Four samples with a coverage: the fragment program writes it (Zink: static state) */
       /* only a pipeline that drops samples writes its coverage: that takes punch-through */
+      /* so does one that discards (g9p_folds_discards()) */
       const struct g9p_coverage coverage = { true };
       const struct g9p_coverage *coverage_ptr =
          vk_state->ms && vk_state->ms->rasterization_samples == VK_SAMPLE_COUNT_4_BIT &&
-               ((vk_state->ms->sample_mask & 0xf) != 0xf || vk_state->ms->alpha_to_coverage_enable)
+               ((vk_state->ms->sample_mask & 0xf) != 0xf || vk_state->ms->alpha_to_coverage_enable ||
+                g9p_folds_discards(fs_nir))
             ? &coverage
             : NULL;
       struct g9p_target targets[G9P_MAX_TARGETS] = { 0 };

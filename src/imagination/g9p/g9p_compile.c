@@ -4838,6 +4838,53 @@ lower_io(nir_shader *nir)
 }
 
 /*
+ * A discard at four samples keeps only sample 0 of the pixels it lets through
+ * (measured: a conditional discard never taken left a quarter of every pixel,
+ * at either sample rate, also with the full mask written). So a multisampled
+ * shader's discards become its coverage: a mask of 0 where one is taken, and
+ * the shader runs on. Not a shader that writes memory, whose stores and
+ * atomics a discarded pixel must not make.
+ */
+bool
+g9p_folds_discards(const nir_shader *nir)
+{
+   bool discards = false;
+
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_terminate:
+            case nir_intrinsic_terminate_if:
+            case nir_intrinsic_demote:
+            case nir_intrinsic_demote_if:
+               discards = true;
+               break;
+            case nir_intrinsic_store_ssbo:
+            case nir_intrinsic_ssbo_atomic:
+            case nir_intrinsic_ssbo_atomic_swap:
+            case nir_intrinsic_store_global:
+            case nir_intrinsic_global_atomic:
+            case nir_intrinsic_global_atomic_swap:
+            case nir_intrinsic_image_deref_store:
+            case nir_intrinsic_image_deref_atomic:
+            case nir_intrinsic_image_deref_atomic_swap:
+            case nir_intrinsic_image_store:
+            case nir_intrinsic_image_atomic:
+            case nir_intrinsic_image_atomic_swap:
+               return false;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   return discards;
+}
+
+/*
  * Sample coverage and alpha to coverage: what the fragment writes as its mask, the word
  * `6104 half` reads (metal-tt: Apple's alpha to coverage is this mask computed in the
  * program). The alpha is the colour's before blending; 0, 1, 3, 7 or 15 samples by it.
@@ -4846,9 +4893,37 @@ static void
 lower_coverage(nir_shader *nir, const struct g9p_coverage *coverage)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
    nir_def *alpha = NULL;
+   nir_variable *kept = NULL;
 
+   if (g9p_folds_discards(nir)) {
+      kept = nir_local_variable_create(impl, glsl_bool_type(), "kept");
+      nir_store_var(&b, kept, nir_imm_true(&b), 1);
+      nir_foreach_block_safe (block, impl) {
+         nir_foreach_instr_safe (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+            b.cursor = nir_before_instr(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_demote:
+            case nir_intrinsic_terminate:
+               nir_store_var(&b, kept, nir_imm_false(&b), 1);
+               break;
+            case nir_intrinsic_demote_if:
+            case nir_intrinsic_terminate_if:
+               nir_store_var(&b, kept, nir_iand(&b, nir_load_var(&b, kept), nir_inot(&b, intr->src[0].ssa)), 1);
+               break;
+            default:
+               continue;
+            }
+            nir_instr_remove(instr);
+         }
+      }
+   }
+   b.cursor = nir_after_impl(impl);
    nir_foreach_block (block, impl) {
       nir_foreach_instr (instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -4879,6 +4954,8 @@ lower_coverage(nir_shader *nir, const struct g9p_coverage *coverage)
 
       mask = nir_iand(&b, mask, nir_bcsel(&b, nir_ine_imm(&b, enabled, 0), by_alpha, nir_imm_int(&b, ~0)));
    }
+   if (kept)
+      mask = nir_bcsel(&b, nir_load_var(&b, kept), mask, nir_imm_int(&b, 0));
    nir_store_output(&b, mask, nir_imm_int(&b, 0), .base = FRAG_RESULT_SAMPLE_MASK,
                     .src_type = nir_type_uint32,
                     .io_semantics.location = FRAG_RESULT_SAMPLE_MASK, .io_semantics.num_slots = 1);

@@ -329,6 +329,8 @@ struct g9p_coverage {
    bool dynamic;
 };
 
+bool g9p_folds_discards(const nir_shader *nir);
+
 bool g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
                           const nir_lower_blend_options *blend, const struct g9p_coverage *coverage,
                           const struct g9p_target targets[G9P_MAX_TARGETS], bool zs_attachment,
