@@ -811,19 +811,31 @@ compile_stage(struct pvr_device *device, nir_shader *nir,
 }
 
 /*
+ * The varyings by the TA's classes (TA_STATE_VARYING0: perspective, flat and
+ * screen-linear dwords, in that order in the vertex): perspective ones first
+ * (and those only the vertex shader writes), then flat ones (flat or
+ * integer), then noperspective ones, gl_FragCoord's after them all. With one
+ * count for all of them the TA took every varying as perspective, which it
+ * is not where it clips: a clipped triangle's flat values came from a new
+ * vertex, and noperspective ones were wrong (our flat varying clipping test).
+ * Sets the slots of the first two classes. Not with transform feedback,
+ * whose layout names the locations: everything is perspective then.
+ *
  * A varying without W (flat or noperspective) right after one with W loses that one's last
  * component: its first iterate lands there (dEQP fragment_out). An unused slot between
- * them, in both stages' locations. Returns whether the last varying has W, which wants
- * the same gap before gl_FragCoord's. Not with transform feedback, whose layout names
- * the locations.
+ * them, in both stages' locations, counted with the perspective ones. Returns whether the
+ * last varying has W, which wants the same gap before gl_FragCoord's.
  */
 static bool
-g9p_gap_varyings(nir_shader *vs, nir_shader *fs)
+g9p_gap_varyings(nir_shader *vs, nir_shader *fs, unsigned *persp_slots, unsigned *flat_slots)
 {
    bool with_w[G9P_MAX_VARYINGS], used[G9P_MAX_VARYINGS] = { 0 };
-   unsigned shift[G9P_MAX_VARYINGS];
+   uint8_t cls[G9P_MAX_VARYINGS] = { 0 }; /* 0 perspective, 1 flat, 2 screen-linear */
+   unsigned shift[G9P_MAX_VARYINGS], order[G9P_MAX_VARYINGS], num = 0;
    bool prev = false;
 
+   *persp_slots = G9P_MAX_VARYINGS;
+   *flat_slots = 0;
    for (unsigned s = 0; s < G9P_MAX_VARYINGS; s++)
       with_w[s] = true;
    nir_foreach_variable_with_modes(var, fs, nir_var_shader_in) {
@@ -831,13 +843,14 @@ g9p_gap_varyings(nir_shader *vs, nir_shader *fs)
          continue;
       const unsigned first = var->data.location - VARYING_SLOT_VAR0;
       const unsigned n = glsl_count_attribute_slots(var->type, false);
-      const bool w = var->data.interpolation != INTERP_MODE_FLAT &&
-                     var->data.interpolation != INTERP_MODE_NOPERSPECTIVE &&
-                     !glsl_type_is_integer(glsl_without_array(var->type));
+      const bool flat = var->data.interpolation == INTERP_MODE_FLAT ||
+                        glsl_type_is_integer(glsl_without_array(var->type));
+      const bool w = !flat && var->data.interpolation != INTERP_MODE_NOPERSPECTIVE;
 
       for (unsigned s = first; s < MIN2(first + n, G9P_MAX_VARYINGS); s++) {
          with_w[s] = w;
          used[s] = true;
+         cls[s] = w ? 0 : flat ? 1 : 2;
       }
    }
    nir_foreach_variable_with_modes(var, vs, nir_var_shader_out) {
@@ -849,24 +862,47 @@ g9p_gap_varyings(nir_shader *vs, nir_shader *fs)
       for (unsigned s = first; s < MIN2(first + n, G9P_MAX_VARYINGS); s++)
          used[s] = true;
    }
-   unsigned gap = 0;
-
-   for (unsigned s = 0; s < G9P_MAX_VARYINGS; s++) {
-      if (used[s]) {
-         gap += prev && !with_w[s];
-         prev = with_w[s];
-      }
-      shift[s] = gap;
-   }
    if (vs->xfb_info)
       return false;
+   /* the used slots by class, each class in its slots' order */
+   for (unsigned c = 0; c < 3; c++) {
+      for (unsigned s = 0; s < G9P_MAX_VARYINGS; s++) {
+         if (used[s] && cls[s] == c)
+            order[num++] = s;
+      }
+   }
+   /* new locations: in that order, with the gap where W ends */
+   unsigned next = 0;
+
+   for (unsigned i = 0; i < num; i++) {
+      const unsigned s = order[i];
+
+      if (prev && !with_w[s])
+         next++;
+      if (cls[s] == 1 && *persp_slots == G9P_MAX_VARYINGS)
+         *persp_slots = next;
+      if (cls[s] == 2 && *persp_slots == G9P_MAX_VARYINGS)
+         *persp_slots = next;
+      if (cls[s] == 1)
+         (*flat_slots)++;
+      prev = with_w[s];
+      shift[s] = next++;
+   }
+   if (*persp_slots == G9P_MAX_VARYINGS)
+      *persp_slots = next;
+   /* past the last slot: no room for the gap, every varying stays where it is, as perspective */
+   if (next > G9P_MAX_VARYINGS) {
+      *persp_slots = G9P_MAX_VARYINGS;
+      *flat_slots = 0;
+      return false;
+   }
    nir_foreach_variable_with_modes(var, vs, nir_var_shader_out) {
       if (var->data.location >= VARYING_SLOT_VAR0 && var->data.location - VARYING_SLOT_VAR0 < G9P_MAX_VARYINGS)
-         var->data.location += shift[var->data.location - VARYING_SLOT_VAR0];
+         var->data.location = VARYING_SLOT_VAR0 + shift[var->data.location - VARYING_SLOT_VAR0];
    }
    nir_foreach_variable_with_modes(var, fs, nir_var_shader_in) {
       if (var->data.location >= VARYING_SLOT_VAR0 && var->data.location - VARYING_SLOT_VAR0 < G9P_MAX_VARYINGS)
-         var->data.location += shift[var->data.location - VARYING_SLOT_VAR0];
+         var->data.location = VARYING_SLOT_VAR0 + shift[var->data.location - VARYING_SLOT_VAR0];
    }
    return prev;
 }
@@ -1024,7 +1060,13 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
                                nir_instr_as_tex(instr)->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
       }
       {
-         const bool last_with_w = g9p_gap_varyings(vs_nir, fs_nir) && !vs_nir->xfb_info;
+         unsigned persp_slots, flat_slots;
+         const bool last_with_w = g9p_gap_varyings(vs_nir, fs_nir, &persp_slots, &flat_slots) &&
+                                  !vs_nir->xfb_info;
+
+         state->varying_classes = persp_slots < G9P_MAX_VARYINGS;
+         state->varying_persp_slots = persp_slots;
+         state->varying_flat_slots = flat_slots;
 
          slot = MIN2(g9p_frag_coord_slot(vs_nir) + last_with_w, G9P_MAX_VARYINGS - 1);
       }
@@ -2638,8 +2680,19 @@ emit_draw(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics_state
       at += ALIGN_POT(ARRAY_SIZE(_w), 4);                                     \
    } while (0)
 
-   /* 0: varying words (f32_linear = the varyings' components) */
-   PPP_BLOCK(0x001c0000, 4 * state->num_varyings, 0, 0);
+   /*
+    * 0: varying words by class (g9p_gap_varyings()): f32_linear (perspective),
+    * f32_flat, f32_npc (screen-linear)
+    */
+   {
+      const unsigned persp = state->varying_classes ? MIN2(state->varying_persp_slots, state->num_varyings)
+                                                    : state->num_varyings;
+      const unsigned flat = state->varying_classes ? MIN2(state->varying_flat_slots, state->num_varyings - persp)
+                                                   : 0;
+
+      PPP_BLOCK(0x001c0000, 4 * persp | 4 * flat << 8 | 4 * (state->num_varyings - persp - flat) << 16,
+                0, 0);
+   }
    /*
     * 1: PDS state pointers 0-1: shader base, texture/uniform program,
     * SIZEINFO1 (uniform data in 16-byte units, varying sizes), SIZEINFO2
@@ -2751,8 +2804,19 @@ emit_draw(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics_state
                 fui(dp->vp[0]), fui(dp->vp[1]), fui(dp->vp[2]), fui(dp->vp[3]),
                 fui(dp->vp[4]), fui(dp->vp[5]));
    }
-   /* 5: w clamp (1e-20) and PPP control */
-   PPP_BLOCK(0x00210000, 0x1e3ce508, 0x4a0 | dp->cull);
+   /*
+    * 5: w clamp (1e-20) and PPP control: bits 7-8 the provoking vertex + 1, whose flat
+    * values the triangles of a clipped one keep (0x4a0 kept the first: GL's last lost
+    * them where the TA clipped, in our flat varying clipping test)
+    */
+   {
+      const struct vk_dynamic_graphics_state *dyn = &cmd_buffer->vk.dynamic_graphics_state;
+      const uint32_t pv = dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT ? 2
+                          : dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ? 1
+                                                                                               : 0;
+
+      PPP_BLOCK(0x00210000, 0x1e3ce508, 0x420 | (pv + 1) << 7 | dp->cull);
+   }
    /* 6: depth bias / scissor index (ISPCTL bit 16 enables the scissor) */
    PPP_BLOCK(0x20, (dp->dbias >= 0 ? (uint32_t)dp->dbias << 16 : 0) |
                       (dp->scissor >= 0 ? (uint32_t)dp->scissor : 0));
