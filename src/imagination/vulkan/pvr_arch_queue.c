@@ -234,6 +234,9 @@ err_queues_finish:
 
 static void pvr_queue_finish(struct pvr_queue *queue)
 {
+   if (queue->geom_defer.sync)
+      vk_sync_destroy(&queue->device->vk, queue->geom_defer.sync);
+
    for (uint32_t i = 0; i < ARRAY_SIZE(queue->next_job_wait_sync); i++) {
       if (queue->next_job_wait_sync[i])
          vk_sync_destroy(&queue->device->vk, queue->next_job_wait_sync[i]);
@@ -350,8 +353,10 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
       if (result != VK_SUCCESS)
          goto err_destroy_frag_sync;
       pvr_update_job_syncs(device, queue, geom_signal_sync, PVR_JOB_TYPE_GEOM);
-      if (job->run_frag)
+      if (job->run_frag) {
          pvr_update_job_syncs(device, queue, frag_signal_sync, PVR_JOB_TYPE_FRAG);
+         queue->geom_defer.frag_last_noop = true;
+      }
       return VK_SUCCESS;
    }
 
@@ -618,8 +623,11 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
 
    pvr_update_job_syncs(device, queue, geom_signal_sync, PVR_JOB_TYPE_GEOM);
 
-   if (job->run_frag)
+   if (job->run_frag) {
       pvr_update_job_syncs(device, queue, frag_signal_sync, PVR_JOB_TYPE_FRAG);
+      /* barrier precision: what this fragment job writes (pvr_geom_hazard.h) */
+      pvr_geom_defer_note_frag(&queue->geom_defer, &sub_cmd->geom_hz);
+   }
 
    /* ... and later transfer-stage barriers wait for its fragments */
    if (sub_cmd->g5p_transfer && job->run_frag) {
@@ -644,12 +652,83 @@ err_destroy_geom_sync:
    return result;
 }
 
+/* Barrier precision (pvr_geom_hazard.h): before a render's geometry job, take
+ * the deferred FRAG -> GEOM wait when its geometry stage can observe a covered
+ * fragment job's writes; otherwise leave it for the next render. Runs before
+ * anything that reads next_job_wait_sync[GEOM] (the split first kick, the noop
+ * render's CPU wait, the vertex realign copy).
+ */
+static VkResult
+pvr_geom_defer_resolve(struct pvr_device *device,
+                       struct pvr_queue *queue,
+                       const struct pvr_sub_cmd_gfx *sub_cmd)
+{
+   struct pvr_geom_defer *d = &queue->geom_defer;
+   const struct pvr_geom_hazard *hz = &sub_cmd->geom_hz;
+   static const char *const why_str[] = { "-", "hit", "vs", "fs" };
+   const char *act;
+   enum pvr_geom_need need;
+   VkResult result;
+
+   if (!d->sync)
+      return VK_SUCCESS;
+
+   if (d->armed_seq <= d->synced_seq ||
+       vk_sync_wait(&device->vk, d->sync, 0, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS) {
+      /* the covered fragment jobs are done (or seen done at a barrier) */
+      pvr_g5p_sync_put(device, d->sync);
+      d->sync = NULL;
+      pvr_geom_defer_advance(d, d->armed_seq);
+      d->n_done++;
+      need = PVR_GEOM_NEED_NONE;
+      act = "done";
+   } else {
+      need = pvr_geom_defer_need(d, hz);
+      if (need == PVR_GEOM_NEED_NONE) {
+         d->n_drop++;
+         act = "drop";
+      } else {
+         struct vk_sync *merged;
+
+         result = g5p_merge_syncs(device, queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM], d->sync, &merged);
+         if (result != VK_SUCCESS)
+            return result;
+         if (queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM])
+            pvr_g5p_sync_put(device, queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM]);
+         queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM] = merged;
+         pvr_g5p_sync_put(device, d->sync);
+         d->sync = NULL;
+         /* this geometry job, and every later one (geometry jobs run in order), follows the covered jobs */
+         pvr_geom_defer_advance(d, d->armed_seq);
+         d->n_keep++;
+         d->keep_hit += need == PVR_GEOM_NEED_HIT;
+         d->keep_vs += need == PVR_GEOM_NEED_VS;
+         d->keep_fs += need == PVR_GEOM_NEED_FS;
+         act = "keep";
+      }
+   }
+
+   if (pvr_pass_log_enabled())
+      pvr_pass_log_printf("G t=%" PRIu64 " pass=%u act=%s why=%s draws=%u reads=%u vsop=%u writes=%u fsop=%u "
+                          "armed=%" PRIu64 " synced=%" PRIu64 " fragw=%u",
+                          pvr_pass_log_now_ns(), sub_cmd->pass_log_serial, act, why_str[need], hz->draws,
+                          hz->read_count, hz->reads_opaque, hz->write_count, hz->writes_opaque,
+                          d->armed_seq, d->synced_seq, d->write_count);
+   return VK_SUCCESS;
+}
+
 static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
                                          struct pvr_queue *queue,
                                          struct pvr_cmd_buffer *cmd_buffer,
                                          struct pvr_sub_cmd_gfx *sub_cmd)
 {
    const pvr_dev_addr_t ds_addr = sub_cmd->job.ds.addr;
+   {
+      VkResult result = pvr_geom_defer_resolve(device, queue, sub_cmd);
+
+      if (result != VK_SUCCESS)
+         return result;
+   }
    PVR_G5P_HOOK(xfb_before_job, device, cmd_buffer, sub_cmd)
 
    if (util_dynarray_num_elements(&sub_cmd->g9p_realigns, char)) {
@@ -931,8 +1010,16 @@ pvr_process_event_cmd_barrier(struct pvr_device *device,
 {
    const uint32_t src_mask = sub_cmd->wait_for_stage_mask;
    const uint32_t dst_mask = sub_cmd->wait_at_stage_mask;
-   struct vk_sync_wait wait_syncs[PVR_JOB_TYPE_MAX + 1];
+   const unsigned precise =
+      sub_cmd->geom_precise ? pvr_geom_precise_level(&device->pdevice->dev_info) : 0;
+   /* the sources the geometry stage waits for (pvr_geom_hazard.h, level >= 1: per-barrier pairing) */
+   const uint32_t geom_src_mask = precise ? (sub_cmd->geom_wait_for_stage_mask & src_mask) : src_mask;
+   /* the sources, then per destination stage its waits (at most the sources and next_job_wait_sync) */
+   struct vk_sync_wait wait_syncs[2 * PVR_JOB_TYPE_MAX + 1];
+   uint32_t wait_stage[PVR_JOB_TYPE_MAX];
+   struct pvr_geom_defer *defer = &queue->geom_defer;
    uint32_t src_wait_count = 0;
+   bool geom_deferred = false;
    VkResult result;
 
    assert(!(src_mask &
@@ -952,9 +1039,14 @@ pvr_process_event_cmd_barrier(struct pvr_device *device,
             continue;
          if (vk_sync_wait(&device->vk, s, 0, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS) {
             queue->g5p_src_done[stage] = true;
+            /* a submitted fragment job is done, so every earlier one is (ring order): none can race a later
+             * geometry job. Not after a noop render, whose sync was signalled without waiting. */
+            if (stage == PVR_JOB_TYPE_FRAG && !defer->frag_last_noop)
+               pvr_geom_defer_advance(defer, defer->frag_seq);
             continue;
          }
       }
+      wait_stage[src_wait_count] = stage;
       wait_syncs[src_wait_count++] = (struct vk_sync_wait){
          .sync = s,
          .stage_mask = ~(VkPipelineStageFlags2)0,
@@ -962,9 +1054,34 @@ pvr_process_event_cmd_barrier(struct pvr_device *device,
       };
    }
 
+   /* PVR_GEOM_PRECISE=2: this barrier's FRAG -> GEOM wait goes to the queue's
+    * deferred wait; the next render whose geometry stage can observe a covered
+    * fragment job's writes takes it (pvr_geom_defer_resolve()) */
+   if (precise >= 2 && (dst_mask & PVR_PIPELINE_STAGE_GEOM_BIT) &&
+       (geom_src_mask & PVR_PIPELINE_STAGE_FRAG_BIT)) {
+      for (uint32_t i = 0; i < src_wait_count; i++) {
+         struct vk_sync *merged;
+
+         if (wait_stage[i] != PVR_JOB_TYPE_FRAG)
+            continue;
+         result = g5p_merge_syncs(device, defer->sync, wait_syncs[i].sync, &merged);
+         if (result != VK_SUCCESS)
+            return result;
+         if (defer->sync)
+            pvr_g5p_sync_put(device, defer->sync);
+         defer->sync = merged;
+         defer->armed_seq = defer->frag_seq;
+         defer->n_defer++;
+         geom_deferred = true;
+      }
+   }
+
    if (pvr_pass_log_enabled())
-      pvr_pass_log_printf("B t=%" PRIu64 " src=%x dst=%x waits=%u", pvr_pass_log_now_ns(), src_mask, dst_mask,
-                          src_wait_count);
+      pvr_pass_log_printf("B t=%" PRIu64 " src=%x dst=%x waits=%u gsrc=%x gdefer=%u gpending=%u "
+                          "gdefers=%u gdrops=%u gkeeps=%u gdone=%u gkeep_hit=%u gkeep_vs=%u gkeep_fs=%u",
+                          pvr_pass_log_now_ns(), src_mask, dst_mask, src_wait_count, geom_src_mask,
+                          geom_deferred, defer->sync != NULL, defer->n_defer, defer->n_drop, defer->n_keep,
+                          defer->n_done, defer->keep_hit, defer->keep_vs, defer->keep_fs);
 
    /* No previous src jobs that need finishing so no need for a barrier. */
    if (src_wait_count == 0)
@@ -972,9 +1089,22 @@ pvr_process_event_cmd_barrier(struct pvr_device *device,
 
 
    u_foreach_bit (stage, dst_mask) {
-      uint32_t wait_count = src_wait_count;
+      uint32_t wait_count = 0;
       struct vk_sync_signal signal;
       struct vk_sync *signal_sync;
+
+      for (uint32_t i = 0; i < src_wait_count; i++) {
+         if (stage == PVR_JOB_TYPE_GEOM) {
+            if (!(geom_src_mask & BITFIELD_BIT(wait_stage[i])))
+               continue;
+            if (geom_deferred && wait_stage[i] == PVR_JOB_TYPE_FRAG)
+               continue;
+         }
+         wait_syncs[src_wait_count + wait_count++] = wait_syncs[i];
+      }
+      /* the geometry stage has nothing left to wait for here */
+      if (!wait_count)
+         continue;
 
       result = pvr_g5p_sync_get(device, &signal_sync);
       if (result != VK_SUCCESS)
@@ -987,7 +1117,7 @@ pvr_process_event_cmd_barrier(struct pvr_device *device,
       };
 
       if (queue->next_job_wait_sync[stage]) {
-         wait_syncs[wait_count++] = (struct vk_sync_wait){
+         wait_syncs[src_wait_count + wait_count++] = (struct vk_sync_wait){
             .sync = queue->next_job_wait_sync[stage],
             .stage_mask = ~(VkPipelineStageFlags2)0,
             .wait_value = 0,
@@ -995,7 +1125,7 @@ pvr_process_event_cmd_barrier(struct pvr_device *device,
       }
 
       result = device->ws->ops->null_job_submit(device->ws,
-                                                wait_syncs,
+                                                &wait_syncs[src_wait_count],
                                                 wait_count,
                                                 &signal);
       if (result != VK_SUCCESS) {

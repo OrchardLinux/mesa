@@ -1770,6 +1770,35 @@ static VkResult pvr_render_targets_dataset_init(
    struct pvr_render_state *rstate,
    const struct pvr_renderpass_hwsetup_render *hw_render);
 
+/* Barrier precision (pvr_geom_hazard.h): what this render's fragment job writes. Every view of the pass counts
+ * (colour, depth/stencil, resolve; one the render only reads is merely conservative). A fragment program with stores
+ * or atomics, or an attachment a buffer may alias, writes memory the driver cannot name: opaque.
+ */
+static void
+pvr_geom_hazard_note_attachments(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd_gfx *sub)
+{
+   const struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
+   struct pvr_geom_hazard *hz = &sub->geom_hz;
+
+   if (pvr_geom_precise_level(&cmd_buffer->device->pdevice->dev_info) < 2)
+      return;
+   if (sub->frag_has_side_effects || sub->frag_uses_atomic_ops)
+      hz->writes_opaque = true;
+   for (uint32_t i = 0; i < info->attachment_count && !hz->writes_opaque; i++) {
+      const struct pvr_image_view *iview = info->attachments ? info->attachments[i] : NULL;
+      const struct pvr_image *image;
+
+      if (!iview)
+         continue;
+      image = pvr_image_view_get_image(iview);
+      if (pvr_geom_image_buffer_visible(image)) {
+         hz->writes_opaque = true;
+         break;
+      }
+      pvr_geom_hazard_add_write(hz, pvr_geom_image_range(image));
+   }
+}
+
 /* PVR_DEBUG=pass_log: the P line of a render, as recorded (pvr_pass_log.h). Chip-agnostic: the
  * render's API shape and draws for every chip, then what the chip's job init chose. */
 static char
@@ -2883,6 +2912,7 @@ VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
                                 (void *)cmd_buffer, gfx_sub_cmd->pass_log.draws);
          }
       } else {
+         pvr_geom_hazard_note_attachments(cmd_buffer, gfx_sub_cmd);
          result = pvr_sub_cmd_gfx_job_init(&device->pdevice->dev_info,
                                            cmd_buffer,
                                            gfx_sub_cmd);
@@ -10250,7 +10280,9 @@ end_cmd_draw_indirect:
 static VkResult
 pvr_cmd_buffer_insert_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
                                     uint32_t src_stage_mask,
-                                    uint32_t dst_stage_mask)
+                                    uint32_t dst_stage_mask,
+                                    bool geom_precise,
+                                    uint32_t geom_src_stage_mask)
 {
    VkResult result;
 
@@ -10264,6 +10296,8 @@ pvr_cmd_buffer_insert_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
       .barrier = {
          .wait_for_stage_mask = src_stage_mask,
          .wait_at_stage_mask = dst_stage_mask,
+         .geom_precise = geom_precise,
+         .geom_wait_for_stage_mask = geom_src_stage_mask,
       },
    };
 
@@ -10438,7 +10472,9 @@ void PVR_PER_ARCH(CmdDrawIndirectByteCountEXT)(VkCommandBuffer commandBuffer,
 
    result = pvr_cmd_buffer_insert_barrier_event(cmd_buffer,
                                                 PVR_PIPELINE_STAGE_GEOM_BIT,
-                                                PVR_PIPELINE_STAGE_GEOM_BIT);
+                                                PVR_PIPELINE_STAGE_GEOM_BIT,
+                                                false,
+                                                0);
    if (result != VK_SUCCESS)
       return;
 
@@ -10698,6 +10734,9 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
 
       if (!sec_sub_cmd->gfx.empty_cmd)
          primary_sub_cmd->gfx.empty_cmd = false;
+
+      /* barrier precision: the secondary's draws are the primary render's (pvr_geom_hazard.h) */
+      pvr_geom_hazard_merge(&primary_sub_cmd->gfx.geom_hz, &sec_sub_cmd->gfx.geom_hz);
 
       if (sec_sub_cmd->gfx.query_pool) {
          primary_sub_cmd->gfx.query_pool = sec_sub_cmd->gfx.query_pool;
@@ -11301,6 +11340,33 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
    src_stage_mask = pvr_stage_mask_src(&cmd_buffer->device->pdevice->dev_info, vk_src_stage_mask);
    dst_stage_mask = pvr_stage_mask_dst(&cmd_buffer->device->pdevice->dev_info, vk_dst_stage_mask);
 
+   /* Barrier precision (pvr_geom_hazard.h, PVR_GEOM_PRECISE >= 1): the union
+    * above pairs every source with every destination. The geometry stage
+    * waits only for the sources of the barriers whose destination includes
+    * it (a FRAG -> FRAG image barrier next to a TRANSFER -> VERTEX_INPUT
+    * buffer barrier no longer makes geometry wait for fragments).
+    */
+   const bool geom_precise =
+      pvr_geom_precise_level(&cmd_buffer->device->pdevice->dev_info) >= 1;
+   uint32_t geom_src_stage_mask = 0U;
+
+   if (geom_precise) {
+      const struct pvr_device_info *dev_info = &cmd_buffer->device->pdevice->dev_info;
+
+#define PVR_GEOM_PAIR(b)                                                            \
+   do {                                                                             \
+      if (pvr_stage_mask_dst(dev_info, (b)->dstStageMask) & PVR_PIPELINE_STAGE_GEOM_BIT) \
+         geom_src_stage_mask |= pvr_stage_mask_src(dev_info, (b)->srcStageMask);      \
+   } while (0)
+      for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; i++)
+         PVR_GEOM_PAIR(&pDependencyInfo->pMemoryBarriers[i]);
+      for (uint32_t i = 0; i < pDependencyInfo->bufferMemoryBarrierCount; i++)
+         PVR_GEOM_PAIR(&pDependencyInfo->pBufferMemoryBarriers[i]);
+      for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++)
+         PVR_GEOM_PAIR(&pDependencyInfo->pImageMemoryBarriers[i]);
+#undef PVR_GEOM_PAIR
+   }
+
    for (uint32_t stage = 0U; stage != PVR_NUM_SYNC_PIPELINE_STAGES; stage++) {
       if (!(dst_stage_mask & BITFIELD_BIT(stage)))
          continue;
@@ -11309,11 +11375,16 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
    }
 
    src_stage_mask &= required_stage_mask;
+   geom_src_stage_mask &= src_stage_mask;
    for (uint32_t stage = 0U; stage != PVR_NUM_SYNC_PIPELINE_STAGES; stage++) {
       if (!(dst_stage_mask & BITFIELD_BIT(stage)))
          continue;
 
-      state->barriers_needed[stage] &= ~src_stage_mask;
+      /* the geometry stage is ordered only after the sources it waits for */
+      if (geom_precise && stage == PVR_JOB_TYPE_GEOM)
+         state->barriers_needed[stage] &= ~geom_src_stage_mask;
+      else
+         state->barriers_needed[stage] &= ~src_stage_mask;
    }
 
    if (src_stage_mask == 0 || dst_stage_mask == 0) {
@@ -11394,7 +11465,9 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
    } else if (is_barrier_needed) {
       result = pvr_cmd_buffer_insert_barrier_event(cmd_buffer,
                                                    src_stage_mask,
-                                                   dst_stage_mask);
+                                                   dst_stage_mask,
+                                                   geom_precise,
+                                                   geom_src_stage_mask);
       if (result != VK_SUCCESS)
          mesa_loge("Failed to insert pipeline barrier event.");
    }

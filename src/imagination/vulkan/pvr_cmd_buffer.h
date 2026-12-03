@@ -19,6 +19,7 @@
 #include "pvr_common.h"
 #include "util/ralloc.h"
 #include "pvr_framebuffer.h"
+#include "pvr_geom_hazard.h"
 #include "pvr_job_render.h"
 #include "pvr_hw_pass.h"
 #include "pvr_pass_log.h"
@@ -155,6 +156,8 @@ struct pvr_sub_cmd_gfx {
    /* PVR_DEBUG=pass_log (pvr_pass_log.h): its draws, and its serial once recorded (0: none) */
    struct pvr_pass_log_stats pass_log;
    uint32_t pass_log_serial;
+   /* barrier precision (pvr_geom_hazard.h): what its geometry stage reads and its fragment job writes */
+   struct pvr_geom_hazard geom_hz;
    /* a vk_meta blit's render pass: transfer work for barriers (pvr_arch_g5p_meta.c) */
    bool g5p_transfer;
    /* a render pass G5P refuses (pvr_arch_g5p_job_init(): a shape it cannot run yet, named on stderr):
@@ -324,6 +327,14 @@ struct pvr_sub_cmd_event {
          uint32_t wait_for_stage_mask;
          /* Stages to wait at. */
          uint32_t wait_at_stage_mask;
+         /* An application barrier (vkCmdPipelineBarrier2) whose geometry
+          * wait may be narrowed (pvr_geom_hazard.h): the stages the
+          * barriers with a geometry destination wait for. Internal barriers
+          * (split renders, stencil store/load, queries) leave it false and
+          * keep their full wait.
+          */
+         bool geom_precise;
+         uint32_t geom_wait_for_stage_mask;
       } barrier;
    };
 };

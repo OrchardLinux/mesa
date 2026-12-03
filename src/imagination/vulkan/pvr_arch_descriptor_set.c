@@ -164,6 +164,33 @@ pvr_pass_log_note_image(const struct pvr_descriptor_set *cset,
       set->pass_log_lin_big &= ~bit;
 }
 
+/* Barrier precision (pvr_geom_hazard.h): the image of a descriptor a
+ * pre-raster stage may read, by (binding, element). Push descriptor sets are
+ * written into a stack copy and stay untracked; the draw-side capture treats
+ * them as unknown.
+ */
+#define PVR_GEOM_PRE_RASTER_STAGES                                        \
+   (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT | \
+    VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT | VK_SHADER_STAGE_GEOMETRY_BIT)
+
+static void
+pvr_geom_note_image(const struct pvr_descriptor_set *cset,
+                    const struct pvr_descriptor_set_layout_binding *binding,
+                    uint32_t elem,
+                    const VkDescriptorImageInfo *image_info)
+{
+   struct pvr_descriptor_set *set = (struct pvr_descriptor_set *)cset;
+   struct pvr_geom_range range = { 0, 0 };
+
+   if (!(binding->stage_flags & PVR_GEOM_PRE_RASTER_STAGES))
+      return;
+   if (image_info && image_info->imageView != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(pvr_image_view, iv, image_info->imageView);
+      range = pvr_geom_image_range(pvr_image_view_get_image(iv));
+   }
+   pvr_geom_set_store(&set->geom_images, (uint32_t)(binding - set->layout->bindings), elem, range);
+}
+
 static void
 write_image_sampler(const struct pvr_descriptor_set *set,
                     const VkDescriptorImageInfo *image_info,
@@ -208,6 +235,7 @@ write_image_sampler(const struct pvr_descriptor_set *set,
    }
    PVR_G5P_HOOK(image_sampler, set, image_info, &image_sampler_desc)
    memcpy(desc_mapping, &image_sampler_desc, sizeof(image_sampler_desc));
+   pvr_geom_note_image(set, binding, elem, image_info);
    if (pvr_pass_log_enabled())
       pvr_pass_log_note_image(set, binding, image_info);
 }
@@ -248,6 +276,7 @@ write_sampled_image(const struct pvr_descriptor_set *set,
    assert(!image_view->sampler_words[0] && !image_view->sampler_words[1]);
 
    memcpy(desc_mapping, &sampled_image_desc, sizeof(sampled_image_desc));
+   pvr_geom_note_image(set, binding, elem, image_info);
    if (pvr_pass_log_enabled())
       pvr_pass_log_note_image(set, binding, image_info);
 }
@@ -261,6 +290,8 @@ write_storage_image(const struct pvr_descriptor_set *set,
 {
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
+
+   pvr_geom_note_image(set, binding, elem, image_info);
 
    if (image_info->imageView == VK_NULL_HANDLE) {
       memset(desc_mapping, 0, sizeof(struct pvr_image_descriptor));
@@ -538,6 +569,19 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
                (uint8_t *)dst_set->mapping + dst_desc_offset;
 
             memcpy(dst_desc_mapping, src_desc_mapping, src_binding->stride);
+         }
+      }
+      /* barrier precision: the copied elements' images (pvr_geom_note_image()) */
+      if (dst_binding->stage_flags & PVR_GEOM_PRE_RASTER_STAGES) {
+         if (src_set->geom_images.overflow)
+            dst_set->geom_images.overflow = true;
+         for (uint32_t j = 0; j < copy->descriptorCount; j++) {
+            const struct pvr_geom_set_image *e =
+               pvr_geom_set_find(&src_set->geom_images, copy->srcBinding, copy->srcArrayElement + j);
+            const struct pvr_geom_range none = { 0, 0 };
+
+            pvr_geom_set_store(&dst_set->geom_images, copy->dstBinding, copy->dstArrayElement + j,
+                               e ? e->range : none);
          }
       }
       if (pvr_pass_log_enabled() && copy->descriptorCount > 0 &&
