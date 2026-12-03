@@ -47,6 +47,8 @@ extern uint32_t PVR_DEBUG;
 #define PVR_DEBUG_ERRORS BITFIELD_BIT(8)
 
 #define PVR_DEBUG_COMPUTE_LOG BITFIELD_BIT(9)
+/* per-render, per-submit and per-pipeline records (pvr_pass_log.h) */
+#define PVR_DEBUG_PASS_LOG BITFIELD_BIT(10)
 
 void pvr_process_debug_variable(void);
 

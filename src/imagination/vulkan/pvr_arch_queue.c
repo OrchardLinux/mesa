@@ -696,11 +696,16 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
    u_foreach_bit (view_idx, sub_cmd->view_mask) {
       VkResult result;
 
+      /* PVR_DEBUG=pass_log: the winsys' submit lines name this render (pvr_pass_log.h) */
+      if (pvr_pass_log_enabled())
+         pvr_pass_log_set_current(sub_cmd->pass_log_serial);
       result = pvr_process_graphics_cmd_for_view(device,
                                                  queue,
                                                  cmd_buffer,
                                                  sub_cmd,
                                                  view_idx);
+      if (pvr_pass_log_enabled())
+         pvr_pass_log_set_current(0);
       sub_cmd->job.ds.addr = ds_addr;
 
       if (result != VK_SUCCESS)
@@ -1220,6 +1225,8 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
          /* a refused render pass (pvr_arch_cmd_buffer.c): nothing to submit */
          if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p) &&
              sub_cmd->gfx.g5p_refused) {
+            if (pvr_pass_log_enabled())
+               pvr_pass_log_printf("R pass=%u refused", sub_cmd->gfx.pass_log_serial);
             if (!sub_cmd->is_resume) {
                suspended_data->rts = NULL;
                suspended_data->query_pool = NULL;
@@ -1660,6 +1667,9 @@ static VkResult pvr_driver_queue_submit_jobs(struct vk_queue *queue,
    VkResult result;
 
    const int64_t g9p_tc = os_time_get_nano();
+   if (pvr_pass_log_enabled())
+      pvr_pass_log_printf("Q t=%" PRIu64 " cmdbufs=%u waits=%u signals=%u", pvr_pass_log_now_ns(),
+                          submit->command_buffer_count, submit->wait_count, submit->signal_count);
    /* a semaphore wait's second synchronization scope is its own batch; a batch
     * without command buffers orders only its signals */
    const bool waitonly_local = PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p) && !submit->command_buffer_count && submit->wait_count;

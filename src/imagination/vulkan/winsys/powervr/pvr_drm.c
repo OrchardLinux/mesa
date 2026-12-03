@@ -38,6 +38,7 @@
 #include "pvr_drm_job_render.h"
 #include "pvr_drm_job_transfer.h"
 #include "pvr_drm_public.h"
+#include "pvr_pass_log.h"
 #include "pvr_macros.h"
 #include "pvr_winsys.h"
 #include "pvr_winsys_helper.h"
@@ -109,7 +110,25 @@ VkResult pvr_drm_submit_jobs(struct pvr_drm_winsys *ws,
                              struct drm_pvr_ioctl_submit_jobs_args *args,
                              const char *job_type)
 {
-   if (pvr_drm_ioctl_retry(ws, DRM_IOCTL_PVR_SUBMIT_JOBS, args) == 0)
+   /* PVR_DEBUG=pass_log: one line per submit ioctl, CLOCK_MONOTONIC before and after (pvr_pass_log.h) */
+   if (pvr_pass_log_enabled()) {
+      char jobs[17];
+      const struct drm_pvr_job *job = (const struct drm_pvr_job *)(uintptr_t)args->jobs.array;
+      uint32_t j = 0;
+      for (; j < args->jobs.count && j < sizeof(jobs) - 1; j++) {
+         const uint32_t type = ((const struct drm_pvr_job *)((const uint8_t *)job + j * args->jobs.stride))->type;
+         jobs[j] = type == DRM_PVR_JOB_TYPE_GEOMETRY ? 'g' : type == DRM_PVR_JOB_TYPE_FRAGMENT ? 'f'
+                   : type == DRM_PVR_JOB_TYPE_COMPUTE ? 'c' : type == DRM_PVR_JOB_TYPE_TRANSFER_FRAG ? 't' : '?';
+      }
+      jobs[j] = 0;
+      const uint64_t t0 = pvr_pass_log_now_ns();
+      const int ret = pvr_drm_ioctl_retry(ws, DRM_IOCTL_PVR_SUBMIT_JOBS, args);
+      const int saved = errno;
+      pvr_pass_log_submit(job_type, jobs, t0, pvr_pass_log_now_ns(), ret ? -saved : 0);
+      errno = saved;
+      if (ret == 0)
+         return VK_SUCCESS;
+   } else if (pvr_drm_ioctl_retry(ws, DRM_IOCTL_PVR_SUBMIT_JOBS, args) == 0)
       return VK_SUCCESS;
    const int err = errno;
    if (err == EIO)

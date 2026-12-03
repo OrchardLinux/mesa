@@ -1770,6 +1770,115 @@ static VkResult pvr_render_targets_dataset_init(
    struct pvr_render_state *rstate,
    const struct pvr_renderpass_hwsetup_render *hw_render);
 
+/* PVR_DEBUG=pass_log: the P line of a render, as recorded (pvr_pass_log.h). Chip-agnostic: the
+ * render's API shape and draws for every chip, then what the chip's job init chose. */
+static char
+pvr_pass_log_op(VkAttachmentLoadOp op)
+{
+   return op == VK_ATTACHMENT_LOAD_OP_LOAD ? 'L' : op == VK_ATTACHMENT_LOAD_OP_CLEAR ? 'C'
+          : op == VK_ATTACHMENT_LOAD_OP_DONT_CARE ? 'D' : 'N';
+}
+
+static void
+pvr_pass_log_record(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd_gfx *sub, VkResult result)
+{
+   const struct pvr_device_info *dev_info = &cmd_buffer->device->pdevice->dev_info;
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const struct pvr_render_pass_info *info = &state->render_pass_info;
+   const struct pvr_renderpass_hwsetup_render *hw = pvr_arch_pass_info_get_hw_render(info, sub->hw_render_idx);
+   const struct pvr_render_pass_attachment *pass_att = sub->dr_info ? sub->dr_info->attachments
+                                                       : info->pass ? info->pass->attachments : NULL;
+   const uint32_t pass_att_count = sub->dr_info ? sub->dr_info->attachment_count
+                                   : info->pass ? info->pass->attachment_count : 0;
+   const struct pvr_pass_log_stats *st = &sub->pass_log;
+   const struct pvr_render_job *job = &sub->job;
+   char buf[1024];
+   int n = 0;
+#define PL_ADD(...) \
+   do { if (n < (int)sizeof(buf)) n += snprintf(buf + n, sizeof(buf) - n, __VA_ARGS__); } while (0)
+
+   sub->pass_log_serial = pvr_pass_log_next_serial();
+   PL_ADD("P pass=%u cb=%p res=%d chip=%s dyn=%u area=%d,%d,%ux%u samples=%u draws=%u idx=%u ind=%u clears=%u "
+          "ycbcr=%u ext=%u nopipe=%u pipes=",
+          sub->pass_log_serial, (void *)cmd_buffer, result,
+          PVR_HAS_FEATURE(dev_info, apple_g5p) ? (PVR_HAS_FEATURE(dev_info, apple_g4p) ? "g4p" : "g5p")
+          : PVR_HAS_FEATURE(dev_info, apple_g9p) ? "g9p" : "rogue",
+          sub->dr_info != NULL, info->render_area.offset.x, info->render_area.offset.y,
+          info->render_area.extent.width, info->render_area.extent.height, hw ? hw->sample_count : 0,
+          st->draws, st->indexed, st->indirect, st->clears, st->ycbcr, st->ext, st->no_pipe);
+   for (uint32_t i = 0; i < st->npipes; i++)
+      PL_ADD("%s%08x", i ? "," : "", st->pipes[i]);
+   PL_ADD("%s", st->pipes_overflow ? ",+" : st->npipes ? "" : "-");
+   /* the drawn area (scissors and clear rectangles) clipped to the render area: what empty-tile skipping keeps */
+   if (st->bbox_valid) {
+      const VkRect2D *a = &info->render_area;
+      const int32_t x0 = MAX2(st->bx0, a->offset.x), y0 = MAX2(st->by0, a->offset.y);
+      const int32_t x1 = MIN2(st->bx1, a->offset.x + (int32_t)a->extent.width);
+      const int32_t y1 = MIN2(st->by1, a->offset.y + (int32_t)a->extent.height);
+      PL_ADD(" bbox=%d,%d,%dx%d", x0, y0, MAX2(x1 - x0, 0), MAX2(y1 - y0, 0));
+   } else {
+      PL_ADD(" bbox=-");
+   }
+
+   uint64_t first_target = 0;
+   char first_load = '-';
+   for (uint32_t t = 0; hw && t < hw->eot_surface_count; t++) {
+      const struct pvr_renderpass_hwsetup_eot_surface *eot = &hw->eot_surfaces[t];
+      if (eot->attachment_idx >= info->attachment_count || !info->attachments[eot->attachment_idx])
+         continue;
+      const struct pvr_image_view *iview = info->attachments[eot->attachment_idx];
+      const struct pvr_image *image = pvr_image_view_get_image(iview);
+      char load = '-', store = '?';
+      for (uint32_t i = 0; i < hw->color_init_count; i++)
+         if (hw->color_init[i].index == eot->attachment_idx)
+            load = pvr_pass_log_op(hw->color_init[i].op);
+      if (pass_att && eot->attachment_idx < pass_att_count)
+         store = pass_att[eot->attachment_idx].store_op == VK_ATTACHMENT_STORE_OP_STORE ? 'S' : 'D';
+      /* the surface: the image, its level and layer (a split pass continues the same one) */
+      if (!t) {
+         first_target = image->dev_addr.addr ^ (uint64_t)iview->vk.base_mip_level << 56 ^
+                        (uint64_t)iview->vk.base_array_layer << 40;
+         first_load = load;
+      }
+      PL_ADD(" c%u=%s:%ux%u:s%u:%s%s:load=%c:store=%c:resolve=%u:@%" PRIx64 "/l%u/a%u", t,
+             pvr_pass_log_format(iview->vk.format), iview->vk.extent.width, iview->vk.extent.height,
+             image->vk.samples, image->memlayout == PVR_MEMLAYOUT_LINEAR ? "lin" : "twd",
+             image->vk.external_handle_types ? ":ext" : "", load, store, eot->need_resolve,
+             image->dev_addr.addr, iview->vk.base_mip_level, iview->vk.base_array_layer);
+   }
+   /* colour inits of attachments that are not stored */
+   for (uint32_t i = 0; hw && i < hw->color_init_count; i++) {
+      bool stored = false;
+      for (uint32_t t = 0; t < hw->eot_surface_count; t++)
+         stored |= hw->eot_surfaces[t].attachment_idx == hw->color_init[i].index;
+      if (!stored)
+         PL_ADD(" cinit%u=%c", hw->color_init[i].index, pvr_pass_log_op(hw->color_init[i].op));
+   }
+   if (hw && hw->ds_attach_idx != VK_ATTACHMENT_UNUSED && hw->ds_attach_idx < info->attachment_count &&
+       info->attachments[hw->ds_attach_idx]) {
+      const struct pvr_image_view *iview = info->attachments[hw->ds_attach_idx];
+      PL_ADD(" ds=%s:%ux%u:dload=%c:sload=%c:dstore=%u:sstore=%u", pvr_pass_log_format(iview->vk.format),
+             iview->vk.extent.width, iview->vk.extent.height, pvr_pass_log_op(hw->depth_init),
+             pvr_pass_log_op(hw->stencil_init), hw->depth_store, hw->stencil_store);
+   }
+   if (job->has_depth_attachment || job->has_stencil_attachment)
+      PL_ADD(" zls=load:%u%u,store:%u%u", job->ds.load.d, job->ds.load.s, job->ds.store.d, job->ds.store.s);
+   /* the same first colour target as this command buffer's previous render, loaded: a split pass */
+   PL_ADD(" cont=%u", first_target && first_target == state->pass_log_prev_target && first_load == 'L');
+   state->pass_log_prev_target = first_target;
+   PL_ADD(" bstore=%u bload=%u transfer=%u", sub->barrier_store, sub->barrier_load, sub->g5p_transfer);
+   if (job->g5p.enabled)
+      PL_ADD(" g5p=%ux%u:t%u:bg=%s:partial=%u:skip_empty=%u:msaa_resolve=%u:raw=%u", job->g5p.width,
+             job->g5p.height, job->g5p.targets, job->g5p.load_background ? "load" : "clear",
+             job->g5p.partial_area, job->g5p.skip_empty_tiles, job->g5p.msaa_resolve, job->g5p.raw_words);
+   if (job->g9p.enabled)
+      PL_ADD(" g9p=%ux%u", job->g9p.width, job->g9p.height);
+   if (!job->g5p.enabled && !job->g9p.enabled)
+      PL_ADD(" empty_tiles=%u bg_tag=%u", job->process_empty_tiles, job->enable_bg_tag);
+#undef PL_ADD
+   pvr_pass_log_printf("%s", buf);
+}
+
 static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                                          struct pvr_cmd_buffer *cmd_buffer,
                                          struct pvr_sub_cmd_gfx *sub_cmd)
@@ -2764,10 +2873,17 @@ VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
 
       if (gfx_sub_cmd->geom_only) {
          pvr_sub_cmd_gfx_geom_only_job_init(cmd_buffer, gfx_sub_cmd);
+         if (pvr_pass_log_enabled()) {
+            gfx_sub_cmd->pass_log_serial = pvr_pass_log_next_serial();
+            pvr_pass_log_printf("P pass=%u cb=%p geom_only=1 draws=%u", gfx_sub_cmd->pass_log_serial,
+                                (void *)cmd_buffer, gfx_sub_cmd->pass_log.draws);
+         }
       } else {
          result = pvr_sub_cmd_gfx_job_init(&device->pdevice->dev_info,
                                            cmd_buffer,
                                            gfx_sub_cmd);
+         if (pvr_pass_log_enabled())
+            pvr_pass_log_record(cmd_buffer, gfx_sub_cmd, result);
          if (result == VK_ERROR_FEATURE_NOT_PRESENT &&
              device->pdevice->skip_refused_work) {
             gfx_sub_cmd->g5p_refused = true;
@@ -9803,6 +9919,33 @@ g5p_draw_result(struct pvr_cmd_buffer *cmd_buffer, VkResult result)
    vk_command_buffer_set_error(&cmd_buffer->vk, pvr_refusal_to_api(result));
 }
 
+/* PVR_DEBUG=pass_log: count a draw into the render it is recorded in (pvr_pass_log.h) */
+static inline void
+pvr_pass_log_count_draw(struct pvr_cmd_buffer *cmd_buffer, bool indexed, bool indirect)
+{
+   struct pvr_sub_cmd *sub = cmd_buffer->state.current_sub_cmd;
+   if (!sub || sub->type != PVR_SUB_CMD_TYPE_GRAPHICS)
+      return;
+   const struct pvr_graphics_pipeline *p = cmd_buffer->state.gfx_pipeline;
+   struct pvr_pass_log_stats *s = &sub->gfx.pass_log;
+   pvr_pass_log_draw(s, p ? &p->pass_log : NULL, indexed, indirect);
+
+   /* the drawn area: the first scissor (the render area without one) */
+   const struct vk_dynamic_graphics_state *dyn = &cmd_buffer->vk.dynamic_graphics_state;
+   const VkRect2D *r = dyn->vp.scissor_count ? &dyn->vp.scissors[0] : &cmd_buffer->state.render_pass_info.render_area;
+   pvr_pass_log_rect(s, r->offset.x, r->offset.y, r->extent.width, r->extent.height);
+
+   /* a bound set holding an imported or multi-planar image */
+   const uint32_t sets = p && p->base.layout ? MIN2(p->base.layout->set_count, PVR_MAX_DESCRIPTOR_SETS) : 0;
+   for (uint32_t i = 0; i < sets; i++) {
+      const struct pvr_descriptor_set *set = cmd_buffer->state.gfx_desc_state.sets[i];
+      if (set && set->pass_log_ext) {
+         s->ext++;
+         break;
+      }
+   }
+}
+
 void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
                            uint32_t vertexCount,
                            uint32_t instanceCount,
@@ -9821,6 +9964,9 @@ void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   if (pvr_pass_log_enabled())
+      pvr_pass_log_count_draw(cmd_buffer, false, false);
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW);
 
@@ -9912,6 +10058,9 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
+   if (pvr_pass_log_enabled())
+      pvr_pass_log_count_draw(cmd_buffer, true, false);
+
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDEXED);
 
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g5p) &&
@@ -9998,6 +10147,9 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
+   if (pvr_pass_log_enabled())
+      pvr_pass_log_count_draw(cmd_buffer, true, true);
+
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDEXED_INDIRECT);
    PVR_G5P_HOOK(g5p_indexed_indirect)
    pvr_update_draw_state(state, &draw_state);
@@ -10041,6 +10193,9 @@ void PVR_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   if (pvr_pass_log_enabled())
+      pvr_pass_log_count_draw(cmd_buffer, false, true);
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDIRECT);
    PVR_G5P_HOOK(g5p_indirect)
@@ -10240,6 +10395,9 @@ void PVR_PER_ARCH(CmdDrawIndirectByteCountEXT)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   if (pvr_pass_log_enabled())
+      pvr_pass_log_count_draw(cmd_buffer, false, true);
 
    result = pvr_update_indirect_draw_byte_count_ext(cmd_buffer,
                                                     drawCount,

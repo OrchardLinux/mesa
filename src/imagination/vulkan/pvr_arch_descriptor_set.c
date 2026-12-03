@@ -8,6 +8,7 @@
 #include "pvr_descriptor_set.h"
 
 #include "vk_descriptor_update_template.h"
+#include "vk_format.h"
 #include "vk_log.h"
 #include "vk_util.h"
 
@@ -16,6 +17,7 @@
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
 #include "pvr_image.h"
+#include "pvr_pass_log.h"
 #include "pvr_physical_device.h"
 #include "pvr_sampler.h"
 #include "pvr_g5p_compute_state.h"
@@ -107,6 +109,28 @@ write_sampler(const struct pvr_descriptor_set *set,
    memcpy(desc_mapping, &sampler_desc, sizeof(sampler_desc));
 }
 
+/* PVR_DEBUG=pass_log: which bindings hold an imported (dma-buf) or multi-planar image (pvr_pass_log.h) */
+static void
+pvr_pass_log_note_image(const struct pvr_descriptor_set *cset,
+                        const struct pvr_descriptor_set_layout_binding *binding,
+                        const VkDescriptorImageInfo *image_info)
+{
+   struct pvr_descriptor_set *set = (struct pvr_descriptor_set *)cset;
+   const ptrdiff_t b = binding - set->layout->bindings;
+   bool ext = false;
+
+   if (b < 0 || b >= 64)
+      return;
+   if (image_info && image_info->imageView != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(pvr_image_view, iv, image_info->imageView);
+      ext = iv->vk.image->external_handle_types || vk_format_get_plane_count(iv->vk.image->format) > 1;
+   }
+   if (ext)
+      set->pass_log_ext |= BITFIELD64_BIT(b);
+   else
+      set->pass_log_ext &= ~BITFIELD64_BIT(b);
+}
+
 static void
 write_image_sampler(const struct pvr_descriptor_set *set,
                     const VkDescriptorImageInfo *image_info,
@@ -151,6 +175,8 @@ write_image_sampler(const struct pvr_descriptor_set *set,
    }
    PVR_G5P_HOOK(image_sampler, set, image_info, &image_sampler_desc)
    memcpy(desc_mapping, &image_sampler_desc, sizeof(image_sampler_desc));
+   if (pvr_pass_log_enabled())
+      pvr_pass_log_note_image(set, binding, image_info);
 }
 
 static void
@@ -189,6 +215,8 @@ write_sampled_image(const struct pvr_descriptor_set *set,
    assert(!image_view->sampler_words[0] && !image_view->sampler_words[1]);
 
    memcpy(desc_mapping, &sampled_image_desc, sizeof(sampled_image_desc));
+   if (pvr_pass_log_enabled())
+      pvr_pass_log_note_image(set, binding, image_info);
 }
 
 static void

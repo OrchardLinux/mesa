@@ -21,6 +21,7 @@
 #include "pvr_framebuffer.h"
 #include "pvr_job_render.h"
 #include "pvr_hw_pass.h"
+#include "pvr_pass_log.h"
 #include "pvr_types.h"
 
 #include "util/perf/u_trace.h"
@@ -151,6 +152,9 @@ struct pvr_dynamic_render_info {
 };
 
 struct pvr_sub_cmd_gfx {
+   /* PVR_DEBUG=pass_log (pvr_pass_log.h): its draws, and its serial once recorded (0: none) */
+   struct pvr_pass_log_stats pass_log;
+   uint32_t pass_log_serial;
    /* a vk_meta blit's render pass: transfer work for barriers (pvr_arch_g5p_meta.c) */
    bool g5p_transfer;
    /* a render pass G5P refuses (pvr_arch_g5p_job_init(): a shape it cannot run yet, named on stderr):
@@ -508,6 +512,8 @@ struct pvr_cmd_buffer_xfb_state {
 };
 
 struct pvr_cmd_buffer_state {
+   /* PVR_DEBUG=pass_log: the previous render's first colour target (address) in this command buffer */
+   uint64_t pass_log_prev_target;
    /* Pipeline binding. */
    const struct pvr_graphics_pipeline *gfx_pipeline;
 

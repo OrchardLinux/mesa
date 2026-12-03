@@ -83,6 +83,9 @@ struct pvr_descriptor_set {
    pvr_dev_addr_t dev_addr; /** Descriptor set device address. */
    void *mapping; /** Descriptor set CPU mapping. */
 
+   /** PVR_DEBUG=pass_log: bindings (< 64) last written with an imported or multi-planar image */
+   uint64_t pass_log_ext;
+
    struct pvr_buffer_descriptor dynamic_buffers[];
 };
 
