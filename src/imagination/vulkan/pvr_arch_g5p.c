@@ -1010,6 +1010,81 @@ PVR_PER_ARCH(g5p_a7_kick)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_su
    return result;
 }
 
+enum {
+   G5P_AT_ALL = 1u << 0,
+   G5P_AT_DS = 1u << 1,
+   G5P_AT_DONTCARE = 1u << 2,
+   G5P_AT_LOAD = 1u << 3,
+   G5P_AT_PARTIAL = 1u << 4,
+   G5P_AT_CONT = 1u << 5,
+   G5P_AT_LINEAR = 1u << 6,
+   G5P_AT_TWIDDLED = 1u << 7,
+};
+
+/* G5P_ALL_TILES (diagnosis, docs/gpu/empty-tile-skip-corruption-20261203.md): unset, empty or "0" = the skip as
+ * Apple sets it; "1" = every render processes empty tiles; a comma list of classes (ds, dontcare, load, partial,
+ * cont, linear, twiddled) processes empty tiles on matching renders; any other non-empty value with no recognised
+ * class keeps the legacy all-tiles behaviour. Parsed once. */
+static uint32_t
+g5p_all_tiles_mask(void)
+{
+   static uint32_t cached = ~0u;
+   uint32_t mask = cached;
+   if (mask != ~0u)
+      return mask;
+
+   const char *env = getenv("G5P_ALL_TILES");
+   if (!env || !*env || !strcmp(env, "0")) {
+      cached = 0;
+      return 0;
+   }
+   if (!strcmp(env, "1")) {
+      cached = G5P_AT_ALL;
+      return G5P_AT_ALL;
+   }
+
+   mask = 0;
+   bool any_known = false;
+   const char *p = env;
+   while (*p) {
+      const char *comma = strchr(p, ',');
+      size_t len = comma ? (size_t)(comma - p) : strlen(p);
+      if (len > 0) {
+         if (len == 2 && !strncmp(p, "ds", 2)) {
+            mask |= G5P_AT_DS;
+            any_known = true;
+         } else if (len == 8 && !strncmp(p, "dontcare", 8)) {
+            mask |= G5P_AT_DONTCARE;
+            any_known = true;
+         } else if (len == 4 && !strncmp(p, "load", 4)) {
+            mask |= G5P_AT_LOAD;
+            any_known = true;
+         } else if (len == 7 && !strncmp(p, "partial", 7)) {
+            mask |= G5P_AT_PARTIAL;
+            any_known = true;
+         } else if (len == 4 && !strncmp(p, "cont", 4)) {
+            mask |= G5P_AT_CONT;
+            any_known = true;
+         } else if (len == 6 && !strncmp(p, "linear", 6)) {
+            mask |= G5P_AT_LINEAR;
+            any_known = true;
+         } else if (len == 8 && !strncmp(p, "twiddled", 8)) {
+            mask |= G5P_AT_TWIDDLED;
+            any_known = true;
+         } else {
+            mesa_logw("G5P_ALL_TILES: unknown class '%.*s'", (int)len, p);
+         }
+      }
+      if (!comma)
+         break;
+      p = comma + 1;
+   }
+   if (!any_known)
+      mask = G5P_AT_ALL;
+   cached = mask;
+   return mask;
+}
+
 VkResult
 PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd_gfx *sub_cmd,
                            const struct pvr_renderpass_hwsetup_render *hw_render,
@@ -1729,7 +1804,19 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
     */
    /* A target stored into scratch (the small-level path above) is copied back over its whole render area, so a
     * skipped tile would copy unwritten scratch into the level: every tile must load and store. */
-   bool keep = g->msaa_resolve || g->small_fix_count || getenv("G5P_ALL_TILES");
+   const uint32_t at = g5p_all_tiles_mask();
+   const struct pvr_image_view *t0 = !null_target && hw_render->eot_surface_count
+                                        ? info->attachments[hw_render->eot_surfaces[0].attachment_idx]
+                                        : NULL;
+   const bool t0_linear = t0 && pvr_image_view_get_image(t0)->memlayout == PVR_MEMLAYOUT_LINEAR;
+   bool keep = g->msaa_resolve || g->small_fix_count || (at & G5P_AT_ALL) ||
+               ((at & G5P_AT_DS) && hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED) ||
+               ((at & G5P_AT_DONTCARE) && !load && !null_target) ||
+               ((at & G5P_AT_LOAD) && load && !partial && !sub_cmd->barrier_load) ||
+               ((at & G5P_AT_PARTIAL) && partial) ||
+               ((at & G5P_AT_CONT) && sub_cmd->barrier_load) ||
+               ((at & G5P_AT_LINEAR) && t0_linear) ||
+               ((at & G5P_AT_TWIDDLED) && t0 && !t0_linear);
    for (unsigned i = 0; i < (null_target ? 0 : hw_render->color_init_count); i++)
       keep |= hw_render->color_init[i].op == VK_ATTACHMENT_LOAD_OP_CLEAR;
    for (unsigned i = 0; i < hw_render->eot_surface_count; i++)
