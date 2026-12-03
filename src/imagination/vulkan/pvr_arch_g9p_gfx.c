@@ -204,6 +204,67 @@ g9p_kick_4x(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_pds_upload *kick
    return pvr_arch_cmd_buffer_upload_pds(cmd_buffer, data, ARRAY_SIZE(data), 16, code, ARRAY_SIZE(code), 32, 64, out);
 }
 
+/* dst = a << n or a >> n (logical) in fragment code: the amount in register @tmp */
+static void
+g9p_shift_by(struct g9p_code *c, unsigned dst, unsigned a, unsigned n, bool right, unsigned tmp)
+{
+   g9p_mov_imm(c, tmp, n);
+   g9p_shift(c, dst, a, tmp, right);
+}
+
+/*
+ * A load at four samples, in its task per sample (g9p_kick_4x()): the pixel in
+ * r0-r1 and the sample's index in r2, for g9p_ms_sample(). 111c 0006 is the
+ * sample's y (measured: the samples of a pixel differ, where 0002 is the
+ * centre's), and 211c 6800 the pixel centre, both in 1/16 pixel. The
+ * positions go down in y (G9P_POSITIONS_4X), so the index is (y >> 2) & 3.
+ * Uses r6 and r8.
+ */
+static void
+g9p_ms_load_coords(struct g9p_code *c)
+{
+   G9P_EMIT(c, 0x111c, 0x6900 | 2 * 6, 0x0006);
+   g9p_wait(c);
+   G9P_EMIT(c, 0x211c, 0x6800);
+   g9p_wait(c);
+   g9p_shift_by(c, 0, 0, 4, true, 8);
+   g9p_shift_by(c, 1, 1, 4, true, 8);
+   g9p_shift_by(c, 2, 6, 2, true, 8);
+   g9p_mov_imm(c, 8, 3);
+   g9p_alu2(c, G9P_AND, 2, 2, 8, false);
+}
+
+/*
+ * A sample of a four-sample texture into @dst: dimension 4 (W0 bits 9-11),
+ * integer coordinates (W1 bit 6) in r0-r1 and the sample index in r2, as the
+ * GLES driver read them, with the state at common-store dword @state and the
+ * sampler at @sampler. Its state is g9p_ms_texture()'s. Read as a 2D texture
+ * of twice the size instead, one sample of each task of 32 lanes in a block of
+ * 8 x 4 pixels came from another (measured over whole renders).
+ */
+static void
+g9p_ms_sample(struct g9p_code *c, bool half, unsigned dst, unsigned state, unsigned sampler)
+{
+   G9P_EMIT(c, half ? 0xf918 : 0xf91a, g9p_sample_w1(dst, state) | 0x40, 0x8100 | sampler, 0x0700,
+            0x0200);
+}
+
+/*
+ * The texture state of a four-sample image as g9p_ms_sample() reads it:
+ * g9p_pack_image_view()'s with dimension 4, the pixels' size and log2(samples)
+ * - 1 at bit 55
+ */
+static void
+g9p_ms_texture(const struct pvr_image_view *v, uint64_t tex[2])
+{
+   const uint32_t w = v->vk.extent.width, h = v->vk.extent.height;
+   uint32_t d0 = (uint32_t)tex[0], d1 = (uint32_t)(tex[0] >> 32);
+
+   d0 = (d0 & ~(0x1fu << 27) & ~7u) | (w - 1) << 27 | 4;
+   d1 = (d1 & ~0x7fffffu) | (w - 1) >> 5 | (h - 1) << 9 | 1u << 23;
+   tex[0] = d0 | (uint64_t)d1 << 32;
+}
+
 /* --- Device programs ------------------------------------------------------ */
 
 VkResult
@@ -360,6 +421,16 @@ PVR_PER_ARCH(g9p_gfx_device_init)(struct pvr_device *device)
       result = upload_usc(device, c, &p->load_usc[o]);
       if (result != VK_SUCCESS)
          goto out;
+
+      /* at four samples: each sample its own, from the state in g9p_ms_texture()'s form */
+      c->n = 0;
+      g9p_ms_load_coords(c);
+      g9p_ms_sample(c, half, 0, 0, 8);
+      g9p_wait(c);
+      g9p_end_fragment(c, g9p_output_words(o));
+      result = upload_usc(device, c, &p->load_ms_usc[o]);
+      if (result != VK_SUCCESS)
+         goto out;
    }
 
    /*
@@ -399,6 +470,8 @@ PVR_PER_ARCH(g9p_gfx_device_init)(struct pvr_device *device)
       result = upload_kick(device, p->keep_usc[o], 8, 0, &p->keep_kick[o]);
       if (result == VK_SUCCESS)
          result = upload_kick(device, p->load_usc[o], 8, 0, &p->load_kick[o]);
+      if (result == VK_SUCCESS)
+         result = upload_kick(device, p->load_ms_usc[o], 9, 0, &p->load_ms_kick[o]);
       if (result == VK_SUCCESS)
          result = upload_kick(device, p->clear_raw_usc[o], 8, 0, &p->clear_raw_kick[o]);
    }
@@ -468,9 +541,11 @@ PVR_PER_ARCH(g9p_gfx_device_finish)(struct pvr_device *device)
    simple_mtx_destroy(&p->cached_lock);
    for (unsigned o = 0; o < G9P_OUTPUT_COUNT; o++) {
       pvr_bo_suballoc_free(p->load_usc[o]);
+      pvr_bo_suballoc_free(p->load_ms_usc[o]);
       pvr_bo_suballoc_free(p->keep_usc[o]);
       pvr_bo_suballoc_free(p->clear_raw_usc[o]);
       pvr_bo_suballoc_free(p->load_kick[o].pvr_bo);
+      pvr_bo_suballoc_free(p->load_ms_kick[o].pvr_bo);
       pvr_bo_suballoc_free(p->keep_kick[o].pvr_bo);
       pvr_bo_suballoc_free(p->clear_raw_kick[o].pvr_bo);
    }
@@ -3765,14 +3840,20 @@ g9p_background_mrt(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_render_pa
       const struct pvr_image_view *v = info->attachments[hw->eot_surfaces[0].attachment_idx];
 
       key |= (uint64_t)v->vk.extent.width << 40 | (uint64_t)v->vk.extent.height << 26;
-      G9P_EMIT(c, 0x211c, 0x6800);
-      g9p_wait(c);
-      g9p_convert(c, 2, 0, G9P_U2F);
-      g9p_convert(c, 3, 1, G9P_U2F);
-      g9p_mov_imm(c, 4, fui(1.0f / (16 * v->vk.extent.width)));
-      g9p_mov_imm(c, 5, fui(1.0f / (16 * v->vk.extent.height)));
-      g9p_alu2(c, G9P_FMUL, 0, 2, 4, false);
-      g9p_alu2(c, G9P_FMUL, 1, 3, 5, false);
+      if (job->g9p.samples == 4) {
+         /* each sample its own (g9p_ms_load_coords()), the multisampled targets so read */
+         g9p_ms_load_coords(c);
+         key |= 1ull << 56;
+      } else {
+         G9P_EMIT(c, 0x211c, 0x6800);
+         g9p_wait(c);
+         g9p_convert(c, 2, 0, G9P_U2F);
+         g9p_convert(c, 3, 1, G9P_U2F);
+         g9p_mov_imm(c, 4, fui(1.0f / (16 * v->vk.extent.width)));
+         g9p_mov_imm(c, 5, fui(1.0f / (16 * v->vk.extent.height)));
+         g9p_alu2(c, G9P_FMUL, 0, 2, 4, false);
+         g9p_alu2(c, G9P_FMUL, 1, 3, 5, false);
+      }
    }
    for (unsigned t = 0; t < n; t++) {
       const uint32_t idx = hw->eot_surfaces[t].attachment_idx;
@@ -3791,9 +3872,14 @@ g9p_background_mrt(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_render_pa
          uint64_t tex[2];
 
          PVR_PER_ARCH(g9p_pack_image_view)(v, tex);
+         if (job->g9p.samples == 4) {
+            g9p_ms_texture(v, tex);
+            g9p_ms_sample(c, o < G9P_OUTPUT_RAW1, tmp, 8 * t, 8 * n);
+         } else {
+            G9P_EMIT(c, o >= G9P_OUTPUT_RAW1 ? 0xf51a : 0xf518, g9p_sample_w1(tmp, 8 * t),
+                     0x8100 | 8 * n, 0x0700, 0x0200);
+         }
          memcpy(&data[8 * t], tex, sizeof(tex));
-         G9P_EMIT(c, o >= G9P_OUTPUT_RAW1 ? 0xf51a : 0xf518, g9p_sample_w1(tmp, 8 * t),
-                  0x8100 | 8 * n, 0x0700, 0x0200);
          tmp += 4;
       } else {
          float clear[4] = { 0 };
@@ -4087,6 +4173,8 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
       uint64_t tex[2];
 
       PVR_PER_ARCH(g9p_pack_image_view)(iview, tex);
+      if (pvr_image_view_get_image(iview)->vk.samples == VK_SAMPLE_COUNT_4_BIT)
+         g9p_ms_texture(iview, tex);
       memcpy(bg, tex, sizeof(tex));
       {
          /*
@@ -4190,7 +4278,8 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
       if (result != VK_SUCCESS)
          return result;
    } else {
-   struct pvr_pds_upload bg_kick = load     ? p->load_kick[bg_output]
+   struct pvr_pds_upload bg_kick = load && job->g9p.samples == 4 ? p->load_ms_kick[bg_output]
+                                   : load   ? p->load_kick[bg_output]
                                    : bg_raw ? p->clear_raw_kick[bg_output]
                                             : p->clear_kick;
 

@@ -119,6 +119,9 @@ struct pvr_device {
          /* load op: the old target sampled at the pixel position, and its kick */
          struct pvr_suballoc_bo *load_usc[G9P_OUTPUT_COUNT];
          struct pvr_pds_upload load_kick[G9P_OUTPUT_COUNT];
+         /* the same at four samples, each sample its own (g9p_ms_load_coords()) */
+         struct pvr_suballoc_bo *load_ms_usc[G9P_OUTPUT_COUNT];
+         struct pvr_pds_upload load_ms_kick[G9P_OUTPUT_COUNT];
          /* depth/stencil clear draws: the tile's colour unchanged, and its kick */
          struct pvr_suballoc_bo *keep_usc[G9P_OUTPUT_COUNT];
          struct pvr_pds_upload keep_kick[G9P_OUTPUT_COUNT];
