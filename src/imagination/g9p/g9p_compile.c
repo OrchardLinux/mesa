@@ -2216,6 +2216,7 @@ emit_varying_load(struct g9p_ctx *ctx, nir_intrinsic_instr *intr, bool persp)
               gl_varying_slot_name_for_stage(sem.location, MESA_SHADER_FRAGMENT));
       return false;
    }
+
    persp = persp && !ctx->out->varying_flat[n];
    ctx->out->num_varyings = MAX2(ctx->out->num_varyings, n + 1);
    ctx->out->varying_perspective[n] = persp;
@@ -3652,7 +3653,11 @@ emit_intrinsic(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_load_input:
       if (ctx->stage == MESA_SHADER_VERTEX)
          return emit_attrib_load(ctx, intr);
-      return emit_varying_load(ctx, intr, true);
+      {
+         const unsigned n = nir_intrinsic_io_semantics(intr).location - VARYING_SLOT_VAR0;
+
+         return emit_varying_load(ctx, intr, n >= G9P_MAX_VARYINGS || !ctx->out->varying_linear[n]);
+      }
    case nir_intrinsic_load_frag_coord:
       return emit_frag_coord(ctx, intr);
    case nir_intrinsic_load_point_coord:
@@ -6514,18 +6519,27 @@ lower_centroid(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
-/* Flat inputs, by varying: NIR's loads do not say */
+/*
+ * Flat and noperspective inputs, by varying: NIR's loads do not say (they are
+ * load_input, without a barycentric whose mode perspective() could read)
+ */
 static void
 find_flat_varyings(nir_shader *nir, struct g9p_shader *out)
 {
    nir_foreach_variable_with_modes(var, nir, nir_var_shader_in) {
-      if (var->data.interpolation != INTERP_MODE_FLAT || var->data.location < VARYING_SLOT_VAR0)
+      if ((var->data.interpolation != INTERP_MODE_FLAT &&
+           var->data.interpolation != INTERP_MODE_NOPERSPECTIVE) ||
+          var->data.location < VARYING_SLOT_VAR0)
          continue;
       const unsigned first = var->data.location - VARYING_SLOT_VAR0;
       const unsigned slots = glsl_count_attribute_slots(var->type, false);
 
-      for (unsigned i = first; i < MIN2(first + slots, G9P_MAX_VARYINGS); i++)
-         out->varying_flat[i] = true;
+      for (unsigned i = first; i < MIN2(first + slots, G9P_MAX_VARYINGS); i++) {
+         if (var->data.interpolation == INTERP_MODE_FLAT)
+            out->varying_flat[i] = true;
+         else
+            out->varying_linear[i] = true;
+      }
    }
 }
 

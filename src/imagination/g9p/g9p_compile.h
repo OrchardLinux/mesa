@@ -208,6 +208,8 @@ struct g9p_shader {
    unsigned num_varyings;
    bool varying_perspective[G9P_MAX_VARYINGS];
    bool varying_flat[G9P_MAX_VARYINGS];
+   /* Fragment: noperspective inputs, by varying (find_flat_varyings()) */
+   bool varying_linear[G9P_MAX_VARYINGS];
    /* Fragment: what the first render target takes; integers its low 16 bits */
    enum g9p_output output;
    bool output_int;
