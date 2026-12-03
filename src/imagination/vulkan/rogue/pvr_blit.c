@@ -1407,6 +1407,7 @@ void pvr_rogue_CmdCopyImageToBuffer2(
 
    /* the A7: the compute copy kernel (pvr_arch_g3_compute.c) */
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3)) {
+      dst->g9p_gpu_written = true;
       PVR_PER_ARCH(g3_copy_buffer_image)(cmd_buffer, dst, src, false, pCopyImageToBufferInfo->regionCount,
                                          pCopyImageToBufferInfo->pRegions);
       return;
@@ -1713,6 +1714,7 @@ void pvr_rogue_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
    if (result != VK_SUCCESS)
       return;
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3)) {
+      dst->g9p_gpu_written = true;
       PVR_PER_ARCH(g3_copy_buffer)(cmd_buffer, pvr_bo->dev_addr.addr, dst->dev_addr.addr + dstOffset, dataSize);
       return;
    }
@@ -1738,6 +1740,7 @@ void pvr_rogue_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
 
    /* the A7: the compute copy kernel (pvr_arch_g3_compute.c) */
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3)) {
+      dst->g9p_gpu_written = true;
       for (uint32_t i = 0; i < pCopyBufferInfo->regionCount; i++)
          PVR_PER_ARCH(g3_copy_buffer)(cmd_buffer, src->dev_addr.addr + pCopyBufferInfo->pRegions[i].srcOffset,
                                       dst->dev_addr.addr + pCopyBufferInfo->pRegions[i].dstOffset,
@@ -1790,6 +1793,7 @@ void pvr_rogue_CmdFillBuffer(VkCommandBuffer commandBuffer,
     */
    fillSize &= ~3ULL;
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3)) {
+      dst->g9p_gpu_written = true;
       PVR_PER_ARCH(g3_fill_buffer)(cmd_buffer, dst->dev_addr.addr + dstOffset, fillSize, data);
       return;
    }

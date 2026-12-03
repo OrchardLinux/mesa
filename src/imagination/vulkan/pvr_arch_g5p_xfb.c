@@ -116,6 +116,8 @@ PVR_PER_ARCH(g5p_xfb_bind)(struct pvr_cmd_buffer *cmd_buffer, uint32_t first, ui
       const VkDeviceSize off = offsets[i];
       const VkDeviceSize size = !sizes || sizes[i] == VK_WHOLE_SIZE ? buffer->vk.size - off : sizes[i];
       st->bind[first + i] = (struct g5p_xfb_range){ buffer, off, size };
+      if (buffer)
+         buffer->g9p_gpu_written = true;
    }
 }
 
@@ -128,6 +130,7 @@ g5p_xfb_counters(struct g5p_xfb_range *out, uint32_t first, uint32_t count, cons
          continue;
       VK_FROM_HANDLE(pvr_buffer, buffer, counters[i]);
       out[first + i] = (struct g5p_xfb_range){ buffer, offsets ? offsets[i] : 0, 4 };
+      buffer->g9p_gpu_written = true;
    }
 }
 
