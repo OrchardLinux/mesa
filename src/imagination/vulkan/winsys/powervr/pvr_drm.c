@@ -975,10 +975,11 @@ VkResult pvr_drm_winsys_create(const int render_fd,
       drm_ws->base.job_sync_size = drm_ws->job_fence_errors
                                     ? sizeof(struct pvr_drm_job_sync) : 0;
       drm_ws->g5p_reuse = drm_ws->is_g5p && pvr_g5p_reuse_option();
-      /* The A8's physical-device winsys answers device queries only: no VM context, heaps or static memory, so
-       * a process holds one VM (its VkDevice's) instead of two. powervr's A8 variant gives every VM the hardware
-       * object window, the zero and data pages and a user slot, and a client that never submits needs none. */
-      drm_ws->query_only = query_only && PVR_HAS_FEATURE(&info, apple_g4p);
+      /* The physical-device winsys on A8 through A10 only answers device
+       * queries. The VkDevice's winsys owns the VM, heaps and static memory.
+       */
+      drm_ws->query_only = query_only && (drm_ws->is_g5p ||
+                                          PVR_HAS_FEATURE(&info, apple_g9p));
    }
    if (drm_ws->query_only) {
       *ws_out = &drm_ws->base;

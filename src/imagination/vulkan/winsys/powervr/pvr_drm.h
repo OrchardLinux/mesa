@@ -52,7 +52,7 @@ struct pvr_drm_winsys {
    uint64_t bvnc;
 
    bool is_g5p;
-   /* pvr_drm_winsys_create(query_only) on the A8: device queries only, no VM context */
+   /* The physical-device winsys only answers device queries. */
    bool query_only;
    uint64_t caps;
    int madvise_warning;
