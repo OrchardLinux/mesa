@@ -1445,6 +1445,8 @@ emit_vec(struct g9p_ctx *ctx, nir_alu_instr *alu)
    return true;
 }
 #include "g9p_a9_alu.h"
+static int shift_amount(struct g9p_ctx *ctx, nir_alu_instr *alu, int amount);
+
 static bool
 emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
 {
@@ -1585,6 +1587,11 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
          if (r[0] < 0)
             return false;
       }
+      if (alu->op == nir_op_ishl || alu->op == nir_op_ushr || alu->op == nir_op_ishr) {
+         r[1] = shift_amount(ctx, alu, r[1]);
+         if (r[1] < 0)
+            return false;
+      }
       release(ctx, &alu->instr);
       dst = alloc_reg(ctx);
       if (dst < 0)
@@ -1623,6 +1630,27 @@ fs_dword(struct g9p_ctx *ctx, unsigned slot, unsigned dword)
                       : fs_buffer_base(ctx, slot) + dword;
 }
 
+/*
+ * A shift's amount, masked to 0-31 as NIR's shifts are: the hardware's shifts
+ * by 32 or more give 0 (measured: 1 << 0xfffffffe read 0, not 1 << 30).
+ * Called before the sources are released: its temporaries must not land on
+ * the value being shifted (textureSize's size >> lod read 1 for 40 >> 0).
+ */
+static int
+shift_amount(struct g9p_ctx *ctx, nir_alu_instr *alu, int amount)
+{
+   int mask, t;
+
+   if (nir_src_is_const(alu->src[1].src))
+      return amount;
+   mask = const_reg(ctx, 31);
+   t = alloc_temp(ctx);
+   if (mask < 0 || t < 0)
+      return -1;
+   g9p_alu2(ctx->c, G9P_AND, t, amount, mask, false);
+   return t;
+}
+
 /* The op itself, sources in @r, destination @dst */
 static bool
 emit_alu_op(struct g9p_ctx *ctx, nir_alu_instr *alu, const int *r, int dst)
@@ -1655,10 +1683,11 @@ emit_alu_op(struct g9p_ctx *ctx, nir_alu_instr *alu, const int *r, int dst)
       if (a < 0)
          return false;
       /* the A8: a constant amount in Apple's literal form (g9p_shift_imm()) */
-      if (g5p_usc_g4p && !ctx->c->fragment && nir_src_is_const(alu->src[1].src))
+      if (g5p_usc_g4p && !ctx->c->fragment && nir_src_is_const(alu->src[1].src)) {
          g9p_shift_imm(ctx->c, dst, a, nir_alu_src_as_uint(alu->src[1]) & 31, false);
-      else
+      } else {
          g9p_shift(ctx->c, dst, a, r[1], false);
+      }
       return true;
    }
    case nir_op_ushr: {
@@ -1667,10 +1696,11 @@ emit_alu_op(struct g9p_ctx *ctx, nir_alu_instr *alu, const int *r, int dst)
       if (a < 0)
          return false;
       /* the A8: a constant amount in Apple's literal form (g9p_shift_imm()) */
-      if (g5p_usc_g4p && !ctx->c->fragment && nir_src_is_const(alu->src[1].src))
+      if (g5p_usc_g4p && !ctx->c->fragment && nir_src_is_const(alu->src[1].src)) {
          g9p_shift_imm(ctx->c, dst, a, nir_alu_src_as_uint(alu->src[1]) & 31, true);
-      else
+      } else {
          g9p_shift(ctx->c, dst, a, r[1], true);
+      }
       return true;
    }
    case nir_op_ishr:
