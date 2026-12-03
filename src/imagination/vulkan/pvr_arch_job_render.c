@@ -41,6 +41,7 @@
 #include "pvr_job_context.h"
 #include "pvr_g9p.h"
 #include "pvr_job_render.h"
+#include "pvr_image.h"
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_query.h"
@@ -1619,6 +1620,16 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
    struct pvr_winsys_render_submit_info submit_info;
    struct pvr_device *device = ctx->device;
    VkResult result;
+
+   /* PVR_MEM_LAZY_ZLS: a depth/stencil attachment the ZLS loads or stores
+    * gets its GPU mapping before the job can reach it (the ZLS words carry
+    * its reserved address either way, pvr_arch_g5p_ds_pass()) */
+   if (job->ds.iview && (job->ds.load.d || job->ds.load.s ||
+                         job->ds.store.d || job->ds.store.s)) {
+      result = pvr_image_ensure_backed(pvr_image_view_get_image(job->ds.iview));
+      if (result != VK_SUCCESS)
+         return result;
+   }
 
    pvr_render_job_ws_submit_info_init(ctx,
                                       job,

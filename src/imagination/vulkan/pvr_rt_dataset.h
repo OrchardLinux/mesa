@@ -28,6 +28,8 @@ struct pvr_rt_dataset {
    /* In pvr_device::rt_dataset_cache while unused. */
    struct list_head cache_link;
    uint64_t cache_bytes;
+   /* PVR_MEM_RT_TRIM: when it entered the cache (os_time_get_nano()) */
+   int64_t released_ns;
 
    /* RT dataset information */
    uint32_t width;

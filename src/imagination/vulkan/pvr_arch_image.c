@@ -135,7 +135,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    info.mem_layout = image->memlayout;
    info.flags = 0;
    info.sample_count = image->vk.samples;
-   info.addr = image->dev_addr;
+   info.addr = pvr_image_addr_peek(image);
 
    info.format = pCreateInfo->format;
    info.layer_size = plane->layer_size;
@@ -182,13 +182,13 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
 
       pvr_csb_pack (&iview->sampler_words[0], TEXSTATE_SAMPLER_WORD0, cfg) {
          cfg.texaddr_plane2_lo =
-            PVR_DEV_ADDR_OFFSET(image->dev_addr, image->planes[1].offset);
+            PVR_DEV_ADDR_OFFSET(pvr_image_addr_peek(image), image->planes[1].offset);
       }
       pvr_csb_pack (&iview->sampler_words[1], TEXSTATE_SAMPLER_WORD1, cfg) {
          cfg.texaddr_plane2_hi =
-            PVR_DEV_ADDR_OFFSET(image->dev_addr, image->planes[1].offset);
+            PVR_DEV_ADDR_OFFSET(pvr_image_addr_peek(image), image->planes[1].offset);
          cfg.texaddr_plane3 =
-            PVR_DEV_ADDR_OFFSET(image->dev_addr, image->planes[2].offset);
+            PVR_DEV_ADDR_OFFSET(pvr_image_addr_peek(image), image->planes[2].offset);
       }
    } else {
       vk_component_mapping_to_pipe_swizzle(iview->vk.swizzle, input_swizzle);
@@ -290,7 +290,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    if (pvr_pass_log_enabled() &&
        (image->vk.external_handle_types || vk_format_get_plane_count(image->vk.format) > 1))
       pvr_pass_log_printf("V img=@%" PRIx64 " fmt=%s view=%s %ux%u planes=%u ext=%u aspect=%x tiling=%s",
-                          image->dev_addr.addr, pvr_pass_log_format(image->vk.format),
+                          pvr_image_addr_peek(image).addr, pvr_pass_log_format(image->vk.format),
                           pvr_pass_log_format(iview->vk.format), iview->vk.extent.width, iview->vk.extent.height,
                           vk_format_get_plane_count(image->vk.format), image->vk.external_handle_types != 0,
                           iview->vk.aspects, image->memlayout == PVR_MEMLAYOUT_LINEAR ? "lin" : "twd");

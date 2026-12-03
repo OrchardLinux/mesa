@@ -95,6 +95,24 @@ struct pvr_device {
       struct util_dynarray vmas; /* struct pvr_winsys_vma * */
    } g9p_vmas;
 
+   /* Firefox GPU-process memory cuts (G5P, the A9 only; read once at device
+    * creation, docs: linux-a9 docs/gpu/firefox-gpu-mem-cut-20261203.md).
+    * Each is on by default; PVR_MEM_<NAME>=0 turns it off.
+    */
+   struct {
+      /* PVR_MEM_LAZY_ZLS: depth/stencil memory gets its GPU mapping (and
+       * so its pages) at the first use that touches it (pvr_image.c) */
+      bool lazy_zls;
+      simple_mtx_t lazy_lock;
+      /* bo_log: bytes bound lazily, and of those, bytes backed since */
+      uint64_t lazy_bound_bytes;
+      uint64_t lazy_backed_bytes;
+      /* PVR_MEM_RT_TRIM: cached render-target datasets idle for longer than
+       * rt_trim_ms are freed (pvr_rt_dataset.c) */
+      bool rt_trim;
+      uint32_t rt_trim_ms;
+   } mem_cut;
+
    /* Running count of the number of job submissions across all queue. */
    uint32_t global_cmd_buffer_submit_count;
 
@@ -294,6 +312,8 @@ struct pvr_device {
    struct list_head rt_dataset_cache;
    uint32_t rt_dataset_cache_count;
    uint64_t rt_dataset_cache_bytes;
+   /* PVR_MEM_RT_TRIM: datasets freed for age (bo_log) */
+   uint64_t rt_dataset_trimmed;
 
    /* Data Source for GPU tracing */
    struct pvr_ds_device ds;

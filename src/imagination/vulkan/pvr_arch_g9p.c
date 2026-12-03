@@ -306,7 +306,7 @@ PVR_PER_ARCH(g9p_storage_image_record)(const struct pvr_image_view *iview,
    const bool is3d = iview->vk.view_type == VK_IMAGE_VIEW_TYPE_3D;
 
    memset(rec, 0, sizeof(*rec));
-   rec->base = image->dev_addr.addr + plane->offset + plane->mip_levels[level].offset +
+   rec->base = pvr_image_addr(image).addr + plane->offset + plane->mip_levels[level].offset +
                (is3d ? 0 : iview->vk.base_array_layer * plane->layer_size);
    rec->layer_stride = plane->layer_size;
    rec->width = iview->vk.extent.width;

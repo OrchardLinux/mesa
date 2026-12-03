@@ -128,7 +128,7 @@ g5p_meta_dst_level(const struct pvr_image *dst, const VkImageSubresourceLayers *
 
    const struct pvr_image_plane *plane = pvr_single_plane_const(dst);
    const struct pvr_mip_level *level = &plane->mip_levels[sub->mipLevel];
-   const uint64_t addr = dst->dev_addr.addr + plane->offset + level->offset +
+   const uint64_t addr = pvr_image_addr(dst).addr + plane->offset + level->offset +
                          sub->baseArrayLayer * plane->layer_size;
 
    return !(addr % 64) && u_minify(dst->vk.extent.width, sub->mipLevel) >= G5P_META_MIN_MIP_SIDE &&
