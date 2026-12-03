@@ -1495,6 +1495,80 @@ static bool pvr_sub_cmd_gfx_requires_ds_subtile_alignment(
    return true;
 }
 
+/*
+ * G9P: a D32F_S8 level of a chain with a side under 32 pixels. Its stencil
+ * plane takes ZLS_PIXELS aligned to 32 (g9p_zls_pixels()), which would
+ * store whole tiles past the level, so the render loads and stores a
+ * scratch plane of whole tiles instead (as iOS), copied in before it when
+ * it loads and back after it when it stores, by CPU transfers serialized
+ * with the fragment jobs, so renders take the scratch plane one at a time.
+ */
+static VkResult
+g9p_ds_scratch(struct pvr_cmd_buffer *const cmd_buffer, struct pvr_sub_cmd_gfx *const gfx_sub_cmd)
+{
+   struct pvr_sub_cmd *const prev_sub_cmd = container_of(gfx_sub_cmd, struct pvr_sub_cmd, gfx);
+   struct pvr_ds_attachment *const ds = &gfx_sub_cmd->job.ds;
+   const struct pvr_image *const image = pvr_image_view_get_image(ds->iview);
+   const struct pvr_image_plane *const plane = pvr_single_plane_const(image);
+   const uint32_t level = ds->iview->vk.base_mip_level;
+   const uint32_t layer = ds->iview->vk.base_array_layer;
+   const uint32_t pw = u_minify(plane->physical_extent.width, level);
+   const uint32_t ph = u_minify(plane->physical_extent.height, level);
+   const uint32_t sbw = MAX2(pw, 32), sbh = MAX2(ph, 32);
+   const uint64_t stencil = (uint64_t)sbw * sbh * 4;
+   VkResult result;
+
+   ds->g9p_scratch = 0;
+   if (image->vk.format != VK_FORMAT_D32_SFLOAT_S8_UINT || image->vk.mip_levels == 1 ||
+       (pw >= 32 && ph >= 32) || !pvr_ds_attachment_requires_zls(ds))
+      return VK_SUCCESS;
+
+   const uint64_t scratch = PVR_PER_ARCH(g9p_zls_scratch)(cmd_buffer->device);
+
+   if (!scratch || stencil + (uint64_t)sbw * sbh > G9P_ZLS_SCRATCH_SIZE)
+      return g9p_feature_error(cmd_buffer, "G9P: no scratch plane for a %ux%u stencil level", pw, ph);
+
+   if (ds->load.d || ds->load.s) {
+      struct pvr_sub_cmd *new_sub_cmd;
+
+      cmd_buffer->state.current_sub_cmd = NULL;
+      result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_TRANSFER);
+      if (result != VK_SUCCESS)
+         return result;
+      new_sub_cmd = cmd_buffer->state.current_sub_cmd;
+      result = pvr_g9p_ds_scratch_transfer(cmd_buffer, image, level, layer, scratch, sbw, sbh,
+                                           stencil, true);
+      if (result != VK_SUCCESS)
+         return result;
+      new_sub_cmd->transfer.serialize_with_frag = true;
+      result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+      if (result != VK_SUCCESS)
+         return result;
+      /* before the render (list_move_to() places it after the entry given) */
+      list_move_to(&new_sub_cmd->link, prev_sub_cmd->link.prev);
+      cmd_buffer->state.current_sub_cmd = prev_sub_cmd;
+   }
+   if (ds->store.d || ds->store.s) {
+      cmd_buffer->state.current_sub_cmd = NULL;
+      result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_TRANSFER);
+      if (result != VK_SUCCESS)
+         return result;
+      result = pvr_g9p_ds_scratch_transfer(cmd_buffer, image, level, layer, scratch, sbw, sbh,
+                                           stencil, false);
+      if (result != VK_SUCCESS)
+         return result;
+      /* after the render's fragment job */
+      cmd_buffer->state.current_sub_cmd->transfer.serialize_with_frag = true;
+      result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+      if (result != VK_SUCCESS)
+         return result;
+      cmd_buffer->state.current_sub_cmd = prev_sub_cmd;
+   }
+   ds->g9p_scratch = scratch;
+   ds->g9p_scratch_stencil = stencil;
+   return VK_SUCCESS;
+}
+
 static VkResult
 pvr_sub_cmd_gfx_align_ds_subtiles(struct pvr_cmd_buffer *const cmd_buffer,
                                   struct pvr_sub_cmd_gfx *const gfx_sub_cmd)
@@ -2128,6 +2202,11 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
 
          if (pvr_sub_cmd_gfx_requires_ds_subtile_alignment(dev_info, job)) {
             result = pvr_sub_cmd_gfx_align_ds_subtiles(cmd_buffer, sub_cmd);
+            if (result != VK_SUCCESS)
+               return result;
+         }
+         if (PVR_HAS_FEATURE(dev_info, apple_g9p)) {
+            result = g9p_ds_scratch(cmd_buffer, sub_cmd);
             if (result != VK_SUCCESS)
                return result;
          }

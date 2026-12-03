@@ -3676,12 +3676,14 @@ g9p_ds_check(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwse
                        "G9P: depth/stencil format %s", vk_Format_to_str(iview->vk.format));
    /*
     * A stencil plane takes ZLS_PIXELS aligned to 32 (g9p_zls_pixels()): in a
-    * chain of levels one under 32 pixels would be stored past its end
+    * chain of levels one under 32 pixels would be stored past its end. D32F_S8
+    * renders such a level in a scratch plane (g9p_ds_scratch()).
     */
    const struct pvr_image *image = pvr_image_view_get_image(iview);
    const unsigned level = iview->vk.base_mip_level;
 
-   if (vk_format_has_stencil(iview->vk.format) && image->vk.mip_levels > 1 &&
+   if (vk_format_has_stencil(iview->vk.format) && iview->vk.format != VK_FORMAT_D32_SFLOAT_S8_UINT &&
+       image->vk.mip_levels > 1 &&
        (u_minify(plane->physical_extent.width, level) < 32 ||
         u_minify(plane->physical_extent.height, level) < 32))
       return g9p_feature_error(cmd_buffer,
@@ -4252,6 +4254,8 @@ g9p_ds_addr(const struct pvr_render_job *job)
    const struct pvr_image *img;
    const struct pvr_image_plane *pl;
 
+   if (job->ds.g9p_scratch)
+      return job->ds.g9p_scratch;
    if (!iview)
       return job->ds.addr.addr;
    img = pvr_image_view_get_image(iview);
@@ -4303,7 +4307,8 @@ g9p_ds_zls(const struct pvr_render_job *job, uint64_t *zlsctl, uint64_t *stencil
    memcpy(zlsctl, ctl, sizeof(ctl));
    if (job->has_stencil_attachment) {
       pvr_csb_pack (&base, CR_ISP_STENCIL_LOAD_BASE, s) {
-         s.addr = PVR_DEV_ADDR(g9p_ds_addr(job) + g9p_ds_stencil_offset(img));
+         s.addr = PVR_DEV_ADDR(g9p_ds_addr(job) + (job->ds.g9p_scratch ? job->ds.g9p_scratch_stencil
+                                                                       : g9p_ds_stencil_offset(img)));
          s.enable = true;
       }
    }

@@ -82,6 +82,10 @@ VkResult PVR_PER_ARCH(g9p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer,
 
 VkResult PVR_PER_ARCH(g9p_device_init)(struct pvr_device *device);
 
+/* The ZLS scratch plane's device address (pvr_arch_g9p.c), 0 if none */
+#define G9P_ZLS_SCRATCH_SIZE (16384u * 32u * 5u)
+uint64_t PVR_PER_ARCH(g9p_zls_scratch)(struct pvr_device *device);
+
 /* The CPU address of a device address in a bound buffer or image, or NULL */
 uint8_t *PVR_PER_ARCH(g9p_cpu_addr)(struct pvr_device *device, uint64_t addr);
 struct pvr_sub_cmd_gfx;

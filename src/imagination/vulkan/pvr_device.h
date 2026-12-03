@@ -155,6 +155,15 @@ struct pvr_device {
        * free list (pvr_arch_render_target_dataset_create())
        */
       struct pvr_free_list *free_list;
+      /*
+       * A stencil level under a tile's 32 pixels renders here, in whole tiles
+       * (g9p_ds_scratch()): allocated at its first use, CPU-mapped, its vma in
+       * g9p_vmas for the CPU transfers in and out
+       */
+      struct {
+         simple_mtx_t lock;
+         struct pvr_bo *bo;
+      } zls_scratch;
    } g9p;
 
    /* Compute shaders for queries. */

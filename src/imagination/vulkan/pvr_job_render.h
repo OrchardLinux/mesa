@@ -119,6 +119,13 @@ struct pvr_render_job {
       const struct pvr_image_view *iview;
 
       bool has_alignment_transfers;
+
+      /*
+       * G9P: the ZLS's surface instead of the level, a scratch plane of whole
+       * 32-pixel tiles (g9p_ds_scratch()), and its stencil plane's offset; 0
+       * for none
+       */
+      uint64_t g9p_scratch, g9p_scratch_stencil;
    } ds;
 
    VkClearDepthStencilValue ds_clear_value;

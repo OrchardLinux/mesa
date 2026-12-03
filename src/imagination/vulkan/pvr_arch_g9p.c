@@ -51,6 +51,7 @@ PVR_PER_ARCH(g9p_device_init)(struct pvr_device *device)
    VkResult result;
 
    simple_mtx_init(&device->g9p_vmas.lock, mtx_plain);
+   simple_mtx_init(&device->g9p.zls_scratch.lock, mtx_plain);
    util_dynarray_init(&device->g9p_vmas.vmas, NULL);
 
    for (unsigned i = 0; i < ARRAY_SIZE(empty); i++)
@@ -111,8 +112,43 @@ PVR_PER_ARCH(g9p_device_finish)(struct pvr_device *device)
    pvr_bo_suballoc_free(device->g9p.fence.pvr_bo);
    pvr_bo_suballoc_free(device->g9p.kick.pvr_bo);
    pvr_bo_suballoc_free(device->g9p.empty_kernel);
+   if (device->g9p.zls_scratch.bo) {
+      util_dynarray_delete_unordered(&device->g9p_vmas.vmas, struct pvr_winsys_vma *,
+                                     device->g9p.zls_scratch.bo->vma);
+      pvr_bo_free(device, device->g9p.zls_scratch.bo);
+   }
+   simple_mtx_destroy(&device->g9p.zls_scratch.lock);
    util_dynarray_fini(&device->g9p_vmas.vmas);
    simple_mtx_destroy(&device->g9p_vmas.lock);
+}
+
+/*
+ * The ZLS scratch plane (device->g9p.zls_scratch): its device address, 0 if
+ * it cannot be had. Whole tiles of a level with a side under 32 pixels: 32
+ * on that side, at most 16384 on the other, 4 bytes of depth and 1 of
+ * stencil a pixel.
+ */
+uint64_t
+PVR_PER_ARCH(g9p_zls_scratch)(struct pvr_device *device)
+{
+   uint64_t addr = 0;
+
+   simple_mtx_lock(&device->g9p.zls_scratch.lock);
+   if (!device->g9p.zls_scratch.bo) {
+      struct pvr_bo *bo;
+
+      if (pvr_bo_alloc(device, device->heaps.general_heap, G9P_ZLS_SCRATCH_SIZE, 16384,
+                       PVR_BO_ALLOC_FLAG_CPU_MAPPED, &bo) == VK_SUCCESS) {
+         device->g9p.zls_scratch.bo = bo;
+         simple_mtx_lock(&device->g9p_vmas.lock);
+         util_dynarray_append_typed(&device->g9p_vmas.vmas, struct pvr_winsys_vma *, bo->vma);
+         simple_mtx_unlock(&device->g9p_vmas.lock);
+      }
+   }
+   if (device->g9p.zls_scratch.bo)
+      addr = device->g9p.zls_scratch.bo->vma->dev_addr.addr;
+   simple_mtx_unlock(&device->g9p.zls_scratch.lock);
+   return addr;
 }
 
 VkResult
