@@ -3575,13 +3575,20 @@ g9p_ds_check(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwse
    if (!g9p_ds_format(iview->vk.format))
       return g9p_feature_error(cmd_buffer,
                        "G9P: depth/stencil format %s", vk_Format_to_str(iview->vk.format));
-   /* Sides under 32 pixels: the image holds the ZLS's whole tiles (pvr_image.c) */
-   if (iview->vk.base_mip_level || iview->vk.base_array_layer)
+   /*
+    * A stencil plane takes ZLS_PIXELS aligned to 32 (g9p_zls_pixels()): in a
+    * chain of levels one under 32 pixels would be stored past its end
+    */
+   const struct pvr_image *image = pvr_image_view_get_image(iview);
+   const unsigned level = iview->vk.base_mip_level;
+
+   if (vk_format_has_stencil(iview->vk.format) && image->vk.mip_levels > 1 &&
+       (u_minify(plane->physical_extent.width, level) < 32 ||
+        u_minify(plane->physical_extent.height, level) < 32))
       return g9p_feature_error(cmd_buffer,
-                       "G9P: a depth/stencil attachment of %ux%u (level %u, layer %u): "
-                       "level 0, layer 0 only",
-                       plane->physical_extent.width, plane->physical_extent.height,
-                       iview->vk.base_mip_level, iview->vk.base_array_layer);
+                       "G9P: level %u of a %ux%u depth/stencil chain: "
+                       "stencil levels of 32 pixels and more only",
+                       level, plane->physical_extent.width, plane->physical_extent.height);
    return VK_SUCCESS;
 }
 
@@ -4130,9 +4137,29 @@ PVR_PER_ARCH(g9p_geom_stream)(const struct pvr_device *device,
  * Zink renders GL's DEPTH24_STENCIL8 with D32F_S8.
  * Sampled as the matching colour format.
  * Sides under 32 pixels: the ZLS writes whole 32-pixel tiles, so such an
- * image is allocated with them (pvr_image.c). Refused by name: mip levels
- * and layers other than the first.
+ * image is allocated with them (pvr_image.c). In a chain of levels, a depth
+ * plane alone takes its level's exact size instead, and stencil levels under
+ * 32 pixels are refused by name.
  */
+
+/*
+ * The ZLS's surface: the attachment's level and layer, at the offsets the
+ * sampler reads them from (g9p_pack_image_view())
+ */
+static uint64_t
+g9p_ds_addr(const struct pvr_render_job *job)
+{
+   const struct pvr_image_view *iview = job->ds.iview;
+   const struct pvr_image *img;
+   const struct pvr_image_plane *pl;
+
+   if (!iview)
+      return job->ds.addr.addr;
+   img = pvr_image_view_get_image(iview);
+   pl = pvr_single_plane_const(img);
+   return img->dev_addr.addr + pl->offset + pl->mip_levels[iview->vk.base_mip_level].offset +
+          iview->vk.base_array_layer * pl->layer_size;
+}
 
 /* The stencil plane's offset in a D32F_S8 image: the second half, after the depth's whole chain */
 static uint64_t
@@ -4177,7 +4204,7 @@ g9p_ds_zls(const struct pvr_render_job *job, uint64_t *zlsctl, uint64_t *stencil
    memcpy(zlsctl, ctl, sizeof(ctl));
    if (job->has_stencil_attachment) {
       pvr_csb_pack (&base, CR_ISP_STENCIL_LOAD_BASE, s) {
-         s.addr = PVR_DEV_ADDR_OFFSET(job->ds.addr, g9p_ds_stencil_offset(img));
+         s.addr = PVR_DEV_ADDR(g9p_ds_addr(job) + g9p_ds_stencil_offset(img));
          s.enable = true;
       }
    }
@@ -4207,6 +4234,14 @@ g9p_zls_pixels(const struct pvr_render_job *job)
    const bool stencil = job->ds.iview && vk_format_has_stencil(job->ds.iview->vk.format);
    uint32_t w = job->ds.physical_extent.width, h = job->ds.physical_extent.height;
 
+   /*
+    * A depth plane alone in a chain of levels: its level's exact size, the
+    * ZLS stores a level smaller than a tile then (measured down to 1x1),
+    * where the whole tiles would reach into the next level
+    */
+   if (!stencil && job->ds.iview &&
+       pvr_image_view_get_image(job->ds.iview)->vk.mip_levels > 1)
+      return (w - 1) | (uint64_t)(h - 1) << 15;
    if (stencil || w < 32 || h < 32) {
       w = ALIGN_POT(w, 32);
       h = ALIGN_POT(h, 32);
@@ -4246,7 +4281,7 @@ PVR_PER_ARCH(g9p_frag_stream)(const struct pvr_device *device,
 
    g9p_ds_zls(job, &zlsctl, &stencil_base, &bgobjdepth, &bgobjvals);
    put64(&s, zlsctl);
-   put64(&s, job->has_depth_attachment ? job->ds.addr.addr : 0);
+   put64(&s, job->has_depth_attachment ? g9p_ds_addr(job) : 0);
    /*
     * The stencil base. The kernel's Apple record takes the depth base for
     * 0xf50/0xf58 (Z load and store) and this one for 0xf60/0xf68; a stencil

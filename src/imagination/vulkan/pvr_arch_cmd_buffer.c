@@ -1462,6 +1462,14 @@ static bool pvr_sub_cmd_gfx_requires_ds_subtile_alignment(
 
    rogue_get_zls_tile_size_xy(dev_info, &zls_tile_size_x, &zls_tile_size_y);
    PVR_G5P_HOOK(ds_subtile_alignment, dev_info)
+   /*
+    * G9P: the ZLS's surface is the attachment's level and layer, sized for
+    * the ZLS (g9p_ds_addr(), g9p_zls_pixels(), pvr_image.c). The
+    * tile-rounded buffer would be copied by CPU transfers, which cannot
+    * reach the general heap.
+    */
+   if (PVR_HAS_FEATURE(dev_info, apple_g9p))
+      return false;
    if (ds_plane->physical_extent.width >= zls_tile_size_x &&
        ds_plane->physical_extent.height >= zls_tile_size_y) {
       return false;
