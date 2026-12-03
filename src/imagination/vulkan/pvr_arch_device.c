@@ -10,6 +10,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "pvr_g5p_reuse.h"
 #include "pvr_bo_log.h"
 #include "pvr_device.h"
 
@@ -901,6 +902,8 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                             device,
                             device->suballoc_usc.default_size);
 
+   pvr_g5p_reuse_init(device);
+
    if (p_atomic_inc_return(&instance->active_device_count) >
        PVR_SECONDARY_DEVICE_THRESHOLD) {
       initial_free_list_size = PVR_SECONDARY_DEVICE_FREE_LIST_INITAL_SIZE;
@@ -1079,6 +1082,7 @@ err_dec_device_count:
       pvr_bo_log_summary(device, "destroy");
       pvr_bo_log_device_finish(device);
    }
+   pvr_g5p_reuse_finish(device);
    pvr_bo_suballocator_fini(&device->suballoc_cmd_usc);
    pvr_bo_suballocator_fini(&device->suballoc_cmd_pds);
    pvr_bo_suballocator_fini(&device->suballoc_cmd_general);
@@ -1158,6 +1162,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
       pvr_bo_log_summary(device, "destroy");
       pvr_bo_log_device_finish(device);
    }
+   pvr_g5p_reuse_finish(device);
    pvr_bo_suballocator_fini(&device->suballoc_cmd_usc);
    pvr_bo_suballocator_fini(&device->suballoc_cmd_pds);
    pvr_bo_suballocator_fini(&device->suballoc_cmd_general);

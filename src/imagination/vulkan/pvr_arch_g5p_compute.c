@@ -1099,7 +1099,7 @@ PVR_PER_ARCH(g5p_compute_job_submit)(struct pvr_compute_ctx *ctx,
     * run on the device. */
    if (cs->pvr_bo != list_first_entry(&cs->pvr_bo_list, struct pvr_bo, link))
       return vk_errorf(d, VK_ERROR_OUT_OF_HOST_MEMORY, "G5P: chained CDM stream not implemented yet");
-   struct pvr_winsys_compute_submit_info info = { .wait = wait,
+   struct pvr_winsys_compute_submit_info info = { .stamp = sub->g5p_stamp, .wait = wait,
       .g5p_log = sub->g5p_log_first, .g5p_log_count = sub->g5p_log_count,
       .frame_num = d->global_queue_present_count, .job_num = d->global_cmd_buffer_submit_count };
    info.fw_stream_len =

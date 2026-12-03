@@ -173,6 +173,7 @@ common_per_arch_files += files(
 pvr_files += files(
   'pvr_g5p_formats.c',
   'pvr_g5p_image.c',
+  'pvr_g5p_reuse.c',
   'pvr_g5p_nir.c',
   'pvr_g5p_shader_dump.c',
   'pvr_errlog.c',
