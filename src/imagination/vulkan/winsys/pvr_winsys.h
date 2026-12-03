@@ -436,6 +436,16 @@ struct pvr_winsys_ops {
                        uint64_t size,
                        pvr_dev_addr_t *dev_addr_out);
    void (*vma_unmap)(struct pvr_winsys_vma *vma);
+   /* Optional: allocate/reuse a cached GPU VM mapping for an imported BO
+    * (keyed by GEM handle, reference-counted with a small LRU). Released via
+    * vma_unmap() + heap_free() like an ordinary VMA. NULL where unsupported. */
+   VkResult (*vma_map_imported)(struct pvr_winsys_heap *heap,
+                                struct pvr_winsys_bo *bo,
+                                uint64_t offset,
+                                uint64_t size,
+                                uint64_t alignment,
+                                struct pvr_winsys_vma **vma_out,
+                                pvr_dev_addr_t *dev_addr_out);
    /* The whole of bo mapped twice back to back, at vma->dev_addr and vma->dev_addr + bo->size (the vma holds
     * at least 2 * bo->size): the A8's region-header ring, which AGXG4P maps that way (kext 0x847d738, resources
     * created with flag 0x200000) so a frame's slice can run past the ring's end. Two VM_MAPs of one buffer;

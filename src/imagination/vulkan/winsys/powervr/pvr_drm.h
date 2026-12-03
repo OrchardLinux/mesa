@@ -30,6 +30,7 @@
 
 #include "pvr_winsys.h"
 #include "vk_drm_syncobj.h"
+#include "util/list.h"
 #include "util/macros.h"
 #include "util/rwlock.h"
 #include "util/simple_mtx.h"
@@ -116,6 +117,19 @@ struct pvr_drm_winsys {
       uint32_t clean[16], dirty[16];
       uint32_t nclean, ndirty;
    } tmp_syncobjs;
+
+   /* Cached whole-BO GPU VM mappings for imported buffers (PVR_IMPORT_CACHE,
+    * default on). Keyed by GEM handle via drm_bo->import_vma; active imports
+    * keep the mapping alive and recently released imports stay in the LRU so
+    * rotating surface pools avoid per-frame VM_MAP/VM_UNMAP TLB invalidations.
+    */
+   struct {
+      bool enabled;
+      simple_mtx_t lock;
+      struct list_head lru;
+      uint32_t lru_count;
+      uint64_t lru_bytes;
+   } import_cache;
 };
 
 uint32_t pvr_drm_tmp_syncobj_get(struct pvr_drm_winsys *ws, int *err_out);

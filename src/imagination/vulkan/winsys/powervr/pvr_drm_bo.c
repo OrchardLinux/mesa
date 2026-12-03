@@ -182,6 +182,7 @@ static void pvr_drm_buffer_release(struct pvr_drm_winsys_bo *drm_bo)
        * since otherwise there is a chance the application creates another BO in
        * a different thread and gets the same array entry, causing a race.
        */
+      assert(!drm_bo->import_vma);
       memset(drm_bo, 0, sizeof(*drm_bo));
 
       g9p_bolog('-', handle, 0);
@@ -495,25 +496,31 @@ err_out:
    return result;
 }
 
+static bool pvr_drm_import_cache_flush_lru(struct pvr_drm_winsys *drm_ws);
+
 VkResult pvr_drm_winsys_heap_alloc(struct pvr_winsys_heap *heap,
                                    uint64_t size,
                                    uint64_t alignment,
                                    struct pvr_winsys_vma **const vma_out)
 {
-   const struct pvr_drm_winsys *const drm_ws = to_pvr_drm_winsys(heap->ws);
+   struct pvr_drm_winsys *const drm_ws = to_pvr_drm_winsys(heap->ws);
    struct pvr_drm_winsys_vma *drm_vma;
    VkResult result;
 
-   drm_vma = vk_alloc(drm_ws->base.alloc,
-                      sizeof(*drm_vma),
-                      8,
-                      VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   drm_vma = vk_zalloc(drm_ws->base.alloc,
+                       sizeof(*drm_vma),
+                       8,
+                       VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
    if (!drm_vma) {
       result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
       goto err_out;
    }
 
    result = pvr_winsys_helper_heap_alloc(heap, size, alignment, &drm_vma->base);
+   if (result != VK_SUCCESS && heap == &drm_ws->general_heap.base &&
+       pvr_drm_import_cache_flush_lru(drm_ws)) {
+      result = pvr_winsys_helper_heap_alloc(heap, size, alignment, &drm_vma->base);
+   }
    if (result != VK_SUCCESS)
       goto err_free_vma;
 
@@ -536,6 +543,12 @@ void pvr_drm_winsys_heap_free(struct pvr_winsys_vma *vma)
 
    /* A vma with an existing device mapping should not be freed. */
    assert(!drm_vma->base.bo);
+
+   if (drm_vma->is_import_view) {
+      assert(!drm_vma->import_vma);
+      vk_free(drm_ws->base.alloc, drm_vma);
+      return;
+   }
 
    /* Check if we are dealing with carveout address range. */
    if (vma->dev_addr.addr >= carveout_addr &&
@@ -642,8 +655,26 @@ VkResult pvr_drm_winsys_vma_map_mirror(struct pvr_winsys_vma *vma, struct pvr_wi
    return VK_SUCCESS;
 }
 
+static void pvr_drm_import_vma_put(struct pvr_drm_winsys *drm_ws,
+                                   struct pvr_drm_import_vma *entry);
+
 void pvr_drm_winsys_vma_unmap(struct pvr_winsys_vma *vma)
 {
+   struct pvr_drm_winsys_vma *const drm_vma = to_pvr_drm_winsys_vma(vma);
+
+   /* Address should be mapped. */
+   assert(vma->bo);
+
+   if (drm_vma->import_vma) {
+      struct pvr_drm_winsys *const drm_ws = to_pvr_drm_winsys(vma->bo->ws);
+
+      assert(!vma->mirrored);
+      pvr_drm_import_vma_put(drm_ws, drm_vma->import_vma);
+      drm_vma->import_vma = NULL;
+      vma->bo = NULL;
+      return;
+   }
+
    if (vma->mirrored) {
       /* two mappings of the buffer (pvr_drm_winsys_vma_map_mirror()): the second one first, then the first
        * through the ordinary path */
@@ -667,9 +698,6 @@ void pvr_drm_winsys_vma_unmap(struct pvr_winsys_vma *vma)
       .size = vma->mapped_size,
    };
 
-   /* Address should be mapped. */
-   assert(vma->bo);
-
    if (p_atomic_read(&drm_ws->lost)) {
       if (drmIoctl(drm_ws->base.render_fd, DRM_IOCTL_PVR_VM_UNMAP, &args) &&
           p_atomic_cmpxchg(&drm_ws->unmap_loss_reported, 0, 1) == 0) {
@@ -689,4 +717,333 @@ void pvr_drm_winsys_vma_unmap(struct pvr_winsys_vma *vma)
    pvr_drm_buffer_release(drm_bo);
 
    vma->bo = NULL;
+}
+
+#define PVR_DRM_IMPORT_CACHE_MAX_LRU_ENTRIES 32U
+#define PVR_DRM_IMPORT_CACHE_MAX_LRU_BYTES (64ULL * 1024 * 1024)
+
+struct pvr_drm_import_vma {
+   struct list_head lru_link;
+   struct pvr_drm_winsys_bo *drm_bo;
+   struct pvr_winsys_vma *backing_vma;
+   uint32_t use_count;
+   bool in_lru;
+};
+
+static void
+pvr_drm_import_vma_destroy(struct pvr_drm_winsys *drm_ws,
+                           struct pvr_drm_import_vma *entry)
+{
+   assert(entry->use_count == 0);
+   assert(!entry->in_lru);
+
+   pvr_drm_winsys_vma_unmap(entry->backing_vma);
+   pvr_drm_winsys_heap_free(entry->backing_vma);
+   vk_free(drm_ws->base.alloc, entry);
+}
+
+static void
+pvr_drm_import_vma_put(struct pvr_drm_winsys *drm_ws,
+                       struct pvr_drm_import_vma *entry)
+{
+   struct list_head to_evict;
+   list_inithead(&to_evict);
+
+   simple_mtx_lock(&drm_ws->import_cache.lock);
+
+   assert(entry->use_count > 0);
+   entry->use_count--;
+
+   if (entry->use_count == 0) {
+      assert(!entry->in_lru);
+      if (entry->backing_vma->mapped_size > PVR_DRM_IMPORT_CACHE_MAX_LRU_BYTES) {
+         assert(entry->drm_bo->import_vma == entry);
+         entry->drm_bo->import_vma = NULL;
+         list_addtail(&entry->lru_link, &to_evict);
+      } else {
+         list_add(&entry->lru_link, &drm_ws->import_cache.lru);
+         entry->in_lru = true;
+         drm_ws->import_cache.lru_count++;
+         drm_ws->import_cache.lru_bytes += entry->backing_vma->mapped_size;
+
+         while (drm_ws->import_cache.lru_count >
+                   PVR_DRM_IMPORT_CACHE_MAX_LRU_ENTRIES ||
+                drm_ws->import_cache.lru_bytes >
+                   PVR_DRM_IMPORT_CACHE_MAX_LRU_BYTES) {
+            assert(!list_is_empty(&drm_ws->import_cache.lru));
+            struct pvr_drm_import_vma *victim =
+               list_last_entry(&drm_ws->import_cache.lru,
+                               struct pvr_drm_import_vma,
+                               lru_link);
+            assert(victim->use_count == 0);
+            assert(victim->in_lru);
+            assert(victim->drm_bo->import_vma == victim);
+
+            list_del(&victim->lru_link);
+            victim->in_lru = false;
+            drm_ws->import_cache.lru_count--;
+            drm_ws->import_cache.lru_bytes -= victim->backing_vma->mapped_size;
+            victim->drm_bo->import_vma = NULL;
+            list_addtail(&victim->lru_link, &to_evict);
+         }
+      }
+   }
+
+   simple_mtx_unlock(&drm_ws->import_cache.lock);
+
+   list_for_each_entry_safe (struct pvr_drm_import_vma, victim, &to_evict, lru_link) {
+      list_del(&victim->lru_link);
+      pvr_drm_import_vma_destroy(drm_ws, victim);
+   }
+}
+
+static bool
+pvr_drm_import_cache_flush_lru(struct pvr_drm_winsys *drm_ws)
+{
+   struct list_head to_evict;
+   list_inithead(&to_evict);
+
+   simple_mtx_lock(&drm_ws->import_cache.lock);
+   list_for_each_entry_safe (struct pvr_drm_import_vma, entry,
+                             &drm_ws->import_cache.lru, lru_link) {
+      assert(entry->use_count == 0);
+      assert(entry->in_lru);
+      assert(entry->drm_bo->import_vma == entry);
+
+      list_del(&entry->lru_link);
+      entry->in_lru = false;
+      drm_ws->import_cache.lru_count--;
+      drm_ws->import_cache.lru_bytes -= entry->backing_vma->mapped_size;
+      entry->drm_bo->import_vma = NULL;
+      list_addtail(&entry->lru_link, &to_evict);
+   }
+   assert(drm_ws->import_cache.lru_count == 0);
+   assert(drm_ws->import_cache.lru_bytes == 0);
+   simple_mtx_unlock(&drm_ws->import_cache.lock);
+
+   bool evicted = !list_is_empty(&to_evict);
+   list_for_each_entry_safe (struct pvr_drm_import_vma, victim, &to_evict, lru_link) {
+      list_del(&victim->lru_link);
+      pvr_drm_import_vma_destroy(drm_ws, victim);
+   }
+
+   return evicted;
+}
+
+void pvr_drm_import_cache_finish(struct pvr_drm_winsys *drm_ws)
+{
+   pvr_drm_import_cache_flush_lru(drm_ws);
+}
+
+static VkResult
+pvr_drm_vma_alloc_and_map(struct pvr_winsys_heap *heap,
+                          struct pvr_winsys_bo *bo,
+                          uint64_t offset,
+                          uint64_t size,
+                          uint64_t alignment,
+                          struct pvr_winsys_vma **const vma_out,
+                          pvr_dev_addr_t *const dev_addr_out)
+{
+   const uint64_t virt_size = size + (offset & (heap->page_size - 1));
+   struct pvr_winsys_vma *vma;
+   VkResult result;
+
+   result = pvr_drm_winsys_heap_alloc(heap, virt_size, alignment, &vma);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = pvr_drm_winsys_vma_map(vma, bo, offset, size, dev_addr_out);
+   if (result != VK_SUCCESS) {
+      pvr_drm_winsys_heap_free(vma);
+      return result;
+   }
+
+   *vma_out = vma;
+   return VK_SUCCESS;
+}
+
+static bool
+pvr_drm_import_vma_matches(const struct pvr_drm_import_vma *entry,
+                           const struct pvr_winsys_heap *heap,
+                           uint64_t offset,
+                           uint64_t phys_page_offset,
+                           uint64_t aligned_virt_size,
+                           uint64_t alignment)
+{
+   const struct pvr_winsys_vma *backing = entry->backing_vma;
+
+   if (backing->heap != heap)
+      return false;
+   if (phys_page_offset > backing->mapped_size ||
+       aligned_virt_size > backing->mapped_size - phys_page_offset)
+      return false;
+   if (alignment > heap->page_size &&
+       ((backing->dev_addr.addr + offset) & (alignment - 1)) != 0)
+      return false;
+
+   return true;
+}
+
+VkResult pvr_drm_winsys_vma_map_imported(struct pvr_winsys_heap *heap,
+                                         struct pvr_winsys_bo *bo,
+                                         uint64_t offset,
+                                         uint64_t size,
+                                         uint64_t alignment,
+                                         struct pvr_winsys_vma **const vma_out,
+                                         pvr_dev_addr_t *const dev_addr_out)
+{
+   struct pvr_drm_winsys_bo *const drm_bo = to_pvr_drm_winsys_bo(bo);
+   struct pvr_drm_winsys *const drm_ws = to_pvr_drm_winsys(bo->ws);
+   const uint64_t page_size = heap->page_size;
+
+   if (!drm_ws->import_cache.enabled || heap != &drm_ws->general_heap.base ||
+       size == 0) {
+      return pvr_drm_vma_alloc_and_map(heap, bo, offset, size, alignment,
+                                       vma_out, dev_addr_out);
+   }
+
+   if (offset > bo->size || size > bo->size - offset)
+      return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
+
+   const uint64_t virt_offset = offset & (page_size - 1);
+   const uint64_t phys_page_offset = offset - virt_offset;
+   const uint64_t aligned_virt_size = ALIGN_POT(virt_offset + size, page_size);
+   const uint64_t map_size = bo->size & ~(page_size - 1);
+
+   if (ALIGN_POT(offset + size, page_size) > bo->size || map_size == 0)
+      return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
+
+   struct pvr_drm_winsys_vma *drm_vma =
+      vk_zalloc(drm_ws->base.alloc,
+                sizeof(*drm_vma),
+                8,
+                VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!drm_vma)
+      return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   struct pvr_drm_import_vma *entry = NULL;
+   bool fallback = false;
+
+   simple_mtx_lock(&drm_ws->import_cache.lock);
+   if (drm_bo->import_vma) {
+      if (pvr_drm_import_vma_matches(drm_bo->import_vma, heap, offset,
+                                     phys_page_offset, aligned_virt_size,
+                                     alignment)) {
+         entry = drm_bo->import_vma;
+         if (entry->use_count == 0) {
+            assert(entry->in_lru);
+            list_del(&entry->lru_link);
+            entry->in_lru = false;
+            drm_ws->import_cache.lru_count--;
+            drm_ws->import_cache.lru_bytes -= entry->backing_vma->mapped_size;
+         }
+         entry->use_count++;
+      } else {
+         fallback = true;
+      }
+   }
+   simple_mtx_unlock(&drm_ws->import_cache.lock);
+
+   if (fallback) {
+      vk_free(drm_ws->base.alloc, drm_vma);
+      return pvr_drm_vma_alloc_and_map(heap, bo, offset, size, alignment,
+                                       vma_out, dev_addr_out);
+   }
+
+   if (!entry) {
+      struct pvr_drm_import_vma *new_entry =
+         vk_zalloc(drm_ws->base.alloc,
+                   sizeof(*new_entry),
+                   8,
+                   VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (!new_entry) {
+         vk_free(drm_ws->base.alloc, drm_vma);
+         return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+
+      VkResult result = pvr_drm_winsys_heap_alloc(heap, map_size, page_size,
+                                                  &new_entry->backing_vma);
+      if (result != VK_SUCCESS) {
+         vk_free(drm_ws->base.alloc, new_entry);
+         vk_free(drm_ws->base.alloc, drm_vma);
+         return result;
+      }
+
+      result = pvr_drm_winsys_vma_map(new_entry->backing_vma, bo, 0, map_size,
+                                      NULL);
+      if (result != VK_SUCCESS && pvr_drm_import_cache_flush_lru(drm_ws)) {
+         result = pvr_drm_winsys_vma_map(new_entry->backing_vma, bo, 0,
+                                         map_size, NULL);
+      }
+      if (result != VK_SUCCESS) {
+         pvr_drm_winsys_heap_free(new_entry->backing_vma);
+         vk_free(drm_ws->base.alloc, new_entry);
+         vk_free(drm_ws->base.alloc, drm_vma);
+         return result;
+      }
+
+      new_entry->drm_bo = drm_bo;
+
+      if (!pvr_drm_import_vma_matches(new_entry, heap, offset, phys_page_offset,
+                                      aligned_virt_size, alignment)) {
+         pvr_drm_import_vma_destroy(drm_ws, new_entry);
+         vk_free(drm_ws->base.alloc, drm_vma);
+         return pvr_drm_vma_alloc_and_map(heap, bo, offset, size, alignment,
+                                          vma_out, dev_addr_out);
+      }
+
+      struct pvr_drm_import_vma *discard = NULL;
+
+      simple_mtx_lock(&drm_ws->import_cache.lock);
+      if (!drm_bo->import_vma) {
+         new_entry->use_count = 1;
+         drm_bo->import_vma = new_entry;
+         entry = new_entry;
+      } else if (pvr_drm_import_vma_matches(drm_bo->import_vma, heap, offset,
+                                            phys_page_offset, aligned_virt_size,
+                                            alignment)) {
+         entry = drm_bo->import_vma;
+         if (entry->use_count == 0) {
+            assert(entry->in_lru);
+            list_del(&entry->lru_link);
+            entry->in_lru = false;
+            drm_ws->import_cache.lru_count--;
+            drm_ws->import_cache.lru_bytes -= entry->backing_vma->mapped_size;
+         }
+         entry->use_count++;
+         discard = new_entry;
+      } else {
+         discard = new_entry;
+         fallback = true;
+      }
+      simple_mtx_unlock(&drm_ws->import_cache.lock);
+
+      if (discard)
+         pvr_drm_import_vma_destroy(drm_ws, discard);
+
+      if (fallback) {
+         vk_free(drm_ws->base.alloc, drm_vma);
+         return pvr_drm_vma_alloc_and_map(heap, bo, offset, size, alignment,
+                                          vma_out, dev_addr_out);
+      }
+   }
+
+   const uint64_t view_mapped_size =
+      entry->backing_vma->mapped_size - phys_page_offset;
+
+   drm_vma->base.heap = heap;
+   drm_vma->base.bo = bo;
+   drm_vma->base.bo_offset = offset;
+   drm_vma->base.dev_addr =
+      PVR_DEV_ADDR_OFFSET(entry->backing_vma->dev_addr, phys_page_offset);
+   drm_vma->base.size = view_mapped_size;
+   drm_vma->base.mapped_size = view_mapped_size;
+   drm_vma->import_vma = entry;
+   drm_vma->is_import_view = true;
+
+   if (dev_addr_out)
+      *dev_addr_out = PVR_DEV_ADDR_OFFSET(drm_vma->base.dev_addr, virt_offset);
+
+   *vma_out = &drm_vma->base;
+   return VK_SUCCESS;
 }

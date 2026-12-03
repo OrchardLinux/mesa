@@ -36,6 +36,8 @@
    struct definitions
  *******************************************/
 
+struct pvr_drm_import_vma;
+
 struct pvr_drm_winsys_bo {
    struct pvr_winsys_bo base;
    uint32_t ref_count;
@@ -44,10 +46,20 @@ struct pvr_drm_winsys_bo {
    uint8_t count_kind;
    uint32_t handle;
    uint64_t flags;
+
+   /* Cached whole-BO GPU VM mapping for imported buffers (protected by
+    * drm_ws->import_cache.lock). While non-NULL, the entry holds a ref on this
+    * BO so the kernel keeps the GEM handle stably bound to the same dma-buf.
+    */
+   struct pvr_drm_import_vma *import_vma;
 };
 
 struct pvr_drm_winsys_vma {
    struct pvr_winsys_vma base;
+   /* Non-NULL while bound to a cached imported-BO mapping. */
+   struct pvr_drm_import_vma *import_vma;
+   /* True for view VMAs returned by vma_map_imported() (do not heap_free). */
+   bool is_import_view;
 };
 
 /*******************************************
@@ -91,6 +103,14 @@ VkResult pvr_drm_winsys_vma_map(struct pvr_winsys_vma *vma,
                                 uint64_t size,
                                 pvr_dev_addr_t *dev_addr_out);
 void pvr_drm_winsys_vma_unmap(struct pvr_winsys_vma *vma);
+VkResult pvr_drm_winsys_vma_map_imported(struct pvr_winsys_heap *heap,
+                                         struct pvr_winsys_bo *bo,
+                                         uint64_t offset,
+                                         uint64_t size,
+                                         uint64_t alignment,
+                                         struct pvr_winsys_vma **vma_out,
+                                         pvr_dev_addr_t *dev_addr_out);
+void pvr_drm_import_cache_finish(struct pvr_drm_winsys *drm_ws);
 VkResult pvr_drm_winsys_vma_map_mirror(struct pvr_winsys_vma *vma, struct pvr_winsys_bo *bo);
 
 /*******************************************

@@ -291,6 +291,8 @@ static void pvr_drm_winsys_destroy(struct pvr_winsys *ws)
    if (drm_ws->query_only)
       goto out;
 
+   pvr_drm_import_cache_finish(drm_ws);
+
    pvr_winsys_helper_free_static_memory(drm_ws->general_vma,
                                         drm_ws->pds_vma,
                                         drm_ws->usc_vma);
@@ -311,6 +313,7 @@ out:
    for (uint32_t i = 0; i < drm_ws->tmp_syncobjs.ndirty; i++)
       drmSyncobjDestroy(ws->render_fd, drm_ws->tmp_syncobjs.dirty[i]);
    simple_mtx_destroy(&drm_ws->tmp_syncobjs.lock);
+   simple_mtx_destroy(&drm_ws->import_cache.lock);
    vk_free(ws->alloc, drm_ws);
 }
 
@@ -630,6 +633,7 @@ static const struct pvr_winsys_ops drm_winsys_ops = {
    .heap_free = pvr_drm_winsys_heap_free,
    .vma_map = pvr_drm_winsys_vma_map,
    .vma_unmap = pvr_drm_winsys_vma_unmap,
+   .vma_map_imported = pvr_drm_winsys_vma_map_imported,
    .vma_map_mirror = pvr_drm_winsys_vma_map_mirror,
    .free_list_create = pvr_drm_winsys_free_list_create,
    .free_list_destroy = pvr_drm_winsys_free_list_destroy,
@@ -960,6 +964,9 @@ VkResult pvr_drm_winsys_create(const int render_fd,
                           sizeof(struct pvr_drm_winsys_bo),
                           512);
    simple_mtx_init(&drm_ws->tmp_syncobjs.lock, mtx_plain);
+   drm_ws->import_cache.enabled = debug_get_bool_option("PVR_IMPORT_CACHE", true);
+   simple_mtx_init(&drm_ws->import_cache.lock, mtx_plain);
+   list_inithead(&drm_ws->import_cache.lru);
 
    result = pvr_drm_get_gpu_info(drm_ws, &gpu_info);
    if (result != VK_SUCCESS)
@@ -1038,6 +1045,7 @@ err_pvr_destroy_vm_context:
              VK_ERROR_UNKNOWN);
 
 err_util_sparse_array_finish_bo_map:
+   simple_mtx_destroy(&drm_ws->import_cache.lock);
    simple_mtx_destroy(&drm_ws->tmp_syncobjs.lock);
    util_sparse_array_finish(&drm_ws->bo_map);
    u_rwlock_destroy(&drm_ws->dmabuf_bo_lock);
