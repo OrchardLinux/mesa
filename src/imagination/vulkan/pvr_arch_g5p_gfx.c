@@ -2314,8 +2314,9 @@ g5p_record_ds_usage(struct pvr_sub_cmd_gfx *sub, const struct vk_dynamic_graphic
  * offsets; an attribute at an unaligned offset is shifted out in the vertex program (pvr_g5p_vertex_nir.c).
  * The copy runs when the job is submitted (pvr_arch_queue.c drains sub_cmd->gfx.g9p_realigns): a source the GPU
  * wrote (storage, texel or transform-feedback binding, a query copy, an A7 compute transfer: g9p_gpu_written)
- * waits for the jobs before it; CPU-written sources and A8/A9 transfer destinations (transfers run on the CPU at
- * submission, in order) are copied without a wait. */
+ * waits for the jobs before it (the flag is read again at submission, g9p_realign_needs_wait()); CPU-written
+ * sources and A8/A9 transfer destinations (transfers run on the CPU at submission, in order) are copied without
+ * a wait. */
 static uint32_t
 g5p_realigned_stride(uint32_t stride)
 {
@@ -2380,7 +2381,7 @@ g5p_realign_binding(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_vertex_b
    const struct g9p_realign r = {
       .src = src, .dst = pvr_bo_suballoc_get_map_addr(bo), .size = size, .count = count, .stride = stride,
       .new_stride = new_stride, .dst_addr = bo->dev_addr.addr, .extra = extra,
-      .gpu_written = vb->buffer->g9p_gpu_written,
+      .gpu_written = vb->buffer->g9p_gpu_written, .buffer = vb->buffer,
    };
    /* a secondary's render joins its primary's job: copied now */
    if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {

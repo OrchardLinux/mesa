@@ -1715,13 +1715,16 @@ PVR_PER_ARCH(g9p_realign_vertex_bindings)(struct pvr_sub_cmd_gfx *sub_cmd)
 /*
  * Whether the copies must wait for the jobs before: host writes are visible at
  * submission and buffer transfers run on the CPU in order before this job, so
- * only a source the GPU itself can write needs it.
+ * only a source the GPU itself can write needs it. The buffer's flag is read
+ * here, at submission, not only when the draw was recorded: a storage or
+ * transform feedback binding recorded after the draw, in a command buffer
+ * submitted before this one, sets it in between.
  */
 bool
 PVR_PER_ARCH(g9p_realign_needs_wait)(const struct pvr_sub_cmd_gfx *sub_cmd)
 {
    util_dynarray_foreach (&sub_cmd->g9p_realigns, struct g9p_realign, r) {
-      if (r->gpu_written)
+      if (r->gpu_written || (r->buffer && r->buffer->g9p_gpu_written))
          return true;
    }
    return false;
@@ -1764,6 +1767,7 @@ realign_vertex_binding(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_verte
       .stride = stride,
       .new_stride = new_stride,
       .gpu_written = vb->buffer->g9p_gpu_written || getenv("G9P_REALIGN_WAIT"),
+      .buffer = vb->buffer,
    };
 
    /* a secondary's render joins its primary's job: no list of its own there */
