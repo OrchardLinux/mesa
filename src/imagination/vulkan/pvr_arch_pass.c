@@ -854,6 +854,16 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
          attachment->stencil_store_op = desc->stencilStoreOp;
       }
 
+      /* clear fold (pvr_clear_fold.h): the layouts the pass leaves it in */
+      {
+         const VkAttachmentDescriptionStencilLayout *sl =
+            vk_find_struct_const(desc->pNext, ATTACHMENT_DESCRIPTION_STENCIL_LAYOUT);
+
+         attachment->fold_aspects = attachment->aspects;
+         attachment->fold_layout = desc->finalLayout;
+         attachment->fold_stencil_layout = sl ? sl->stencilFinalLayout : desc->finalLayout;
+      }
+
       attachment->vk_format = desc->format;
       attachment->sample_count = desc->samples;
       attachment->index = i;

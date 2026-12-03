@@ -320,6 +320,8 @@ static void pvr_cmd_buffer_free_resources(struct pvr_cmd_buffer *cmd_buffer)
    util_dynarray_fini(&cmd_buffer->deferred_csb_commands);
    util_dynarray_fini(&cmd_buffer->scissor_array);
    util_dynarray_fini(&cmd_buffer->depth_bias_array);
+   util_dynarray_fini(&cmd_buffer->clear_fold);
+   cmd_buffer->clear_fold_untracked = false;
 }
 
 static void pvr_cmd_buffer_reset(struct vk_command_buffer *vk_cmd_buffer,
@@ -389,6 +391,7 @@ static VkResult pvr_cmd_buffer_create(struct pvr_device *device,
    cmd_buffer->depth_bias_array = UTIL_DYNARRAY_INIT;
    cmd_buffer->scissor_array = UTIL_DYNARRAY_INIT;
    cmd_buffer->deferred_csb_commands = UTIL_DYNARRAY_INIT;
+   cmd_buffer->clear_fold = UTIL_DYNARRAY_INIT;
 
    list_inithead(&cmd_buffer->deferred_clears);
    list_inithead(&cmd_buffer->sub_cmds);
@@ -1799,6 +1802,178 @@ pvr_geom_hazard_note_attachments(struct pvr_cmd_buffer *cmd_buffer, struct pvr_s
    }
 }
 
+/* Clear fold (pvr_clear_fold.h): an event slot in the command buffer's record, NULL (and the buffer
+ * untracked) when out of memory */
+static struct pvr_clear_fold_ev *
+pvr_clear_fold_push(struct pvr_cmd_buffer *cmd_buffer, enum pvr_clear_fold_kind kind)
+{
+   struct pvr_clear_fold_ev *ev;
+
+   if (cmd_buffer->clear_fold_untracked)
+      return NULL;
+   ev = util_dynarray_grow(&cmd_buffer->clear_fold, struct pvr_clear_fold_ev, 1);
+   if (!ev) {
+      cmd_buffer->clear_fold_untracked = true;
+      return NULL;
+   }
+   memset(ev, 0, offsetof(struct pvr_clear_fold_ev, att));
+   ev->kind = kind;
+   return ev;
+}
+
+static void
+pvr_clear_fold_note_block(struct pvr_cmd_buffer *cmd_buffer)
+{
+   if (pvr_clear_fold_enabled(&cmd_buffer->device->pdevice->dev_info))
+      pvr_clear_fold_push(cmd_buffer, PVR_CLEAR_FOLD_BLOCK);
+}
+
+/* an image barrier: to a layout something other than a render pass may read, or a queue family transfer */
+static void
+pvr_clear_fold_note_barriers(struct pvr_cmd_buffer *cmd_buffer, const VkDependencyInfo *dep)
+{
+   if (!pvr_clear_fold_enabled(&cmd_buffer->device->pdevice->dev_info))
+      return;
+   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
+      const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
+      VK_FROM_HANDLE(pvr_image, image, b->image);
+      struct pvr_clear_fold_ev *ev;
+      struct pvr_geom_range r;
+
+      if (pvr_clear_fold_layout_attachment_only(b->newLayout) &&
+          b->srcQueueFamilyIndex == b->dstQueueFamilyIndex)
+         continue;
+      if (!image) {
+         pvr_clear_fold_push(cmd_buffer, PVR_CLEAR_FOLD_BLOCK);
+         continue;
+      }
+      r = pvr_geom_image_range(image);
+      ev = pvr_clear_fold_push(cmd_buffer, PVR_CLEAR_FOLD_TAINT);
+      if (ev) {
+         ev->start = r.start;
+         /* an image without memory yet names nothing; keep the event as a blocker for safety */
+         ev->end = r.end > r.start ? r.end : UINT64_MAX;
+      }
+   }
+}
+
+/* A render (graphics sub-command, recorded at its end): every attachment it names, what it
+ * re-initialises, what it stores, and whether it is a clear-only render that may be folded */
+static void
+pvr_clear_fold_note_render(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd *sub)
+{
+   const struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
+   struct pvr_sub_cmd_gfx *gfx = &sub->gfx;
+   const struct pvr_renderpass_hwsetup_render *hw;
+   const struct pvr_render_pass_attachment *pass_att;
+   const struct pvr_render_subpass *subpass = NULL;
+   struct pvr_clear_fold_ev *ev;
+   uint32_t pass_att_count;
+   bool one_render, resolves = false;
+   uint8_t why = PVR_CLEAR_FOLD_OK;
+
+   if (!pvr_clear_fold_enabled(&cmd_buffer->device->pdevice->dev_info) || gfx->geom_only)
+      return;
+   ev = pvr_clear_fold_push(cmd_buffer, PVR_CLEAR_FOLD_RENDER);
+   if (!ev)
+      return;
+   hw = pvr_arch_pass_info_get_hw_render(info, gfx->hw_render_idx);
+   pass_att = gfx->dr_info ? gfx->dr_info->attachments : info->pass ? info->pass->attachments : NULL;
+   pass_att_count = gfx->dr_info ? gfx->dr_info->attachment_count : info->pass ? info->pass->attachment_count : 0;
+   /* one hardware render covering the whole pass: its load ops are the attachments' load ops */
+   if (gfx->dr_info)
+      one_render = true;
+   else
+      one_render = info->pass && info->pass->subpass_count == 1 && info->pass->hw_setup &&
+                   info->pass->hw_setup->render_count == 1;
+   if (one_render && !gfx->dr_info)
+      subpass = &info->pass->subpasses[0];
+   ev->sub = sub;
+   ev->area = info->render_area;
+   ev->overwriter = one_render && hw && !gfx->multiview_enabled;
+
+   for (uint32_t t = 0; hw && t < hw->eot_surface_count; t++)
+      resolves |= hw->eot_surfaces[t].need_resolve;
+   if (hw && (hw->ds_attach_resolve_idx != VK_ATTACHMENT_UNUSED || hw->depth_resolve_mode != VK_RESOLVE_MODE_NONE ||
+              hw->stencil_resolve_mode != VK_RESOLVE_MODE_NONE))
+      resolves = true;
+
+   for (uint32_t i = 0; i < info->attachment_count; i++) {
+      const struct pvr_image_view *iview = info->attachments ? info->attachments[i] : NULL;
+      const struct pvr_render_pass_attachment *pa = pass_att && i < pass_att_count ? &pass_att[i] : NULL;
+      struct pvr_clear_fold_att *a;
+      const struct pvr_image *image;
+      struct pvr_geom_range r;
+      bool used = false;
+
+      if (!iview)
+         continue;
+      if (ev->natt == PVR_CLEAR_FOLD_MAX_ATT) {
+         ev->opaque = true;
+         break;
+      }
+      image = pvr_image_view_get_image(iview);
+      r = pvr_geom_image_range(image);
+      a = &ev->att[ev->natt++];
+      memset(a, 0, sizeof(*a));
+      a->image = image;
+      a->start = r.start;
+      a->end = r.end > r.start ? r.end : UINT64_MAX; /* no memory: overlaps everything (conservative) */
+      a->mip = iview->vk.base_mip_level;
+      a->layer = iview->vk.base_array_layer;
+      a->layers = iview->vk.layer_count;
+
+      /* used by the render, so its load ops apply here */
+      if (gfx->dr_info) {
+         used = true;
+      } else if (subpass) {
+         for (uint32_t c = 0; c < subpass->color_count; c++)
+            used |= subpass->color_attachments[c] == i;
+         used |= subpass->depth_stencil_attachment == i;
+      }
+      if (pa && used && ev->overwriter) {
+         if (pa->fold_aspects & (VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT) &&
+             pvr_clear_fold_load_reinits(pa->load_op))
+            a->init |= pa->fold_aspects & (VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT);
+         if ((pa->fold_aspects & VK_IMAGE_ASPECT_STENCIL_BIT) && pvr_clear_fold_load_reinits(pa->stencil_load_op))
+            a->init |= VK_IMAGE_ASPECT_STENCIL_BIT;
+      }
+
+      /* what this render stores (it matters only for a clear-only render) */
+      for (uint32_t t = 0; hw && t < hw->eot_surface_count; t++)
+         if (hw->eot_surfaces[t].attachment_idx == i)
+            a->store |= VK_IMAGE_ASPECT_COLOR_BIT;
+      if (hw && hw->ds_attach_idx == i) {
+         if (hw->depth_store)
+            a->store |= VK_IMAGE_ASPECT_DEPTH_BIT;
+         if (hw->stencil_store)
+            a->store |= VK_IMAGE_ASPECT_STENCIL_BIT;
+      }
+      if (a->store && why == PVR_CLEAR_FOLD_OK) {
+         if (image->vk.tiling != VK_IMAGE_TILING_OPTIMAL || image->vk.external_handle_types ||
+             !r.start || !pa)
+            why = PVR_CLEAR_FOLD_WHY_IMAGE;
+         else if (((a->store & (VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT)) &&
+                   !pvr_clear_fold_layout_attachment_only(pa->fold_layout)) ||
+                  ((a->store & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+                   !pvr_clear_fold_layout_attachment_only(pa->fold_stencil_layout)))
+            why = PVR_CLEAR_FOLD_WHY_LAYOUT;
+      }
+   }
+
+   if (!gfx->empty_cmd)
+      why = PVR_CLEAR_FOLD_WHY_DRAWS;
+   else if (sub->is_suspend || sub->is_resume || gfx->barrier_load || gfx->barrier_store || !ev->overwriter)
+      why = PVR_CLEAR_FOLD_WHY_SPLIT;
+   else if (gfx->has_query || gfx->query_pool)
+      why = PVR_CLEAR_FOLD_WHY_QUERY;
+   else if (resolves)
+      why = PVR_CLEAR_FOLD_WHY_RESOLVE;
+   else if (ev->opaque)
+      why = PVR_CLEAR_FOLD_WHY_ATTS;
+   ev->why = why;
+}
+
 /* PVR_DEBUG=pass_log: the P line of a render, as recorded (pvr_pass_log.h). Chip-agnostic: the
  * render's API shape and draws for every chip, then what the chip's job init chose. */
 static char
@@ -1908,6 +2083,12 @@ pvr_pass_log_record(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd_gfx *s
       PL_ADD(" g9p=%ux%u", job->g9p.width, job->g9p.height);
    if (!job->g5p.enabled && !job->g9p.enabled)
       PL_ADD(" empty_tiles=%u bg_tag=%u", job->process_empty_tiles, job->enable_bg_tag);
+   /* the clear rectangles apart from the draws' scissors, unclipped (clear fold study, pvr_pass_log.h) */
+   if (st->crect_valid)
+      PL_ADD(" crect=%d,%d,%dx%d cfirst=%u", st->cx0, st->cy0, MAX2(st->cx1 - st->cx0, 0),
+             MAX2(st->cy1 - st->cy0, 0), st->clear_first);
+   else
+      PL_ADD(" crect=- cfirst=0");
 #undef PL_ADD
    pvr_pass_log_printf("%s", buf);
 }
@@ -2918,6 +3099,7 @@ VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
                                            gfx_sub_cmd);
          if (pvr_pass_log_enabled())
             pvr_pass_log_record(cmd_buffer, gfx_sub_cmd, result);
+         pvr_clear_fold_note_render(cmd_buffer, sub_cmd);
          if (result == VK_ERROR_FEATURE_NOT_PRESENT &&
              device->pdevice->skip_refused_work) {
             gfx_sub_cmd->g5p_refused = true;
@@ -4785,6 +4967,10 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
       attachment->stencil_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
       attachment->stencil_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
       attachment->stencil_resolve_mode = VK_RESOLVE_MODE_NONE;
+      /* clear fold (pvr_clear_fold.h): a resolve-only attachment (no imageView) is not a colour target */
+      attachment->fold_aspects = attachment_info->imageView ? VK_IMAGE_ASPECT_COLOR_BIT : 0;
+      attachment->fold_layout = attachment_info->imageLayout;
+      attachment->fold_stencil_layout = VK_IMAGE_LAYOUT_UNDEFINED;
       attachment->need_eot = true;
       /* TODO: verify logic for is_pbe_downscalable */
       attachment->is_pbe_downscalable = pvr_can_pbe_resolve_ds_attachment(
@@ -5213,6 +5399,8 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
          iview = pvr_image_view_from_handle(
             pRenderingInfo->pDepthAttachment->imageView);
          ds_attach->is_depth = true;
+         ds_attach->fold_aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+         ds_attach->fold_layout = pRenderingInfo->pDepthAttachment->imageLayout;
          ds_attach->load_op = pRenderingInfo->pDepthAttachment->loadOp;
          ds_attach->store_op = pRenderingInfo->pDepthAttachment->storeOp;
          ds_attach->resolve_mode =
@@ -5225,6 +5413,8 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
          iview = pvr_image_view_from_handle(
             pRenderingInfo->pStencilAttachment->imageView);
          ds_attach->is_stencil = true;
+         ds_attach->fold_aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+         ds_attach->fold_stencil_layout = pRenderingInfo->pStencilAttachment->imageLayout;
          ds_attach->stencil_load_op =
             pRenderingInfo->pStencilAttachment->loadOp;
          ds_attach->stencil_store_op =
@@ -10860,6 +11050,7 @@ void PVR_PER_ARCH(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    pvr_arch_g9p_merge_flush(cmd_buffer);
+   pvr_clear_fold_note_block(cmd_buffer);
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    struct pvr_cmd_buffer *last_cmd_buffer;
    VkResult result;
@@ -11270,6 +11461,7 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                        const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   pvr_clear_fold_note_barriers(cmd_buffer, pDependencyInfo);
    /*
     * A render kept open for merging: a global barrier from
     * attachment writes to fragment-stage reads or attachment accesses is
@@ -11481,6 +11673,8 @@ void PVR_PER_ARCH(CmdResetEvent2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_event, event, _event);
    VkResult result;
 
+   pvr_clear_fold_note_block(cmd_buffer);
+
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
    result =
@@ -11506,6 +11700,8 @@ void PVR_PER_ARCH(CmdSetEvent2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    VK_FROM_HANDLE(pvr_event, event, _event);
    VkResult result;
+
+   pvr_clear_fold_note_block(cmd_buffer);
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
@@ -11537,6 +11733,8 @@ void PVR_PER_ARCH(CmdWaitEvents2)(VkCommandBuffer commandBuffer,
    struct pvr_event **events_array;
    uint32_t *stage_masks;
    VkResult result;
+
+   pvr_clear_fold_note_block(cmd_buffer);
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 

@@ -16,6 +16,7 @@
 
 #include "vk_command_buffer.h"
 
+#include "pvr_clear_fold.h"
 #include "pvr_common.h"
 #include "util/ralloc.h"
 #include "pvr_framebuffer.h"
@@ -713,6 +714,11 @@ struct pvr_cmd_buffer {
    struct linear_ctx *g5p_views;
 
    struct list_head sub_cmds;
+
+   /* Clear fold (pvr_clear_fold.h): struct pvr_clear_fold_ev in record order; untracked: an event could
+    * not be recorded (out of memory), so the batch scan treats the whole buffer as a blocker */
+   struct util_dynarray clear_fold;
+   bool clear_fold_untracked;
 
    /* U-trace integration */
    struct u_trace trace;
