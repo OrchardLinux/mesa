@@ -17,6 +17,8 @@
 #include <unistd.h>
 
 #include "util/mesa-blake3.h"
+#include "util/set.h"
+#include "util/simple_mtx.h"
 #include "util/u_atomic.h"
 #include "util/u_call_once.h"
 #include "vk_shader_module.h"
@@ -27,6 +29,30 @@ static int log_fd = -2; /* -2: not opened yet, -1: stderr */
 static util_once_flag log_once = UTIL_ONCE_FLAG_INIT;
 static uint32_t log_serial;
 static __thread uint32_t current_serial;
+static struct set *seen_images;
+static util_once_flag seen_images_once = UTIL_ONCE_FLAG_INIT;
+static simple_mtx_t seen_images_mtx = SIMPLE_MTX_INITIALIZER;
+
+static void
+seen_images_init(void)
+{
+   seen_images = _mesa_pointer_set_create(NULL);
+}
+
+bool
+pvr_pass_log_image_first(const void *img)
+{
+   if (!img)
+      return false;
+   util_call_once(&seen_images_once, seen_images_init);
+   if (!seen_images)
+      return false;
+   simple_mtx_lock(&seen_images_mtx);
+   bool found = false;
+   _mesa_set_search_or_add(seen_images, img, &found);
+   simple_mtx_unlock(&seen_images_mtx);
+   return !found;
+}
 
 static void
 log_open(void)
@@ -114,9 +140,11 @@ pvr_pass_log_stage_id(const VkPipelineShaderStageCreateInfo *info)
 }
 
 void
-pvr_pass_log_draw(struct pvr_pass_log_stats *s, const struct pvr_pass_log_pipe *pipe, bool indexed, bool indirect)
+pvr_pass_log_draw(struct pvr_pass_log_stats *s, const struct pvr_pass_log_pipe *pipe, bool indexed, bool indirect,
+                  uint64_t verts)
 {
    s->draws++;
+   s->verts += verts;
    s->indexed += indexed;
    s->indirect += indirect;
    if (!pipe) {

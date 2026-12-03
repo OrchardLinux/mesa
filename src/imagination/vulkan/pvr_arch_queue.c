@@ -56,6 +56,7 @@
 #include "pvr_job_transfer.h"
 #include "pvr_limits.h"
 #include "pvr_macros.h"
+#include "pvr_pass_log.h"
 #include "pvr_physical_device.h"
 #include "pvr_query.h"
 #include "pvr_buffer.h"
@@ -960,6 +961,10 @@ pvr_process_event_cmd_barrier(struct pvr_device *device,
          .wait_value = 0,
       };
    }
+
+   if (pvr_pass_log_enabled())
+      pvr_pass_log_printf("B t=%" PRIu64 " src=%x dst=%x waits=%u", pvr_pass_log_now_ns(), src_mask, dst_mask,
+                          src_wait_count);
 
    /* No previous src jobs that need finishing so no need for a barrier. */
    if (src_wait_count == 0)

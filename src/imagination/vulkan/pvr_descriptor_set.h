@@ -85,6 +85,7 @@ struct pvr_descriptor_set {
 
    /** PVR_DEBUG=pass_log: bindings (< 64) last written with an imported or multi-planar image */
    uint64_t pass_log_ext;
+   uint64_t pass_log_tex, pass_log_lin, pass_log_lin_pot, pass_log_lin_big;
 
    struct pvr_buffer_descriptor dynamic_buffers[];
 };

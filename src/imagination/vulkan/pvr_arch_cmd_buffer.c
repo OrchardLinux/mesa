@@ -1799,13 +1799,17 @@ pvr_pass_log_record(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd_gfx *s
 
    sub->pass_log_serial = pvr_pass_log_next_serial();
    PL_ADD("P pass=%u cb=%p res=%d chip=%s dyn=%u area=%d,%d,%ux%u samples=%u draws=%u idx=%u ind=%u clears=%u "
+          "verts=%" PRIu64 " sets=%u%s tex=%u lin=%u lin_pot=%u lin_big=%u "
           "ycbcr=%u ext=%u nopipe=%u pipes=",
           sub->pass_log_serial, (void *)cmd_buffer, result,
           PVR_HAS_FEATURE(dev_info, apple_g5p) ? (PVR_HAS_FEATURE(dev_info, apple_g4p) ? "g4p" : "g5p")
           : PVR_HAS_FEATURE(dev_info, apple_g9p) ? "g9p" : "rogue",
           sub->dr_info != NULL, info->render_area.offset.x, info->render_area.offset.y,
           info->render_area.extent.width, info->render_area.extent.height, hw ? hw->sample_count : 0,
-          st->draws, st->indexed, st->indirect, st->clears, st->ycbcr, st->ext, st->no_pipe);
+          st->draws, st->indexed, st->indirect, st->clears,
+          st->verts, st->nsets, st->sets_overflow ? "+" : "",
+          st->tex, st->tex_lin, st->tex_lin_pot, st->tex_lin_big,
+          st->ycbcr, st->ext, st->no_pipe);
    for (uint32_t i = 0; i < st->npipes; i++)
       PL_ADD("%s%08x", i ? "," : "", st->pipes[i]);
    PL_ADD("%s", st->pipes_overflow ? ",+" : st->npipes ? "" : "-");
@@ -9921,29 +9925,50 @@ g5p_draw_result(struct pvr_cmd_buffer *cmd_buffer, VkResult result)
 
 /* PVR_DEBUG=pass_log: count a draw into the render it is recorded in (pvr_pass_log.h) */
 static inline void
-pvr_pass_log_count_draw(struct pvr_cmd_buffer *cmd_buffer, bool indexed, bool indirect)
+pvr_pass_log_count_draw(struct pvr_cmd_buffer *cmd_buffer, bool indexed, bool indirect, uint64_t verts)
 {
    struct pvr_sub_cmd *sub = cmd_buffer->state.current_sub_cmd;
    if (!sub || sub->type != PVR_SUB_CMD_TYPE_GRAPHICS)
       return;
    const struct pvr_graphics_pipeline *p = cmd_buffer->state.gfx_pipeline;
    struct pvr_pass_log_stats *s = &sub->gfx.pass_log;
-   pvr_pass_log_draw(s, p ? &p->pass_log : NULL, indexed, indirect);
+   pvr_pass_log_draw(s, p ? &p->pass_log : NULL, indexed, indirect, verts);
 
    /* the drawn area: the first scissor (the render area without one) */
    const struct vk_dynamic_graphics_state *dyn = &cmd_buffer->vk.dynamic_graphics_state;
    const VkRect2D *r = dyn->vp.scissor_count ? &dyn->vp.scissors[0] : &cmd_buffer->state.render_pass_info.render_area;
    pvr_pass_log_rect(s, r->offset.x, r->offset.y, r->extent.width, r->extent.height);
 
-   /* a bound set holding an imported or multi-planar image */
+   /* a bound set holding an imported or multi-planar image, plus sampled-image census */
    const uint32_t sets = p && p->base.layout ? MIN2(p->base.layout->set_count, PVR_MAX_DESCRIPTOR_SETS) : 0;
+   bool ext_seen = false;
    for (uint32_t i = 0; i < sets; i++) {
       const struct pvr_descriptor_set *set = cmd_buffer->state.gfx_desc_state.sets[i];
-      if (set && set->pass_log_ext) {
-         s->ext++;
-         break;
+      if (!set)
+         continue;
+      if (set->pass_log_ext)
+         ext_seen = true;
+      bool seen = false;
+      for (uint32_t j = 0; j < s->nsets; j++) {
+         if (s->sets[j] == set) {
+            seen = true;
+            break;
+         }
+      }
+      if (seen)
+         continue;
+      if (s->nsets < ARRAY_SIZE(s->sets)) {
+         s->sets[s->nsets++] = set;
+         s->tex += util_bitcount64(set->pass_log_tex);
+         s->tex_lin += util_bitcount64(set->pass_log_lin);
+         s->tex_lin_pot += util_bitcount64(set->pass_log_lin_pot);
+         s->tex_lin_big += util_bitcount64(set->pass_log_lin_big);
+      } else {
+         s->sets_overflow = true;
       }
    }
+   if (ext_seen)
+      s->ext++;
 }
 
 void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
@@ -9966,7 +9991,7 @@ void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
    if (pvr_pass_log_enabled())
-      pvr_pass_log_count_draw(cmd_buffer, false, false);
+      pvr_pass_log_count_draw(cmd_buffer, false, false, (uint64_t)vertexCount * instanceCount);
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW);
 
@@ -10059,7 +10084,7 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
    if (pvr_pass_log_enabled())
-      pvr_pass_log_count_draw(cmd_buffer, true, false);
+      pvr_pass_log_count_draw(cmd_buffer, true, false, (uint64_t)indexCount * instanceCount);
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDEXED);
 
@@ -10148,7 +10173,7 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
    if (pvr_pass_log_enabled())
-      pvr_pass_log_count_draw(cmd_buffer, true, true);
+      pvr_pass_log_count_draw(cmd_buffer, true, true, 0);
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDEXED_INDIRECT);
    PVR_G5P_HOOK(g5p_indexed_indirect)
@@ -10195,7 +10220,7 @@ void PVR_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer,
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
    if (pvr_pass_log_enabled())
-      pvr_pass_log_count_draw(cmd_buffer, false, true);
+      pvr_pass_log_count_draw(cmd_buffer, false, true, 0);
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDIRECT);
    PVR_G5P_HOOK(g5p_indirect)
@@ -10397,7 +10422,7 @@ void PVR_PER_ARCH(CmdDrawIndirectByteCountEXT)(VkCommandBuffer commandBuffer,
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
    if (pvr_pass_log_enabled())
-      pvr_pass_log_count_draw(cmd_buffer, false, true);
+      pvr_pass_log_count_draw(cmd_buffer, false, true, 0);
 
    result = pvr_update_indirect_draw_byte_count_ext(cmd_buffer,
                                                     drawCount,

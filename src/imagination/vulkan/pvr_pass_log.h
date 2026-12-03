@@ -26,6 +26,9 @@
  *   R pass=<serial> refused                         a render the chip refused (not submitted)
  *   V img=@<addr> fmt=<format> <w>x<h> planes=<n> ext=<0/1> aspect=<hex>
  *                                                   a view of an imported or multi-planar image
+ *   T img=@<addr> fmt=<format> <w>x<h> levels=<n> layers=<n> layout=<lin|twd> usage=<hex> ext=<0/1>
+ *                                                   first sampled-image descriptor naming an image
+ *   B t=<ns> src=<hex> dst=<hex> waits=<n>          a pipeline barrier event
  */
 
 #ifndef PVR_PASS_LOG_H
@@ -55,6 +58,11 @@ struct pvr_pass_log_stats {
    uint32_t npipes;    /* distinct fragment programs */
    bool pipes_overflow;
    uint32_t pipes[PVR_PASS_LOG_MAX_PIPES];
+   uint64_t verts;           /* Σ vertexCount|indexCount × instanceCount of direct draws */
+   uint32_t nsets;           /* distinct descriptor sets bound at draws (≤ 16) */
+   bool sets_overflow;
+   const void *sets[16];
+   uint32_t tex, tex_lin, tex_lin_pot, tex_lin_big; /* sampled-image bindings in those sets */
 };
 
 /* what the pipeline log needs of a graphics pipeline (struct pvr_graphics_pipeline) */
@@ -79,7 +87,10 @@ uint32_t pvr_pass_log_next_serial(void);
 uint32_t pvr_pass_log_stage_id(const VkPipelineShaderStageCreateInfo *info);
 
 void pvr_pass_log_draw(struct pvr_pass_log_stats *s, const struct pvr_pass_log_pipe *pipe, bool indexed,
-                       bool indirect);
+                       bool indirect, uint64_t verts);
+
+/* returns true once per distinct image pointer in the process (for T lines) */
+bool pvr_pass_log_image_first(const void *img);
 
 /* add a rectangle to the render's drawn area */
 void pvr_pass_log_rect(struct pvr_pass_log_stats *s, int32_t x, int32_t y, uint32_t w, uint32_t h);

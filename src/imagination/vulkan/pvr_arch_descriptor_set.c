@@ -5,8 +5,10 @@
  */
 
 #include <c99_alloca.h>
+#include <inttypes.h>
 #include "pvr_descriptor_set.h"
 
+#include "util/u_math.h"
 #include "vk_descriptor_update_template.h"
 #include "vk_format.h"
 #include "vk_log.h"
@@ -109,7 +111,7 @@ write_sampler(const struct pvr_descriptor_set *set,
    memcpy(desc_mapping, &sampler_desc, sizeof(sampler_desc));
 }
 
-/* PVR_DEBUG=pass_log: which bindings hold an imported (dma-buf) or multi-planar image (pvr_pass_log.h) */
+/* PVR_DEBUG=pass_log: which bindings hold sampled images and their layout/ext census (pvr_pass_log.h) */
 static void
 pvr_pass_log_note_image(const struct pvr_descriptor_set *cset,
                         const struct pvr_descriptor_set_layout_binding *binding,
@@ -117,18 +119,49 @@ pvr_pass_log_note_image(const struct pvr_descriptor_set *cset,
 {
    struct pvr_descriptor_set *set = (struct pvr_descriptor_set *)cset;
    const ptrdiff_t b = binding - set->layout->bindings;
-   bool ext = false;
+   bool ext = false, tex = false, lin = false, lin_pot = false, lin_big = false;
 
    if (b < 0 || b >= 64)
       return;
    if (image_info && image_info->imageView != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(pvr_image_view, iv, image_info->imageView);
-      ext = iv->vk.image->external_handle_types || vk_format_get_plane_count(iv->vk.image->format) > 1;
+      const struct pvr_image *img = pvr_image_view_get_image(iv);
+      const uint32_t w = img->vk.extent.width;
+      const uint32_t h = img->vk.extent.height;
+      ext = img->vk.external_handle_types || vk_format_get_plane_count(img->vk.format) > 1;
+      tex = true;
+      lin = img->memlayout == PVR_MEMLAYOUT_LINEAR;
+      const bool pot = util_is_power_of_two_nonzero(w) && util_is_power_of_two_nonzero(h);
+      lin_pot = lin && pot && img->vk.mip_levels == 1 && !img->vk.external_handle_types;
+      lin_big = lin && (uint64_t)w * h >= 256 * 256;
+      if (pvr_pass_log_enabled() && pvr_pass_log_image_first(img)) {
+         pvr_pass_log_printf("T img=@%" PRIx64 " fmt=%s %ux%u levels=%u layers=%u layout=%s usage=%" PRIx64 " ext=%u",
+                             img->dev_addr.addr, pvr_pass_log_format(img->vk.format), w, h,
+                             img->vk.mip_levels, img->vk.array_layers, lin ? "lin" : "twd",
+                             (uint64_t)img->vk.usage, (unsigned)ext);
+      }
    }
+   const uint64_t bit = BITFIELD64_BIT(b);
    if (ext)
-      set->pass_log_ext |= BITFIELD64_BIT(b);
+      set->pass_log_ext |= bit;
    else
-      set->pass_log_ext &= ~BITFIELD64_BIT(b);
+      set->pass_log_ext &= ~bit;
+   if (tex)
+      set->pass_log_tex |= bit;
+   else
+      set->pass_log_tex &= ~bit;
+   if (lin)
+      set->pass_log_lin |= bit;
+   else
+      set->pass_log_lin &= ~bit;
+   if (lin_pot)
+      set->pass_log_lin_pot |= bit;
+   else
+      set->pass_log_lin_pot &= ~bit;
+   if (lin_big)
+      set->pass_log_lin_big |= bit;
+   else
+      set->pass_log_lin_big &= ~bit;
 }
 
 static void
@@ -506,6 +539,18 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
 
             memcpy(dst_desc_mapping, src_desc_mapping, src_binding->stride);
          }
+      }
+      if (pvr_pass_log_enabled() && copy->descriptorCount > 0 &&
+          copy->srcBinding < 64 && copy->dstBinding < 64) {
+         const uint64_t sbit = BITFIELD64_BIT(copy->srcBinding);
+         const uint64_t dbit = BITFIELD64_BIT(copy->dstBinding);
+         dst_set->pass_log_ext = (dst_set->pass_log_ext & ~dbit) | ((src_set->pass_log_ext & sbit) ? dbit : 0);
+         dst_set->pass_log_tex = (dst_set->pass_log_tex & ~dbit) | ((src_set->pass_log_tex & sbit) ? dbit : 0);
+         dst_set->pass_log_lin = (dst_set->pass_log_lin & ~dbit) | ((src_set->pass_log_lin & sbit) ? dbit : 0);
+         dst_set->pass_log_lin_pot =
+            (dst_set->pass_log_lin_pot & ~dbit) | ((src_set->pass_log_lin_pot & sbit) ? dbit : 0);
+         dst_set->pass_log_lin_big =
+            (dst_set->pass_log_lin_big & ~dbit) | ((src_set->pass_log_lin_big & sbit) ? dbit : 0);
       }
    }
 }
