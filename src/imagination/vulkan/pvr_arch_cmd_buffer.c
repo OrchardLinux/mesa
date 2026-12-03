@@ -5664,6 +5664,21 @@ static bool g9p_merge_compatible(const struct pvr_cmd_buffer *cmd_buffer, const 
        info->layerCount != state->g9p_merge.layers || info->viewMask != state->g9p_merge.view_mask ||
        info->colorAttachmentCount > state->g9p_merge.color_count)
       return false;
+   /*
+    * Every colour attachment of the open render in the new one too: draws of a
+    * render without it ran in the open render and wrote it (eglcoverage's draw
+    * into a framebuffer with the depth buffer alone, after a clear of colour
+    * and depth: the clear's render took the draw, which coloured the target)
+    */
+   for (uint32_t i = 0; i < state->g9p_merge.color_count; i++) {
+      if (!state->g9p_merge.color[i].image)
+         continue;
+      if (i >= info->colorAttachmentCount)
+         return false;
+      g9p_merge_attachment(&info->pColorAttachments[i], &image, &level, &layer);
+      if (!image)
+         return false;
+   }
    for (uint32_t i = 0; i < info->colorAttachmentCount; i++) {
       const VkRenderingAttachmentInfo *a = &info->pColorAttachments[i];
 
