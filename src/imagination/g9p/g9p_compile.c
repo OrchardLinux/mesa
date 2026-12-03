@@ -5258,6 +5258,79 @@ lower_image_packed_load(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+/*
+ * textureGather (tg4) of 2D textures and arrays: the four texels of the
+ * bilinear footprint, each sampled at its centre at level 0, in the order
+ * (i0, j1), (i1, j1), (i1, j0), (i0, j0). The sampler's wrap applies to
+ * texels outside the level, a linear filter at a texel's centre reads that
+ * texel alone, and a shadow sampler compares each one.
+ */
+static bool
+lower_tg4(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   static const int corner[4][2] = { { 0, 1 }, { 1, 1 }, { 1, 0 }, { 0, 0 } };
+   const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   const int oi = nir_tex_instr_src_index(tex, nir_tex_src_offset);
+
+   if (tex->op != nir_texop_tg4 || tex->sampler_dim != GLSL_SAMPLER_DIM_2D || ci < 0)
+      return false;
+   b->cursor = nir_before_instr(&tex->instr);
+
+   nir_def *coord = tex->src[ci].src.ssa;
+   nir_def *size = nir_i2f32(b, nir_get_texture_size(b, tex));
+   nir_def *x = nir_fadd_imm(b, nir_fmul(b, nir_channel(b, coord, 0), nir_channel(b, size, 0)), -0.5);
+   nir_def *y = nir_fadd_imm(b, nir_fmul(b, nir_channel(b, coord, 1), nir_channel(b, size, 1)), -0.5);
+   nir_def *i0 = nir_ffloor(b, x), *j0 = nir_ffloor(b, y);
+   nir_def *texel[4];
+
+   if (oi >= 0) {
+      nir_def *off = nir_i2f32(b, tex->src[oi].src.ssa);
+
+      i0 = nir_fadd(b, i0, nir_channel(b, off, 0));
+      j0 = nir_fadd(b, j0, nir_channel(b, off, 1));
+   }
+   for (unsigned k = 0; k < 4; k++) {
+      int di = corner[k][0], dj = corner[k][1];
+      unsigned n = 0;
+
+      if (nir_tex_instr_has_explicit_tg4_offsets(tex)) {
+         /* textureGatherOffsets: each texel's own footprint, its (i0, j0) */
+         di = tex->tg4_offsets[k][0];
+         dj = tex->tg4_offsets[k][1];
+      }
+
+      nir_def *cx = nir_fdiv(b, nir_fadd_imm(b, i0, di + 0.5), nir_channel(b, size, 0));
+      nir_def *cy = nir_fdiv(b, nir_fadd_imm(b, j0, dj + 0.5), nir_channel(b, size, 1));
+      nir_def *comps[3] = { cx, cy, tex->is_array ? nir_channel(b, coord, 2) : NULL };
+      nir_tex_instr *s = nir_tex_instr_create(b->shader, tex->num_srcs + 1);
+
+      for (unsigned i = 0; i < tex->num_srcs; i++) {
+         if (tex->src[i].src_type == nir_tex_src_coord || tex->src[i].src_type == nir_tex_src_offset)
+            continue;
+         s->src[n].src_type = tex->src[i].src_type;
+         s->src[n++].src = nir_src_for_ssa(tex->src[i].src.ssa);
+      }
+      s->src[n].src_type = nir_tex_src_coord;
+      s->src[n++].src = nir_src_for_ssa(nir_vec(b, comps, tex->is_array ? 3 : 2));
+      s->src[n].src_type = nir_tex_src_lod;
+      s->src[n++].src = nir_src_for_ssa(nir_imm_float(b, 0.0f));
+      s->num_srcs = n;
+      s->op = nir_texop_txl;
+      s->sampler_dim = tex->sampler_dim;
+      s->is_array = tex->is_array;
+      s->is_shadow = tex->is_shadow;
+      s->coord_components = tex->is_array ? 3 : 2;
+      s->dest_type = tex->dest_type;
+      s->texture_index = tex->texture_index;
+      s->sampler_index = tex->sampler_index;
+      nir_def_init(&s->instr, &s->def, 4, tex->def.bit_size);
+      nir_builder_instr_insert(b, &s->instr);
+      texel[k] = nir_channel(b, &s->def, tex->is_shadow ? 0 : tex->component);
+   }
+   nir_def_replace(&tex->def, nir_vec(b, texel, 4));
+   return true;
+}
+
 static bool
 lower_txf(nir_builder *b, nir_tex_instr *tex, void *data)
 {
@@ -5420,6 +5493,8 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
 
    /* texture2DProj */
    {
+      if (!out->a9)
+         NIR_PASS(_, nir, nir_shader_tex_pass, lower_tg4, nir_metadata_control_flow, NULL);
       const nir_lower_tex_options tex = {
          .lower_txp = ~0u,
          .lower_txs_lod = true,
