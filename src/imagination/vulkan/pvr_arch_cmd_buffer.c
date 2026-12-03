@@ -207,6 +207,7 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
 
          util_dynarray_fini(&sub_cmd->gfx.sec_query_indices);
          util_dynarray_fini(&sub_cmd->gfx.g9p_realigns);
+         util_dynarray_fini(&sub_cmd->gfx.g9p_indirects);
          util_dynarray_fini(&sub_cmd->gfx.g9p_fills);
          util_dynarray_fini(&sub_cmd->gfx.g9p_view_kicks);
          util_dynarray_foreach (&sub_cmd->gfx.g9p_view_bos, struct pvr_bo *, bo)
@@ -3093,6 +3094,7 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
 
       sub_cmd->gfx.sec_query_indices = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.g9p_realigns = UTIL_DYNARRAY_INIT;
+      sub_cmd->gfx.g9p_indirects = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.g9p_fills = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.g9p_view_kicks = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.g9p_view_bos = UTIL_DYNARRAY_INIT;
@@ -9983,6 +9985,56 @@ end_cmd_draw_indexed:
    PVR_TRACE_END_DRAW(cmd_buffer);
 }
 
+/*
+ * G9P: indirect draws, each recorded with its words filled from its
+ * arguments when the job is submitted (g9p_patch_indirect_draws()): the
+ * arguments are read by the CPU, which waits first for a GPU job that may
+ * have written them
+ */
+static void
+g9p_draw_indirect(struct pvr_cmd_buffer *cmd_buffer, struct pvr_buffer *buffer,
+                  VkDeviceSize offset, uint32_t count, uint32_t stride, bool indexed)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const unsigned size = indexed ? sizeof(VkDrawIndexedIndirectCommand)
+                                 : sizeof(VkDrawIndirectCommand);
+   VkResult result;
+
+   if (!state->gfx_pipeline || !count)
+      return;
+   result = pvr_flush_push_descriptors(cmd_buffer, &state->gfx_desc_state);
+   for (uint32_t i = 0; i < count && result == VK_SUCCESS; i++) {
+      const uint64_t at = offset + (uint64_t)i * stride;
+      const uint8_t *args =
+         at + size <= buffer->vk.size
+            ? PVR_PER_ARCH(g9p_cpu_addr)(cmd_buffer->device, buffer->dev_addr.addr + at)
+            : NULL;
+      struct pvr_g9p_draw draw = {
+         .indexed = indexed,
+         .count = 1,
+         .instances = 1,
+         .indirect = args,
+         .indirect_buffer = buffer,
+      };
+
+      if (!args) {
+         result = g9p_feature_error(cmd_buffer, "G9P: indirect draw arguments the CPU cannot read");
+         break;
+      }
+      if (indexed) {
+         const struct pvr_buffer *ib = state->index_buffer_binding.buffer;
+
+         draw.index_size = vk_index_type_to_bytes(state->index_buffer_binding.type);
+         draw.index_addr = ib->dev_addr.addr + state->index_buffer_binding.offset;
+         draw.index_end = ib->dev_addr.addr + ib->vk.size;
+      }
+      state->draw_state.base_instance = 0;
+      result = pvr_arch_g9p_cmd_draw(cmd_buffer, &draw);
+   }
+   if (result != VK_SUCCESS)
+      vk_command_buffer_set_error(&cmd_buffer->vk, result);
+}
+
 void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
                                           VkBuffer _buffer,
                                           VkDeviceSize offset,
@@ -10005,6 +10057,10 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDEXED_INDIRECT);
    PVR_G5P_HOOK(g5p_indexed_indirect)
+   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
+      g9p_draw_indirect(cmd_buffer, buffer, offset, drawCount, stride, true);
+      goto end_cmd_draw_indexed_indirect;
+   }
    pvr_update_draw_state(state, &draw_state);
 
    result = pvr_validate_draw_state(cmd_buffer);
@@ -10049,6 +10105,10 @@ void PVR_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer,
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDIRECT);
    PVR_G5P_HOOK(g5p_indirect)
+   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
+      g9p_draw_indirect(cmd_buffer, buffer, offset, drawCount, stride, false);
+      goto end_cmd_draw_indirect;
+   }
    pvr_update_draw_state(state, &draw_state);
 
    result = pvr_validate_draw_state(cmd_buffer);

@@ -1765,6 +1765,72 @@ binding_needs_copy(const struct pvr_vertex_binding *vb, uint32_t stride)
  */
 /* struct g9p_realign: pvr_g9p.h (G5P's draws queue them too) */
 
+/*
+ * An indirect draw's words from its arguments: the index list's address
+ * from firstIndex, the counts (indices past the index buffer not drawn, as
+ * a direct draw), the first vertex or vertex offset, and the first
+ * instance. A draw of no instances gets a count of 0, which draws nothing
+ * (measured, points too).
+ */
+static void
+patch_indirect(const struct g9p_indirect *p)
+{
+   uint32_t count, instances, offset, first_instance;
+   uint32_t *w = p->words;
+
+   if (!w)
+      return;
+   if (p->indexed) {
+      VkDrawIndexedIndirectCommand c;
+
+      memcpy(&c, p->args, sizeof(c));
+      const uint64_t in_buffer = (p->index_end - p->index_addr) / p->index_size;
+      const uint64_t addr = p->index_addr + (uint64_t)c.firstIndex * p->index_size;
+
+      count = c.firstIndex < in_buffer ? MIN2(c.indexCount, in_buffer - c.firstIndex) : 0;
+      instances = c.instanceCount;
+      offset = c.vertexOffset;
+      first_instance = c.firstInstance;
+      w[0] = (w[0] & ~0xffu) | (uint32_t)(addr >> 32);
+      w[1] = (uint32_t)addr;
+      w += 2;
+   } else {
+      VkDrawIndirectCommand c;
+
+      memcpy(&c, p->args, sizeof(c));
+      count = c.vertexCount;
+      instances = c.instanceCount;
+      offset = c.firstVertex;
+      first_instance = c.firstInstance;
+      w += 1;
+   }
+   if (!instances)
+      count = 0;
+   w[0] = count;
+   w[1] = MAX2(instances, 1) - 1;
+   w[2] = offset;
+   if (p->first_instance)
+      *p->first_instance = first_instance;
+}
+
+void
+PVR_PER_ARCH(g9p_patch_indirect_draws)(struct pvr_sub_cmd_gfx *sub_cmd)
+{
+   util_dynarray_foreach (&sub_cmd->g9p_indirects, struct g9p_indirect, p)
+      patch_indirect(p);
+}
+
+/* As g9p_realign_needs_wait(): arguments a GPU job before may have written */
+bool
+PVR_PER_ARCH(g9p_indirect_needs_wait)(const struct pvr_sub_cmd_gfx *sub_cmd)
+{
+   util_dynarray_foreach (&sub_cmd->g9p_indirects, struct g9p_indirect, p) {
+      if (p->buffer && p->buffer->g9p_gpu_written)
+         return true;
+   }
+   return false;
+}
+
 static void
 realign_copy(const struct g9p_realign *r)
 {
@@ -2194,6 +2260,8 @@ struct g9p_draw_programs {
    /* the depth test (a depth attachment and the test enabled), its write and compare op */
    bool depth_test, depth_write;
    VkCompareOp depth_compare;
+   /* an indirect draw: the vertex shader's G9P_DRAW_PARAMS slot, filled at submission */
+   uint32_t *first_instance;
 };
 
 /*
@@ -2565,6 +2633,11 @@ g9p_cmd_draw_now(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_draw *d
    result = upload_vs_uniforms(cmd_buffer, state, &dma, &vs_block);
    if (result != VK_SUCCESS)
       return result;
+   /* the addresses come first in the uploaded block, two dwords each */
+   for (unsigned k = 0; draw->indirect && vs_block && k < state->num_buffers; k++) {
+      if (state->buffers[k].set == G9P_DRAW_PARAMS)
+         dp.first_instance = (uint32_t *)vs_block + 2 * k;
+   }
    if (state->has_xfb) {
       result = xfb_draw(cmd_buffer, state, draw, vs_block, false);
       if (result != VK_SUCCESS)
@@ -2978,11 +3051,37 @@ emit_draw(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics_state
                (draw->indexed ? util_logbase2(draw->index_size) : 2u) << 17;
       if (draw->indexed)
          w[n++] = (uint32_t)draw->index_addr;
+      const unsigned list = n;
+
       w[n++] = draw->count;
       w[n++] = MAX2(draw->instances, 1) - 1;
       w[n++] = draw->offset;
       w[n++] = 0xaa;
-      emit_words(csb, w, n);
+      if (draw->indirect) {
+         uint32_t *dst = pvr_arch_csb_alloc_dwords(csb, n);
+         const struct g9p_indirect ind = {
+            .words = dst ? dst + list - (draw->indexed ? 2 : 1) : NULL,
+            .first_instance = dp->first_instance,
+            .args = draw->indirect,
+            .buffer = draw->indirect_buffer,
+            .index_addr = draw->index_addr,
+            .index_end = draw->index_end,
+            .index_size = draw->index_size,
+            .indexed = draw->indexed,
+         };
+
+         if (!dst)
+            return csb->status;
+         memcpy(dst, w, 4 * n);
+         /* a secondary's render joins its primary's job: filled now */
+         if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)
+            patch_indirect(&ind);
+         else
+            util_dynarray_append_typed(&cs->current_sub_cmd->gfx.g9p_indirects,
+                                       struct g9p_indirect, ind);
+      } else {
+         emit_words(csb, w, n);
+      }
    }
    /*
     * Multiview: where this draw's kick word ended up (the whole draw sits in the current

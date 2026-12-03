@@ -17,6 +17,7 @@
 #include "util/log.h"
 #include "vk_log.h"
 
+struct pvr_buffer;
 struct pvr_cmd_buffer;
 struct pvr_compute_pipeline;
 struct pvr_device;
@@ -51,6 +52,25 @@ struct pvr_g9p_draw {
    uint64_t index_addr;
    unsigned index_size;
    uint32_t count, instances, offset;
+   /* an indirect draw: its arguments (CPU), from @indirect_buffer; the index buffer's end */
+   const uint8_t *indirect;
+   struct pvr_buffer *indirect_buffer;
+   uint64_t index_end;
+};
+
+/*
+ * An indirect draw's INDEX_LIST, filled from its arguments when its job is
+ * submitted (pvr_arch_g9p_gfx.c): the A10's VDM is given the counts in its
+ * words
+ */
+struct g9p_indirect {
+   uint32_t *words;          /* INDEX_LIST's first word */
+   uint32_t *first_instance; /* the vertex shader's G9P_DRAW_PARAMS slot, or NULL */
+   const uint8_t *args;
+   struct pvr_buffer *buffer; /* where the arguments are, if the GPU may write them */
+   uint64_t index_addr, index_end;
+   unsigned index_size;
+   bool indexed;
 };
 
 #ifdef PVR_PER_ARCH
@@ -67,6 +87,10 @@ uint8_t *PVR_PER_ARCH(g9p_cpu_addr)(struct pvr_device *device, uint64_t addr);
 struct pvr_sub_cmd_gfx;
 void PVR_PER_ARCH(g9p_run_fills)(struct pvr_device *device, struct pvr_sub_cmd_gfx *sub_cmd);
 void PVR_PER_ARCH(g9p_device_finish)(struct pvr_device *device);
+
+/* Fill a render's indirect draws from their arguments; before its job is submitted */
+void PVR_PER_ARCH(g9p_patch_indirect_draws)(struct pvr_sub_cmd_gfx *sub_cmd);
+bool PVR_PER_ARCH(g9p_indirect_needs_wait)(const struct pvr_sub_cmd_gfx *sub_cmd);
 
 /* Copy a render's unaligned vertex bindings; before its job is submitted */
 void PVR_PER_ARCH(g9p_realign_vertex_bindings)(struct pvr_sub_cmd_gfx *sub_cmd);

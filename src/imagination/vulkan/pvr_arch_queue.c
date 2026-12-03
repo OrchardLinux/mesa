@@ -648,6 +648,18 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
    const pvr_dev_addr_t ds_addr = sub_cmd->job.ds.addr;
    PVR_G5P_HOOK(xfb_before_job, device, cmd_buffer, sub_cmd)
 
+   if (util_dynarray_num_elements(&sub_cmd->g9p_indirects, char)) {
+      struct vk_sync *wait = queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM];
+
+      if (wait && PVR_PER_ARCH(g9p_indirect_needs_wait)(sub_cmd)) {
+         VkResult result = vk_sync_wait(&device->vk, wait, 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+
+         if (result != VK_SUCCESS)
+            return result;
+      }
+      PVR_PER_ARCH(g9p_patch_indirect_draws)(sub_cmd);
+   }
+
    if (util_dynarray_num_elements(&sub_cmd->g9p_realigns, char)) {
       struct vk_sync *wait = queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM];
 
