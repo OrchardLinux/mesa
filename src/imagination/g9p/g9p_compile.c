@@ -28,6 +28,7 @@
 #include "compiler/spirv/nir_spirv.h"
 #include "util/bitset.h"
 #include "util/ralloc.h"
+#include "pvr_limits.h"
 #include "util/u_math.h"
 
 #include <vulkan/vulkan_core.h>
@@ -5328,6 +5329,12 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
       NIR_PASS(_, nir, nir_shader_instructions_pass, lower_half_packing, nir_metadata_control_flow,
                (void *)(uintptr_t)(out->a9 && stage == MESA_SHADER_COMPUTE));
    }
+   /*
+    * gl_PointSize in the advertised range: the hardware's size field is 9
+    * bits (measured: 512 drew nothing and 1000 drew 488 pixels wide)
+    */
+   if (stage == MESA_SHADER_VERTEX)
+      NIR_PASS(_, nir, nir_lower_point_size, PVR_POINT_SIZE_RANGE_MIN, PVR_POINT_SIZE_RANGE_MAX);
    /* integer division through floats: no such instruction (GLSL ES 1.00 int and ivec /) */
    {
       const nir_lower_idiv_options idiv = { .allow_fp16 = false };
