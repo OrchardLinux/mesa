@@ -161,6 +161,8 @@ struct g9p_target {
    uint8_t write_mask;
    /* past what a pixel holds: the program writes it to memory */
    bool overflow;
+   /* R5G6B5: the PBE keeps floor(v * 2^bits), the shader rounds for it (lower_rgb565_output()) */
+   bool rgb565;
 };
 
 struct g9p_shader {

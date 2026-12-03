@@ -4639,8 +4639,54 @@ lower_fb_fetch_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       comps[i] = nir_bcsel(b, low, nir_imm_int(b, 0),
                            nir_bcsel(b, nir_uge_imm(b, h, 0x3c00),
                                      nir_imm_int(b, 0x3f800000), bits));
+      /* R5G6B5: the level lower_rgb565_output() wrote, as the stored value */
+      if (out->targets[read_target].rgb565 && k < 3) {
+         const unsigned scale = k == 1 ? 64 : 32;
+
+         comps[i] = nir_fmul_imm(b, nir_fmin(b, nir_ffloor(b, nir_fmul_imm(b, comps[i], scale)),
+                                             nir_imm_float(b, scale - 1)),
+                                 1.0 / (scale - 1));
+      }
    }
    nir_def_replace(&intr->def, nir_vec(b, comps, intr->def.num_components));
+   return true;
+}
+
+/*
+ * R5G6B5 targets: the PBE stores floor(v * 2^bits) of each channel (measured: a
+ * 0-255 ramp blitted from RGBA8 took the top bits, a level low for 52 of 256
+ * values in 5 bits and 42 in 6). The shader writes the middle of the level
+ * nearest to v instead, (round(v * m) + 0.5) / 2^bits, which that keeps.
+ */
+static bool
+lower_rgb565_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct g9p_target *targets = data;
+
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+   const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   const unsigned t = sem.location == FRAG_RESULT_COLOR ? 0 : sem.location - FRAG_RESULT_DATA0;
+
+   if ((sem.location != FRAG_RESULT_COLOR && sem.location < FRAG_RESULT_DATA0) ||
+       t >= G9P_MAX_TARGETS || !targets[t].rgb565 || intr->src[0].ssa->bit_size != 32)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *v = intr->src[0].ssa;
+   nir_def *comps[4];
+
+   for (unsigned i = 0; i < v->num_components; i++) {
+      const unsigned k = nir_intrinsic_component(intr) + i;
+      const unsigned scale = k == 1 ? 64 : 32;
+
+      comps[i] = nir_channel(b, v, i);
+      if (k < 3) {
+         nir_def *level = nir_ffloor(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_fsat(b, comps[i]), scale - 1), 0.5));
+
+         comps[i] = nir_fmul_imm(b, nir_fadd_imm(b, level, 0.5), 1.0 / scale);
+      }
+   }
+   nir_src_rewrite(&intr->src[0], nir_vec(b, comps, v->num_components));
    return true;
 }
 
@@ -6600,7 +6646,7 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
    out->native_blend = out->native_blend_kind != G9P_BLEND_NONE &&
                        out->output == G9P_OUTPUT_HALF2 &&
                        !out->output_float && !targets[1].present && !targets[2].present &&
-                       !targets[3].present && !getenv("G9P_NO_NATIVE_BLEND");
+                       !targets[3].present && !targets[0].rgb565 && !getenv("G9P_NO_NATIVE_BLEND");
    if (blend && !out->native_blend && getenv("G9P_PASSLOG")) {
       const nir_lower_blend_rt *rt = &blend->rt[0];
 
@@ -6615,6 +6661,8 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_blend_constant,
                nir_metadata_control_flow, NULL);
    }
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_rgb565_output, nir_metadata_control_flow,
+            (void *)targets);
    out->uses_fbfetch = nir->info.fs.uses_fbfetch_output || out->native_blend;
    /*
     * With a depth/stencil attachment the discards stay: a select keeps the
