@@ -6,6 +6,7 @@
  * of the pco/Rogue paths.
  */
 
+#include <inttypes.h>
 #include <string.h>
 
 #include "vk_pipeline.h"
@@ -238,6 +239,7 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
    state->uses_workgroup_id = shader.uses_workgroup_id;
    memcpy(state->local_size, shader.local_size, sizeof(state->local_size));
    state->shared_size = shader.shared_size;
+   state->shared_spill_stride = shader.shared_spill_stride;
 
 out:
    ralloc_free(mem_ctx);
@@ -318,10 +320,48 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
    VkResult result;
 
    /*
+    * Shared variables in memory (a9_spill_shared(): a shader with atomics on them):
+    * a region of the pipeline's stride per workgroup, for this dispatch
+    */
+   struct pvr_bo *shared_spill = NULL;
+
+   if (state->shared_spill_stride) {
+      const uint64_t groups = (uint64_t)group_count[0] * group_count[1] * group_count[2];
+      struct pvr_suballoc_bo *owner;
+
+      if (groups > (64u << 20) / state->shared_spill_stride)
+         return vk_errorf(cmd_buffer, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                          "G9P: %" PRIu64 " workgroups of %u bytes of shared variables in memory",
+                          groups, state->shared_spill_stride);
+      owner = vk_zalloc(&cmd_buffer->device->vk.alloc, sizeof(*owner), 8,
+                        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!owner)
+         return vk_error(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
+      result = pvr_bo_alloc(cmd_buffer->device, cmd_buffer->device->heaps.general_heap,
+                            groups * state->shared_spill_stride, 64, PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+                            &shared_spill);
+      if (result != VK_SUCCESS) {
+         vk_free(&cmd_buffer->device->vk.alloc, owner);
+         return result;
+      }
+      /* freed with the command buffer's uploads (pvr_arch_g5p_compute.c does the same) */
+      owner->allocator = pvr_cmd_suballocator(cmd_buffer->device, &cmd_buffer->device->suballoc_general);
+      owner->bo = shared_spill;
+      owner->dev_addr = shared_spill->vma->dev_addr;
+      owner->size = groups * state->shared_spill_stride;
+      list_add(&owner->link, &cmd_buffer->bo_list);
+   }
+
+   /*
     * Values the DMA copies that are not in descriptor memory: the
     * push-constant buffer's address and the thread count.
     */
    for (unsigned k = 0; k < n; k++) {
+      if (state->buffers[k].set == G9P_SHARED_SPILL) {
+         uniforms[2 * k] = shared_spill ? shared_spill->vma->dev_addr.addr : 0;
+         uniforms[2 * k + 1] = shared_spill ? shared_spill->vma->dev_addr.addr >> 32 : 0;
+         from_uniforms[k] = true;
+      }
       if (state->buffers[k].set == G9P_NUM_WORKGROUPS) {
          /* gl_NumWorkGroups: x and y in binding 0's slot, z in binding 1's */
          uniforms[2 * k] = group_count[state->buffers[k].binding ? 2 : 0];

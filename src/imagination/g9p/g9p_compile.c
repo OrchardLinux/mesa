@@ -6523,6 +6523,8 @@ lower_storage_image(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+static bool a9_spill_shared(nir_builder *b, nir_intrinsic_instr *in, void *data);
+
 /*
  * A workgroup barrier of a group of more than one task. The tasks of a group
  * run apart, so the barrier the hardware does (a wait for memory) left
@@ -6609,6 +6611,28 @@ g9p_compile_compute(nir_shader *nir, struct g9p_shader *out, void *mem_ctx)
                               "or 32 bits, or of an image array by a computed index");
       NIR_PASS(_, nir, nir_opt_dce);
       NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_image, NULL);
+   }
+   /*
+    * Atomics on shared variables: the A10 has none for its shared memory, so such a
+    * shader keeps its shared variables in memory, a region per workgroup, where the
+    * storage-buffer atomics work (a9_spill_shared(), as the A9's go past its size)
+    */
+   {
+      bool shared_atomics = false;
+
+      nir_foreach_function_impl (impl, nir)
+         nir_foreach_block (block, impl)
+            nir_foreach_instr (instr, block)
+               if (instr->type == nir_instr_type_intrinsic &&
+                   (nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_shared_atomic ||
+                    nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_shared_atomic_swap))
+                  shared_atomics = true;
+      if (shared_atomics && nir->info.shared_size) {
+         out->shared_spill_stride = ALIGN_POT(nir->info.shared_size, 64);
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, a9_spill_shared, nir_metadata_control_flow,
+                  &out->shared_spill_stride);
+         nir->info.shared_size = 0;
+      }
    }
    {
       const unsigned threads = nir->info.workgroup_size[0] * nir->info.workgroup_size[1] *
