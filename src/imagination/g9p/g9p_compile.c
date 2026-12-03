@@ -5021,40 +5021,68 @@ rematerialize_loads(nir_shader *nir, bool every_use)
  * operands with a fixed index: a load at a computed offset becomes a chain of
  * selects over the offsets it can have (GL's uniform arrays indexed in a loop)
  */
+/* A dword of a fragment shader's buffer at a constant offset (the common store) */
+static nir_def *
+ubo_dword(nir_builder *b, nir_intrinsic_instr *intr, unsigned at)
+{
+   return nir_load_ubo(b, 1, 32, intr->src[0].ssa, nir_imm_int(b, at), .align_mul = 4,
+                       .align_offset = 0, .range_base = nir_intrinsic_range_base(intr),
+                       .range = nir_intrinsic_range(intr));
+}
+
+/*
+ * Entries @lo .. @lo + @size - 1 of @count, at @first + @step x entry,
+ * chosen by the bits of @j below @size: a binary tree built depth first, so
+ * a few partial results are live at once. Entries past @count read entry 0.
+ */
+static nir_def *
+ubo_select_tree(nir_builder *b, nir_intrinsic_instr *intr, nir_def *j, unsigned lo,
+                unsigned size, unsigned count, unsigned first, unsigned step)
+{
+   if (size == 1)
+      return ubo_dword(b, intr, first + step * (lo < count ? lo : 0));
+
+   nir_def *low = ubo_select_tree(b, intr, j, lo, size / 2, count, first, step);
+   nir_def *high = ubo_select_tree(b, intr, j, lo + size / 2, size / 2, count, first, step);
+
+   return nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, j, size / 2), 0), high, low);
+}
+
+/*
+ * A fragment shader reads its buffers from the common store, as uniform
+ * operands with a fixed index: a load at a computed offset becomes a
+ * selection among the dwords it can reach, those its alignment allows
+ * (one component of a vec4 array: every fourth), by the bits of its entry
+ * number. An offset past them reads the same component of the buffer's
+ * first vec4, as robust access gives the vector loads of other stages.
+ */
 static bool
 lower_dynamic_ubo_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   nir_def *value;
-   unsigned n;
-
    if (intr->intrinsic != nir_intrinsic_load_ubo || nir_src_is_const(intr->src[1]) ||
        intr->def.num_components != 1 || intr->def.bit_size != 32)
       return false;
-   n = MIN2(nir_intrinsic_range(intr) / 4, G9P_FS_BUF_DWORDS);
+
+   const unsigned end = nir_intrinsic_range_base(intr) +
+                        4 * MIN2(nir_intrinsic_range(intr) / 4, G9P_FS_BUF_DWORDS);
+   const unsigned step = MAX2(nir_intrinsic_align_mul(intr), 4);
+   const unsigned phase = nir_intrinsic_align_offset(intr) % step;
+   /* the first reachable dword at or after the range's start */
+   const unsigned first = phase + ALIGN_POT(MAX2(nir_intrinsic_range_base(intr), phase) - phase, step);
+   const unsigned count = end > first ? DIV_ROUND_UP(end - first, step) : 1;
+
    b->cursor = nir_before_instr(&intr->instr);
-   /*
-    * An offset past them reads the same component of the buffer's first
-    * vec4, as robust access gives the vector loads of other stages
-    */
-   value = nir_load_ubo(b, 1, 32, intr->src[0].ssa, nir_imm_int(b, 0), .align_mul = 4,
-                        .align_offset = 0, .range_base = 0, .range = 16);
-   for (unsigned c = 1; c < 4; c++) {
-      nir_def *first = nir_load_ubo(b, 1, 32, intr->src[0].ssa, nir_imm_int(b, 4 * c),
-                                    .align_mul = 4, .align_offset = 0, .range_base = 0,
-                                    .range = 16);
+   /* the entry: an offset below the first wraps past count */
+   nir_def *j = nir_udiv_imm(b, nir_iadd_imm(b, intr->src[1].ssa, -(int)first), step);
+   nir_def *value = ubo_select_tree(b, intr, j, 0, util_next_power_of_two(count), count, first, step);
 
-      value = nir_bcsel(b, nir_ieq_imm(b, nir_iand_imm(b, intr->src[1].ssa, 12), 4 * c), first,
-                        value);
-   }
-   for (unsigned k = 0; k < n; k++) {
-      const unsigned at = nir_intrinsic_range_base(intr) + 4 * k;
-      nir_def *load = nir_load_ubo(b, 1, 32, intr->src[0].ssa, nir_imm_int(b, at),
-                                   .align_mul = 4, .align_offset = 0,
-                                   .range_base = nir_intrinsic_range_base(intr),
-                                   .range = nir_intrinsic_range(intr));
+   /* past them: the same component of the first vec4, whatever the alignment says */
+   nir_def *oob = ubo_dword(b, intr, nir_intrinsic_range_base(intr));
 
-      value = nir_bcsel(b, nir_ieq_imm(b, intr->src[1].ssa, at), load, value);
-   }
+   for (unsigned c = 1; c < 4; c++)
+      oob = nir_bcsel(b, nir_ieq_imm(b, nir_iand_imm(b, intr->src[1].ssa, 12), 4 * c),
+                      ubo_dword(b, intr, nir_intrinsic_range_base(intr) + 4 * c), oob);
+   value = nir_bcsel(b, nir_ult_imm(b, j, count), value, oob);
    nir_def_replace(&intr->def, value);
    return true;
 }
@@ -5619,6 +5647,8 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
       optimize(nir);
    }
    if (stage == MESA_SHADER_FRAGMENT) {
+      /* the alignments the offsets prove: the dwords a computed offset can reach */
+      NIR_PASS(_, nir, nir_opt_load_store_update_alignments);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_dynamic_ubo_instr,
                nir_metadata_control_flow, NULL);
       optimize(nir);
