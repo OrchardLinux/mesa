@@ -26,6 +26,31 @@
 #define G9P_BINDING_ELEMENT_SHIFT 8
 /* On a slot's binding: the buffer's size (the descriptor's dword 2), not its address */
 #define G9P_BINDING_SIZE (1u << 30)
+/*
+ * On a slot's binding: the address of the descriptor itself, for a storage
+ * image's record (struct g9p_storage_image)
+ */
+#define G9P_BINDING_DESCRIPTOR (1u << 29)
+#define G9P_BINDING_FLAGS (G9P_BINDING_SIZE | G9P_BINDING_DESCRIPTOR)
+
+/*
+ * A10 compute storage images are read and written as memory
+ * (lower_storage_image()): their descriptor holds this record in place of
+ * texture state. The texels of the view's level and first layer, as the
+ * sampler lays them out. Twiddled, the low @bits bits of x and y are
+ * interleaved (y in bit 0) and the rest of the longer side follows, so a
+ * texel's index is col(x) + row(y) with disjoint bits. A linear image is the
+ * same with no interleaved bits and @row_bytes per row: texel
+ * col(x) * cpp + row(y) * row_bytes, with @row_bytes the texel size when
+ * twiddled.
+ */
+struct g9p_storage_image {
+   uint64_t base;
+   uint32_t bits;
+   uint32_t row_bytes;
+   uint32_t layer_stride;
+   uint32_t width, height, layers;
+};
 #define G9P_MAX_BUFFERS 40 /* 16 vertex bindings x address and stride, 4 capture buffers, uniforms */
 #define G9P_MAX_ATTRIBS 16
 /*

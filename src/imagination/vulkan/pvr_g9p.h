@@ -163,6 +163,9 @@ void PVR_PER_ARCH(g9p_xfb_free)(struct pvr_cmd_buffer *cmd_buffer);
 
 struct pvr_image_view;
 void PVR_PER_ARCH(g9p_pack_image_view)(const struct pvr_image_view *iview, uint64_t words[2]);
+struct g9p_storage_image;
+void PVR_PER_ARCH(g9p_storage_image_record)(const struct pvr_image_view *iview,
+                                            struct g9p_storage_image *rec);
 uint64_t PVR_PER_ARCH(g9p_pack_sampler)(const VkSamplerCreateInfo *info);
 
 struct pvr_sub_cmd_transfer;

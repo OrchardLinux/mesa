@@ -25,6 +25,7 @@
 #include "pvr_entrypoints.h"
 #include "pvr_free_list.h"
 #include "pvr_g9p.h"
+#include "pvr_image.h"
 #include "pvr_physical_device.h"
 #include "pvr_pipeline.h"
 
@@ -199,6 +200,41 @@ emit_record(struct pvr_csb *csb, const struct g9p_cdm_record *rec)
  * kernel, whose PDS program writes the workgroup ID into threadgroup words
  * 0-1 and kicks the USC.
  */
+/*
+ * A storage image view's record (struct g9p_storage_image): its level's
+ * texels from its first layer, the layer stride (a 3D image's slices are
+ * layers, pvr_image.c), and the twiddle box's shorter side, which the
+ * level's power-of-two physical extent gives (as the sampler and the
+ * transfers lay the texels out)
+ */
+void
+PVR_PER_ARCH(g9p_storage_image_record)(const struct pvr_image_view *iview,
+                                       struct g9p_storage_image *rec)
+{
+   const struct pvr_image *image = pvr_image_view_get_image(iview);
+   const struct pvr_image_plane *plane = pvr_single_plane_const(image);
+   const unsigned level = iview->vk.base_mip_level;
+   const bool is3d = iview->vk.view_type == VK_IMAGE_VIEW_TYPE_3D;
+
+   memset(rec, 0, sizeof(*rec));
+   rec->base = image->dev_addr.addr + plane->offset + plane->mip_levels[level].offset +
+               (is3d ? 0 : iview->vk.base_array_layer * plane->layer_size);
+   rec->layer_stride = plane->layer_size;
+   rec->width = iview->vk.extent.width;
+   rec->height = iview->vk.extent.height;
+   rec->layers = is3d ? iview->vk.extent.depth : iview->vk.layer_count;
+   if (image->memlayout == PVR_MEMLAYOUT_TWIDDLED ||
+       image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED) {
+      const uint32_t pw = u_minify(plane->physical_extent.width, level);
+      const uint32_t ph = u_minify(plane->physical_extent.height, level);
+
+      rec->bits = util_logbase2(util_next_power_of_two(MAX2(MIN2(pw, ph), 1)));
+      rec->row_bytes = vk_format_get_blocksize(iview->vk.format);
+   } else {
+      rec->row_bytes = plane->mip_levels[level].pitch;
+   }
+}
+
 VkResult
 PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
                                struct pvr_sub_cmd_compute *sub_cmd,
@@ -239,10 +275,26 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
          uniforms[2 * k] = pc->dev_addr.addr;
          uniforms[2 * k + 1] = pc->dev_addr.addr >> 32;
       }
-      if (state->buffers[k].set < PVR_MAX_DESCRIPTOR_SETS) {
+      if (state->buffers[k].set < PVR_MAX_DESCRIPTOR_SETS &&
+          (state->buffers[k].binding & G9P_BINDING_DESCRIPTOR)) {
+         /* a storage image's record: the descriptor's own address */
+         const struct pvr_descriptor_set *set = desc->sets[state->buffers[k].set];
+         const unsigned element =
+            (state->buffers[k].binding & ~G9P_BINDING_FLAGS) >> G9P_BINDING_ELEMENT_SHIFT;
+         const unsigned b = state->buffers[k].binding & BITFIELD_MASK(G9P_BINDING_ELEMENT_SHIFT);
+         uint64_t addr;
+
+         if (!set || !set->layout || b >= set->layout->binding_count)
+            return vk_error(cmd_buffer, VK_ERROR_UNKNOWN);
+         addr = set->dev_addr.addr + set->layout->bindings[b].offset +
+                element * set->layout->bindings[b].stride;
+         uniforms[2 * k] = addr;
+         uniforms[2 * k + 1] = addr >> 32;
+         from_uniforms[k] = true;
+      } else if (state->buffers[k].set < PVR_MAX_DESCRIPTOR_SETS) {
          /* a dynamic buffer has no descriptor in set memory (binding offset ~0) */
          const unsigned element =
-            (state->buffers[k].binding & ~G9P_BINDING_SIZE) >> G9P_BINDING_ELEMENT_SHIFT;
+            (state->buffers[k].binding & ~G9P_BINDING_FLAGS) >> G9P_BINDING_ELEMENT_SHIFT;
          const unsigned b = state->buffers[k].binding & BITFIELD_MASK(G9P_BINDING_ELEMENT_SHIFT);
 
          if (!pvr_descriptor_set_dynamic_slot(desc->sets[state->buffers[k].set], b, element,
@@ -273,7 +325,7 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
          const struct pvr_descriptor_set *set = desc->sets[state->buffers[k].set];
          /* an array's element (Zink keeps all storage buffers in one array) */
          const unsigned element =
-            (state->buffers[k].binding & ~G9P_BINDING_SIZE) >> G9P_BINDING_ELEMENT_SHIFT;
+            (state->buffers[k].binding & ~G9P_BINDING_FLAGS) >> G9P_BINDING_ELEMENT_SHIFT;
          const struct pvr_descriptor_set_layout_binding *binding;
 
          if (!set)

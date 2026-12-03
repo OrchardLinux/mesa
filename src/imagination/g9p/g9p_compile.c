@@ -5951,6 +5951,288 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
    return true;
 }
 
+static nir_def *f32_to_half(nir_builder *b, nir_def *f);
+
+/*
+ * A storage image format whose channels are R, G, B, A in order, each
+ * 8, 16 or 32 bits wide: what the texel words of lower_storage_image() hold
+ */
+static const struct util_format_description *
+storage_format(enum pipe_format fmt)
+{
+   const struct util_format_description *desc = util_format_description(fmt);
+   const unsigned bits = desc ? util_format_get_blocksizebits(fmt) : 0;
+
+   if (!desc || desc->layout != UTIL_FORMAT_LAYOUT_PLAIN || (bits != 32 && bits != 64 && bits != 128))
+      return NULL;
+   for (unsigned i = 0; i < desc->nr_channels; i++) {
+      const struct util_format_channel_description *ch = &desc->channel[i];
+
+      if (desc->swizzle[i] != i || (ch->size != 8 && ch->size != 16 && ch->size != 32) ||
+          (ch->type == UTIL_FORMAT_TYPE_FLOAT && ch->size == 8))
+         return NULL;
+   }
+   return desc;
+}
+
+/*
+ * A texel's words from the shader's value, in 32-bit integer code (the
+ * backend has no 16-bit values, which nir_format_pack_rgba() would give):
+ * normalized channels rounded, integer channels clamped to their range
+ */
+static nir_def *
+storage_pack(nir_builder *b, const struct util_format_description *desc, nir_def *value)
+{
+   nir_def *word[4] = { NULL };
+
+   for (unsigned i = 0; i < desc->nr_channels; i++) {
+      const struct util_format_channel_description *ch = &desc->channel[i];
+      nir_def *v = nir_channel(b, value, i), *bits;
+      const unsigned n = ch->size;
+
+      if (ch->type == UTIL_FORMAT_TYPE_FLOAT) {
+         bits = n == 32 ? v : f32_to_half(b, v);
+      } else if (ch->normalized && ch->type == UTIL_FORMAT_TYPE_UNSIGNED) {
+         const float m = (float)BITFIELD_MASK(n);
+
+         bits = nir_f2u32(b, nir_ffloor(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_fsat(b, v), m), 0.5)));
+      } else if (ch->normalized) {
+         const float m = (float)BITFIELD_MASK(n - 1);
+         nir_def *c = nir_fmin(b, nir_fmax(b, v, nir_imm_float(b, -1.0f)), nir_imm_float(b, 1.0f));
+
+         bits = nir_f2i32(b, nir_fround_even(b, nir_fmul_imm(b, c, m)));
+      } else if (ch->type == UTIL_FORMAT_TYPE_UNSIGNED) {
+         bits = n == 32 ? v : nir_umin(b, v, nir_imm_int(b, BITFIELD_MASK(n)));
+      } else {
+         bits = n == 32 ? v
+                        : nir_imin(b, nir_imax(b, v, nir_imm_int(b, -(1 << (n - 1)))),
+                                   nir_imm_int(b, BITFIELD_MASK(n - 1)));
+      }
+      if (n < 32)
+         bits = nir_ishl_imm(b, nir_iand_imm(b, bits, BITFIELD_MASK(n)), ch->shift % 32);
+      word[ch->shift / 32] = word[ch->shift / 32] ? nir_ior(b, word[ch->shift / 32], bits) : bits;
+   }
+   for (unsigned i = 0; i < util_format_get_blocksizebits(desc->format) / 32; i++) {
+      if (!word[i])
+         word[i] = nir_imm_int(b, 0);
+   }
+   return nir_vec(b, word, util_format_get_blocksizebits(desc->format) / 32);
+}
+
+/* The shader's value of a texel's words: storage_pack() backwards, 0, 0, 0, 1 where missing */
+static nir_def *
+storage_unpack(nir_builder *b, const struct util_format_description *desc, nir_def *words)
+{
+   const bool is_int = desc->channel[0].type != UTIL_FORMAT_TYPE_FLOAT && !desc->channel[0].normalized;
+   nir_def *rgba[4];
+
+   for (unsigned i = 0; i < 4; i++) {
+      const struct util_format_channel_description *ch = &desc->channel[i];
+
+      if (i >= desc->nr_channels) {
+         rgba[i] = i == 3 ? (is_int ? nir_imm_int(b, 1) : nir_imm_float(b, 1.0f)) : nir_imm_int(b, 0);
+         continue;
+      }
+
+      const unsigned n = ch->size;
+      nir_def *w = nir_channel(b, words, ch->shift / 32);
+      nir_def *u = n == 32 ? w : nir_ubitfield_extract_imm(b, w, ch->shift % 32, n);
+      nir_def *sx = n == 32 ? w : nir_ibitfield_extract_imm(b, w, ch->shift % 32, n);
+
+      if (ch->type == UTIL_FORMAT_TYPE_FLOAT)
+         rgba[i] = n == 32 ? w : half_to_f32(b, u);
+      else if (ch->normalized && ch->type == UTIL_FORMAT_TYPE_UNSIGNED)
+         rgba[i] = nir_fmul_imm(b, nir_u2f32(b, u), 1.0f / BITFIELD_MASK(n));
+      else if (ch->normalized)
+         rgba[i] = nir_fmax(b, nir_fmul_imm(b, nir_i2f32(b, sx), 1.0f / BITFIELD_MASK(n - 1)),
+                            nir_imm_float(b, -1.0f));
+      else
+         rgba[i] = ch->type == UTIL_FORMAT_TYPE_UNSIGNED ? u : sx;
+   }
+   return nir_vec(b, rgba, 4);
+}
+
+/* The low 16 bits of @v spread to the even bits */
+static nir_def *
+spread_bits(nir_builder *b, nir_def *v)
+{
+   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 8)), 0x00ff00ff);
+   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 4)), 0x0f0f0f0f);
+   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 2)), 0x33333333);
+   return nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 1)), 0x55555555);
+}
+
+/*
+ * A10 compute storage images, as memory: each access reads the view's
+ * record from its descriptor (struct g9p_storage_image, at the slot of
+ * G9P_BINDING_DESCRIPTOR), then loads, stores or an atomic on the texel's
+ * raw words in the format the shader declares (storage_pack()).
+ * Outside the view a store or atomic is dropped and a load reads 0, as
+ * robust image access asks. @data: set when an access cannot be lowered.
+ */
+static bool
+lower_storage_image(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   bool *failed = data;
+
+   switch (in->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_size:
+   case nir_intrinsic_image_deref_samples:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+      break;
+   default:
+      return false;
+   }
+   nir_deref_instr *deref = nir_src_as_deref(in->src[0]);
+   unsigned element = 0;
+
+   if (deref && deref->deref_type == nir_deref_type_array) {
+      if (!nir_src_is_const(deref->arr.index)) {
+         *failed = true;
+         return false;
+      }
+      element = nir_src_as_uint(deref->arr.index);
+      deref = nir_deref_instr_parent(deref);
+   }
+   nir_variable *var = deref && deref->deref_type == nir_deref_type_var ? deref->var : NULL;
+
+   if (!var || var->data.binding >= BITFIELD_BIT(G9P_BINDING_ELEMENT_SHIFT)) {
+      *failed = true;
+      return false;
+   }
+   b->cursor = nir_before_instr(&in->instr);
+   if (in->intrinsic == nir_intrinsic_image_deref_samples) {
+      nir_def_replace(&in->def, nir_imm_int(b, 1));
+      return true;
+   }
+
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
+   const bool array = nir_intrinsic_image_array(in);
+   nir_def *rec = nir_vulkan_resource_index(b, 2, 32, nir_imm_int(b, element),
+                                            .desc_set = var->data.descriptor_set,
+                                            .binding = var->data.binding | G9P_BINDING_DESCRIPTOR,
+                                            .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+   nir_def *word[8];
+
+   /* as uniform loads, which rematerialize_loads() repeats where they are used */
+   for (unsigned i = 2; i < 8; i++)
+      word[i] = nir_load_ubo(b, 1, 32, rec, nir_imm_int(b, 4 * i), .align_mul = 4,
+                             .align_offset = 0, .range_base = 0,
+                             .range = sizeof(struct g9p_storage_image));
+
+   nir_def *tbits = word[2], *row_bytes = word[3], *stride = word[4];
+   nir_def *w = word[5], *h = word[6], *n = word[7];
+
+   if (in->intrinsic == nir_intrinsic_image_deref_size) {
+      nir_def *size[3];
+      unsigned k = 0;
+
+      size[k++] = w;
+      if (dim != GLSL_SAMPLER_DIM_1D)
+         size[k++] = h;
+      if (dim == GLSL_SAMPLER_DIM_3D || array)
+         size[k++] = dim == GLSL_SAMPLER_DIM_CUBE ? nir_udiv_imm(b, n, 6) : n;
+      while (k < in->def.num_components)
+         size[k++] = nir_imm_int(b, 1);
+      nir_def_replace(&in->def, nir_u2uN(b, nir_vec(b, size, in->def.num_components),
+                                         in->def.bit_size));
+      return true;
+   }
+
+   enum pipe_format fmt = nir_intrinsic_format(in);
+
+   if (fmt == PIPE_FORMAT_NONE)
+      fmt = var->data.image.format;
+   const struct util_format_description *desc =
+      fmt == PIPE_FORMAT_NONE ? NULL : storage_format(fmt);
+
+   if (!desc) {
+      *failed = true;
+      return false;
+   }
+   const unsigned bits = util_format_get_blocksizebits(fmt), words = bits / 32;
+
+   nir_def *c = in->src[1].ssa;
+   nir_def *x = nir_channel(b, c, 0);
+   nir_def *y = dim == GLSL_SAMPLER_DIM_1D ? nir_imm_int(b, 0) : nir_channel(b, c, 1);
+   /* layers (3D slices, cube faces): only when there are any, for fewer live values */
+   const bool layered = array || dim == GLSL_SAMPLER_DIM_3D || dim == GLSL_SAMPLER_DIM_CUBE;
+   nir_def *z = dim == GLSL_SAMPLER_DIM_1D && array ? nir_channel(b, c, 1) : nir_channel(b, c, 2);
+   nir_def *inside = nir_iand(b, nir_ult(b, x, w), nir_ult(b, y, h));
+
+   if (layered)
+      inside = nir_iand(b, inside, nir_ult(b, z, n));
+   nir_def *mask = nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), tbits), -1);
+   nir_def *col = nir_ior(b, nir_ishl_imm(b, spread_bits(b, nir_iand(b, x, mask)), 1),
+                          nir_ishl(b, nir_iand(b, x, nir_inot(b, mask)), tbits));
+   nir_def *row = nir_ior(b, spread_bits(b, nir_iand(b, y, mask)),
+                          nir_ishl(b, nir_iand(b, y, nir_inot(b, mask)), tbits));
+   nir_def *off = nir_iadd(b, nir_imul_imm(b, col, bits / 8), nir_imul(b, row, row_bytes));
+   nir_def *texels = nir_vulkan_resource_index(b, 2, 32, nir_imm_int(b, element),
+                                               .desc_set = var->data.descriptor_set,
+                                               .binding = var->data.binding,
+                                               .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+
+   if (layered)
+      off = nir_iadd(b, off, nir_imul(b, z, stride));
+   /* before the ifs: a phi must come first in the block after one */
+   nir_def *zero = nir_imm_int(b, 0);
+
+   if (in->intrinsic == nir_intrinsic_image_deref_atomic ||
+       in->intrinsic == nir_intrinsic_image_deref_atomic_swap) {
+      nir_def *r;
+
+      if (bits != 32 || in->def.bit_size != 32) {
+         *failed = true;
+         return false;
+      }
+      nir_push_if(b, inside);
+      if (in->intrinsic == nir_intrinsic_image_deref_atomic_swap)
+         r = nir_ssbo_atomic_swap(b, 32, texels, off, in->src[3].ssa, in->src[4].ssa,
+                                  .atomic_op = nir_intrinsic_atomic_op(in));
+      else
+         r = nir_ssbo_atomic(b, 32, texels, off, in->src[3].ssa,
+                             .atomic_op = nir_intrinsic_atomic_op(in));
+      nir_pop_if(b, NULL);
+      nir_def_replace(&in->def, nir_if_phi(b, r, zero));
+      return true;
+   }
+   if (in->intrinsic == nir_intrinsic_image_deref_store) {
+      nir_def *raw = storage_pack(b, desc, in->src[3].ssa);
+
+      nir_push_if(b, inside);
+      for (unsigned i = 0; i < words; i++)
+         nir_store_ssbo(b, nir_channel(b, raw, i), texels, nir_iadd_imm(b, off, 4 * i),
+                        .write_mask = 1, .align_mul = 4, .align_offset = 0);
+      nir_pop_if(b, NULL);
+      nir_instr_remove(&in->instr);
+      return true;
+   }
+
+   /*
+    * A load outside reads the first texel and gives 0: no branch, whose phis
+    * would hold registers for the whole program
+    */
+   nir_def *raw[4];
+
+   off = nir_bcsel(b, inside, off, zero);
+   for (unsigned i = 0; i < words; i++)
+      raw[i] = nir_bcsel(b, inside,
+                         nir_load_ssbo(b, 1, 32, texels, nir_iadd_imm(b, off, 4 * i),
+                                       .align_mul = 4, .align_offset = 0),
+                         zero);
+
+   nir_def *rgba = storage_unpack(b, desc, nir_vec(b, raw, words));
+
+   if (rgba->bit_size != in->def.bit_size)
+      rgba = nir_u2uN(b, rgba, in->def.bit_size);
+   nir_def_replace(&in->def, nir_trim_vector(b, rgba, in->def.num_components));
+   return true;
+}
+
 bool
 g9p_compile_compute(nir_shader *nir, struct g9p_shader *out, void *mem_ctx)
 {
@@ -5961,6 +6243,17 @@ g9p_compile_compute(nir_shader *nir, struct g9p_shader *out, void *mem_ctx)
 
    memset(out, 0, sizeof(*out));
    lower_front(nir, true);
+   {
+      bool failed = false;
+
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_storage_image, nir_metadata_none,
+               &failed);
+      if (failed)
+         return g9p_fail(out, "a storage image access without a format of RGBA channels of 8, 16 "
+                              "or 32 bits, or of an image array by a computed index");
+      NIR_PASS(_, nir, nir_opt_dce);
+      NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_image, NULL);
+   }
    NIR_PASS(_, nir, nir_lower_compute_system_values, &csv);
    return compile_back(nir, out, MESA_SHADER_COMPUTE, NULL, 0, false, false, mem_ctx, false, false);
 }
