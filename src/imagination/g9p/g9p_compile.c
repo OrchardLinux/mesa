@@ -3434,9 +3434,14 @@ emit_intrinsic(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
       return true;
    }
 
-   case nir_intrinsic_get_ssbo_size: {
-      /* compute: the size the binding DMA copies from the descriptor (pvr_arch_g9p.c) */
-      const int slot = ctx->stage == MESA_SHADER_COMPUTE
+   case nir_intrinsic_get_ssbo_size:
+   case nir_intrinsic_get_ubo_size: {
+      /*
+       * The size from the descriptor: compute's binding DMA copies it
+       * (pvr_arch_g9p.c), and a draw fills the vertex shader's slot
+       * (buffer_addrs())
+       */
+      const int slot = ctx->stage == MESA_SHADER_COMPUTE || ctx->stage == MESA_SHADER_VERTEX
                           ? buffer_slot_flags(ctx, intr->src[0], G9P_BINDING_SIZE) : -1;
       int zero = const_reg(ctx, 0), r;
 
@@ -4699,9 +4704,32 @@ lower_rgb565_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
-/* One function, globals as locals; buffers and push constants lowered */
+/*
+ * The buffer accesses robust access bounds: every storage buffer access,
+ * and the uniform buffer loads at an offset only known when the shader runs
+ */
+static bool
+robust_access_filter(const nir_intrinsic_instr *intr, const void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+      return true;
+   case nir_intrinsic_load_ubo:
+      return !nir_src_is_const(intr->src[1]);
+   default:
+      return false;
+   }
+}
+
+/*
+ * One function, globals as locals; buffers and push constants lowered,
+ * bounded with @robust
+ */
 static void
-lower_front(nir_shader *nir)
+lower_front(nir_shader *nir, bool robust)
 {
    NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
    NIR_PASS(_, nir, nir_lower_returns);
@@ -4732,6 +4760,17 @@ lower_front(nir_shader *nir)
             nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, zero_descriptor_offset,
             nir_metadata_control_flow, NULL);
+   /*
+    * Robust buffer access: the memory accesses of A10 compute and vertex
+    * shaders stay inside their buffers (loads past the end read its start,
+    * stores and atomics there are dropped), since far past a buffer they
+    * fault the GPU. Fragment shaders read their uniform buffers from the
+    * common store.
+    */
+   if (robust) {
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_lower_robust_access, robust_access_filter, NULL);
+   }
 }
 
 /*
@@ -4963,7 +5002,20 @@ lower_dynamic_ubo_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return false;
    n = MIN2(nir_intrinsic_range(intr) / 4, G9P_FS_BUF_DWORDS);
    b->cursor = nir_before_instr(&intr->instr);
-   value = nir_imm_int(b, 0);
+   /*
+    * An offset past them reads the same component of the buffer's first
+    * vec4, as robust access gives the vector loads of other stages
+    */
+   value = nir_load_ubo(b, 1, 32, intr->src[0].ssa, nir_imm_int(b, 0), .align_mul = 4,
+                        .align_offset = 0, .range_base = 0, .range = 16);
+   for (unsigned c = 1; c < 4; c++) {
+      nir_def *first = nir_load_ubo(b, 1, 32, intr->src[0].ssa, nir_imm_int(b, 4 * c),
+                                    .align_mul = 4, .align_offset = 0, .range_base = 0,
+                                    .range = 16);
+
+      value = nir_bcsel(b, nir_ieq_imm(b, nir_iand_imm(b, intr->src[1].ssa, 12), 4 * c), first,
+                        value);
+   }
    for (unsigned k = 0; k < n; k++) {
       const unsigned at = nir_intrinsic_range_base(intr) + 4 * k;
       nir_def *load = nir_load_ubo(b, 1, 32, intr->src[0].ssa, nir_imm_int(b, at),
@@ -5896,7 +5948,7 @@ g9p_compile_compute(nir_shader *nir, struct g9p_shader *out, void *mem_ctx)
    };
 
    memset(out, 0, sizeof(*out));
-   lower_front(nir);
+   lower_front(nir, true);
    NIR_PASS(_, nir, nir_lower_compute_system_values, &csv);
    return compile_back(nir, out, MESA_SHADER_COMPUTE, NULL, 0, false, false, mem_ctx, false, false);
 }
@@ -6230,7 +6282,7 @@ g9p_compile_vertex(nir_shader *nir, const struct g9p_vertex_attrib *attribs,
    NIR_PASS(_, nir, nir_fixup_deref_modes);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_opt_dce);
-   lower_front(nir);
+   lower_front(nir, true);
    if (frag_coord_slot >= 0)
       add_frag_coord_output(nir, frag_coord_slot, point_coord);
    lower_io(nir);
@@ -6640,7 +6692,7 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
    out->output = targets[0].output;
    out->output_int = targets[0].integer;
    out->output_float = targets[0].is_float;
-   lower_front(nir);
+   lower_front(nir, false);
    NIR_PASS(_, nir, discards_to_if);
    NIR_PASS(_, nir, discards_to_flag);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_centroid, nir_metadata_control_flow, NULL);

@@ -1721,6 +1721,24 @@ descriptor_buffer_addr(const struct pvr_descriptor_set *ds, unsigned slot_bindin
       ->addr;
 }
 
+/* The size of the buffer behind a descriptor (get_ssbo_size, get_ubo_size) */
+static uint32_t
+descriptor_buffer_size(const struct pvr_descriptor_set *ds, unsigned slot_binding)
+{
+   const unsigned element = slot_binding >> G9P_BINDING_ELEMENT_SHIFT;
+   const unsigned index = slot_binding & BITFIELD_MASK(G9P_BINDING_ELEMENT_SHIFT);
+   const struct pvr_descriptor_set_layout_binding *b = &ds->layout->bindings[index];
+
+   if (index >= ds->layout->binding_count)
+      return 0;
+   if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+       b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
+      return ds->dynamic_buffers[b->dynamic_buffer_idx + element].size;
+   return ((const struct pvr_buffer_descriptor *)((const uint8_t *)ds->mapping + b->offset +
+                                                  element * b->stride))
+      ->size;
+}
+
 /*
  * Vertex fetch reads words from the buffer's address + index x stride + the
  * attribute's offset, and only the offset's bytes are handled in the shader. A
@@ -1971,7 +1989,9 @@ buffer_addrs(struct pvr_cmd_buffer *cmd_buffer, unsigned n, const unsigned (*set
       } else {
          const struct pvr_descriptor_set *ds = cs->gfx_desc_state.sets[set];
 
-         if (ds && ds->layout)
+         if (ds && ds->layout && (binding & G9P_BINDING_SIZE))
+            addrs[k] = descriptor_buffer_size(ds, binding & ~G9P_BINDING_SIZE);
+         else if (ds && ds->layout)
             addrs[k] = descriptor_buffer_addr(ds, binding);
          if (addrs[k] && dumping()) {
             const uint32_t *v = (const uint32_t *)PVR_PER_ARCH(g9p_cpu_addr)(cmd_buffer->device,

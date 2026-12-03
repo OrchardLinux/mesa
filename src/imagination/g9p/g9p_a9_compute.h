@@ -303,7 +303,7 @@ bool g9p_a9_compile_compute(nir_shader *nir, struct g9p_shader *out, void *mem_c
    memset(out, 0, sizeof(*out));
    out->a9 = true;
    a9_last_refusal[0] = 0;
-   lower_front(nir);
+   lower_front(nir, false);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, a9_lower_subgroups_size1,
             nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, a9_pack_image_store,
