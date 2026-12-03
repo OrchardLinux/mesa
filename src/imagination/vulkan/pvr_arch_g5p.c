@@ -648,6 +648,14 @@ PVR_PER_ARCH(g5p_device_init)(struct pvr_device *device)
    simple_mtx_init(&device->g9p_vmas.lock, mtx_plain);
    util_dynarray_init(&device->g9p_vmas.vmas, NULL);
 
+   /* Memory cuts (pvr_device.h mem_cut) */
+   {
+      const struct pvr_device_info *di = &device->pdevice->dev_info;
+      const bool a9 = !PVR_HAS_FEATURE(di, apple_g4p) && !PVR_HAS_FEATURE(di, apple_g3);
+      device->mem_cut.rt_trim = a9 && debug_get_bool_option("PVR_MEM_RT_TRIM", true);
+      device->mem_cut.rt_trim_ms = (uint32_t)debug_get_num_option("PVR_MEM_RT_TRIM_MS", 2000);
+   }
+
    /* vkCmdClearAttachments' clear quad: its pipelines are made at first use (pvr_arch_g5p_gfx.c) */
    simple_mtx_init(&device->g5p->clear_lock, mtx_plain);
 

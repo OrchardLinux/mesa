@@ -95,6 +95,16 @@ struct pvr_device {
       struct util_dynarray vmas; /* struct pvr_winsys_vma * */
    } g9p_vmas;
 
+   /* G5P memory cuts, read once at device creation (pvr_arch_g5p.c). Each is
+    * on by default; its PVR_MEM_<NAME>=0 switch turns it off.
+    */
+   struct {
+      /* PVR_MEM_RT_TRIM: cached render-target datasets idle for longer than
+       * rt_trim_ms are freed (pvr_rt_dataset.c) */
+      bool rt_trim;
+      uint32_t rt_trim_ms;
+   } mem_cut;
+
    /* Running count of the number of job submissions across all queue. */
    uint32_t global_cmd_buffer_submit_count;
 
@@ -294,6 +304,8 @@ struct pvr_device {
    struct list_head rt_dataset_cache;
    uint32_t rt_dataset_cache_count;
    uint64_t rt_dataset_cache_bytes;
+   /* PVR_MEM_RT_TRIM: datasets freed for age (bo_log) */
+   uint64_t rt_dataset_trimmed;
 
    /* Data Source for GPU tracing */
    struct pvr_ds_device ds;
