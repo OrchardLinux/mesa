@@ -52,6 +52,7 @@ PVR_PER_ARCH(g9p_device_init)(struct pvr_device *device)
 
    simple_mtx_init(&device->g9p_vmas.lock, mtx_plain);
    simple_mtx_init(&device->g9p.zls_scratch.lock, mtx_plain);
+   simple_mtx_init(&device->g9p.barriers.lock, mtx_plain);
    util_dynarray_init(&device->g9p_vmas.vmas, NULL);
 
    for (unsigned i = 0; i < ARRAY_SIZE(empty); i++)
@@ -118,6 +119,9 @@ PVR_PER_ARCH(g9p_device_finish)(struct pvr_device *device)
       pvr_bo_free(device, device->g9p.zls_scratch.bo);
    }
    simple_mtx_destroy(&device->g9p.zls_scratch.lock);
+   if (device->g9p.barriers.bo)
+      pvr_bo_free(device, device->g9p.barriers.bo);
+   simple_mtx_destroy(&device->g9p.barriers.lock);
    util_dynarray_fini(&device->g9p_vmas.vmas);
    simple_mtx_destroy(&device->g9p_vmas.lock);
 }
@@ -148,6 +152,28 @@ PVR_PER_ARCH(g9p_zls_scratch)(struct pvr_device *device)
    if (device->g9p.zls_scratch.bo)
       addr = device->g9p.zls_scratch.bo->vma->dev_addr.addr;
    simple_mtx_unlock(&device->g9p.zls_scratch.lock);
+   return addr;
+}
+
+/* The barrier counters (device->g9p.barriers, G9P_BARRIER_COUNTERS): their device address, 0 if none */
+static uint64_t
+g9p_barrier_counters(struct pvr_device *device)
+{
+   uint64_t addr = 0;
+
+   simple_mtx_lock(&device->g9p.barriers.lock);
+   if (!device->g9p.barriers.bo) {
+      struct pvr_bo *bo;
+
+      if (pvr_bo_alloc(device, device->heaps.general_heap, 8 * G9P_BARRIER_SLOTS, 64,
+                       PVR_BO_ALLOC_FLAG_CPU_MAPPED, &bo) == VK_SUCCESS) {
+         memset(bo->bo->map, 0, 8 * G9P_BARRIER_SLOTS);
+         device->g9p.barriers.bo = bo;
+      }
+   }
+   if (device->g9p.barriers.bo)
+      addr = device->g9p.barriers.bo->vma->dev_addr.addr;
+   simple_mtx_unlock(&device->g9p.barriers.lock);
    return addr;
 }
 
@@ -300,6 +326,15 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
          /* gl_NumWorkGroups: x and y in binding 0's slot, z in binding 1's */
          uniforms[2 * k] = group_count[state->buffers[k].binding ? 2 : 0];
          uniforms[2 * k + 1] = state->buffers[k].binding ? 0 : group_count[1];
+      }
+      if (state->buffers[k].set == G9P_BARRIER_COUNTERS) {
+         const uint64_t addr = g9p_barrier_counters(cmd_buffer->device);
+
+         if (!addr)
+            return vk_error(cmd_buffer, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         uniforms[2 * k] = addr;
+         uniforms[2 * k + 1] = addr >> 32;
+         from_uniforms[k] = true;
       }
       if (state->buffers[k].set == G9P_PUSH_CONSTANTS) {
          const struct pvr_push_constants *pc =

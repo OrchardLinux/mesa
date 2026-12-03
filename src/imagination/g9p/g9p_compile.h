@@ -128,6 +128,12 @@ g9p_fs_buf_base(unsigned n)
 #define G9P_BLEND_CONSTANTS (~5u)
 /* The set of target t's memory (binding t) when it overflows: address, pitch (3 dwords) */
 #define G9P_OVERFLOW_TARGETS (~20u)
+/*
+ * The set of the device's barrier counters (binding 0), for workgroups of more
+ * than one task: G9P_BARRIER_SLOTS slots of a count and a generation
+ */
+#define G9P_BARRIER_COUNTERS (~27u)
+#define G9P_BARRIER_SLOTS 4096u
 /* The set of a draw's coverage state (binding 0): the sample mask, alpha to coverage */
 #define G9P_COVERAGE (~21u)
 /* The set of the front face state: one word, ~0 for clockwise */

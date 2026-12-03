@@ -5070,6 +5070,9 @@ rematerialize_loads(nir_shader *nir, bool every_use)
              intr->intrinsic != nir_intrinsic_load_interpolated_input &&
              intr->intrinsic != nir_intrinsic_load_frag_coord &&
              intr->intrinsic != nir_intrinsic_load_point_coord &&
+             /* compute: the dispatch's words, read again where used (lower_task_barrier()) */
+             intr->intrinsic != nir_intrinsic_load_workgroup_id &&
+             intr->intrinsic != nir_intrinsic_load_num_workgroups &&
              !(intr->intrinsic == nir_intrinsic_load_input &&
                (nir->info.stage == MESA_SHADER_FRAGMENT || every_use)))
             continue;
@@ -6520,6 +6523,72 @@ lower_storage_image(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+/*
+ * A workgroup barrier of a group of more than one task. The tasks of a group
+ * run apart, so the barrier the hardware does (a wait for memory) left
+ * eglcompute's sums through shared memory wrong from 128 invocations up. As
+ * the GLES driver did it, with coherent atomics on a word of the device's
+ * counters (G9P_BARRIER_COUNTERS): lane 0 of each task adds 1, whose low byte
+ * counts the tasks in. The last one adds 256 - tasks, which sets the count
+ * back to 0 and advances the generation above it, and the others wait for the
+ * generation to change. A task's lanes run in step, so they wait with their
+ * lane 0. One word, so that the barrier keeps few registers. Words by
+ * workgroup modulo G9P_BARRIER_SLOTS: so many groups are never resident at
+ * once.
+ */
+static bool
+lower_task_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const unsigned *tasks = data;
+
+   if (intr->intrinsic != nir_intrinsic_barrier ||
+       nir_intrinsic_execution_scope(intr) != SCOPE_WORKGROUP)
+      return false;
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *index = nir_vulkan_resource_index(b, 2, 32, nir_imm_int(b, 0),
+                                              .desc_set = G9P_BARRIER_COUNTERS, .binding = 0,
+                                              .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+   nir_def *lane0 = nir_ieq_imm(b, nir_iand_imm(b, nir_load_local_invocation_index(b), 31), 0);
+
+   nir_push_if(b, lane0);
+   {
+      nir_def *id = nir_load_workgroup_id(b);
+      nir_def *groups = nir_load_num_workgroups(b);
+      nir_def *flat = nir_iadd(b, nir_channel(b, id, 0),
+                               nir_imul(b, nir_channel(b, groups, 0),
+                                        nir_iadd(b, nir_channel(b, id, 1),
+                                                 nir_imul(b, nir_channel(b, groups, 1),
+                                                          nir_channel(b, id, 2)))));
+      nir_def *word = nir_ishl_imm(b, nir_iand_imm(b, flat, G9P_BARRIER_SLOTS - 1), 2);
+      nir_def *old = nir_ssbo_atomic(b, 32, index, word, nir_imm_int(b, 1),
+                                     .atomic_op = nir_atomic_op_iadd);
+
+      nir_push_if(b, nir_ieq_imm(b, nir_iand_imm(b, old, 0xff), *tasks - 1));
+      {
+         nir_ssbo_atomic(b, 32, index, word, nir_imm_int(b, 256 - *tasks),
+                         .atomic_op = nir_atomic_op_iadd);
+      }
+      nir_push_else(b, NULL);
+      {
+         nir_def *generation = nir_ushr_imm(b, old, 8);
+         nir_loop *loop = nir_push_loop(b);
+         {
+            nir_def *now = nir_ssbo_atomic(b, 32, index, word, nir_imm_int(b, 0),
+                                           .atomic_op = nir_atomic_op_iadd);
+
+            nir_break_if(b, nir_ine(b, nir_ushr_imm(b, now, 8), generation));
+         }
+         nir_pop_loop(b, loop);
+      }
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_if(b, NULL);
+   /* the memory the other tasks wrote before the barrier, after it */
+   nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_intrinsic_memory_modes(intr));
+   return true;
+}
+
 bool
 g9p_compile_compute(nir_shader *nir, struct g9p_shader *out, void *mem_ctx)
 {
@@ -6540,6 +6609,14 @@ g9p_compile_compute(nir_shader *nir, struct g9p_shader *out, void *mem_ctx)
                               "or 32 bits, or of an image array by a computed index");
       NIR_PASS(_, nir, nir_opt_dce);
       NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_image, NULL);
+   }
+   {
+      const unsigned threads = nir->info.workgroup_size[0] * nir->info.workgroup_size[1] *
+                               nir->info.workgroup_size[2];
+      unsigned tasks = DIV_ROUND_UP(threads, 32);
+
+      if (tasks > 1 && !getenv("G9P_NO_TASK_BARRIER"))
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_task_barrier, nir_metadata_none, &tasks);
    }
    NIR_PASS(_, nir, nir_lower_compute_system_values, &csv);
    return compile_back(nir, out, MESA_SHADER_COMPUTE, NULL, 0, false, false, mem_ctx, false, false);

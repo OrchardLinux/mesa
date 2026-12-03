@@ -167,6 +167,15 @@ struct pvr_device {
          simple_mtx_t lock;
          struct pvr_bo *bo;
       } zls_scratch;
+      /*
+       * The counters of compute barriers across tasks (G9P_BARRIER_COUNTERS):
+       * allocated zeroed at the first such pipeline, each count back at 0
+       * after its barrier
+       */
+      struct {
+         simple_mtx_t lock;
+         struct pvr_bo *bo;
+      } barriers;
    } g9p;
 
    /* Compute shaders for queries. */
