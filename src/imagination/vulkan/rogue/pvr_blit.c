@@ -1205,6 +1205,37 @@ pvr_g9p_ds_scratch_transfer(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_
    return result;
 }
 
+VkResult
+pvr_g9p_colour_scratch_transfer(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_image *image,
+                                uint32_t level, uint32_t layer, uint64_t scratch, bool to_scratch)
+{
+   struct pvr_transfer_cmd *transfer_cmd = pvr_transfer_cmd_alloc(cmd_buffer);
+   const VkExtent3D extent = { u_minify(image->vk.extent.width, level),
+                               u_minify(image->vk.extent.height, level), 1 };
+   const VkOffset3D origin = { 0 };
+   struct pvr_transfer_cmd_surface level_surface, scratch_surface;
+   VkRect2D rect;
+   VkResult result;
+
+   if (!transfer_cmd)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   pvr_setup_surface_for_image(cmd_buffer->device, &level_surface, &rect, image, layer, 0, level,
+                               &origin, &extent, 0, image->vk.format, VK_IMAGE_ASPECT_COLOR_BIT);
+   scratch_surface = level_surface;
+   scratch_surface.dev_addr = PVR_DEV_ADDR(scratch);
+   transfer_cmd->sources[0].surface = to_scratch ? level_surface : scratch_surface;
+   transfer_cmd->dst = to_scratch ? scratch_surface : level_surface;
+   transfer_cmd->scissor = rect;
+   transfer_cmd->sources[0].mappings[0].src_rect = rect;
+   transfer_cmd->sources[0].mappings[0].dst_rect = rect;
+   transfer_cmd->sources[0].mapping_count = 1;
+   transfer_cmd->source_count = 1;
+   result = pvr_arch_cmd_buffer_add_transfer_cmd(cmd_buffer, transfer_cmd);
+   if (result != VK_SUCCESS)
+      vk_free(&cmd_buffer->vk.pool->alloc, transfer_cmd);
+   return result;
+}
+
 void pvr_rogue_CmdCopyBufferToImage2(
    VkCommandBuffer commandBuffer,
    const VkCopyBufferToImageInfo2 *pCopyBufferToImageInfo)

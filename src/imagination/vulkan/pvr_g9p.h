@@ -86,6 +86,18 @@ VkResult PVR_PER_ARCH(g9p_device_init)(struct pvr_device *device);
 #define G9P_ZLS_SCRATCH_SIZE (16384u * 32u * 5u)
 uint64_t PVR_PER_ARCH(g9p_zls_scratch)(struct pvr_device *device);
 
+/*
+ * The end of the scratch plane: a slot per colour target, for a level the end
+ * of tile can't store to (g9p_job_init()). The levels past a chain's first
+ * level under 64 bytes, each under 64 bytes (four samples: 256).
+ */
+#define G9P_COLOUR_SCRATCH_SLOT 256u
+static inline uint64_t
+g9p_colour_scratch_slot(uint64_t scratch, unsigned t)
+{
+   return scratch + G9P_ZLS_SCRATCH_SIZE - G9P_COLOUR_SCRATCH_SLOT * (t + 1);
+}
+
 /* The CPU address of a device address in a bound buffer or image, or NULL */
 uint8_t *PVR_PER_ARCH(g9p_cpu_addr)(struct pvr_device *device, uint64_t addr);
 struct pvr_sub_cmd_gfx;

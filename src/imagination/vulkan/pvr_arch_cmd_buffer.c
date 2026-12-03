@@ -1569,6 +1569,50 @@ g9p_ds_scratch(struct pvr_cmd_buffer *const cmd_buffer, struct pvr_sub_cmd_gfx *
    return VK_SUCCESS;
 }
 
+/*
+ * G9P: the colour targets that store to a scratch slot (g9p_eot_addr()): the
+ * level copied in before the render, so that its tiles left unrendered keep
+ * it, and back after it, by CPU transfers serialized with the fragment jobs
+ * as g9p_ds_scratch()'s are.
+ */
+static VkResult
+g9p_colour_scratch(struct pvr_cmd_buffer *const cmd_buffer, struct pvr_sub_cmd_gfx *const gfx_sub_cmd,
+                   const struct pvr_render_pass_info *info,
+                   const struct pvr_renderpass_hwsetup_render *hw_render)
+{
+   struct pvr_sub_cmd *const prev_sub_cmd = container_of(gfx_sub_cmd, struct pvr_sub_cmd, gfx);
+   const uint64_t scratch = PVR_PER_ARCH(g9p_zls_scratch)(cmd_buffer->device);
+   VkResult result;
+
+   for (unsigned before = 0; before < 2; before++) {
+      cmd_buffer->state.current_sub_cmd = NULL;
+      result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_TRANSFER);
+      if (result != VK_SUCCESS)
+         return result;
+      struct pvr_sub_cmd *const new_sub_cmd = cmd_buffer->state.current_sub_cmd;
+
+      u_foreach_bit (t, gfx_sub_cmd->job.g9p.colour_scratch) {
+         const struct pvr_image_view *iview = info->attachments[hw_render->eot_surfaces[t].attachment_idx];
+
+         result = pvr_g9p_colour_scratch_transfer(cmd_buffer, pvr_image_view_get_image(iview),
+                                                  iview->vk.base_mip_level,
+                                                  iview->vk.base_array_layer,
+                                                  g9p_colour_scratch_slot(scratch, t), before);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+      new_sub_cmd->transfer.serialize_with_frag = true;
+      result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+      if (result != VK_SUCCESS)
+         return result;
+      /* the copy in before the render (list_move_to() places it after the entry given) */
+      if (before)
+         list_move_to(&new_sub_cmd->link, prev_sub_cmd->link.prev);
+   }
+   cmd_buffer->state.current_sub_cmd = prev_sub_cmd;
+   return VK_SUCCESS;
+}
+
 static VkResult
 pvr_sub_cmd_gfx_align_ds_subtiles(struct pvr_cmd_buffer *const cmd_buffer,
                                   struct pvr_sub_cmd_gfx *const gfx_sub_cmd)
@@ -2215,6 +2259,11 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
       job->has_depth_attachment = false;
       job->has_stencil_attachment = false;
       job->ds_clear_value = default_ds_clear_value;
+   }
+   if (PVR_HAS_FEATURE(dev_info, apple_g9p) && job->g9p.colour_scratch) {
+      result = g9p_colour_scratch(cmd_buffer, sub_cmd, render_pass_info, hw_render);
+      if (result != VK_SUCCESS)
+         return result;
    }
 
    if (hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED) {

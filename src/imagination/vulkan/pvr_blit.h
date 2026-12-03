@@ -62,6 +62,14 @@ VkResult pvr_g9p_ds_scratch_transfer(struct pvr_cmd_buffer *cmd_buffer,
                                      uint32_t layer, uint64_t scratch, uint32_t sbw,
                                      uint32_t sbh, uint64_t stencil, bool to_scratch);
 
+/*
+ * G9P: a colour level to or from its scratch slot (g9p_colour_scratch()), the
+ * same layout at another address, a CPU transfer
+ */
+VkResult pvr_g9p_colour_scratch_transfer(struct pvr_cmd_buffer *cmd_buffer,
+                                         const struct pvr_image *image, uint32_t level,
+                                         uint32_t layer, uint64_t scratch, bool to_scratch);
+
 VkResult
 pvr_copy_buffer_to_image_region_format(struct pvr_cmd_buffer *cmd_buffer,
                                        pvr_dev_addr_t buffer_dev_addr,

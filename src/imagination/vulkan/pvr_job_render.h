@@ -172,6 +172,12 @@ struct pvr_render_job {
       /* the background loads the target (load op load) */
       bool load;
       /*
+       * the colour targets whose level the end of tile can't store to (an
+       * address not 64-byte aligned): they store to a scratch slot
+       * (g9p_colour_scratch_slot())
+       */
+      uint32_t colour_scratch;
+      /*
        * the first colour attachment's load op, G9P_LOAD_OP_NONE without one
        * (don't care: the render pass setup initializes nothing)
        */

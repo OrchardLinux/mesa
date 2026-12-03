@@ -3816,6 +3816,35 @@ g9p_background_mrt(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_render_pa
    return VK_SUCCESS;
 }
 
+/*
+ * Where the end of tile stores colour target @t, at @addr in its level. Its
+ * emit takes only a 64-byte aligned address: a level at 0x1550 in a 64x16
+ * RGBA8 chain (2x1) or at 0xa0 in a 16x2 one (4x1) kept none of a render's
+ * pixels, where every level at a multiple of 64 bytes was exact, and the
+ * sampler reads them all where they are. Such levels (a chain's tail, past
+ * its first level under 64 bytes) store to a scratch slot instead, which
+ * g9p_colour_scratch() fills from the level before the render and copies
+ * back after it. Not with multiview: the views share the slot.
+ */
+static uint64_t
+g9p_eot_addr(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwsetup_render *hw,
+             struct pvr_render_job *job, unsigned t, uint64_t addr)
+{
+   uint64_t scratch;
+
+   if (!(addr & 63))
+      return addr;
+   if (util_bitcount(hw->view_mask) > 1) {
+      mesa_logw_once("G9P: multiview render into a level not 64-byte aligned");
+      return addr;
+   }
+   scratch = PVR_PER_ARCH(g9p_zls_scratch)(cmd_buffer->device);
+   if (!scratch)
+      return addr;
+   job->g9p.colour_scratch |= BITFIELD_BIT(t);
+   return g9p_colour_scratch_slot(scratch, t);
+}
+
 VkResult
 PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
                            const struct pvr_renderpass_hwsetup_render *hw_render,
@@ -3899,8 +3928,9 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
          job->g9p.target_addr = addr;
          job->g9p.target_pitch = pitch;
          job->g9p.target_linear = linear;
-         pack_image_state(image, addr, iview->vk.extent.width, iview->vk.extent.height, linear,
-                          pitch, iview->vk.format);
+         pack_image_state(image, g9p_eot_addr(cmd_buffer, hw_render, job, 0, addr),
+                          iview->vk.extent.width, iview->vk.extent.height, linear, pitch,
+                          iview->vk.format);
          if (image_obj->vk.samples == 4)
             image[0] = (image[0] & ~0xfu) | 0x0c; /* 2D multisample, twiddled (iOS msaa4-store) */
          /* the other targets' blocks: their state, their output-half offset (PR #6) */
@@ -3910,8 +3940,10 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
             const struct pvr_image_plane *pl = pvr_single_plane_const(im);
 
             pack_image_state(&image[8 * t],
-                             im->dev_addr.addr + pl->offset + pl->mip_levels[v->vk.base_mip_level].offset +
-                                (v->vk.base_array_layer + view) * pl->layer_size,
+                             g9p_eot_addr(cmd_buffer, hw_render, job, t,
+                                          im->dev_addr.addr + pl->offset +
+                                             pl->mip_levels[v->vk.base_mip_level].offset +
+                                             (v->vk.base_array_layer + view) * pl->layer_size),
                              v->vk.extent.width, v->vk.extent.height,
                              im->memlayout == PVR_MEMLAYOUT_LINEAR,
                              pl->mip_levels[v->vk.base_mip_level].pitch, v->vk.format);
