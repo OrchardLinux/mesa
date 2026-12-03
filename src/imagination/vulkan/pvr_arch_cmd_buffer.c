@@ -229,6 +229,7 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
 
       case PVR_SUB_CMD_TYPE_COMPUTE:
       case PVR_SUB_CMD_TYPE_QUERY:
+         util_dynarray_fini(&sub_cmd->compute.g9p_indirects);
          vk_free(&cmd_buffer->vk.pool->alloc, sub_cmd->compute.g9p_query);
          for (struct pvr_g5p_dispatch_log *l = sub_cmd->compute.g5p_log_first, *next; l; l = next) {
             next = l->next;
@@ -3235,6 +3236,7 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
       pvr_csb_init(device,
                    PVR_CMD_STREAM_TYPE_COMPUTE,
                    &sub_cmd->compute.control_stream);
+      sub_cmd->compute.g9p_indirects = UTIL_DYNARRAY_INIT;
       break;
 
    case PVR_SUB_CMD_TYPE_TRANSFER:
@@ -7419,8 +7421,8 @@ static void pvr_cmd_dispatch(
       return;
    PVR_G5P_HOOK(compute_dispatch)
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
-      /* Indirect dispatches and base groups are not supported yet */
-      result = pvr_arch_g9p_cmd_dispatch(cmd_buffer, sub_cmd, workgroup_size);
+      /* base groups are not supported yet */
+      result = pvr_arch_g9p_cmd_dispatch(cmd_buffer, sub_cmd, workgroup_size, indirect_addr.addr);
       if (result != VK_SUCCESS)
          pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
       goto end_cmd_dispatch;

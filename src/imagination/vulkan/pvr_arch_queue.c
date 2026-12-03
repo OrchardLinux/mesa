@@ -750,6 +750,20 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
          return result;
       }
    }
+   /* G9P: indirect dispatches' group counts, once what writes their arguments is done */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) &&
+       util_dynarray_num_elements(&sub_cmd->g9p_indirects, char)) {
+      struct vk_sync *wait = queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE];
+
+      if (wait && PVR_PER_ARCH(g9p_dispatch_indirect_needs_wait)(sub_cmd)) {
+         result = vk_sync_wait(&device->vk, wait, 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+         if (result != VK_SUCCESS) {
+            vk_sync_destroy(&device->vk, sync);
+            return result;
+         }
+      }
+      PVR_PER_ARCH(g9p_patch_indirect_dispatches)(sub_cmd);
+   }
 
    result = pvr_arch_compute_job_submit(
       queue->compute_ctx,

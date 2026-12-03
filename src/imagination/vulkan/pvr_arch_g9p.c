@@ -299,7 +299,8 @@ PVR_PER_ARCH(g9p_storage_image_record)(const struct pvr_image_view *iview,
 VkResult
 PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
                                struct pvr_sub_cmd_compute *sub_cmd,
-                               const uint32_t group_count[static 3])
+                               const uint32_t group_count[static 3],
+                               uint64_t indirect)
 {
    struct pvr_device *device = cmd_buffer->device;
    const struct pvr_compute_pipeline *pipeline = cmd_buffer->state.compute_pipeline;
@@ -325,6 +326,9 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
     */
    struct pvr_bo *shared_spill = NULL;
 
+   if (state->shared_spill_stride && indirect)
+      return vk_errorf(cmd_buffer, VK_ERROR_FEATURE_NOT_PRESENT,
+                       "G9P: an indirect dispatch of shared variables in memory");
    if (state->shared_spill_stride) {
       const uint64_t groups = (uint64_t)group_count[0] * group_count[1] * group_count[2];
       struct pvr_suballoc_bo *owner;
@@ -443,6 +447,9 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
          /* pvr_buffer_descriptor: the address comes first, the size at byte 8 */
          src = set->dev_addr.addr + binding->offset + element * binding->stride +
                (state->buffers[k].binding & G9P_BINDING_SIZE ? 8 : 0);
+      } else if (k < n && indirect && state->buffers[k].set == G9P_NUM_WORKGROUPS) {
+         /* an indirect dispatch's x and y, or z, straight from its arguments */
+         src = indirect + (state->buffers[k].binding ? 8 : 0);
       } else {
          src = uniforms_bo->dev_addr.addr + 8 * k;
          if (k == n)
@@ -516,8 +523,26 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
 
       pvr_csb_set_relocation_mark(csb);
       emit_record(csb, &bind_rec);
-      emit_record(csb, &kernel_rec);
+      uint32_t *const kernel_words = pvr_arch_csb_alloc_dwords(csb, 8);
+
+      if (kernel_words)
+         memcpy(kernel_words, kernel_rec.w, sizeof(kernel_rec.w));
       pvr_csb_clear_relocation_mark(csb);
+      if (indirect) {
+         /* the arguments may come from a job before: always waited for */
+         const struct g9p_dispatch_indirect patch = {
+            .groups = kernel_words ? kernel_words + 3 : NULL,
+            .kick = pvr_bo_suballoc_get_map_addr(kernel.pvr_bo),
+            .empty_kernel = usc_offset(device, device->g9p.empty_kernel),
+            .args = (const uint32_t *)PVR_PER_ARCH(g9p_cpu_addr)(device, indirect),
+            .gpu_written = true,
+         };
+
+         if (!patch.groups || !patch.args)
+            return vk_errorf(cmd_buffer, VK_ERROR_FEATURE_NOT_PRESENT,
+                             "G9P: an indirect dispatch's arguments without a CPU mapping");
+         util_dynarray_append_typed(&sub_cmd->g9p_indirects, struct g9p_dispatch_indirect, patch);
+      }
    }
 
    return VK_SUCCESS;
@@ -548,4 +573,37 @@ PVR_PER_ARCH(g9p_end_pass)(struct pvr_cmd_buffer *cmd_buffer,
    if (w)
       memcpy(w, words, 32 * sizeof(uint32_t));
    pvr_csb_clear_relocation_mark(csb);
+}
+
+/*
+ * An indirect dispatch's group counts from its arguments, when the job is
+ * submitted: the kernel record's words 3-5. A dispatch of no groups runs the
+ * empty kernel once instead (its record has no count of 0).
+ */
+void
+PVR_PER_ARCH(g9p_patch_indirect_dispatches)(struct pvr_sub_cmd_compute *sub_cmd)
+{
+   util_dynarray_foreach (&sub_cmd->g9p_indirects, struct g9p_dispatch_indirect, p) {
+      const uint32_t x = p->args[0], y = p->args[1], z = p->args[2];
+
+      if (!x || !y || !z) {
+         p->groups[0] = p->groups[1] = p->groups[2] = 0;
+         p->kick[0] = p->empty_kernel;
+      } else {
+         p->groups[0] = x - 1;
+         p->groups[1] = y - 1;
+         p->groups[2] = z - 1;
+      }
+   }
+}
+
+/* Arguments a GPU job before may have written */
+bool
+PVR_PER_ARCH(g9p_dispatch_indirect_needs_wait)(const struct pvr_sub_cmd_compute *sub_cmd)
+{
+   util_dynarray_foreach (&sub_cmd->g9p_indirects, struct g9p_dispatch_indirect, p) {
+      if (p->gpu_written)
+         return true;
+   }
+   return false;
 }

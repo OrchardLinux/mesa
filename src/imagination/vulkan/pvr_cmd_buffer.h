@@ -280,6 +280,24 @@ struct pvr_sub_cmd_compute {
    bool g5p_kernel_since_end;
    struct pvr_g5p_dispatch_log *g5p_log_first, *g5p_log_last;
    unsigned g5p_log_count;
+   /*
+    * G9P: indirect dispatches, their kernel records' group counts filled from
+    * the arguments when the job is submitted (struct g9p_dispatch_indirect)
+    */
+   struct util_dynarray g9p_indirects;
+};
+
+/* An indirect dispatch's words to fill at submission (g9p_patch_indirect_dispatches()) */
+struct g9p_dispatch_indirect {
+   /* the kernel record's words 3-5: groups - 1 */
+   uint32_t *groups;
+   /* the kernel's PDS data: its USC program, the empty kernel for no groups */
+   uint32_t *kick;
+   uint32_t empty_kernel;
+   /* VkDispatchIndirectCommand, CPU-mapped */
+   const uint32_t *args;
+   /* the arguments' buffer can be written by the GPU: wait for the jobs before */
+   bool gpu_written;
 };
 
 struct pvr_sub_cmd_transfer {

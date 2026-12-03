@@ -119,7 +119,11 @@ VkResult PVR_PER_ARCH(g9p_compute_pipeline_compile)(
 
 VkResult PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
                                         struct pvr_sub_cmd_compute *sub_cmd,
-                                        const uint32_t group_count[static 3]);
+                                        const uint32_t group_count[static 3],
+                                        uint64_t indirect);
+/* The group counts of a compute job's indirect dispatches, from their arguments */
+void PVR_PER_ARCH(g9p_patch_indirect_dispatches)(struct pvr_sub_cmd_compute *sub_cmd);
+bool PVR_PER_ARCH(g9p_dispatch_indirect_needs_wait)(const struct pvr_sub_cmd_compute *sub_cmd);
 
 void PVR_PER_ARCH(g9p_end_pass)(struct pvr_cmd_buffer *cmd_buffer,
                                 struct pvr_sub_cmd_compute *sub_cmd);
@@ -250,6 +254,8 @@ bool PVR_PER_ARCH(g9p_meta_upload)(struct pvr_cmd_buffer *cmd_buffer, const VkCo
 #   define pvr_arch_g9p_compute_pipeline_compile \
       PVR_PER_ARCH(g9p_compute_pipeline_compile)
 #   define pvr_arch_g9p_cmd_dispatch PVR_PER_ARCH(g9p_cmd_dispatch)
+#   define pvr_arch_g9p_patch_indirect_dispatches PVR_PER_ARCH(g9p_patch_indirect_dispatches)
+#   define pvr_arch_g9p_dispatch_indirect_needs_wait PVR_PER_ARCH(g9p_dispatch_indirect_needs_wait)
 #   define pvr_arch_g9p_end_pass PVR_PER_ARCH(g9p_end_pass)
 
 #endif /* PVR_PER_ARCH */
