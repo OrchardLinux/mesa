@@ -746,7 +746,7 @@ host_image_surface(struct pvr_device *device, const struct pvr_image *image,
    if (image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED)
       return false;
    pvr_get_image_subresource_layout(image, &s, &info);
-   out->base = PVR_PER_ARCH(g9p_cpu_addr)(device, image->dev_addr.addr + info.offset);
+   out->base = PVR_PER_ARCH(g9p_cpu_addr)(device, pvr_image_addr(image).addr + info.offset);
    out->format = vk_format_to_pipe_format(image->vk.format);
    out->bpp = vk_format_get_blocksize(image->vk.format);
    out->stride = info.rowPitch / out->bpp;

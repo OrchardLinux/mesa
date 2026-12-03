@@ -106,7 +106,7 @@ g5p_surface_init(struct pvr_device *device, const struct pvr_transfer_cmd_surfac
    out->blocks = util_format_is_compressed(out->format);
    out->image = s->g5p_image;
    out->aspects = s->g5p_aspect;
-   out->image_offset = s->g5p_image ? s->dev_addr.addr - s->g5p_image->dev_addr.addr - pvr_single_plane_const(s->g5p_image)->offset : 0;
+   out->image_offset = s->g5p_image ? s->dev_addr.addr - pvr_image_addr_peek(s->g5p_image).addr - pvr_single_plane_const(s->g5p_image)->offset : 0;
    if (!out->base)
       return G5P_WHY("no CPU mapping of a tracked memory binding covers %#" PRIx64, s->dev_addr.addr);
    return true;
@@ -820,7 +820,7 @@ g5p_describe_surface(char *out, size_t n, const char *what, const struct pvr_tra
       k += snprintf(out + k, n - k, " image %s %ux%ux%u levels %u layers %u samples %u size %" PRIu64 " at +%" PRIu64,
                     vk_Format_to_str(im->vk.format), im->vk.extent.width, im->vk.extent.height, im->vk.extent.depth,
                     im->vk.mip_levels, im->vk.array_layers, im->vk.samples, (uint64_t)im->total_size,
-                    s->dev_addr.addr - im->dev_addr.addr);
+                    s->dev_addr.addr - pvr_image_addr_peek(im).addr);
    if (k >= 0 && (size_t)k < n)
       k += snprintf(out + k, n - k, "}");
    return k;

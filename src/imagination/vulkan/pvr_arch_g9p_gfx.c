@@ -675,7 +675,7 @@ g9p_fill_target(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_image_view *
    const struct pvr_image *im = pvr_image_view_get_image(v);
    const struct pvr_image_plane *pl = pvr_single_plane_const(im);
    struct g9p_fill fill = {
-      .addr = im->dev_addr.addr + pl->offset + pl->mip_levels[v->vk.base_mip_level].offset +
+      .addr = pvr_image_addr(im).addr + pl->offset + pl->mip_levels[v->vk.base_mip_level].offset +
               v->vk.base_array_layer * pl->layer_size,
       .pitch = pl->mip_levels[v->vk.base_mip_level].pitch,
       .width = v->vk.extent.width,
@@ -2357,7 +2357,7 @@ buffer_addrs(struct pvr_cmd_buffer *cmd_buffer, unsigned n, const unsigned (*set
          const struct pvr_image_view *v = info->attachments[hw->eot_surfaces[surface >= 0 ? surface : binding].attachment_idx];
          const struct pvr_image *im = pvr_image_view_get_image(v);
          const struct pvr_image_plane *pl = pvr_single_plane_const(im);
-         const uint64_t addr = im->dev_addr.addr + pl->offset + pl->mip_levels[v->vk.base_mip_level].offset +
+         const uint64_t addr = pvr_image_addr(im).addr + pl->offset + pl->mip_levels[v->vk.base_mip_level].offset +
                                v->vk.base_array_layer * pl->layer_size;
          const uint32_t block[3] = { addr, addr >> 32, pl->mip_levels[v->vk.base_mip_level].pitch };
          struct pvr_suballoc_bo *obo;
@@ -4009,7 +4009,7 @@ PVR_PER_ARCH(g9p_pack_image_view)(const struct pvr_image_view *iview, uint64_t w
       stencil_plane ? image->total_size / 2 : 0;
    uint32_t fmt = g9p_image_format(stencil_plane ? VK_FORMAT_R8_UINT : iview->vk.format);
    const bool linear = image->memlayout == PVR_MEMLAYOUT_LINEAR;
-   const uint64_t addr = image->dev_addr.addr + plane->offset + plane_offset +
+   const uint64_t addr = pvr_image_addr(image).addr + plane->offset + plane_offset +
                          plane->mip_levels[iview->vk.base_mip_level].offset +
                          iview->vk.base_array_layer * plane->layer_size;
    const uint32_t w = iview->vk.extent.width, h = iview->vk.extent.height;
@@ -4050,7 +4050,7 @@ PVR_PER_ARCH(g9p_pack_image_view)(const struct pvr_image_view *iview, uint64_t w
        * layout in bits 0-2 (2 2D, 3 2D array, 6 cube), layers - 1 at bit 111,
        * bit 125 when the layer stride is rounded to 16 KiB rather than 64 bytes.
        */
-      const uint64_t base = image->dev_addr.addr + plane->offset + plane_offset +
+      const uint64_t base = pvr_image_addr(image).addr + plane->offset + plane_offset +
                             iview->vk.base_array_layer * plane->layer_size;
       const uint32_t w0 = image->vk.extent.width, h0 = image->vk.extent.height;
 
@@ -4568,7 +4568,7 @@ g9p_job_init_targets(struct pvr_cmd_buffer *cmd_buffer,
             info->attachments[hw_render->eot_surfaces[0].attachment_idx];
          const struct pvr_image *image_obj = pvr_image_view_get_image(iview);
          const struct pvr_image_plane *plane = pvr_single_plane_const(image_obj);
-         const uint64_t addr = image_obj->dev_addr.addr + plane->offset +
+         const uint64_t addr = pvr_image_addr(image_obj).addr + plane->offset +
                                plane->mip_levels[iview->vk.base_mip_level].offset +
                                (iview->vk.base_array_layer + view) * plane->layer_size;
 
@@ -4596,7 +4596,7 @@ g9p_job_init_targets(struct pvr_cmd_buffer *cmd_buffer,
 
             pack_image_state(&image[8 * t],
                              g9p_eot_addr(cmd_buffer, hw_render, job, t,
-                                          im->dev_addr.addr + pl->offset +
+                                          pvr_image_addr(im).addr + pl->offset +
                                              pl->mip_levels[v->vk.base_mip_level].offset +
                                              (v->vk.base_array_layer + view) * pl->layer_size),
                              v->vk.extent.width, v->vk.extent.height,
@@ -4715,7 +4715,7 @@ g9p_job_init_targets(struct pvr_cmd_buffer *cmd_buffer,
 
          if (iview->vk.base_mip_level && img->memlayout == PVR_MEMLAYOUT_TWIDDLED &&
              img->vk.samples == VK_SAMPLE_COUNT_1_BIT) {
-            const uint64_t level_addr = img->dev_addr.addr + pl->offset +
+            const uint64_t level_addr = pvr_image_addr(img).addr + pl->offset +
                                         pl->mip_levels[iview->vk.base_mip_level].offset +
                                         iview->vk.base_array_layer * pl->layer_size;
             const uint32_t lw = iview->vk.extent.width, lh = iview->vk.extent.height;
@@ -4952,7 +4952,7 @@ g9p_ds_addr(const struct pvr_render_job *job)
       return job->ds.addr.addr;
    img = pvr_image_view_get_image(iview);
    pl = pvr_single_plane_const(img);
-   return img->dev_addr.addr + pl->offset + pl->mip_levels[iview->vk.base_mip_level].offset +
+   return pvr_image_addr(img).addr + pl->offset + pl->mip_levels[iview->vk.base_mip_level].offset +
           iview->vk.base_array_layer * pl->layer_size;
 }
 
