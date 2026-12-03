@@ -1017,6 +1017,9 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
          }
          const struct vk_vertex_binding_state *b = &vk_state->vi->bindings[a->binding];
 
+         state->vertex_binding_end[a->binding] =
+            MAX2(state->vertex_binding_end[a->binding],
+                 a->offset + vk_format_get_blocksize(a->format));
          attribs[loc] = (struct g9p_vertex_attrib){
             .present = true,
             .per_instance = b->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE,
@@ -1827,6 +1830,27 @@ realign_vertex_binding(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_verte
 }
 
 /*
+ * The last element of vertex binding @binding whose attributes all lie in
+ * the bound range, which the vertex shader clamps its element to (0 when
+ * not even the first does: the fetch stays at the binding's start)
+ */
+static uint32_t
+vertex_binding_last(const struct pvr_cmd_buffer *cmd_buffer, unsigned binding, uint32_t stride)
+{
+   const struct pvr_vertex_binding *vb = &cmd_buffer->state.vertex_bindings[binding];
+   const struct pvr_graphics_pipeline *pipeline = cmd_buffer->state.gfx_pipeline;
+   const uint64_t end = pipeline ? pipeline->g9p.vertex_binding_end[binding] : 0;
+   uint64_t size;
+
+   if (!vb->buffer || !stride)
+      return 0;
+   size = vb->size == VK_WHOLE_SIZE ? vb->buffer->vk.size - vb->offset : vb->size;
+   if (size < end)
+      return 0;
+   return MIN2((size - end) / stride, UINT32_MAX);
+}
+
+/*
  * The addresses of a stage's buffers by common-store slot (vertex buffers
  * and strides, push constants, the viewport, descriptor set buffers)
  */
@@ -1861,9 +1885,12 @@ buffer_addrs(struct pvr_cmd_buffer *cmd_buffer, unsigned n, const unsigned (*set
                dump32("vertex buffer", addrs[k], v, 16);
          }
       } else if (set == G9P_VERTEX_STRIDES) {
-         addrs[k] = cmd_buffer->vk.dynamic_graphics_state.vi_binding_strides[binding];
-         if (binding_needs_copy(&cs->vertex_bindings[binding], addrs[k]))
-            addrs[k] = realigned_stride(addrs[k]);
+         const uint32_t stride = cmd_buffer->vk.dynamic_graphics_state.vi_binding_strides[binding];
+
+         addrs[k] = binding_needs_copy(&cs->vertex_bindings[binding], stride)
+                       ? realigned_stride(stride)
+                       : stride;
+         addrs[k] |= (uint64_t)vertex_binding_last(cmd_buffer, binding, stride) << 32;
       } else if (set == G9P_PUSH_CONSTANTS) {
          struct pvr_push_constants *pc = &cs->push_consts[stage];
 

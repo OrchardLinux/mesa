@@ -9915,15 +9915,26 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
          return;
 
       const unsigned size = vk_index_type_to_bytes(state->index_buffer_binding.type);
+      /*
+       * Robust buffer access: only the indices inside the buffer are drawn.
+       * The VDM reads every index it is given, and far past the buffer that
+       * faults the GPU.
+       */
+      const uint64_t in_buffer = (state->index_buffer_binding.buffer->vk.size -
+                                  state->index_buffer_binding.offset) / size;
+      const uint32_t count = firstIndex < in_buffer ? MIN2(indexCount, in_buffer - firstIndex) : 0;
       const struct pvr_g9p_draw draw = {
          .indexed = true,
          .index_addr = state->index_buffer_binding.buffer->dev_addr.addr +
                        state->index_buffer_binding.offset + (uint64_t)firstIndex * size,
          .index_size = size,
-         .count = indexCount,
+         .count = count,
          .instances = instanceCount,
          .offset = vertexOffset,
       };
+
+      if (!count)
+         goto end_cmd_draw_indexed;
 
       /* the vertex shader's G9P_DRAW_PARAMS slot */
       state->draw_state.base_instance = firstInstance;

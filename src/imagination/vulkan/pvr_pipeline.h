@@ -159,6 +159,8 @@ struct pvr_g9p_graphics_state {
    /* the varying slots by the TA's classes (g9p_gap_varyings()), or all perspective */
    bool varying_classes;
    unsigned varying_persp_slots, varying_flat_slots;
+   /* per vertex binding: the end of its furthest attribute (the fetch's clamp) */
+   uint32_t vertex_binding_end[PVR_MAX_VERTEX_INPUT_BINDINGS];
    /* vertex output dwords */
    unsigned vs_outputs;
    /* vertex shader registers (VDM_STATE5 sets their allocation) */

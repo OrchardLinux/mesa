@@ -2136,7 +2136,12 @@ emit_attrib_load(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
    offset = (a->offset & ~3u) + 4 * nir_intrinsic_component(intr) +
             16 * nir_src_as_uint(*offset_src);
 
-   /* the stride from its slot: the address form with 0 added (rs:rs+1) */
+   /*
+    * The stride from its slot, the address form with 0 added: the stride in
+    * rs and the binding's last whole element in rs + 1 (buffer_addrs()). The
+    * element is clamped to that, since robust buffer access is advertised
+    * and a fetch far past the buffer faults the GPU.
+    */
    zero = const_reg(ctx, 0);
    zero = zero < 0 ? zero : low_reg(ctx, zero);
    rs = alloc_pair(ctx);
@@ -2145,12 +2150,16 @@ emit_attrib_load(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
       return false;
    g9p_addr(ctx->c, rs, 2 * stride_slot, zero, 0, false);
    {
-      const int element = divided ? src_reg(ctx, nir_get_scalar(intr->src[0].ssa, 0))
-                                  : a->per_instance ? ctx->instance_reg : ctx->vertex_reg;
+      int element = divided ? src_reg(ctx, nir_get_scalar(intr->src[0].ssa, 0))
+                            : a->per_instance ? ctx->instance_reg : ctx->vertex_reg;
+      int clamped;
 
-      if (element < 0)
+      element = element < 0 ? element : low_reg(ctx, element);
+      clamped = element < 0 ? element : alloc_low_temp(ctx);
+      if (clamped < 0)
          return false;
-      g9p_alu2(ctx->c, G9P_IMUL, t, element, rs, false);
+      emit_select(ctx, G9P_ULT, false, element, rs + 1, element, rs + 1, clamped);
+      g9p_alu2(ctx->c, G9P_IMUL, t, clamped, rs, false);
    }
    ctx->busy &= ~BITFIELD64_RANGE(rs, 2);
    if (offset) {
