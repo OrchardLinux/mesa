@@ -3434,6 +3434,36 @@ emit_intrinsic(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
       return true;
    }
 
+   case nir_intrinsic_ssbo_atomic_swap: {
+      /*
+       * Compare-and-swap, which has no device atomic of its own: the A9's
+       * loop (g5p_device_cas()), each lane in turn loading the word,
+       * comparing it and storing the new value
+       */
+      if (ctx->stage != MESA_SHADER_COMPUTE || intr->def.bit_size != 32 ||
+          nir_intrinsic_atomic_op(intr) != nir_atomic_op_cmpxchg) {
+         fprintf(stderr, "g9p: ssbo compare-and-swap in stage %d not supported yet\n", ctx->stage);
+         return false;
+      }
+      const int slot = buffer_slot(ctx, intr->src[0]);
+      const int off = src_reg(ctx, nir_get_scalar(intr->src[1].ssa, 0));
+      const int cmp = src_reg(ctx, nir_get_scalar(intr->src[2].ssa, 0));
+      const int val = src_reg(ctx, nir_get_scalar(intr->src[3].ssa, 0));
+      const int pair = alloc_pair(ctx), i = alloc_temp(ctx), dst = alloc_reg(ctx);
+
+      if (slot < 0 || off < 0 || cmp < 0 || val < 0 || pair < 0 || i < 0 || dst < 0 ||
+          pair > 30 || dst > 31 || i > 31)
+         return false;
+      ctx->temps |= BITFIELD64_RANGE(pair, 2);
+      g9p_addr(ctx->c, pair, 2 * slot, off, 0, false);
+      g5p_device_cas(ctx->c, pair, dst, cmp, val, i, ctx->st);
+      release(ctx, &intr->instr);
+      ctx->reg[key(&intr->def, 0)] = dst;
+      ctx->busy &= ~ctx->temps;
+      ctx->temps = 0;
+      return true;
+   }
+
    case nir_intrinsic_get_ssbo_size:
    case nir_intrinsic_get_ubo_size: {
       /*
@@ -6264,15 +6294,46 @@ lower_storage_image(nir_builder *b, nir_intrinsic_instr *in, void *data)
          *failed = true;
          return false;
       }
-      nir_push_if(b, inside);
-      if (in->intrinsic == nir_intrinsic_image_deref_atomic_swap)
-         r = nir_ssbo_atomic_swap(b, 32, texels, off, in->src[3].ssa, in->src[4].ssa,
-                                  .atomic_op = nir_intrinsic_atomic_op(in));
-      else
-         r = nir_ssbo_atomic(b, 32, texels, off, in->src[3].ssa,
-                             .atomic_op = nir_intrinsic_atomic_op(in));
-      nir_pop_if(b, NULL);
-      nir_def_replace(&in->def, nir_if_phi(b, r, zero));
+      /*
+       * Outside the view, the first texel with an operand that changes
+       * nothing (the result is undefined there): no branch, whose phi would
+       * hold a register for the whole program. Exchange has none.
+       */
+      const nir_atomic_op op = nir_intrinsic_atomic_op(in);
+      nir_def *data = in->src[3].ssa, *keep;
+
+      switch (op) {
+      case nir_atomic_op_iadd: case nir_atomic_op_ior: case nir_atomic_op_ixor:
+      case nir_atomic_op_umax:
+         keep = nir_imm_int(b, 0);
+         break;
+      case nir_atomic_op_iand: case nir_atomic_op_umin:
+         keep = nir_imm_int(b, ~0);
+         break;
+      case nir_atomic_op_imin:
+         keep = nir_imm_int(b, INT32_MAX);
+         break;
+      case nir_atomic_op_imax:
+         keep = nir_imm_int(b, INT32_MIN);
+         break;
+      default:
+         keep = NULL;
+         break;
+      }
+      if (in->intrinsic == nir_intrinsic_image_deref_atomic_swap) {
+         /* storing the compared value back changes nothing */
+         r = nir_ssbo_atomic_swap(b, 32, texels, nir_bcsel(b, inside, off, zero), data,
+                                  nir_bcsel(b, inside, in->src[4].ssa, data), .atomic_op = op);
+      } else if (keep) {
+         r = nir_ssbo_atomic(b, 32, texels, nir_bcsel(b, inside, off, zero),
+                             nir_bcsel(b, inside, data, keep), .atomic_op = op);
+      } else {
+         nir_push_if(b, inside);
+         r = nir_ssbo_atomic(b, 32, texels, off, data, .atomic_op = op);
+         nir_pop_if(b, NULL);
+         r = nir_if_phi(b, r, zero);
+      }
+      nir_def_replace(&in->def, r);
       return true;
    }
    if (in->intrinsic == nir_intrinsic_image_deref_store) {
