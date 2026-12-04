@@ -991,6 +991,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             NULL,
             NULL);
 
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, pco_nir_preload_ubos, data);
+
    if (data->common.robust_buffer_access) {
       NIR_PASS(_,
                nir,

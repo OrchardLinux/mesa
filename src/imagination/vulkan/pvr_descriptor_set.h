@@ -130,6 +130,30 @@ pvr_descriptor_set_dynamic_buffer(
    return true;
 }
 
+static inline bool
+pvr_descriptor_set_buffer(
+   const struct pvr_descriptor_set *set,
+   const struct pvr_descriptor_set_layout_binding *binding,
+   uint64_t *addr,
+   uint32_t *range)
+{
+   struct pvr_buffer_descriptor d;
+
+   if (pvr_descriptor_set_binding_is_dynamic(binding))
+      return pvr_descriptor_set_dynamic_buffer(set, binding, 0, addr, range);
+
+   if (!set->mapping)
+      return false;
+
+   memcpy(&d, (const uint8_t *)set->mapping + binding->offset, sizeof(d));
+   if (!d.addr)
+      return false;
+
+   *addr = d.addr + d.offset;
+   *range = d.size;
+   return true;
+}
+
 /* For a dispatch that DMAs a buffer slot's two dwords from descriptor
  * memory (the A9 and A10 compute bind tasks): when the slot's binding is
  * dynamic, the dwords it would read (the address, or the size word and the
