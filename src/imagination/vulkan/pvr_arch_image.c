@@ -20,6 +20,9 @@
 #include "pvr_macros.h"
 #include "pvr_physical_device.h"
 #include "pvr_tex_state.h"
+#include "pvr_pass_log.h"
+#include <inttypes.h>
+#include "vk_format.h"
 #include "pvr_ycbcr.h"
 #include "g5p_texel_defs.h"
 #include "util/log.h"
@@ -282,6 +285,15 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    }
 
    *pView = pvr_image_view_to_handle(iview);
+
+   /* PVR_DEBUG=pass_log: a view of an imported or multi-planar image (the video planes) */
+   if (pvr_pass_log_enabled() &&
+       (image->vk.external_handle_types || vk_format_get_plane_count(image->vk.format) > 1))
+      pvr_pass_log_printf("V img=@%" PRIx64 " fmt=%s view=%s %ux%u planes=%u ext=%u aspect=%x tiling=%s",
+                          image->dev_addr.addr, pvr_pass_log_format(image->vk.format),
+                          pvr_pass_log_format(iview->vk.format), iview->vk.extent.width, iview->vk.extent.height,
+                          vk_format_get_plane_count(image->vk.format), image->vk.external_handle_types != 0,
+                          iview->vk.aspects, image->memlayout == PVR_MEMLAYOUT_LINEAR ? "lin" : "twd");
 
    return VK_SUCCESS;
 

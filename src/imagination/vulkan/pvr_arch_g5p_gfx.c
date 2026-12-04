@@ -37,6 +37,7 @@
 #include "util/u_math.h"
 
 #include "pco_g5p_general.h"
+#include "pvr_g5p_vtex_plan.h"
 #include "pdsc.h"
 #include "pdsc_internal.h"
 #include "pdsc_isa_pack.h"
@@ -2399,6 +2400,94 @@ g5p_realign_binding(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_vertex_b
    return VK_SUCCESS;
 }
 
+/* Barrier precision (pvr_geom_hazard.h): the image a vertex upload reads, into the render's read set; an image
+ * the driver cannot name makes the geometry stage opaque */
+static enum pvr_geom_opaque
+g5p_geom_read_image(struct pvr_geom_hazard *hz, const struct pvr_descriptor_state *desc, unsigned set_idx,
+                    unsigned binding, unsigned element)
+{
+   const struct pvr_descriptor_set *set = set_idx < PVR_MAX_DESCRIPTOR_SETS ? desc->sets[set_idx] : NULL;
+   const struct pvr_geom_set_image *e;
+
+   /* push descriptors are written to a stack copy (untracked); an unbound or overflowing set is unknown */
+   if (!set || !set->layout || (desc->push_set && set == &desc->push_set->instantiate_set) ||
+       set->geom_images.overflow || binding >= set->layout->binding_count)
+      return PVR_GEOM_OPAQUE_DESC;
+   /* its contents may change after this draw is recorded */
+   if (set->layout->bindings[binding].flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT)
+      return PVR_GEOM_OPAQUE_DESC;
+   e = pvr_geom_set_find((struct pvr_geom_set_images *)&set->geom_images, binding, element);
+   if (e)
+      pvr_geom_hazard_add_read(hz, e->range);
+   return PVR_GEOM_OPAQUE_NONE;
+}
+
+/* Barrier precision: what this draw's geometry stage reads that a fragment job can write (the images its vertex
+ * program uploads: a G5P vertex program reads no other image), whether it writes memory (vertex stores, transform
+ * feedback), and whether its fragment program writes memory. Called once the draw's render is final (after the VDM
+ * split), so the record lands on the render the draw is in. Buffers are not listed: a fragment job writes one only
+ * through stores (opaque) or a linear attachment (opaque, pvr_geom_image_buffer_visible()). */
+static void
+g5p_geom_hazard_note_draw(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g5p_pipeline *g, bool xfb)
+{
+   struct pvr_sub_cmd *sub = cmd_buffer->state.current_sub_cmd;
+   const struct pvr_descriptor_state *desc = &cmd_buffer->state.gfx_desc_state;
+   struct pvr_geom_hazard *hz;
+   const struct pvr_g5p_stage_uploads *up;
+   bool same;
+
+   STATIC_ASSERT(PVR_MAX_DESCRIPTOR_SETS <= PVR_GEOM_HAZARD_MAX_SETS);
+   if (!sub || sub->type != PVR_SUB_CMD_TYPE_GRAPHICS ||
+       pvr_geom_precise_level(&cmd_buffer->device->pdevice->dev_info) < 2)
+      return;
+   hz = &sub->gfx.geom_hz;
+   hz->draws++;
+   if (g->fs_side_effects)
+      hz->writes_opaque = true;
+   if (xfb || g->vs_side_effects) {
+      hz->reads_opaque = PVR_GEOM_OPAQUE_VS_WRITES;
+      return;
+   }
+   up = g->vs_uploads;
+   if (hz->reads_opaque || !up)
+      return;
+
+   /* the same program and sets as the previous draw of this render: nothing new (a bound set's contents are fixed
+    * while the command buffer is recorded; update-after-bind bindings are opaque) */
+   same = hz->last_pipeline == (const void *)g;
+   for (unsigned s = 0; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+      if (hz->sets[s] != (const void *)desc->sets[s]) {
+         same = false;
+         hz->sets[s] = desc->sets[s];
+      }
+   }
+   hz->set_count = PVR_MAX_DESCRIPTOR_SETS;
+   hz->last_pipeline = g;
+   if (same)
+      return;
+
+   const unsigned n = up->vtex ? up->vtex->count : up->count;
+   for (unsigned i = 0; i < n && !hz->reads_opaque; i++) {
+      enum pvr_geom_opaque why;
+
+      if (up->vtex) {
+         const struct pco_g5p_upload *u = &up->vtex->u[i];
+
+         if (u->kind != PCO_G5P_UPLOAD_IMAGE)
+            continue;
+         why = g5p_geom_read_image(hz, desc, u->set, u->binding, u->element);
+      } else {
+         const struct pvr_g5p_stage_upload *u = &up->u[i];
+
+         if (u->kind != PCO_G5P_UPLOAD_IMAGE)
+            continue;
+         why = g5p_geom_read_image(hz, desc, u->set, u->binding, u->element);
+      }
+      if (why)
+         hz->reads_opaque = why;
+   }
+}
+
 VkResult
 PVR_PER_ARCH(g5p_cmd_draw)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g5p_draw *draw)
 {
@@ -2522,6 +2611,8 @@ PVR_PER_ARCH(g5p_cmd_draw)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g
       return result;
    if (g->fs_depth_feedback)
       cs->current_sub_cmd->gfx.has_depth_feedback = true;
+   /* barrier precision: after the last change of program variant (xfb, one-layer, LOD-bias, punch) */
+   g5p_geom_hazard_note_draw(cmd_buffer, g, xfb);
 
    /* the clip: the render area within the attachment, cut to the scissor
     * and to the viewport. A clip smaller than the attachment is the A9 ICD's

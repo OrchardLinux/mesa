@@ -22,6 +22,7 @@
 #include "pvr_device_info.h"
 #include "pvr_g9p_xfb_core.h"
 #include "pvr_pds.h"
+#include "pvr_pass_log.h"
 #include "util/shader_stats.h"
 #include "pvr_g5p_compute_state.h"
 struct pvr_suballoc_bo;
@@ -270,6 +271,9 @@ struct pvr_graphics_pipeline {
 
    /* G5P (pvr_arch_g5p_gfx.c, pvr_g5p.h): the programs of its draws */
    struct pvr_g5p_pipeline *g5p;
+
+   /* PVR_DEBUG=pass_log (pvr_pass_log.h): its program ids and sampler census */
+   struct pvr_pass_log_pipe pass_log;
 };
 
 struct pvr_private_compute_pipeline {

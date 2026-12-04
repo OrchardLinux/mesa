@@ -21,6 +21,7 @@
 #include "vk_util.h"
 
 #include "pvr_common.h"
+#include "pvr_geom_hazard.h"
 #include "pvr_macros.h"
 #include "pvr_types.h"
 
@@ -82,6 +83,13 @@ struct pvr_descriptor_set {
    unsigned size; /** Descriptor set size. */
    pvr_dev_addr_t dev_addr; /** Descriptor set device address. */
    void *mapping; /** Descriptor set CPU mapping. */
+
+   /** PVR_DEBUG=pass_log: bindings (< 64) last written with an imported or multi-planar image */
+   uint64_t pass_log_ext;
+   uint64_t pass_log_tex, pass_log_lin, pass_log_lin_pot, pass_log_lin_big;
+
+   /** barrier precision (pvr_geom_hazard.h): images of its pre-raster image descriptors */
+   struct pvr_geom_set_images geom_images;
 
    struct pvr_buffer_descriptor dynamic_buffers[];
 };

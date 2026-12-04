@@ -1606,6 +1606,8 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
               hw_render->stencil_resolve_mode != VK_RESOLVE_MODE_NONE;
    }
    g->skip_empty_tiles = !keep;
+   g->load_background = load;
+   g->partial_area = partial;
 
    memcpy(g->background, bgnd, sizeof(g->background));
    g->eot[0] = eot_data.data_offset;

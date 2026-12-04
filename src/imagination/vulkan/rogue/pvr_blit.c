@@ -2706,6 +2706,14 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
    assert(state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS);
 
+   /* PVR_DEBUG=pass_log: the render's clears (pvr_pass_log.h) */
+   if (pvr_pass_log_enabled()) {
+      sub_cmd->pass_log.clears++;
+      for (uint32_t i = 0; i < rectCount; i++)
+         pvr_pass_log_rect(&sub_cmd->pass_log, pRects[i].rect.offset.x, pRects[i].rect.offset.y,
+                           pRects[i].rect.extent.width, pRects[i].rect.extent.height);
+   }
+
    /* G9P: Rogue's clear programs do not run there (they hung the geometry job) */
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
       VkResult result = PVR_PER_ARCH(g9p_clear_attachments)(cmd_buffer, attachmentCount,

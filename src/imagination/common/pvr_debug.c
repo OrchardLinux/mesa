@@ -44,6 +44,8 @@ static const struct debug_named_value debug_control[] = {
    { "compute_log", PVR_DEBUG_COMPUTE_LOG, "Log compute pipelines and dispatches." },
    { "bo_log", PVR_DEBUG_BO_LOG,
      "Log device-memory and driver BO allocations with size, heap and purpose; live-set summary on any failed allocation and at device destroy." },
+   { "pass_log", PVR_DEBUG_PASS_LOG,
+     "Log every render (targets, load/store, draws, programs), job submit and graphics pipeline to $PVR_PASS_LOG.<pid> (else stderr)." },
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

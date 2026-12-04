@@ -5,9 +5,12 @@
  */
 
 #include <c99_alloca.h>
+#include <inttypes.h>
 #include "pvr_descriptor_set.h"
 
+#include "util/u_math.h"
 #include "vk_descriptor_update_template.h"
+#include "vk_format.h"
 #include "vk_log.h"
 #include "vk_util.h"
 
@@ -16,6 +19,7 @@
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
 #include "pvr_image.h"
+#include "pvr_pass_log.h"
 #include "pvr_physical_device.h"
 #include "pvr_sampler.h"
 #include "pvr_g5p_compute_state.h"
@@ -107,6 +111,86 @@ write_sampler(const struct pvr_descriptor_set *set,
    memcpy(desc_mapping, &sampler_desc, sizeof(sampler_desc));
 }
 
+/* PVR_DEBUG=pass_log: which bindings hold sampled images and their layout/ext census (pvr_pass_log.h) */
+static void
+pvr_pass_log_note_image(const struct pvr_descriptor_set *cset,
+                        const struct pvr_descriptor_set_layout_binding *binding,
+                        const VkDescriptorImageInfo *image_info)
+{
+   struct pvr_descriptor_set *set = (struct pvr_descriptor_set *)cset;
+   const ptrdiff_t b = binding - set->layout->bindings;
+   bool ext = false, tex = false, lin = false, lin_pot = false, lin_big = false;
+
+   if (b < 0 || b >= 64)
+      return;
+   if (image_info && image_info->imageView != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(pvr_image_view, iv, image_info->imageView);
+      const struct pvr_image *img = pvr_image_view_get_image(iv);
+      const uint32_t w = img->vk.extent.width;
+      const uint32_t h = img->vk.extent.height;
+      ext = img->vk.external_handle_types || vk_format_get_plane_count(img->vk.format) > 1;
+      tex = true;
+      lin = img->memlayout == PVR_MEMLAYOUT_LINEAR;
+      const bool pot = util_is_power_of_two_nonzero(w) && util_is_power_of_two_nonzero(h);
+      lin_pot = lin && pot && img->vk.mip_levels == 1 && !img->vk.external_handle_types;
+      lin_big = lin && (uint64_t)w * h >= 256 * 256;
+      if (pvr_pass_log_enabled() && pvr_pass_log_image_first(img)) {
+         pvr_pass_log_printf("T img=@%" PRIx64 " fmt=%s %ux%u levels=%u layers=%u layout=%s usage=%" PRIx64 " ext=%u",
+                             img->dev_addr.addr, pvr_pass_log_format(img->vk.format), w, h,
+                             img->vk.mip_levels, img->vk.array_layers, lin ? "lin" : "twd",
+                             (uint64_t)img->vk.usage, (unsigned)ext);
+      }
+   }
+   const uint64_t bit = BITFIELD64_BIT(b);
+   if (ext)
+      set->pass_log_ext |= bit;
+   else
+      set->pass_log_ext &= ~bit;
+   if (tex)
+      set->pass_log_tex |= bit;
+   else
+      set->pass_log_tex &= ~bit;
+   if (lin)
+      set->pass_log_lin |= bit;
+   else
+      set->pass_log_lin &= ~bit;
+   if (lin_pot)
+      set->pass_log_lin_pot |= bit;
+   else
+      set->pass_log_lin_pot &= ~bit;
+   if (lin_big)
+      set->pass_log_lin_big |= bit;
+   else
+      set->pass_log_lin_big &= ~bit;
+}
+
+/* Barrier precision (pvr_geom_hazard.h): the image of a descriptor a
+ * pre-raster stage may read, by (binding, element). Push descriptor sets are
+ * written into a stack copy and stay untracked; the draw-side capture treats
+ * them as unknown.
+ */
+#define PVR_GEOM_PRE_RASTER_STAGES                                        \
+   (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT | \
+    VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT | VK_SHADER_STAGE_GEOMETRY_BIT)
+
+static void
+pvr_geom_note_image(const struct pvr_descriptor_set *cset,
+                    const struct pvr_descriptor_set_layout_binding *binding,
+                    uint32_t elem,
+                    const VkDescriptorImageInfo *image_info)
+{
+   struct pvr_descriptor_set *set = (struct pvr_descriptor_set *)cset;
+   struct pvr_geom_range range = { 0, 0 };
+
+   if (!(binding->stage_flags & PVR_GEOM_PRE_RASTER_STAGES))
+      return;
+   if (image_info && image_info->imageView != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(pvr_image_view, iv, image_info->imageView);
+      range = pvr_geom_image_range(pvr_image_view_get_image(iv));
+   }
+   pvr_geom_set_store(&set->geom_images, (uint32_t)(binding - set->layout->bindings), elem, range);
+}
+
 static void
 write_image_sampler(const struct pvr_descriptor_set *set,
                     const VkDescriptorImageInfo *image_info,
@@ -151,6 +235,9 @@ write_image_sampler(const struct pvr_descriptor_set *set,
    }
    PVR_G5P_HOOK(image_sampler, set, image_info, &image_sampler_desc)
    memcpy(desc_mapping, &image_sampler_desc, sizeof(image_sampler_desc));
+   pvr_geom_note_image(set, binding, elem, image_info);
+   if (pvr_pass_log_enabled())
+      pvr_pass_log_note_image(set, binding, image_info);
 }
 
 static void
@@ -189,6 +276,9 @@ write_sampled_image(const struct pvr_descriptor_set *set,
    assert(!image_view->sampler_words[0] && !image_view->sampler_words[1]);
 
    memcpy(desc_mapping, &sampled_image_desc, sizeof(sampled_image_desc));
+   pvr_geom_note_image(set, binding, elem, image_info);
+   if (pvr_pass_log_enabled())
+      pvr_pass_log_note_image(set, binding, image_info);
 }
 
 static void
@@ -200,6 +290,8 @@ write_storage_image(const struct pvr_descriptor_set *set,
 {
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
+
+   pvr_geom_note_image(set, binding, elem, image_info);
 
    if (image_info->imageView == VK_NULL_HANDLE) {
       memset(desc_mapping, 0, sizeof(struct pvr_image_descriptor));
@@ -478,6 +570,31 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
 
             memcpy(dst_desc_mapping, src_desc_mapping, src_binding->stride);
          }
+      }
+      /* barrier precision: the copied elements' images (pvr_geom_note_image()) */
+      if (dst_binding->stage_flags & PVR_GEOM_PRE_RASTER_STAGES) {
+         if (src_set->geom_images.overflow)
+            dst_set->geom_images.overflow = true;
+         for (uint32_t j = 0; j < copy->descriptorCount; j++) {
+            const struct pvr_geom_set_image *e =
+               pvr_geom_set_find(&src_set->geom_images, copy->srcBinding, copy->srcArrayElement + j);
+            const struct pvr_geom_range none = { 0, 0 };
+
+            pvr_geom_set_store(&dst_set->geom_images, copy->dstBinding, copy->dstArrayElement + j,
+                               e ? e->range : none);
+         }
+      }
+      if (pvr_pass_log_enabled() && copy->descriptorCount > 0 &&
+          copy->srcBinding < 64 && copy->dstBinding < 64) {
+         const uint64_t sbit = BITFIELD64_BIT(copy->srcBinding);
+         const uint64_t dbit = BITFIELD64_BIT(copy->dstBinding);
+         dst_set->pass_log_ext = (dst_set->pass_log_ext & ~dbit) | ((src_set->pass_log_ext & sbit) ? dbit : 0);
+         dst_set->pass_log_tex = (dst_set->pass_log_tex & ~dbit) | ((src_set->pass_log_tex & sbit) ? dbit : 0);
+         dst_set->pass_log_lin = (dst_set->pass_log_lin & ~dbit) | ((src_set->pass_log_lin & sbit) ? dbit : 0);
+         dst_set->pass_log_lin_pot =
+            (dst_set->pass_log_lin_pot & ~dbit) | ((src_set->pass_log_lin_pot & sbit) ? dbit : 0);
+         dst_set->pass_log_lin_big =
+            (dst_set->pass_log_lin_big & ~dbit) | ((src_set->pass_log_lin_big & sbit) ? dbit : 0);
       }
    }
 }
