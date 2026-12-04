@@ -2480,9 +2480,15 @@ PVR_PER_ARCH(g5p_cmd_draw)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g
     * relocation slack. This also provides old-kernel compatibility without
     * changing the application's render pass. */
    struct pvr_csb *stream = &cs->current_sub_cmd->gfx.control_stream;
-   const uint64_t occupied = (uint64_t)list_length(&stream->pvr_bo_list) *
-                             PVR_CMD_BUFFER_CSB_BO_SIZE;
-   if (occupied + PVR_CMD_BUFFER_CSB_BO_SIZE > PVR_G5P_MAX_VDM_BYTES) {
+   /* A block holds its whole allocation (pvr_csb_buffer_extend(): csb->end is the BO's size), which the kernel
+    * rounds up to its page: 16 KiB blocks on the iPad, not PVR_CMD_BUFFER_CSB_BO_SIZE. Counting 4 KiB per block
+    * let a render reach 85 blocks (1.37 MB) and be refused by pvr_arch_g5p_vdm_stream(). */
+   uint64_t occupied = 0, block = PVR_CMD_BUFFER_CSB_BO_SIZE;
+   list_for_each_entry (const struct pvr_bo, b, &stream->pvr_bo_list, link) {
+      occupied += b->bo->size;
+      block = MAX2(block, b->bo->size);
+   }
+   if (occupied + block > PVR_G5P_MAX_VDM_BYTES) {
       result = pvr_cmd_buffer_insert_mid_frag_barrier_event(cmd_buffer,
                                                            PVR_PIPELINE_STAGE_FRAG_BIT,
                                                            PVR_PIPELINE_STAGE_GEOM_BIT);
