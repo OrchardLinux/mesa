@@ -2927,10 +2927,13 @@ sample_lod(struct g9p_ctx *ctx, nir_tex_instr *tex, unsigned at, int lod)
 static bool
 uses_layered_tex(nir_function_impl *impl)
 {
+   const bool fragment = impl->function->shader->info.stage == MESA_SHADER_FRAGMENT;
+
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type == nir_instr_type_tex &&
-             (nir_instr_as_tex(instr)->is_array || nir_instr_as_tex(instr)->op == nir_texop_txf_ms ||
+             (nir_instr_as_tex(instr)->is_array ||
+              (fragment && nir_instr_as_tex(instr)->op == nir_texop_txf_ms) ||
               nir_instr_as_tex(instr)->sampler_dim == GLSL_SAMPLER_DIM_CUBE ||
               nir_instr_as_tex(instr)->sampler_dim == GLSL_SAMPLER_DIM_3D))
             return true;
@@ -3179,9 +3182,54 @@ emit_txf_ms(struct g9p_ctx *ctx, nir_tex_instr *tex)
    unsigned at;
    int dst;
 
-   if (ctx->stage != MESA_SHADER_FRAGMENT || ci < 0 || slot < 0 || tex->is_array) {
-      fprintf(stderr, "g9p: multisample fetches of 2D textures in fragment shaders only\n");
+   if (ci < 0 || slot < 0 || tex->is_array) {
+      fprintf(stderr, "g9p: multisample fetches of 2D textures only\n");
       return false;
+   }
+   /*
+    * Vertex and compute shaders: the vertex form (g9p_sample_vertex()) at level 0, with
+    * dimension 4 and integer coordinates as above, the pixel in r[coord]-r[coord + 1] and
+    * the sample index in r[coord + 2]. Measured: the level operand is not read for these,
+    * a level of the sample index read the same values.
+    */
+   if (ctx->stage != MESA_SHADER_FRAGMENT) {
+      int coord, lod;
+
+      coord = alloc_low_range(ctx, 4);
+      if (coord < 0)
+         return false;
+      ctx->temps |= BITFIELD64_RANGE(coord, 4);
+      for (unsigned c = 0; c < 3; c++) {
+         const int r = c < 2 ? src_reg(ctx, nir_get_scalar(tex->src[ci].src.ssa, c))
+                       : si >= 0 ? src_reg(ctx, nir_get_scalar(tex->src[si].src.ssa, 0))
+                                 : const_reg(ctx, 0);
+
+         if (r < 0)
+            return false;
+         g9p_alu2(ctx->c, G9P_OR, coord + c, r, r, false);
+      }
+      lod = const_reg(ctx, 0);
+      lod = lod < 0 ? lod : low_reg(ctx, lod);
+      if (lod < 0)
+         return false;
+      dst = alloc_range(ctx, 4);
+      if (dst < 0)
+         return false;
+      at = ctx->c->n;
+      g9p_sample_vertex(ctx->c, dst, tex_state_dword(ctx, slot), tex_sampler_dword(ctx, slot),
+                        coord, lod);
+      (*g9p_code_word(ctx->c, at)) = ((*g9p_code_word(ctx->c, at)) & ~0x0f00) | G9P_TEX_2D_MS << 8;
+      (*g9p_code_word(ctx->c, at + 1)) |= 0x40;
+      g9p_wait(ctx->c);
+      release(ctx, &tex->instr);
+      ctx->temps &= ~BITFIELD64_RANGE(coord, 4);
+      ctx->busy &= ~BITFIELD64_RANGE(coord, 4);
+      for (unsigned c = 0; c < 4; c++) {
+         ctx->reg[key(&tex->def, c)] = dst + c;
+         if (c >= tex->def.num_components || !ctx->last_use[key(&tex->def, c)])
+            ctx->busy &= ~BITFIELD64_BIT(dst + c);
+      }
+      return true;
    }
    for (unsigned c = 0; c < 3; c++) {
       const int r = c < 2 ? src_reg(ctx, nir_get_scalar(tex->src[ci].src.ssa, c))

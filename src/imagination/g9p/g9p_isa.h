@@ -976,8 +976,10 @@ g9p_end_fragment(struct g9p_code *c, unsigned words)
 
 /*
  * Texture dimensions of the sample instruction: W0 bits 8-11 (2D 5, as
- * g9p_sample_regs()'s f51a; 2D array 7, cube d). From the A9 (PR #5).
+ * g9p_sample_regs()'s f51a; 2D array 7, cube d). From the A9 (PR #5). A 2D
+ * multisample fetch takes 9 (the f91a of emit_txf_ms()).
  */
+#define G9P_TEX_2D_MS    0x9
 #define G9P_TEX_2D_ARRAY 0x7
 #define G9P_TEX_3D       0xb
 #define G9P_TEX_CUBE     0xd
