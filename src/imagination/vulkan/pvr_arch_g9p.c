@@ -533,9 +533,10 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
    const uint32_t tg_alloc = MAX2(DIV_ROUND_UP(G9P_SHARED_BASE + state->shared_size, 16), 1);
    {
       struct pvr_csb *csb = &sub_cmd->control_stream;
+      /* the buffers' addresses and the thread count after them */
       const struct g9p_cdm_record bind_rec =
          g9p_cdm_dma_task(G9P_CDM_DATA_BLOCKS(bind_dwords / 4), bind.data_offset,
-                          bind.code_offset);
+                          bind.code_offset, 2 * n + 1);
       const struct g9p_cdm_record kernel_rec = g9p_cdm_kernel(
          G9P_CDM_KERNEL_REGS(state->bank1_regs ? state->bank1_regs : state->num_regs) |
             G9P_CDM_ANY_CLUSTER | G9P_CDM_FENCE |

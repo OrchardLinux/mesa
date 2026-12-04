@@ -130,13 +130,18 @@ static inline struct g9p_cdm_record g9p_cdm_task(uint32_t k0, uint32_t data, uin
 /*
  * A DMA-only task loading constants into the USC common store (the buffer
  * binding; iPadOS's constants record). Word 6 = 0x40000001 as observed on
- * every captured DMA task (low bit: Rogue's common-store allocation, open).
+ * every captured DMA task. Its low bits are the common store the kernels
+ * after it have, in blocks of 16 dwords (decoded + tested on the A10: with
+ * one block, kernels read other values from dword 16 on, and buffer
+ * addresses there lost the GPU; 16 blocks, 256 dwords, read right).
+ * @dwords is the store the kernels read.
  */
-static inline struct g9p_cdm_record g9p_cdm_dma_task(uint32_t k0, uint32_t data, uint32_t code)
+static inline struct g9p_cdm_record g9p_cdm_dma_task(uint32_t k0, uint32_t data, uint32_t code,
+						     uint32_t dwords)
 {
 	struct g9p_cdm_record r = g9p_cdm_task(k0, data, G9P_CDM_K1_DMA, code);
 
-	r.w[6] |= 1;
+	r.w[6] |= dwords ? (dwords + 15) / 16 : 1;
 	return r;
 }
 
