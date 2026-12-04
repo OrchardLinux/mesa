@@ -658,18 +658,59 @@ sampled_levels(const struct sgx_resource *res, const struct pipe_sampler_view *v
       *first = MIN2(base + (unsigned)ceilf(ss->min_lod), top);
 }
 
+/* A depth texture the GPU drew, sampled where the ISP stored it, as iOS
+ * does (p105-mesa.md, the shader oracle's m04..m06: a depth texture's words
+ * are type 4, GXM's tiled, format F32M 0x13, the depth buffer's own tiles):
+ * no copy for a shadow map.  The ZLS's F32 layout is GXM's tiled one -- 32 x
+ * 32 texels a tile, row by row, the tiles row by row -- but ZLSCTL counts a
+ * row's tiles in twos (sgx_frame_zls_size) and the sampler from the width:
+ * the same where the width takes an even number of tiles, or for one row of
+ * tiles.  Depth alone (the F32 store; D24S8's and F32S8's are not the
+ * sampler's), level 0 of a 2D texture, tiles the GPU stored and no clear
+ * since.  Everything else keeps the copy. */
+static struct sgx_zls *
+zls_sampled(struct sgx_resource *res)
+{
+   struct pipe_resource *p = &res->base;
+   struct sgx_zls *zls;
+
+   if (!util_format_is_depth_or_stencil(p->format) ||
+       util_format_has_stencil(util_format_description(p->format)) ||
+       sgx_zls_format(p->format) != SGX_ZLS_F32 || p->last_level || p->array_size != 1 ||
+       (p->target != PIPE_TEXTURE_2D && p->target != PIPE_TEXTURE_RECT) || !res->nzls ||
+       p->width0 > 4096 || p->height0 > 4096)
+      return NULL;
+   if (DIV_ROUND_UP(p->width0, 32) % 2 && DIV_ROUND_UP(p->height0, 32) > 1)
+      return NULL;
+   zls = &res->zls[0];
+   return zls->bo && zls->valid && !zls->cleared ? zls : NULL;
+}
+
 bool
 sgx_resource_texture(struct sgx_context *ctx, struct sgx_resource *res,
                      const struct pipe_sampler_view *view,
                      const struct pipe_sampler_state *ss, uint32_t words[4])
 {
    struct pipe_resource *p = &res->base;
+   struct sgx_zls *zls;
 
    if ((p->target != PIPE_TEXTURE_1D && p->target != PIPE_TEXTURE_2D &&
         p->target != PIPE_TEXTURE_RECT && p->target != PIPE_TEXTURE_CUBE) ||
        p->array_size != (p->target == PIPE_TEXTURE_CUBE ? 6 : 1) || !p->width0 || !p->height0)
       return false;
-   if (sgx_resource_linear(res, ss)) {
+   if ((zls = zls_sampled(res))) {
+      int bias = 31 + (ss ? (int)lroundf(ss->lod_bias * 8) : 0);
+
+      /* word 0 as a copy's of one level, nearest (no F32 is filtered);
+       * word 1 type 4, F32M, the size as w - 1 and h - 1 (GXM's for every
+       * type but the twiddled square and the cube map); word 2 the tiles */
+      words[0] = (uint32_t)CLAMP(bias, 0, 63) << 21 |
+                 (sampler_bits(ss) & ~(1u << 9 | 3u << 10 | 3u << 12));
+      words[1] = 4u << 29 | 0x13u << 24 | (p->width0 - 1) << 12 | (p->height0 - 1);
+      words[2] = zls->bo->va;
+      words[3] = 0;
+      res->sampled = zls->bo;
+   } else if (sgx_resource_linear(res, ss)) {
       uint32_t fmt, swizzle;
 
       /* the 2D engine's way (apple_sgx_hw.c, blt_tex: iOS's for an
