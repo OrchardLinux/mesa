@@ -198,7 +198,10 @@ void pvr_render_target_dataset_release(struct pvr_rt_dataset *rt_dataset)
    list_add(&rt_dataset->cache_link, &device->rt_dataset_cache);
    device->rt_dataset_cache_count++;
    device->rt_dataset_cache_bytes += rt_dataset->cache_bytes;
-   while (device->rt_dataset_cache_count > PVR_RT_DATASET_CACHE_MAX ||
+   const uint32_t cache_max = device->mem_cut.rt_cache_max
+                                 ? device->mem_cut.rt_cache_max
+                                 : PVR_RT_DATASET_CACHE_MAX;
+   while (device->rt_dataset_cache_count > cache_max ||
           (device->rt_dataset_cache_count > 1 &&
            device->rt_dataset_cache_bytes > (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p)
                                                 ? PVR_RT_DATASET_CACHE_BYTES_A8
@@ -210,6 +213,7 @@ void pvr_render_target_dataset_release(struct pvr_rt_dataset *rt_dataset)
       list_del(&evict->cache_link);
       device->rt_dataset_cache_count--;
       device->rt_dataset_cache_bytes -= evict->cache_bytes;
+      device->rt_dataset_cap_evicted++;
       list_addtail(&evict->cache_link, &evicted);
    }
    simple_mtx_unlock(&device->rt_cache_mtx);

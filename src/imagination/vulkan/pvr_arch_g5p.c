@@ -654,6 +654,13 @@ PVR_PER_ARCH(g5p_device_init)(struct pvr_device *device)
       const bool a9 = !PVR_HAS_FEATURE(di, apple_g4p) && !PVR_HAS_FEATURE(di, apple_g3);
       device->mem_cut.rt_trim = a9 && debug_get_bool_option("PVR_MEM_RT_TRIM", true);
       device->mem_cut.rt_trim_ms = (uint32_t)debug_get_num_option("PVR_MEM_RT_TRIM_MS", 2000);
+      /* Every render takes its own dataset until its command buffer is
+       * reset, so a client with frames in flight returns more than 64 at
+       * once and builds the evicted ones again (five BOs, six GPU maps and
+       * unmaps each). Keep 256 on the A9 (0: the built-in 64);
+       * PVR_MEM_RT_TRIM bounds what an idle size keeps. */
+      device->mem_cut.rt_cache_max =
+         a9 ? (uint32_t)CLAMP(debug_get_num_option("PVR_RT_CACHE_MAX", 256), 0, 1024) : 0;
    }
 
    /* vkCmdClearAttachments' clear quad: its pipelines are made at first use (pvr_arch_g5p_gfx.c) */
