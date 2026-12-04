@@ -30,8 +30,10 @@
 
 #include "pvr_winsys.h"
 #include "vk_drm_syncobj.h"
+#include "util/list.h"
 #include "util/macros.h"
 #include "util/rwlock.h"
+#include "util/simple_mtx.h"
 #include "util/sparse_array.h"
 
 /* Identify job out-fences without inspecting ordinary poll waits. */
@@ -51,7 +53,7 @@ struct pvr_drm_winsys {
    uint64_t bvnc;
 
    bool is_g5p;
-   /* pvr_drm_winsys_create(query_only) on the A8: device queries only, no VM context */
+   /* The physical-device winsys only answers device queries. */
    bool query_only;
    uint64_t caps;
    int madvise_warning;
@@ -104,7 +106,34 @@ struct pvr_drm_winsys {
    struct pvr_winsys_vma *general_vma;
 
    uint32_t vm_context;
+
+   /* G5P submit reuse (PVR_G5P_REUSE, default on): a null job's merge
+    * syncobj is reset and kept instead of created and destroyed per job
+    * (pvr_drm_job_null.c). The dirty ones are reset together.
+    */
+   bool g5p_reuse;
+   struct {
+      simple_mtx_t lock;
+      uint32_t clean[16], dirty[16];
+      uint32_t nclean, ndirty;
+   } tmp_syncobjs;
+
+   /* Cached whole-BO GPU VM mappings for imported buffers (PVR_IMPORT_CACHE,
+    * default on). Keyed by GEM handle via drm_bo->import_vma; active imports
+    * keep the mapping alive and recently released imports stay in the LRU so
+    * rotating surface pools avoid per-frame VM_MAP/VM_UNMAP TLB invalidations.
+    */
+   struct {
+      bool enabled;
+      simple_mtx_t lock;
+      struct list_head lru;
+      uint32_t lru_count;
+      uint64_t lru_bytes;
+   } import_cache;
 };
+
+uint32_t pvr_drm_tmp_syncobj_get(struct pvr_drm_winsys *ws, int *err_out);
+void pvr_drm_tmp_syncobj_put(struct pvr_drm_winsys *ws, uint32_t syncobj);
 
 #define PVR_DRM_CAP_RETRY_ENOMEM DRM_PVR_CAP_RETRY_ENOMEM
 #define PVR_DRM_CAP_BO_MADVISE DRM_PVR_CAP_BO_MADVISE

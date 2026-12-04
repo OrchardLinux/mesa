@@ -39,6 +39,7 @@
 #include "pvr_rogue_fw.h"
 #include "pvr_types.h"
 #include "util/macros.h"
+#include "util/u_debug.h"
 #include "util/vma.h"
 #include "vk_sync.h"
 #include "vk_sync_timeline.h"
@@ -300,7 +301,26 @@ struct pvr_winsys_transfer_submit_info {
 
 struct pvr_g5p_dispatch_log;
 
+/* G5P: a queue's completion stamp. A job that carries one also signals point
+ * `point` of the timeline syncobj `syncobj` when it completes, in the same
+ * submission (no extra ioctl). The points of a queue only grow, so the
+ * timeline's value is the last point up to which every stamped job of that
+ * queue has completed (pvr_g5p_reuse.h). syncobj 0: no stamp. */
+struct pvr_winsys_stamp {
+   uint32_t syncobj;
+   uint64_t point;
+};
+
+/* PVR_G5P_REUSE=0 turns G5P submit reuse off (the stamps, the command stream
+ * block cache, the sync pool and the null job's kept merge syncobj), for a
+ * same-boot A/B. Read at winsys and device creation only. */
+static inline bool pvr_g5p_reuse_option(void)
+{
+   return debug_get_bool_option("PVR_G5P_REUSE", true);
+}
+
 struct pvr_winsys_compute_submit_info {
+   struct pvr_winsys_stamp stamp;
    const struct pvr_g5p_dispatch_log *g5p_log;
    unsigned g5p_log_count;
    uint32_t frame_num;
@@ -322,6 +342,8 @@ struct pvr_winsys_compute_submit_info {
 };
 
 struct pvr_winsys_render_submit_info {
+   /* signalled by the submission's last job (fragment if any, else geometry) */
+   struct pvr_winsys_stamp stamp;
    struct pvr_winsys_rt_dataset *rt_dataset;
    uint8_t rt_data_idx;
 
@@ -414,6 +436,16 @@ struct pvr_winsys_ops {
                        uint64_t size,
                        pvr_dev_addr_t *dev_addr_out);
    void (*vma_unmap)(struct pvr_winsys_vma *vma);
+   /* Optional: allocate/reuse a cached GPU VM mapping for an imported BO
+    * (keyed by GEM handle, reference-counted with a small LRU). Released via
+    * vma_unmap() + heap_free() like an ordinary VMA. NULL where unsupported. */
+   VkResult (*vma_map_imported)(struct pvr_winsys_heap *heap,
+                                struct pvr_winsys_bo *bo,
+                                uint64_t offset,
+                                uint64_t size,
+                                uint64_t alignment,
+                                struct pvr_winsys_vma **vma_out,
+                                pvr_dev_addr_t *dev_addr_out);
    /* The whole of bo mapped twice back to back, at vma->dev_addr and vma->dev_addr + bo->size (the vma holds
     * at least 2 * bo->size): the A8's region-header ring, which AGXG4P maps that way (kext 0x847d738, resources
     * created with flag 0x200000) so a frame's slice can run past the ring's end. Two VM_MAPs of one buffer;
@@ -479,6 +511,18 @@ struct pvr_winsys_ops {
                                struct vk_sync_wait *waits,
                                uint32_t wait_count,
                                struct vk_sync_signal *signal_sync);
+
+   /* Optional (G5P submit reuse, pvr_g5p_reuse.h); NULL where unsupported. */
+   /* a timeline syncobj for a queue's stamps, at point 0 */
+   VkResult (*stamp_create)(struct pvr_winsys *ws, uint32_t *syncobj_out);
+   void (*stamp_destroy)(struct pvr_winsys *ws, uint32_t syncobj);
+   /* the completed point of each of count stamp timelines, one ioctl */
+   VkResult (*stamp_query)(struct pvr_winsys *ws, const uint32_t *syncobjs, uint64_t *points,
+                           uint32_t count);
+   /* Return count binary job syncs (of the device's sync type, from this
+    * winsys) to their initial state, as vk_sync_create(..., 0) leaves them: no
+    * fence, no job tag. One ioctl for all of them. */
+   VkResult (*syncs_reset)(struct pvr_winsys *ws, struct vk_sync *const *syncs, uint32_t count);
 };
 
 struct pvr_winsys {

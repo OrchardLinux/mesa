@@ -22,9 +22,10 @@
  */
 
 #include <assert.h>
+#include <errno.h>
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <inttypes.h>
 #include <vulkan/vulkan.h>
 #include <xf86drm.h>
 
@@ -124,6 +125,98 @@ static bool pvr_drm_winsys_is_lost(struct pvr_winsys *ws)
    return p_atomic_read(&drm_ws->lost);
 }
 
+/* G5P submit reuse: a queue's stamp timeline (pvr_g5p_reuse.h) */
+static VkResult pvr_drm_stamp_create(struct pvr_winsys *base, uint32_t *syncobj_out)
+{
+   if (drmSyncobjCreate(base->render_fd, 0, syncobj_out))
+      return vk_errorf(NULL, VK_ERROR_OUT_OF_HOST_MEMORY, "stamp syncobj: %s", strerror(errno));
+   return VK_SUCCESS;
+}
+
+static void pvr_drm_stamp_destroy(struct pvr_winsys *base, uint32_t syncobj)
+{
+   drmSyncobjDestroy(base->render_fd, syncobj);
+}
+
+static VkResult pvr_drm_stamp_query(struct pvr_winsys *base, const uint32_t *syncobjs,
+                                    uint64_t *points, uint32_t count)
+{
+   /* flags 0: the last point up to which the timeline has signalled */
+   if (drmSyncobjQuery(base->render_fd, (uint32_t *)syncobjs, points, count))
+      return vk_errorf(NULL, VK_ERROR_DEVICE_LOST, "stamp query: %s", strerror(errno));
+   return VK_SUCCESS;
+}
+
+static VkResult pvr_drm_syncs_reset(struct pvr_winsys *base, struct vk_sync *const *syncs,
+                                    uint32_t count)
+{
+   struct pvr_drm_winsys *ws = to_pvr_drm_winsys(base);
+   uint32_t handles[64];
+   uint32_t n = 0;
+
+   for (uint32_t i = 0; i < count; i++) {
+      struct vk_drm_syncobj *sync = vk_sync_as_drm_syncobj(syncs[i]);
+      assert(sync && !(syncs[i]->flags & VK_SYNC_IS_TIMELINE));
+      /* the tag names the job a fence error belongs to: a fresh sync has none */
+      if (ws->base.job_sync_size && syncs[i]->type->size == ws->base.job_sync_size)
+         ((struct pvr_drm_job_sync *)syncs[i])->job_type = NULL;
+      handles[n++] = sync->syncobj;
+      if (n == ARRAY_SIZE(handles) || i + 1 == count) {
+         if (drmSyncobjReset(base->render_fd, handles, n))
+            return vk_errorf(NULL, VK_ERROR_OUT_OF_HOST_MEMORY, "syncobj reset: %s", strerror(errno));
+         n = 0;
+      }
+   }
+   return VK_SUCCESS;
+}
+
+/* A null job's merge syncobj: a reset one kept from an earlier null job if
+ * there is one (4 or more dirty ones are reset together first), else a new
+ * one.
+ * Without G5P reuse: always a new one, as before. */
+uint32_t pvr_drm_tmp_syncobj_get(struct pvr_drm_winsys *ws, int *err_out)
+{
+   uint32_t syncobj = 0;
+
+   *err_out = 0;
+   if (ws->g5p_reuse) {
+      simple_mtx_lock(&ws->tmp_syncobjs.lock);
+      /* reset in batches of 4 or more: below that, a new one joins */
+      if (!ws->tmp_syncobjs.nclean && ws->tmp_syncobjs.ndirty >= 4 &&
+          !drmSyncobjReset(ws->base.render_fd, ws->tmp_syncobjs.dirty, ws->tmp_syncobjs.ndirty)) {
+         memcpy(ws->tmp_syncobjs.clean, ws->tmp_syncobjs.dirty,
+                ws->tmp_syncobjs.ndirty * sizeof(uint32_t));
+         ws->tmp_syncobjs.nclean = ws->tmp_syncobjs.ndirty;
+         ws->tmp_syncobjs.ndirty = 0;
+      }
+      if (ws->tmp_syncobjs.nclean)
+         syncobj = ws->tmp_syncobjs.clean[--ws->tmp_syncobjs.nclean];
+      simple_mtx_unlock(&ws->tmp_syncobjs.lock);
+      if (syncobj)
+         return syncobj;
+   }
+   if (drmSyncobjCreate(ws->base.render_fd, 0, &syncobj)) {
+      *err_out = errno;
+      return 0;
+   }
+   return syncobj;
+}
+
+void pvr_drm_tmp_syncobj_put(struct pvr_drm_winsys *ws, uint32_t syncobj)
+{
+   if (ws->g5p_reuse) {
+      simple_mtx_lock(&ws->tmp_syncobjs.lock);
+      if (ws->tmp_syncobjs.ndirty < ARRAY_SIZE(ws->tmp_syncobjs.dirty)) {
+         ws->tmp_syncobjs.dirty[ws->tmp_syncobjs.ndirty++] = syncobj;
+         syncobj = 0;
+      }
+      simple_mtx_unlock(&ws->tmp_syncobjs.lock);
+      if (!syncobj)
+         return;
+   }
+   drmSyncobjDestroy(ws->base.render_fd, syncobj);
+}
+
 static VkResult pvr_drm_check_job_fences(struct pvr_winsys *base,
                                           uint32_t count,
                                           const struct vk_sync_wait *waits)
@@ -198,6 +291,8 @@ static void pvr_drm_winsys_destroy(struct pvr_winsys *ws)
    if (drm_ws->query_only)
       goto out;
 
+   pvr_drm_import_cache_finish(drm_ws);
+
    pvr_winsys_helper_free_static_memory(drm_ws->general_vma,
                                         drm_ws->pds_vma,
                                         drm_ws->usc_vma);
@@ -213,6 +308,12 @@ out:
    util_sparse_array_finish(&drm_ws->bo_map);
    u_rwlock_destroy(&drm_ws->dmabuf_bo_lock);
 
+   for (uint32_t i = 0; i < drm_ws->tmp_syncobjs.nclean; i++)
+      drmSyncobjDestroy(ws->render_fd, drm_ws->tmp_syncobjs.clean[i]);
+   for (uint32_t i = 0; i < drm_ws->tmp_syncobjs.ndirty; i++)
+      drmSyncobjDestroy(ws->render_fd, drm_ws->tmp_syncobjs.dirty[i]);
+   simple_mtx_destroy(&drm_ws->tmp_syncobjs.lock);
+   simple_mtx_destroy(&drm_ws->import_cache.lock);
    vk_free(ws->alloc, drm_ws);
 }
 
@@ -532,6 +633,7 @@ static const struct pvr_winsys_ops drm_winsys_ops = {
    .heap_free = pvr_drm_winsys_heap_free,
    .vma_map = pvr_drm_winsys_vma_map,
    .vma_unmap = pvr_drm_winsys_vma_unmap,
+   .vma_map_imported = pvr_drm_winsys_vma_map_imported,
    .vma_map_mirror = pvr_drm_winsys_vma_map_mirror,
    .free_list_create = pvr_drm_winsys_free_list_create,
    .free_list_destroy = pvr_drm_winsys_free_list_destroy,
@@ -547,6 +649,10 @@ static const struct pvr_winsys_ops drm_winsys_ops = {
    .transfer_ctx_destroy = pvr_drm_winsys_transfer_ctx_destroy,
    .transfer_submit = pvr_drm_winsys_transfer_submit,
    .null_job_submit = pvr_drm_winsys_null_job_submit,
+   .stamp_create = pvr_drm_stamp_create,
+   .stamp_destroy = pvr_drm_stamp_destroy,
+   .stamp_query = pvr_drm_stamp_query,
+   .syncs_reset = pvr_drm_syncs_reset,
 };
 
 struct pvr_static_data_area_description {
@@ -857,6 +963,10 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    util_sparse_array_init(&drm_ws->bo_map,
                           sizeof(struct pvr_drm_winsys_bo),
                           512);
+   simple_mtx_init(&drm_ws->tmp_syncobjs.lock, mtx_plain);
+   drm_ws->import_cache.enabled = debug_get_bool_option("PVR_IMPORT_CACHE", true);
+   simple_mtx_init(&drm_ws->import_cache.lock, mtx_plain);
+   list_inithead(&drm_ws->import_cache.lru);
 
    result = pvr_drm_get_gpu_info(drm_ws, &gpu_info);
    if (result != VK_SUCCESS)
@@ -871,10 +981,12 @@ VkResult pvr_drm_winsys_create(const int render_fd,
                                  PVR_HAS_FEATURE(&info, apple_g9p);
       drm_ws->base.job_sync_size = drm_ws->job_fence_errors
                                     ? sizeof(struct pvr_drm_job_sync) : 0;
-      /* The A8's physical-device winsys answers device queries only: no VM context, heaps or static memory, so
-       * a process holds one VM (its VkDevice's) instead of two. powervr's A8 variant gives every VM the hardware
-       * object window, the zero and data pages and a user slot, and a client that never submits needs none. */
-      drm_ws->query_only = query_only && PVR_HAS_FEATURE(&info, apple_g4p);
+      drm_ws->g5p_reuse = drm_ws->is_g5p && pvr_g5p_reuse_option();
+      /* The physical-device winsys on A8 through A10 only answers device
+       * queries. The VkDevice's winsys owns the VM, heaps and static memory.
+       */
+      drm_ws->query_only = query_only && (drm_ws->is_g5p ||
+                                          PVR_HAS_FEATURE(&info, apple_g9p));
    }
    if (drm_ws->query_only) {
       *ws_out = &drm_ws->base;
@@ -933,6 +1045,8 @@ err_pvr_destroy_vm_context:
              VK_ERROR_UNKNOWN);
 
 err_util_sparse_array_finish_bo_map:
+   simple_mtx_destroy(&drm_ws->import_cache.lock);
+   simple_mtx_destroy(&drm_ws->tmp_syncobjs.lock);
    util_sparse_array_finish(&drm_ws->bo_map);
    u_rwlock_destroy(&drm_ws->dmabuf_bo_lock);
 

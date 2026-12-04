@@ -255,6 +255,9 @@ struct pvr_sub_cmd_gfx {
 };
 
 struct pvr_sub_cmd_compute {
+   /* G5P submit reuse: what its job signals (pvr_g5p_reuse.h) */
+   struct pvr_winsys_stamp g5p_stamp;
+
    /* Control stream builder object. */
    struct pvr_csb control_stream;
 
@@ -686,6 +689,10 @@ struct pvr_cmd_buffer {
       struct pvr_suballoc_bo *block;
       uint32_t used;
    } g5p_upload[2];
+   /* G5P submit reuse: per queue, the stamp point after which this buffer's
+    * last submission there has completed; 0: not submitted there since its
+    * last reset (pvr_g5p_reuse.h) */
+   uint64_t g5p_retire[PVR_MAX_QUEUES];
    struct linear_ctx *g5p_views;
 
    struct list_head sub_cmds;

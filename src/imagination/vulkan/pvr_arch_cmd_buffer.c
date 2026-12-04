@@ -21,6 +21,7 @@
  * SOFTWARE.
  */
 
+#include "pvr_g5p_reuse.h"
 #include "pvr_cmd_buffer.h"
 
 #include <assert.h>
@@ -192,6 +193,17 @@ struct pvr_renderpass_hwsetup_render *pvr_arch_pass_info_get_hw_render(
    return &render_pass_info->pass->hw_setup->renders[idx];
 }
 
+/* G5P: a primary command buffer's control stream blocks go back to the
+ * device's cache once its submissions have completed (pvr_g5p_reuse.h). A
+ * secondary's are linked from primaries this buffer does not know of: freed. */
+static void pvr_cmd_buffer_retire_csb(struct pvr_cmd_buffer *cmd_buffer, struct pvr_csb *csb)
+{
+   if (cmd_buffer->device->g5p_reuse && cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+      pvr_g5p_csb_retire(cmd_buffer->device, csb, cmd_buffer->g5p_retire);
+   else
+      pvr_csb_finish(csb);
+}
+
 static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
                                         struct pvr_sub_cmd *sub_cmd)
 {
@@ -213,7 +225,7 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
             pvr_bo_free(cmd_buffer->device, *bo);
          util_dynarray_fini(&sub_cmd->gfx.g9p_view_bos);
          util_dynarray_fini(&sub_cmd->gfx.unbound_deferred_clears);
-         pvr_csb_finish(&sub_cmd->gfx.control_stream);
+         pvr_cmd_buffer_retire_csb(cmd_buffer, &sub_cmd->gfx.control_stream);
          pvr_bo_free(cmd_buffer->device, sub_cmd->gfx.terminate_ctrl_stream);
          pvr_bo_free(cmd_buffer->device, sub_cmd->gfx.multiview_ctrl_stream);
          pvr_bo_suballoc_free(sub_cmd->gfx.depth_bias_bo);
@@ -234,7 +246,7 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
             free(l->line);
             free(l);
          }
-         pvr_csb_finish(&sub_cmd->compute.control_stream);
+         pvr_cmd_buffer_retire_csb(cmd_buffer, &sub_cmd->compute.control_stream);
          break;
 
       case PVR_SUB_CMD_TYPE_TRANSFER:
@@ -285,6 +297,8 @@ static void pvr_cmd_buffer_free_resources(struct pvr_cmd_buffer *cmd_buffer)
    util_dynarray_fini(&cmd_buffer->state.query_indices);
 
    pvr_cmd_buffer_free_sub_cmds(cmd_buffer);
+   /* the blocks recorded from now on belong to no submission yet */
+   memset(cmd_buffer->g5p_retire, 0, sizeof(cmd_buffer->g5p_retire));
 
    memset(cmd_buffer->g5p_upload, 0, sizeof(cmd_buffer->g5p_upload));
    if (cmd_buffer->g5p_views) {

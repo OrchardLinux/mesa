@@ -40,6 +40,12 @@ struct pvr_queue {
    struct vk_sync *next_job_wait_sync[PVR_JOB_TYPE_MAX];
    /* G5P: last_job_signal_sync[i] is known complete (zero-timeout wait succeeded); cleared whenever it is replaced */
    bool g5p_src_done[PVR_JOB_TYPE_MAX];
+
+   /* G5P submit reuse (pvr_g5p_reuse.h): this queue's index, its stamp
+    * timeline (0: none) and the last point its jobs signal */
+   uint32_t g5p_index;
+   uint32_t g5p_stamp_syncobj;
+   uint64_t g5p_stamp_issued;
 };
 
 VK_DEFINE_HANDLE_CASTS(pvr_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)

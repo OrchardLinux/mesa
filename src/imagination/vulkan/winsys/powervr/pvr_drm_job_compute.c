@@ -181,7 +181,7 @@ VkResult pvr_drm_winsys_compute_submit(
    struct pvr_drm_winsys_compute_ctx *drm_ctx =
       to_pvr_drm_winsys_compute_ctx((struct pvr_winsys_compute_ctx *)ctx);
 
-   struct drm_pvr_sync_op sync_ops[2];
+   struct drm_pvr_sync_op sync_ops[3]; /* wait, signal, stamp */
    struct drm_pvr_job job_args = {
       .type = DRM_PVR_JOB_TYPE_COMPUTE,
       .context_handle = drm_ctx->handle,
@@ -216,6 +216,15 @@ VkResult pvr_drm_winsys_compute_submit(
          .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
                   DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
          .value = 0,
+      };
+   }
+
+   if (submit_info->stamp.syncobj) {
+      assert(submit_info->stamp.point);
+      sync_ops[job_args.sync_ops.count++] = (struct drm_pvr_sync_op){
+         .handle = submit_info->stamp.syncobj,
+         .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL | DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ,
+         .value = submit_info->stamp.point,
       };
    }
 

@@ -32,6 +32,7 @@
 #include "util/os_time.h"
 #include "pvr_bo_log.h"
 #include "pvr_g9p.h"
+#include "pvr_g5p_reuse.h"
 #include "pvr_queue.h"
 #include "pvr_g5p_layout.h"
 #include "pvr_rt_dataset.h"
@@ -160,6 +161,10 @@ static VkResult pvr_queue_init(struct pvr_device *device,
    if (result != VK_SUCCESS)
       goto err_query_ctx_destroy;
 
+   result = pvr_g5p_queue_stamp_init(device, queue, index_in_family);
+   if (result != VK_SUCCESS)
+      goto err_gfx_ctx_destroy;
+
    queue->device = device;
    queue->gfx_ctx = gfx_ctx;
    queue->compute_ctx = compute_ctx;
@@ -169,6 +174,9 @@ static VkResult pvr_queue_init(struct pvr_device *device,
    queue->vk.driver_submit = pvr_driver_queue_submit;
 
    return VK_SUCCESS;
+
+err_gfx_ctx_destroy:
+   pvr_arch_render_ctx_destroy(gfx_ctx);
 
 err_query_ctx_destroy:
    pvr_arch_compute_ctx_destroy(query_ctx);
@@ -240,6 +248,7 @@ static void pvr_queue_finish(struct pvr_queue *queue)
    pvr_arch_compute_ctx_destroy(queue->compute_ctx);
    if (queue->transfer_ctx)
       pvr_arch_transfer_ctx_destroy(queue->transfer_ctx);
+   pvr_g5p_queue_stamp_finish(queue->device, queue);
 
    vk_queue_finish(&queue->vk);
 }
@@ -258,15 +267,12 @@ static void pvr_update_job_syncs(struct pvr_device *device,
                                  enum pvr_job_type submitted_job_type)
 {
    if (queue->next_job_wait_sync[submitted_job_type]) {
-      vk_sync_destroy(&device->vk,
-                      queue->next_job_wait_sync[submitted_job_type]);
+      pvr_g5p_sync_put(device, queue->next_job_wait_sync[submitted_job_type]);
       queue->next_job_wait_sync[submitted_job_type] = NULL;
    }
 
-   if (queue->last_job_signal_sync[submitted_job_type]) {
-      vk_sync_destroy(&device->vk,
-                      queue->last_job_signal_sync[submitted_job_type]);
-   }
+   if (queue->last_job_signal_sync[submitted_job_type])
+      pvr_g5p_sync_put(device, queue->last_job_signal_sync[submitted_job_type]);
 
    queue->g5p_src_done[submitted_job_type] = false;
    queue->last_job_signal_sync[submitted_job_type] = new_signal_sync;
@@ -285,13 +291,13 @@ g5p_merge_syncs(struct pvr_device *device, struct vk_sync *a, struct vk_sync *b,
       waits[n++] = (struct vk_sync_wait){ .sync = a, .stage_mask = ~(VkPipelineStageFlags2)0 };
    if (b)
       waits[n++] = (struct vk_sync_wait){ .sync = b, .stage_mask = ~(VkPipelineStageFlags2)0 };
-   result = vk_sync_create(&device->vk, &device->pdevice->sync_type, 0U, 0UL, out);
+   result = pvr_g5p_sync_get(device, out);
    if (result != VK_SUCCESS)
       return result;
    const struct vk_sync_signal signal = { .sync = *out, .stage_mask = ~(VkPipelineStageFlags2)0 };
    result = device->ws->ops->null_job_submit(device->ws, waits, n, (struct vk_sync_signal *)&signal);
    if (result != VK_SUCCESS) {
-      vk_sync_destroy(&device->vk, *out);
+      pvr_g5p_sync_put(device, *out);
       *out = NULL;
    }
    return result;
@@ -314,20 +320,12 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
       (view_index + job->ds.base_array_layer));
    job->view_state.view_index = view_index;
 
-   result = vk_sync_create(&device->vk,
-                           &device->pdevice->sync_type,
-                           0U,
-                           0UL,
-                           &geom_signal_sync);
+   result = pvr_g5p_sync_get(device, &geom_signal_sync);
    if (result != VK_SUCCESS)
       return result;
 
    if (job->run_frag) {
-      result = vk_sync_create(&device->vk,
-                              &device->pdevice->sync_type,
-                              0U,
-                              0UL,
-                              &frag_signal_sync);
+      result = pvr_g5p_sync_get(device, &frag_signal_sync);
       if (result != VK_SUCCESS)
          goto err_destroy_geom_sync;
    }
@@ -372,6 +370,8 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
       /* First submit must not touch fragment work. */
       job->geometry_terminate = false;
       job->run_frag = false;
+      /* the second submit's stamp covers this one (same geometry queue) */
+      job->g5p_stamp = (struct pvr_winsys_stamp){ 0 };
 
       result = pvr_arch_render_job_submit(
          queue->gfx_ctx,
@@ -435,6 +435,7 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
          goto err_destroy_frag_sync;
       frag_wait = g5p_frag_wait;
    }
+   job->g5p_stamp = pvr_g5p_queue_stamp_next(queue);
    result =
       pvr_arch_render_job_submit(queue->gfx_ctx,
                                  &sub_cmd->job,
@@ -442,8 +443,10 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
                                  frag_wait,
                                  geom_signal_sync,
                                  frag_signal_sync);
+   if (result == VK_SUCCESS)
+      pvr_g5p_queue_stamp_issued(queue, job->g5p_stamp);
    if (g5p_frag_wait)
-      vk_sync_destroy(&device->vk, g5p_frag_wait);
+      pvr_g5p_sync_put(device, g5p_frag_wait);
 
    if (original_ctrl_stream_addr.addr > 0)
       job->ctrl_stream_addr = original_ctrl_stream_addr;
@@ -633,9 +636,9 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
 
 err_destroy_frag_sync:
    if (frag_signal_sync)
-      vk_sync_destroy(&device->vk, frag_signal_sync);
+      pvr_g5p_sync_put(device, frag_signal_sync);
 err_destroy_geom_sync:
-   vk_sync_destroy(&device->vk, geom_signal_sync);
+   pvr_g5p_sync_put(device, geom_signal_sync);
 
    return result;
 }
@@ -715,23 +718,21 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
    struct vk_sync *sync;
    VkResult result;
 
-   result = vk_sync_create(&device->vk,
-                           &device->pdevice->sync_type,
-                           0U,
-                           0UL,
-                           &sync);
+   result = pvr_g5p_sync_get(device, &sync);
    if (result != VK_SUCCESS)
       return result;
 
+   sub_cmd->g5p_stamp = pvr_g5p_queue_stamp_next(queue);
    result = pvr_arch_compute_job_submit(
       queue->compute_ctx,
       sub_cmd,
       queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE],
       sync);
    if (result != VK_SUCCESS) {
-      vk_sync_destroy(&device->vk, sync);
+      pvr_g5p_sync_put(device, sync);
       return result;
    }
+   pvr_g5p_queue_stamp_issued(queue, sub_cmd->g5p_stamp);
 
    /* G9P_SYNC: wait for each compute job too */
    if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) && getenv("G9P_SYNC") &&
@@ -753,11 +754,7 @@ static VkResult pvr_process_transfer_cmds(struct pvr_device *device,
    struct vk_sync *sync;
    VkResult result;
 
-   result = vk_sync_create(&device->vk,
-                           &device->pdevice->sync_type,
-                           0U,
-                           0UL,
-                           &sync);
+   result = pvr_g5p_sync_get(device, &sync);
    if (result != VK_SUCCESS)
       return result;
 
@@ -801,7 +798,7 @@ static VkResult pvr_process_transfer_cmds(struct pvr_device *device,
          queue->next_job_wait_sync[PVR_JOB_TYPE_TRANSFER],
          sync);
    if (result != VK_SUCCESS) {
-      vk_sync_destroy(&device->vk, sync);
+      pvr_g5p_sync_put(device, sync);
       return result;
    }
 
@@ -900,23 +897,21 @@ static VkResult pvr_process_query_cmd(struct pvr_device *device,
     * commands?
     */
 
-   result = vk_sync_create(&device->vk,
-                           &device->pdevice->sync_type,
-                           0U,
-                           0UL,
-                           &sync);
+   result = pvr_g5p_sync_get(device, &sync);
    if (result != VK_SUCCESS)
       return result;
 
+   sub_cmd->g5p_stamp = pvr_g5p_queue_stamp_next(queue);
    result =
       pvr_arch_compute_job_submit(queue->query_ctx,
                                   sub_cmd,
                                   queue->next_job_wait_sync[PVR_JOB_TYPE_QUERY],
                                   sync);
    if (result != VK_SUCCESS) {
-      vk_sync_destroy(&device->vk, sync);
+      pvr_g5p_sync_put(device, sync);
       return result;
    }
+   pvr_g5p_queue_stamp_issued(queue, sub_cmd->g5p_stamp);
 
    pvr_update_job_syncs(device, queue, sync, PVR_JOB_TYPE_QUERY);
 
@@ -971,11 +966,7 @@ pvr_process_event_cmd_barrier(struct pvr_device *device,
       struct vk_sync_signal signal;
       struct vk_sync *signal_sync;
 
-      result = vk_sync_create(&device->vk,
-                              &device->pdevice->sync_type,
-                              0U,
-                              0UL,
-                              &signal_sync);
+      result = pvr_g5p_sync_get(device, &signal_sync);
       if (result != VK_SUCCESS)
          return result;
 
@@ -998,12 +989,12 @@ pvr_process_event_cmd_barrier(struct pvr_device *device,
                                                 wait_count,
                                                 &signal);
       if (result != VK_SUCCESS) {
-         vk_sync_destroy(&device->vk, signal_sync);
+         pvr_g5p_sync_put(device, signal_sync);
          return result;
       }
 
       if (queue->next_job_wait_sync[stage])
-         vk_sync_destroy(&device->vk, queue->next_job_wait_sync[stage]);
+         pvr_g5p_sync_put(device, queue->next_job_wait_sync[stage]);
 
       queue->next_job_wait_sync[stage] = signal_sync;
    }
@@ -1151,11 +1142,7 @@ pvr_process_event_cmd_wait(struct pvr_device *device,
 
       assert(wait_count <= (sub_cmd->count + 1));
 
-      result = vk_sync_create(&device->vk,
-                              &device->pdevice->sync_type,
-                              0U,
-                              0UL,
-                              &signal_sync);
+      result = pvr_g5p_sync_get(device, &signal_sync);
       if (result != VK_SUCCESS)
          goto err_free_waits;
 
@@ -1170,12 +1157,12 @@ pvr_process_event_cmd_wait(struct pvr_device *device,
                                                 wait_count,
                                                 &signal);
       if (result != VK_SUCCESS) {
-         vk_sync_destroy(&device->vk, signal.sync);
+         pvr_g5p_sync_put(device, signal.sync);
          goto err_free_waits;
       }
 
       if (queue->next_job_wait_sync[stage])
-         vk_sync_destroy(&device->vk, queue->next_job_wait_sync[stage]);
+         pvr_g5p_sync_put(device, queue->next_job_wait_sync[stage]);
 
       queue->next_job_wait_sync[stage] = signal.sync;
    }
@@ -1633,11 +1620,7 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
          };
       }
 
-      result = vk_sync_create(&device->vk,
-                              &device->pdevice->sync_type,
-                              0U,
-                              0UL,
-                              &queue->next_job_wait_sync[i]);
+      result = pvr_g5p_sync_get(device, &queue->next_job_wait_sync[i]);
       if (result != VK_SUCCESS) {
          queue->next_job_wait_sync[i] = prev_wait;
          goto err_free_waits;
@@ -1656,7 +1639,7 @@ static VkResult pvr_process_queue_waits(struct pvr_queue *queue,
       if (result != VK_SUCCESS)
          goto err_free_waits;
       if (prev_wait)
-         vk_sync_destroy(&device->vk, prev_wait);
+         pvr_g5p_sync_put(device, prev_wait);
    }
 
    STACK_ARRAY_FINISH(stage_waits);
@@ -1702,11 +1685,14 @@ static VkResult pvr_driver_queue_submit_jobs(struct vk_queue *queue,
    struct pvr_suspended_data suspended_data = {0};
 
    for (uint32_t i = 0U; i < submit->command_buffer_count; i++) {
-      result = pvr_process_cmd_buffer(
-         device,
-         driver_queue,
-         container_of(submit->command_buffers[i], struct pvr_cmd_buffer, vk),
-         &suspended_data);
+      struct pvr_cmd_buffer *cmd_buffer =
+         container_of(submit->command_buffers[i], struct pvr_cmd_buffer, vk);
+
+      result = pvr_process_cmd_buffer(device, driver_queue, cmd_buffer, &suspended_data);
+      /* G5P reuse: its blocks are free again once this queue's stamp passes
+       * the last point issued so far (jobs submitted before a failure too) */
+      if (driver_queue->g5p_stamp_syncobj)
+         cmd_buffer->g5p_retire[driver_queue->g5p_index] = driver_queue->g5p_stamp_issued;
       if (result != VK_SUCCESS)
          return result;
    }
