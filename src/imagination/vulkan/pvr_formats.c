@@ -861,11 +861,11 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       pImageFormatProperties->maxArrayLayers = max_array_layers;
       pImageFormatProperties->sampleCounts = max_sample_bits;
       /*
-       * G9P: four samples of 32-bit channels: RGBA hangs the fragment job and RG and R
-       * come out wrong (dEQP fbo.msaa); GL ES needs no samples of these formats
+       * G9P: several samples of four raw words (RGBA32) hang the fragment job (dEQP
+       * fbo.msaa). One and two words are stored in 16-bit channels (g9p_eot_format()).
        */
       if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p) && vk_format_is_color(info->format) &&
-          g9p_format_output(info->format) >= G9P_OUTPUT_RAW1)
+          g9p_format_output(info->format) == G9P_OUTPUT_RAW4)
          pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
    }
 

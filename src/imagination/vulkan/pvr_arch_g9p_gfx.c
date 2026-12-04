@@ -3771,6 +3771,26 @@ PVR_PER_ARCH(g9p_pack_sampler)(const VkSamplerCreateInfo *info)
  * dword 5 0xc0000000, as iPadOS writes them.
  */
 
+/*
+ * The format an end of tile stores a target as. The emit of every sample takes the
+ * tile in 16-bit channels: R32F stored as itself came out wrong. A target of one or two
+ * raw words goes out as 16-bit integers then, bit for bit (RG16 and RGBA16 uint).
+ */
+static VkFormat
+g9p_eot_format(VkFormat format, unsigned samples)
+{
+   if (samples <= 1)
+      return format;
+   switch (g9p_format_output(format)) {
+   case G9P_OUTPUT_RAW1:
+      return VK_FORMAT_R16G16_UINT;
+   case G9P_OUTPUT_RAW2:
+      return VK_FORMAT_R16G16B16A16_UINT;
+   default:
+      return format;
+   }
+}
+
 static void
 pack_image_state(uint32_t *w, uint64_t addr, uint32_t width, uint32_t height,
                  bool linear, uint32_t pitch, VkFormat format)
@@ -4096,7 +4116,7 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
          job->g9p.target_linear = linear;
          pack_image_state(image, g9p_eot_addr(cmd_buffer, hw_render, job, 0, addr),
                           iview->vk.extent.width, iview->vk.extent.height, linear, pitch,
-                          iview->vk.format);
+                          g9p_eot_format(iview->vk.format, image_obj->vk.samples));
          if (image_obj->vk.samples > 1)
             image[0] = (image[0] & ~0xfu) | 0x0c; /* 2D multisample, twiddled (iOS msaa4-store) */
          /* the other targets' blocks: their state, their output-half offset (PR #6) */
@@ -4112,7 +4132,8 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
                                              (v->vk.base_array_layer + view) * pl->layer_size),
                              v->vk.extent.width, v->vk.extent.height,
                              im->memlayout == PVR_MEMLAYOUT_LINEAR,
-                             pl->mip_levels[v->vk.base_mip_level].pitch, v->vk.format);
+                             pl->mip_levels[v->vk.base_mip_level].pitch,
+                             g9p_eot_format(v->vk.format, im->vk.samples));
             if (im->vk.samples > 1)
                image[8 * t] = (image[8 * t] & ~0xfu) | 0x0c;
             image[8 * t + 6] = 2 * g9p_render_words(info, hw_render, g9p_words_surface(hw_render, t));
@@ -4144,7 +4165,8 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
             const VkFormat f =
                info->attachments[hw_render->eot_surfaces[t].attachment_idx]->vk.format;
 
-            if (g9p_format_output(f) >= G9P_OUTPUT_RAW1)
+            /* several samples: the emit of 16-bit channels (g9p_eot_format()) */
+            if (g9p_format_output(f) >= G9P_OUTPUT_RAW1 && job->g9p.samples == 1)
                raw |= BITFIELD_BIT(t);
          }
 
