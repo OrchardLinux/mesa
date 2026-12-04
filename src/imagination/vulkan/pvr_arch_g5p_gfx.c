@@ -2312,9 +2312,11 @@ g5p_record_ds_usage(struct pvr_sub_cmd_gfx *sub, const struct vk_dynamic_graphic
  * of 4 draws from a copy whose elements start on dwords: new stride = align(max(stride, 16), 4), room for the
  * widest attribute past a small stride (GL's byte vec4 of stride 2). The bytes inside an element keep their
  * offsets; an attribute at an unaligned offset is shifted out in the vertex program (pvr_g5p_vertex_nir.c).
- * The copy runs when the job is submitted (pvr_arch_queue.c drains sub_cmd->gfx.g9p_realigns): a transfer
- * recorded before the draw (they run on the CPU at submission) may be what fills the source; a source the GPU
- * can write waits for the jobs before it. */
+ * The copy runs when the job is submitted (pvr_arch_queue.c drains sub_cmd->gfx.g9p_realigns): a source the GPU
+ * wrote (storage, texel or transform-feedback binding, a query copy, an A7 compute transfer: g9p_gpu_written)
+ * waits for the jobs before it (the flag is read again at submission, g9p_realign_needs_wait()); CPU-written
+ * sources and A8/A9 transfer destinations (transfers run on the CPU at submission, in order) are copied without
+ * a wait. */
 static uint32_t
 g5p_realigned_stride(uint32_t stride)
 {
@@ -2344,7 +2346,7 @@ g5p_cpu_addr(struct pvr_device *device, uint64_t addr, uint64_t *available)
 
 static VkResult
 g5p_realign_binding(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_vertex_binding *vb, uint32_t stride,
-                    uint32_t extra, uint64_t *addr)
+                    uint32_t extra, bool unaligned, uint64_t *addr)
 {
    uint64_t available;
    const uint8_t *src = g5p_cpu_addr(cmd_buffer->device, vb->buffer->dev_addr.addr + vb->offset, &available);
@@ -2379,10 +2381,7 @@ g5p_realign_binding(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_vertex_b
    const struct g9p_realign r = {
       .src = src, .dst = pvr_bo_suballoc_get_map_addr(bo), .size = size, .count = count, .stride = stride,
       .new_stride = new_stride, .dst_addr = bo->dev_addr.addr, .extra = extra,
-      .gpu_written = vb->buffer->g9p_gpu_written ||
-                     (vb->buffer->vk.usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                              VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |
-                                              VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT)),
+      .gpu_written = vb->buffer->g9p_gpu_written, .buffer = vb->buffer,
    };
    /* a secondary's render joins its primary's job: copied now */
    if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
@@ -2391,6 +2390,10 @@ g5p_realign_binding(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_vertex_b
             memcpy(r.dst + i * r.new_stride, r.src + i * r.stride,
                    MIN2(MAX2(r.new_stride, 16), r.size - i * r.stride));
    } else {
+      if (getenv("G9P_WAITLOG"))
+         fprintf(stderr, "g5p: realign %s addr 0x%" PRIx64 " stride %u size %" PRIu64 " gpu_written %d\n",
+                 unaligned ? "unaligned" : "overread", vb->buffer->dev_addr.addr + vb->offset, stride, size,
+                 r.gpu_written);
       util_dynarray_append_typed(&cmd_buffer->state.current_sub_cmd->gfx.g9p_realigns, struct g9p_realign, r);
    }
    return VK_SUCCESS;
@@ -2673,7 +2676,8 @@ PVR_PER_ARCH(g5p_cmd_draw)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g
          uint64_t binding_base = vb->buffer->dev_addr.addr + vb->offset;
          if (copy[fe->binding]) {
             if (!realigned[fe->binding]) {
-               result = g5p_realign_binding(cmd_buffer, vb, stride, extent[fe->binding], &realigned[fe->binding]);
+               result = g5p_realign_binding(cmd_buffer, vb, stride, extent[fe->binding],
+                                            ((binding_base | stride) & 3) != 0, &realigned[fe->binding]);
                if (result != VK_SUCCESS)
                   return result;
             }

@@ -33,7 +33,8 @@ struct pvr_buffer {
    struct pvr_winsys_vma *vma;
    /* Device address the buffer is mapped to in device virtual address space */
    pvr_dev_addr_t dev_addr;
-   /* G9P: bound where the GPU can write it (storage descriptor, transform feedback) */
+   /* G9P, G5P: bound where the GPU can write it (storage descriptor, transform
+    * feedback; on G5P also a query copy and the A7's compute transfers) */
    bool g9p_gpu_written;
 };
 

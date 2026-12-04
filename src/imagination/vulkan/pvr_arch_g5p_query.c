@@ -552,6 +552,9 @@ PVR_PER_ARCH(g5p_add_query_program)(struct pvr_cmd_buffer *cmd_buffer,
       params.count = query_info->copy_query_results.query_count;
       params.dest_stride = query_info->copy_query_results.stride;
       params.flags = query_info->copy_query_results.flags;
+      /* the copy is a GPU kernel: a later realigned vertex binding of
+       * this buffer must wait for it (g5p_realign_binding()) */
+      dst->g9p_gpu_written = true;
       buffers[0] =
          dst->dev_addr.addr + query_info->copy_query_results.dst_offset;
       buffers[1] =

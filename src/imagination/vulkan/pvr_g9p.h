@@ -17,6 +17,7 @@
 #include "util/log.h"
 #include "vk_log.h"
 
+struct pvr_buffer;
 struct pvr_cmd_buffer;
 struct pvr_compute_pipeline;
 struct pvr_device;
@@ -31,7 +32,11 @@ struct g9p_realign {
    uint8_t *dst;
    uint64_t size, count;
    uint32_t stride, new_stride;
-   bool gpu_written; /* the source may be written by an earlier GPU job */
+   bool gpu_written; /* the source may be written by an earlier GPU job, known when the draw was recorded */
+   /* the source's buffer: its g9p_gpu_written is read again at submission (g9p_realign_needs_wait()), as a
+    * GPU writer recorded after the draw may be submitted before it. A command buffer is only submitted while
+    * every buffer it uses is alive (destroying one makes it invalid), so the pointer is valid there. */
+   const struct pvr_buffer *buffer;
    uint64_t dst_addr; /* the copy's device address (G5P reuses a copy across the sub-command's draws) */
    uint32_t extra;    /* G5P: zero bytes after the copy's last element, for its fetches' overread */
 };
