@@ -543,6 +543,19 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
       goto err_free_static_consts;
    }
 
+   for (unsigned u = 0; u < data->common.ubo_preload_count; ++u) {
+      const pco_ubo_preload *preload = &data->common.ubo_preloads[u];
+
+      program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
+         .type = PVR_BUFFER_TYPE_UBO,
+         .size_in_dwords = preload->range.count,
+         .destination = preload->range.start,
+         .desc_set = preload->desc_set,
+         .binding = preload->binding,
+         .source_offset = preload->first * sizeof(uint32_t),
+      };
+   }
+
    if (data->common.push_consts.range.count > 0) {
       program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
          .type = PVR_BUFFER_TYPE_PUSH_CONSTS,
@@ -2587,6 +2600,14 @@ static void pvr_init_descriptors(pco_data *data,
 
          binding_data->is_inline_ubo = layout_binding->type ==
                                        VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+
+         binding_data->can_preload_ubo =
+            (nir->info.stage == MESA_SHADER_VERTEX ||
+             nir->info.stage == MESA_SHADER_FRAGMENT) &&
+            (layout_binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+             layout_binding->type ==
+                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) &&
+            layout_binding->descriptor_count == 1;
       }
    }
 }
@@ -2718,6 +2739,14 @@ static void pvr_setup_descriptors(pco_data *data,
       };
 
       data->common.shareds += count;
+   }
+
+   for (unsigned u = 0; u < data->common.ubo_preload_count; ++u) {
+      pco_range *range = &data->common.ubo_preloads[u].range;
+
+      data->common.shareds = ALIGN_POT(data->common.shareds, 4);
+      range->start = data->common.shareds;
+      data->common.shareds += range->count;
    }
 
    if (data->common.uses.point_sampler) {

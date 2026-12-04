@@ -102,6 +102,120 @@ bool pco_nir_lower_io(nir_shader *shader, pco_data *data)
    return progress;
 }
 
+static bool ubo_preload_offset(nir_scalar scalar, unsigned *offset)
+{
+   *offset = 0;
+
+   while (true) {
+      scalar = nir_scalar_chase_movs(scalar);
+
+      if (nir_scalar_is_const(scalar)) {
+         *offset += nir_scalar_as_uint(scalar);
+         return true;
+      }
+
+      if (nir_scalar_is_intrinsic(scalar)) {
+         return nir_scalar_intrinsic_op(scalar) ==
+                   nir_intrinsic_load_vulkan_descriptor &&
+                scalar.comp == 2;
+      }
+
+      if (!nir_scalar_is_alu(scalar) || nir_scalar_alu_op(scalar) != nir_op_iadd)
+         return false;
+
+      nir_scalar lhs = nir_scalar_chase_alu_src(scalar, 0);
+      nir_scalar rhs = nir_scalar_chase_alu_src(scalar, 1);
+
+      if (nir_scalar_is_const(rhs)) {
+         *offset += nir_scalar_as_uint(rhs);
+         scalar = lhs;
+      } else if (nir_scalar_is_const(lhs)) {
+         *offset += nir_scalar_as_uint(lhs);
+         scalar = rhs;
+      } else {
+         return false;
+      }
+   }
+}
+
+static pco_ubo_preload *
+ubo_preload_get(pco_common_data *common, unsigned desc_set, unsigned binding)
+{
+   pco_ubo_preload *preload = pco_ubo_preload_find(common, desc_set, binding);
+
+   if (preload || common->ubo_preload_count == PCO_MAX_UBO_PRELOADS)
+      return preload;
+
+   preload = &common->ubo_preloads[common->ubo_preload_count++];
+   *preload = (pco_ubo_preload){
+      .desc_set = desc_set,
+      .binding = binding,
+      .first = PCO_UBO_PRELOAD_MAX_DWORDS,
+   };
+
+   return preload;
+}
+
+static bool preload_ubo(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
+{
+   pco_common_data *common = cb_data;
+
+   if (intr->intrinsic != nir_intrinsic_load_ubo || intr->def.bit_size != 32)
+      return false;
+
+   nir_binding res = nir_chase_binding(intr->src[0]);
+   if (!res.success || res.desc_set >= ARRAY_SIZE(common->desc_sets))
+      return false;
+
+   const pco_descriptor_set_data *desc_set_data =
+      &common->desc_sets[res.desc_set];
+   if (!desc_set_data->bindings || res.binding >= desc_set_data->binding_count ||
+       !desc_set_data->bindings[res.binding].can_preload_ubo)
+      return false;
+
+   unsigned offset;
+   if (!ubo_preload_offset(nir_get_scalar(intr->src[1].ssa, 0), &offset) ||
+       offset % sizeof(uint32_t))
+      return false;
+
+   unsigned first = offset / sizeof(uint32_t);
+   unsigned end = first + intr->def.num_components;
+   if (end > PCO_UBO_PRELOAD_MAX_DWORDS)
+      return false;
+
+   pco_ubo_preload *preload =
+      ubo_preload_get(common, res.desc_set, res.binding);
+   if (!preload)
+      return false;
+
+   preload->first = MIN2(preload->first, first);
+   preload->range.count = MAX2(preload->range.count, end);
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def,
+                   nir_load_ubo_preload_pco(b,
+                                            intr->def.num_components,
+                                            .desc_set = res.desc_set,
+                                            .binding = res.binding,
+                                            .base = first));
+
+   return true;
+}
+
+bool pco_nir_preload_ubos(nir_shader *shader, pco_data *data)
+{
+   pco_common_data *common = &data->common;
+   bool progress = nir_shader_intrinsics_pass(shader,
+                                              preload_ubo,
+                                              nir_metadata_control_flow,
+                                              common);
+
+   for (unsigned u = 0; u < common->ubo_preload_count; ++u)
+      common->ubo_preloads[u].range.count -= common->ubo_preloads[u].first;
+
+   return progress;
+}
+
 static bool lower_shared_io_to_global(nir_builder *b,
                                       nir_intrinsic_instr *intr,
                                       void *cb_data)

@@ -6411,6 +6411,41 @@ static VkResult pvr_setup_descriptor_mappings(
          break;
       }
 
+      case PVR_PDS_CONST_MAP_ENTRY_TYPE_CONSTANT_BUFFER: {
+         const struct pvr_const_map_entry_constant_buffer *const buffer_entry =
+            (struct pvr_const_map_entry_constant_buffer *)entries;
+         const struct pvr_descriptor_set *const descriptor_set =
+            desc_state->sets[buffer_entry->desc_set];
+         const uint64_t end = (uint64_t)buffer_entry->offset +
+                              buffer_entry->size_in_dwords * sizeof(uint32_t);
+         const uint32_t page_shift =
+            device->heaps.general_heap->log2_page_size;
+         uint64_t addr;
+         uint32_t range;
+
+         if (descriptor_set &&
+             pvr_descriptor_set_buffer(
+                descriptor_set,
+                &descriptor_set->layout->bindings[buffer_entry->binding],
+                &addr,
+                &range) &&
+             range &&
+             (range >= end || (addr + end - 1) >> page_shift ==
+                                 (addr + range - 1) >> page_shift)) {
+            addr += buffer_entry->offset;
+         } else {
+            addr = device->null_state.zero_bo->vma->dev_addr.addr;
+         }
+
+         PVR_WRITE(qword_buffer,
+                   addr,
+                   buffer_entry->const_offset,
+                   pds_info->data_size_in_dwords);
+
+         entries += sizeof(*buffer_entry);
+         break;
+      }
+
       case PVR_PDS_CONST_MAP_ENTRY_TYPE_SPECIAL_BUFFER: {
          const struct pvr_const_map_entry_special_buffer *special_buff_entry =
             (struct pvr_const_map_entry_special_buffer *)entries;
