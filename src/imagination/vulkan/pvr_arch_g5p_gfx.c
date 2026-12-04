@@ -37,6 +37,7 @@
 #include "util/u_math.h"
 
 #include "pco_g5p_general.h"
+#include "pvr_g5p_vtex_plan.h"
 #include "pdsc.h"
 #include "pdsc_internal.h"
 #include "pdsc_isa_pack.h"
@@ -2312,9 +2313,11 @@ g5p_record_ds_usage(struct pvr_sub_cmd_gfx *sub, const struct vk_dynamic_graphic
  * of 4 draws from a copy whose elements start on dwords: new stride = align(max(stride, 16), 4), room for the
  * widest attribute past a small stride (GL's byte vec4 of stride 2). The bytes inside an element keep their
  * offsets; an attribute at an unaligned offset is shifted out in the vertex program (pvr_g5p_vertex_nir.c).
- * The copy runs when the job is submitted (pvr_arch_queue.c drains sub_cmd->gfx.g9p_realigns): a transfer
- * recorded before the draw (they run on the CPU at submission) may be what fills the source; a source the GPU
- * can write waits for the jobs before it. */
+ * The copy runs when the job is submitted (pvr_arch_queue.c drains sub_cmd->gfx.g9p_realigns): a source the GPU
+ * wrote (storage, texel or transform-feedback binding, a query copy, an A7 compute transfer: g9p_gpu_written)
+ * waits for the jobs before it (the flag is read again at submission, g9p_realign_needs_wait()); CPU-written
+ * sources and A8/A9 transfer destinations (transfers run on the CPU at submission, in order) are copied without
+ * a wait. */
 static uint32_t
 g5p_realigned_stride(uint32_t stride)
 {
@@ -2344,7 +2347,7 @@ g5p_cpu_addr(struct pvr_device *device, uint64_t addr, uint64_t *available)
 
 static VkResult
 g5p_realign_binding(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_vertex_binding *vb, uint32_t stride,
-                    uint32_t extra, uint64_t *addr)
+                    uint32_t extra, bool unaligned, uint64_t *addr)
 {
    uint64_t available;
    const uint8_t *src = g5p_cpu_addr(cmd_buffer->device, vb->buffer->dev_addr.addr + vb->offset, &available);
@@ -2379,10 +2382,7 @@ g5p_realign_binding(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_vertex_b
    const struct g9p_realign r = {
       .src = src, .dst = pvr_bo_suballoc_get_map_addr(bo), .size = size, .count = count, .stride = stride,
       .new_stride = new_stride, .dst_addr = bo->dev_addr.addr, .extra = extra,
-      .gpu_written = vb->buffer->g9p_gpu_written ||
-                     (vb->buffer->vk.usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                              VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |
-                                              VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT)),
+      .gpu_written = vb->buffer->g9p_gpu_written, .buffer = vb->buffer,
    };
    /* a secondary's render joins its primary's job: copied now */
    if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
@@ -2391,9 +2391,101 @@ g5p_realign_binding(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_vertex_b
             memcpy(r.dst + i * r.new_stride, r.src + i * r.stride,
                    MIN2(MAX2(r.new_stride, 16), r.size - i * r.stride));
    } else {
+      if (getenv("G9P_WAITLOG"))
+         fprintf(stderr, "g5p: realign %s addr 0x%" PRIx64 " stride %u size %" PRIu64 " gpu_written %d\n",
+                 unaligned ? "unaligned" : "overread", vb->buffer->dev_addr.addr + vb->offset, stride, size,
+                 r.gpu_written);
       util_dynarray_append_typed(&cmd_buffer->state.current_sub_cmd->gfx.g9p_realigns, struct g9p_realign, r);
    }
    return VK_SUCCESS;
+}
+
+/* Barrier precision (pvr_geom_hazard.h): the image a vertex upload reads, into the render's read set; an image
+ * the driver cannot name makes the geometry stage opaque */
+static enum pvr_geom_opaque
+g5p_geom_read_image(struct pvr_geom_hazard *hz, const struct pvr_descriptor_state *desc, unsigned set_idx,
+                    unsigned binding, unsigned element)
+{
+   const struct pvr_descriptor_set *set = set_idx < PVR_MAX_DESCRIPTOR_SETS ? desc->sets[set_idx] : NULL;
+   const struct pvr_geom_set_image *e;
+
+   /* push descriptors are written to a stack copy (untracked); an unbound or overflowing set is unknown */
+   if (!set || !set->layout || (desc->push_set && set == &desc->push_set->instantiate_set) ||
+       set->geom_images.overflow || binding >= set->layout->binding_count)
+      return PVR_GEOM_OPAQUE_DESC;
+   /* its contents may change after this draw is recorded */
+   if (set->layout->bindings[binding].flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT)
+      return PVR_GEOM_OPAQUE_DESC;
+   e = pvr_geom_set_find((struct pvr_geom_set_images *)&set->geom_images, binding, element);
+   if (e)
+      pvr_geom_hazard_add_read(hz, e->range);
+   return PVR_GEOM_OPAQUE_NONE;
+}
+
+/* Barrier precision: what this draw's geometry stage reads that a fragment job can write (the images its vertex
+ * program uploads: a G5P vertex program reads no other image), whether it writes memory (vertex stores, transform
+ * feedback), and whether its fragment program writes memory. Called once the draw's render is final (after the VDM
+ * split), so the record lands on the render the draw is in. Buffers are not listed: a fragment job writes one only
+ * through stores (opaque) or a linear attachment (opaque, pvr_geom_image_buffer_visible()). */
+static void
+g5p_geom_hazard_note_draw(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g5p_pipeline *g, bool xfb)
+{
+   struct pvr_sub_cmd *sub = cmd_buffer->state.current_sub_cmd;
+   const struct pvr_descriptor_state *desc = &cmd_buffer->state.gfx_desc_state;
+   struct pvr_geom_hazard *hz;
+   const struct pvr_g5p_stage_uploads *up;
+   bool same;
+
+   STATIC_ASSERT(PVR_MAX_DESCRIPTOR_SETS <= PVR_GEOM_HAZARD_MAX_SETS);
+   if (!sub || sub->type != PVR_SUB_CMD_TYPE_GRAPHICS ||
+       pvr_geom_precise_level(&cmd_buffer->device->pdevice->dev_info) < 2)
+      return;
+   hz = &sub->gfx.geom_hz;
+   hz->draws++;
+   if (g->fs_side_effects)
+      hz->writes_opaque = true;
+   if (xfb || g->vs_side_effects) {
+      hz->reads_opaque = PVR_GEOM_OPAQUE_VS_WRITES;
+      return;
+   }
+   up = g->vs_uploads;
+   if (hz->reads_opaque || !up)
+      return;
+
+   /* the same program and sets as the previous draw of this render: nothing new (a bound set's contents are fixed
+    * while the command buffer is recorded; update-after-bind bindings are opaque) */
+   same = hz->last_pipeline == (const void *)g;
+   for (unsigned s = 0; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+      if (hz->sets[s] != (const void *)desc->sets[s]) {
+         same = false;
+         hz->sets[s] = desc->sets[s];
+      }
+   }
+   hz->set_count = PVR_MAX_DESCRIPTOR_SETS;
+   hz->last_pipeline = g;
+   if (same)
+      return;
+
+   const unsigned n = up->vtex ? up->vtex->count : up->count;
+   for (unsigned i = 0; i < n && !hz->reads_opaque; i++) {
+      enum pvr_geom_opaque why;
+
+      if (up->vtex) {
+         const struct pco_g5p_upload *u = &up->vtex->u[i];
+
+         if (u->kind != PCO_G5P_UPLOAD_IMAGE)
+            continue;
+         why = g5p_geom_read_image(hz, desc, u->set, u->binding, u->element);
+      } else {
+         const struct pvr_g5p_stage_upload *u = &up->u[i];
+
+         if (u->kind != PCO_G5P_UPLOAD_IMAGE)
+            continue;
+         why = g5p_geom_read_image(hz, desc, u->set, u->binding, u->element);
+      }
+      if (why)
+         hz->reads_opaque = why;
+   }
 }
 
 VkResult
@@ -2480,9 +2572,15 @@ PVR_PER_ARCH(g5p_cmd_draw)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g
     * relocation slack. This also provides old-kernel compatibility without
     * changing the application's render pass. */
    struct pvr_csb *stream = &cs->current_sub_cmd->gfx.control_stream;
-   const uint64_t occupied = (uint64_t)list_length(&stream->pvr_bo_list) *
-                             PVR_CMD_BUFFER_CSB_BO_SIZE;
-   if (occupied + PVR_CMD_BUFFER_CSB_BO_SIZE > PVR_G5P_MAX_VDM_BYTES) {
+   /* A block holds its whole allocation (pvr_csb_buffer_extend(): csb->end is the BO's size), which the kernel
+    * rounds up to its page: 16 KiB blocks on the iPad, not PVR_CMD_BUFFER_CSB_BO_SIZE. Counting 4 KiB per block
+    * let a render reach 85 blocks (1.37 MB) and be refused by pvr_arch_g5p_vdm_stream(). */
+   uint64_t occupied = 0, block = PVR_CMD_BUFFER_CSB_BO_SIZE;
+   list_for_each_entry (const struct pvr_bo, b, &stream->pvr_bo_list, link) {
+      occupied += b->bo->size;
+      block = MAX2(block, b->bo->size);
+   }
+   if (occupied + block > PVR_G5P_MAX_VDM_BYTES) {
       result = pvr_cmd_buffer_insert_mid_frag_barrier_event(cmd_buffer,
                                                            PVR_PIPELINE_STAGE_FRAG_BIT,
                                                            PVR_PIPELINE_STAGE_GEOM_BIT);
@@ -2513,6 +2611,8 @@ PVR_PER_ARCH(g5p_cmd_draw)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g
       return result;
    if (g->fs_depth_feedback)
       cs->current_sub_cmd->gfx.has_depth_feedback = true;
+   /* barrier precision: after the last change of program variant (xfb, one-layer, LOD-bias, punch) */
+   g5p_geom_hazard_note_draw(cmd_buffer, g, xfb);
 
    /* the clip: the render area within the attachment, cut to the scissor
     * and to the viewport. A clip smaller than the attachment is the A9 ICD's
@@ -2667,7 +2767,8 @@ PVR_PER_ARCH(g5p_cmd_draw)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g
          uint64_t binding_base = vb->buffer->dev_addr.addr + vb->offset;
          if (copy[fe->binding]) {
             if (!realigned[fe->binding]) {
-               result = g5p_realign_binding(cmd_buffer, vb, stride, extent[fe->binding], &realigned[fe->binding]);
+               result = g5p_realign_binding(cmd_buffer, vb, stride, extent[fe->binding],
+                                            ((binding_base | stride) & 3) != 0, &realigned[fe->binding]);
                if (result != VK_SUCCESS)
                   return result;
             }

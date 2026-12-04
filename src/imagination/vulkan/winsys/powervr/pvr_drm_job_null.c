@@ -71,9 +71,16 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
       return VK_SUCCESS;
    }
 
-   ret = drmSyncobjCreate(drm_ws->base.render_fd,
-                          wait_count == 0 ? DRM_SYNCOBJ_CREATE_SIGNALED : 0,
-                          &tmp_syncobj);
+   if (wait_count == 0) {
+      ret = drmSyncobjCreate(drm_ws->base.render_fd, DRM_SYNCOBJ_CREATE_SIGNALED, &tmp_syncobj);
+   } else {
+      /* G5P reuse: a kept merge syncobj, reset (no fence, point 0) */
+      int err;
+
+      tmp_syncobj = pvr_drm_tmp_syncobj_get((struct pvr_drm_winsys *)drm_ws, &err);
+      ret = tmp_syncobj ? 0 : -1;
+      errno = err;
+   }
    if (ret) {
       return vk_errorf(NULL,
                        VK_ERROR_OUT_OF_DEVICE_MEMORY,
@@ -122,6 +129,9 @@ VkResult pvr_drm_winsys_null_job_submit(struct pvr_winsys *ws,
    }
 
 out_destroy_tmp_syncobj:
-   drmSyncobjDestroy(drm_ws->base.render_fd, tmp_syncobj);
+   if (wait_count == 0)
+      drmSyncobjDestroy(drm_ws->base.render_fd, tmp_syncobj);
+   else
+      pvr_drm_tmp_syncobj_put((struct pvr_drm_winsys *)drm_ws, tmp_syncobj);
    return result;
 }

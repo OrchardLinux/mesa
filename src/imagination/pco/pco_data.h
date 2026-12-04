@@ -159,6 +159,16 @@ enum pco_sampler_meta {
    PCO_SAMPLER_META_COUNT,
 };
 
+#define PCO_MAX_UBO_PRELOADS 4U
+#define PCO_UBO_PRELOAD_MAX_DWORDS 64U
+
+typedef struct _pco_ubo_preload {
+   unsigned desc_set;
+   unsigned binding;
+   unsigned first;
+   pco_range range;
+} pco_ubo_preload;
+
 /** PCO descriptor binding data. */
 typedef struct _pco_binding_data {
    pco_range range; /** Descriptor location range. */
@@ -169,6 +179,8 @@ typedef struct _pco_binding_data {
 
    /** Whether the descriptor binding is an inline uniform block. */
    bool is_inline_ubo;
+
+   bool can_preload_ubo;
 } pco_binding_data;
 
 /** PCO descriptor set data. */
@@ -199,6 +211,9 @@ typedef struct _pco_common_data {
 
    /** Push constant data. */
    pco_push_const_data push_consts;
+
+   pco_ubo_preload ubo_preloads[PCO_MAX_UBO_PRELOADS];
+   unsigned ubo_preload_count;
 
    pco_range point_sampler;
    pco_range ia_sampler;

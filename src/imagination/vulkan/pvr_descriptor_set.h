@@ -21,6 +21,7 @@
 #include "vk_util.h"
 
 #include "pvr_common.h"
+#include "pvr_geom_hazard.h"
 #include "pvr_macros.h"
 #include "pvr_types.h"
 
@@ -83,6 +84,13 @@ struct pvr_descriptor_set {
    pvr_dev_addr_t dev_addr; /** Descriptor set device address. */
    void *mapping; /** Descriptor set CPU mapping. */
 
+   /** PVR_DEBUG=pass_log: bindings (< 64) last written with an imported or multi-planar image */
+   uint64_t pass_log_ext;
+   uint64_t pass_log_tex, pass_log_lin, pass_log_lin_pot, pass_log_lin_big;
+
+   /** barrier precision (pvr_geom_hazard.h): images of its pre-raster image descriptors */
+   struct pvr_geom_set_images geom_images;
+
    struct pvr_buffer_descriptor dynamic_buffers[];
 };
 
@@ -119,6 +127,30 @@ pvr_descriptor_set_dynamic_buffer(
 
    *addr = d->addr + d->offset;
    *range = d->size;
+   return true;
+}
+
+static inline bool
+pvr_descriptor_set_buffer(
+   const struct pvr_descriptor_set *set,
+   const struct pvr_descriptor_set_layout_binding *binding,
+   uint64_t *addr,
+   uint32_t *range)
+{
+   struct pvr_buffer_descriptor d;
+
+   if (pvr_descriptor_set_binding_is_dynamic(binding))
+      return pvr_descriptor_set_dynamic_buffer(set, binding, 0, addr, range);
+
+   if (!set->mapping)
+      return false;
+
+   memcpy(&d, (const uint8_t *)set->mapping + binding->offset, sizeof(d));
+   if (!d.addr)
+      return false;
+
+   *addr = d.addr + d.offset;
+   *range = d.size;
    return true;
 }
 

@@ -1475,6 +1475,7 @@ void pvr_rogue_CmdCopyImageToBuffer2(
 
    /* the A7: the compute copy kernel (pvr_arch_g3_compute.c) */
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3)) {
+      dst->g9p_gpu_written = true;
       PVR_PER_ARCH(g3_copy_buffer_image)(cmd_buffer, dst, src, false, pCopyImageToBufferInfo->regionCount,
                                          pCopyImageToBufferInfo->pRegions);
       return;
@@ -1781,6 +1782,7 @@ void pvr_rogue_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
    if (result != VK_SUCCESS)
       return;
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3)) {
+      dst->g9p_gpu_written = true;
       PVR_PER_ARCH(g3_copy_buffer)(cmd_buffer, pvr_bo->dev_addr.addr, dst->dev_addr.addr + dstOffset, dataSize);
       return;
    }
@@ -1806,6 +1808,7 @@ void pvr_rogue_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
 
    /* the A7: the compute copy kernel (pvr_arch_g3_compute.c) */
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3)) {
+      dst->g9p_gpu_written = true;
       for (uint32_t i = 0; i < pCopyBufferInfo->regionCount; i++)
          PVR_PER_ARCH(g3_copy_buffer)(cmd_buffer, src->dev_addr.addr + pCopyBufferInfo->pRegions[i].srcOffset,
                                       dst->dev_addr.addr + pCopyBufferInfo->pRegions[i].dstOffset,
@@ -1858,6 +1861,7 @@ void pvr_rogue_CmdFillBuffer(VkCommandBuffer commandBuffer,
     */
    fillSize &= ~3ULL;
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3)) {
+      dst->g9p_gpu_written = true;
       PVR_PER_ARCH(g3_fill_buffer)(cmd_buffer, dst->dev_addr.addr + dstOffset, fillSize, data);
       return;
    }
@@ -2769,6 +2773,31 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
    assert(state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+
+   /* PVR_DEBUG=pass_log: the render's clears (pvr_pass_log.h) */
+   if (pvr_pass_log_enabled()) {
+      struct pvr_pass_log_stats *pl = &sub_cmd->pass_log;
+
+      if (!pl->clears && !pl->draws)
+         pl->clear_first = true;
+      pl->clears++;
+      for (uint32_t i = 0; i < rectCount; i++) {
+         const VkRect2D *r = &pRects[i].rect;
+         const int32_t x1 = r->offset.x + (int32_t)MIN2(r->extent.width, (uint32_t)INT32_MAX / 2);
+         const int32_t y1 = r->offset.y + (int32_t)MIN2(r->extent.height, (uint32_t)INT32_MAX / 2);
+
+         pvr_pass_log_rect(pl, r->offset.x, r->offset.y, r->extent.width, r->extent.height);
+         if (!pl->crect_valid) {
+            pl->cx0 = r->offset.x, pl->cy0 = r->offset.y, pl->cx1 = x1, pl->cy1 = y1;
+            pl->crect_valid = true;
+         } else {
+            pl->cx0 = MIN2(pl->cx0, r->offset.x);
+            pl->cy0 = MIN2(pl->cy0, r->offset.y);
+            pl->cx1 = MAX2(pl->cx1, x1);
+            pl->cy1 = MAX2(pl->cy1, y1);
+         }
+      }
+   }
 
    /* G9P: Rogue's clear programs do not run there (they hung the geometry job) */
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {

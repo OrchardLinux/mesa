@@ -1873,6 +1873,7 @@ bool pco_nir_lower_vs_intrinsics(nir_shader *shader);
 bool pco_nir_lower_images(nir_shader *shader, pco_data *data, pco_ctx *ctx);
 bool pco_nir_lower_interpolation(nir_shader *shader, pco_fs_data *fs);
 bool pco_nir_lower_io(nir_shader *shader, pco_data *data);
+bool pco_nir_preload_ubos(nir_shader *shader, pco_data *data);
 bool pco_nir_lower_sample_mask_out(nir_shader *shader);
 bool pco_nir_lower_shared_io_to_global(nir_shader *shader, unsigned usc_slots);
 bool pco_nir_lower_subgroups(nir_shader *shader);
@@ -3354,6 +3355,19 @@ pco_unpack_desc(uint32_t packed, unsigned *desc_set, unsigned *binding)
 
    *desc_set = packed & 0xffff;
    *binding = packed >> 16;
+}
+
+static inline pco_ubo_preload *
+pco_ubo_preload_find(pco_common_data *common, unsigned desc_set, unsigned binding)
+{
+   for (unsigned u = 0; u < common->ubo_preload_count; ++u) {
+      pco_ubo_preload *preload = &common->ubo_preloads[u];
+
+      if (preload->desc_set == desc_set && preload->binding == binding)
+         return preload;
+   }
+
+   return NULL;
 }
 
 /**

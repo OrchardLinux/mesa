@@ -48,6 +48,7 @@ pvr_files = files(
   'winsys/pvr_winsys_helper.c',
   'pvr_bo.c',
   'pvr_bo_log.c',
+  'pvr_pass_log.c',
   'pvr_csb.c',
   'pvr_descriptor_set.c',
   'pvr_device.c',
@@ -173,6 +174,7 @@ common_per_arch_files += files(
 pvr_files += files(
   'pvr_g5p_formats.c',
   'pvr_g5p_image.c',
+  'pvr_g5p_reuse.c',
   'pvr_g5p_nir.c',
   'pvr_g5p_shader_dump.c',
   'pvr_errlog.c',

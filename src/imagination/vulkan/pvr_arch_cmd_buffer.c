@@ -21,6 +21,7 @@
  * SOFTWARE.
  */
 
+#include "pvr_g5p_reuse.h"
 #include "pvr_cmd_buffer.h"
 
 #include <assert.h>
@@ -193,6 +194,17 @@ struct pvr_renderpass_hwsetup_render *pvr_arch_pass_info_get_hw_render(
    return &render_pass_info->pass->hw_setup->renders[idx];
 }
 
+/* G5P: a primary command buffer's control stream blocks go back to the
+ * device's cache once its submissions have completed (pvr_g5p_reuse.h). A
+ * secondary's are linked from primaries this buffer does not know of: freed. */
+static void pvr_cmd_buffer_retire_csb(struct pvr_cmd_buffer *cmd_buffer, struct pvr_csb *csb)
+{
+   if (cmd_buffer->device->g5p_reuse && cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+      pvr_g5p_csb_retire(cmd_buffer->device, csb, cmd_buffer->g5p_retire);
+   else
+      pvr_csb_finish(csb);
+}
+
 static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
                                         struct pvr_sub_cmd *sub_cmd)
 {
@@ -216,7 +228,7 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
             pvr_bo_free(cmd_buffer->device, *bo);
          util_dynarray_fini(&sub_cmd->gfx.g9p_view_bos);
          util_dynarray_fini(&sub_cmd->gfx.unbound_deferred_clears);
-         pvr_csb_finish(&sub_cmd->gfx.control_stream);
+         pvr_cmd_buffer_retire_csb(cmd_buffer, &sub_cmd->gfx.control_stream);
          pvr_bo_free(cmd_buffer->device, sub_cmd->gfx.terminate_ctrl_stream);
          pvr_bo_free(cmd_buffer->device, sub_cmd->gfx.multiview_ctrl_stream);
          pvr_bo_suballoc_free(sub_cmd->gfx.depth_bias_bo);
@@ -238,7 +250,7 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
             free(l->line);
             free(l);
          }
-         pvr_csb_finish(&sub_cmd->compute.control_stream);
+         pvr_cmd_buffer_retire_csb(cmd_buffer, &sub_cmd->compute.control_stream);
          break;
 
       case PVR_SUB_CMD_TYPE_TRANSFER:
@@ -289,6 +301,8 @@ static void pvr_cmd_buffer_free_resources(struct pvr_cmd_buffer *cmd_buffer)
    util_dynarray_fini(&cmd_buffer->state.query_indices);
 
    pvr_cmd_buffer_free_sub_cmds(cmd_buffer);
+   /* the blocks recorded from now on belong to no submission yet */
+   memset(cmd_buffer->g5p_retire, 0, sizeof(cmd_buffer->g5p_retire));
 
    memset(cmd_buffer->g5p_upload, 0, sizeof(cmd_buffer->g5p_upload));
    if (cmd_buffer->g5p_views) {
@@ -310,6 +324,8 @@ static void pvr_cmd_buffer_free_resources(struct pvr_cmd_buffer *cmd_buffer)
    util_dynarray_fini(&cmd_buffer->deferred_csb_commands);
    util_dynarray_fini(&cmd_buffer->scissor_array);
    util_dynarray_fini(&cmd_buffer->depth_bias_array);
+   util_dynarray_fini(&cmd_buffer->clear_fold);
+   cmd_buffer->clear_fold_untracked = false;
 }
 
 static void pvr_cmd_buffer_reset(struct vk_command_buffer *vk_cmd_buffer,
@@ -379,6 +395,7 @@ static VkResult pvr_cmd_buffer_create(struct pvr_device *device,
    cmd_buffer->depth_bias_array = UTIL_DYNARRAY_INIT;
    cmd_buffer->scissor_array = UTIL_DYNARRAY_INIT;
    cmd_buffer->deferred_csb_commands = UTIL_DYNARRAY_INIT;
+   cmd_buffer->clear_fold = UTIL_DYNARRAY_INIT;
 
    list_inithead(&cmd_buffer->deferred_clears);
    list_inithead(&cmd_buffer->sub_cmds);
@@ -1886,6 +1903,328 @@ static VkResult pvr_render_targets_dataset_init(
    struct pvr_render_state *rstate,
    const struct pvr_renderpass_hwsetup_render *hw_render);
 
+/* Barrier precision (pvr_geom_hazard.h): what this render's fragment job writes. Every view of the pass counts
+ * (colour, depth/stencil, resolve; one the render only reads is merely conservative). A fragment program with stores
+ * or atomics, or an attachment a buffer may alias, writes memory the driver cannot name: opaque.
+ */
+static void
+pvr_geom_hazard_note_attachments(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd_gfx *sub)
+{
+   const struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
+   struct pvr_geom_hazard *hz = &sub->geom_hz;
+
+   if (pvr_geom_precise_level(&cmd_buffer->device->pdevice->dev_info) < 2)
+      return;
+   if (sub->frag_has_side_effects || sub->frag_uses_atomic_ops)
+      hz->writes_opaque = true;
+   for (uint32_t i = 0; i < info->attachment_count && !hz->writes_opaque; i++) {
+      const struct pvr_image_view *iview = info->attachments ? info->attachments[i] : NULL;
+      const struct pvr_image *image;
+
+      if (!iview)
+         continue;
+      image = pvr_image_view_get_image(iview);
+      if (pvr_geom_image_buffer_visible(image)) {
+         hz->writes_opaque = true;
+         break;
+      }
+      pvr_geom_hazard_add_write(hz, pvr_geom_image_range(image));
+   }
+}
+
+/* Clear fold (pvr_clear_fold.h): an event slot in the command buffer's record, NULL (and the buffer
+ * untracked) when out of memory */
+static struct pvr_clear_fold_ev *
+pvr_clear_fold_push(struct pvr_cmd_buffer *cmd_buffer, enum pvr_clear_fold_kind kind)
+{
+   struct pvr_clear_fold_ev *ev;
+
+   if (cmd_buffer->clear_fold_untracked)
+      return NULL;
+   ev = util_dynarray_grow(&cmd_buffer->clear_fold, struct pvr_clear_fold_ev, 1);
+   if (!ev) {
+      cmd_buffer->clear_fold_untracked = true;
+      return NULL;
+   }
+   memset(ev, 0, offsetof(struct pvr_clear_fold_ev, att));
+   ev->kind = kind;
+   return ev;
+}
+
+static void
+pvr_clear_fold_note_block(struct pvr_cmd_buffer *cmd_buffer)
+{
+   if (pvr_clear_fold_enabled(&cmd_buffer->device->pdevice->dev_info))
+      pvr_clear_fold_push(cmd_buffer, PVR_CLEAR_FOLD_BLOCK);
+}
+
+/* an image barrier: to a layout something other than a render pass may read, or a queue family transfer */
+static void
+pvr_clear_fold_note_barriers(struct pvr_cmd_buffer *cmd_buffer, const VkDependencyInfo *dep)
+{
+   if (!pvr_clear_fold_enabled(&cmd_buffer->device->pdevice->dev_info))
+      return;
+   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
+      const VkImageMemoryBarrier2 *b = &dep->pImageMemoryBarriers[i];
+      VK_FROM_HANDLE(pvr_image, image, b->image);
+      struct pvr_clear_fold_ev *ev;
+      struct pvr_geom_range r;
+
+      if (pvr_clear_fold_layout_attachment_only(b->newLayout) &&
+          b->srcQueueFamilyIndex == b->dstQueueFamilyIndex)
+         continue;
+      if (!image) {
+         pvr_clear_fold_push(cmd_buffer, PVR_CLEAR_FOLD_BLOCK);
+         continue;
+      }
+      r = pvr_geom_image_range(image);
+      ev = pvr_clear_fold_push(cmd_buffer, PVR_CLEAR_FOLD_TAINT);
+      if (ev) {
+         ev->start = r.start;
+         /* an image without memory yet names nothing; keep the event as a blocker for safety */
+         ev->end = r.end > r.start ? r.end : UINT64_MAX;
+      }
+   }
+}
+
+/* A render (graphics sub-command, recorded at its end): every attachment it names, what it
+ * re-initialises, what it stores, and whether it is a clear-only render that may be folded */
+static void
+pvr_clear_fold_note_render(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd *sub)
+{
+   const struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
+   struct pvr_sub_cmd_gfx *gfx = &sub->gfx;
+   const struct pvr_renderpass_hwsetup_render *hw;
+   const struct pvr_render_pass_attachment *pass_att;
+   const struct pvr_render_subpass *subpass = NULL;
+   struct pvr_clear_fold_ev *ev;
+   uint32_t pass_att_count;
+   bool one_render, resolves = false;
+   uint8_t why = PVR_CLEAR_FOLD_OK;
+
+   if (!pvr_clear_fold_enabled(&cmd_buffer->device->pdevice->dev_info) || gfx->geom_only)
+      return;
+   ev = pvr_clear_fold_push(cmd_buffer, PVR_CLEAR_FOLD_RENDER);
+   if (!ev)
+      return;
+   hw = pvr_arch_pass_info_get_hw_render(info, gfx->hw_render_idx);
+   pass_att = gfx->dr_info ? gfx->dr_info->attachments : info->pass ? info->pass->attachments : NULL;
+   pass_att_count = gfx->dr_info ? gfx->dr_info->attachment_count : info->pass ? info->pass->attachment_count : 0;
+   /* one hardware render covering the whole pass: its load ops are the attachments' load ops */
+   if (gfx->dr_info)
+      one_render = true;
+   else
+      one_render = info->pass && info->pass->subpass_count == 1 && info->pass->hw_setup &&
+                   info->pass->hw_setup->render_count == 1;
+   if (one_render && !gfx->dr_info)
+      subpass = &info->pass->subpasses[0];
+   ev->sub = sub;
+   ev->area = info->render_area;
+   ev->layers = info->rstate ? (uint16_t)MIN2(info->rstate->layers, UINT16_MAX) : 0;
+   ev->overwriter = one_render && hw && !gfx->multiview_enabled && ev->layers >= 1;
+
+   for (uint32_t t = 0; hw && t < hw->eot_surface_count; t++)
+      resolves |= hw->eot_surfaces[t].need_resolve;
+   if (hw && (hw->ds_attach_resolve_idx != VK_ATTACHMENT_UNUSED || hw->depth_resolve_mode != VK_RESOLVE_MODE_NONE ||
+              hw->stencil_resolve_mode != VK_RESOLVE_MODE_NONE))
+      resolves = true;
+
+   for (uint32_t i = 0; i < info->attachment_count; i++) {
+      const struct pvr_image_view *iview = info->attachments ? info->attachments[i] : NULL;
+      const struct pvr_render_pass_attachment *pa = pass_att && i < pass_att_count ? &pass_att[i] : NULL;
+      struct pvr_clear_fold_att *a;
+      const struct pvr_image *image;
+      struct pvr_geom_range r;
+      bool used = false;
+
+      if (!iview)
+         continue;
+      if (ev->natt == PVR_CLEAR_FOLD_MAX_ATT) {
+         ev->opaque = true;
+         break;
+      }
+      image = pvr_image_view_get_image(iview);
+      r = pvr_geom_image_range(image);
+      a = &ev->att[ev->natt++];
+      memset(a, 0, sizeof(*a));
+      a->image = image;
+      a->start = r.start;
+      a->end = r.end > r.start ? r.end : UINT64_MAX; /* no memory: overlaps everything (conservative) */
+      a->mip = iview->vk.base_mip_level;
+      a->layer = iview->vk.base_array_layer;
+      a->layers = iview->vk.layer_count;
+
+      /* used by the render, so its load ops apply here */
+      if (gfx->dr_info) {
+         used = true;
+      } else if (subpass) {
+         for (uint32_t c = 0; c < subpass->color_count; c++)
+            used |= subpass->color_attachments[c] == i;
+         used |= subpass->depth_stencil_attachment == i;
+      }
+      if (pa && used && ev->overwriter) {
+         if (pa->fold_aspects & (VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT) &&
+             pvr_clear_fold_load_reinits(pa->load_op))
+            a->init |= pa->fold_aspects & (VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT);
+         if ((pa->fold_aspects & VK_IMAGE_ASPECT_STENCIL_BIT) && pvr_clear_fold_load_reinits(pa->stencil_load_op))
+            a->init |= VK_IMAGE_ASPECT_STENCIL_BIT;
+      }
+
+      /* what this render stores (it matters only for a clear-only render) */
+      for (uint32_t t = 0; hw && t < hw->eot_surface_count; t++)
+         if (hw->eot_surfaces[t].attachment_idx == i)
+            a->store |= VK_IMAGE_ASPECT_COLOR_BIT;
+      if (hw && hw->ds_attach_idx == i) {
+         if (hw->depth_store)
+            a->store |= VK_IMAGE_ASPECT_DEPTH_BIT;
+         if (hw->stencil_store)
+            a->store |= VK_IMAGE_ASPECT_STENCIL_BIT;
+      }
+      if (a->store && why == PVR_CLEAR_FOLD_OK) {
+         if (image->vk.tiling != VK_IMAGE_TILING_OPTIMAL || image->vk.external_handle_types ||
+             !r.start || !pa)
+            why = PVR_CLEAR_FOLD_WHY_IMAGE;
+         else if (((a->store & (VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT)) &&
+                   !pvr_clear_fold_layout_attachment_only(pa->fold_layout)) ||
+                  ((a->store & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+                   !pvr_clear_fold_layout_attachment_only(pa->fold_stencil_layout)))
+            why = PVR_CLEAR_FOLD_WHY_LAYOUT;
+      }
+   }
+
+   if (!gfx->empty_cmd)
+      why = PVR_CLEAR_FOLD_WHY_DRAWS;
+   else if (sub->is_suspend || sub->is_resume || gfx->barrier_load || gfx->barrier_store || !ev->overwriter ||
+            ev->layers != 1)
+      why = PVR_CLEAR_FOLD_WHY_SPLIT;
+   else if (gfx->has_query || gfx->query_pool)
+      why = PVR_CLEAR_FOLD_WHY_QUERY;
+   else if (resolves)
+      why = PVR_CLEAR_FOLD_WHY_RESOLVE;
+   else if (ev->opaque)
+      why = PVR_CLEAR_FOLD_WHY_ATTS;
+   ev->why = why;
+}
+
+/* PVR_DEBUG=pass_log: the P line of a render, as recorded (pvr_pass_log.h). Chip-agnostic: the
+ * render's API shape and draws for every chip, then what the chip's job init chose. */
+static char
+pvr_pass_log_op(VkAttachmentLoadOp op)
+{
+   return op == VK_ATTACHMENT_LOAD_OP_LOAD ? 'L' : op == VK_ATTACHMENT_LOAD_OP_CLEAR ? 'C'
+          : op == VK_ATTACHMENT_LOAD_OP_DONT_CARE ? 'D' : 'N';
+}
+
+static void
+pvr_pass_log_record(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd_gfx *sub, VkResult result)
+{
+   const struct pvr_device_info *dev_info = &cmd_buffer->device->pdevice->dev_info;
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const struct pvr_render_pass_info *info = &state->render_pass_info;
+   const struct pvr_renderpass_hwsetup_render *hw = pvr_arch_pass_info_get_hw_render(info, sub->hw_render_idx);
+   const struct pvr_render_pass_attachment *pass_att = sub->dr_info ? sub->dr_info->attachments
+                                                       : info->pass ? info->pass->attachments : NULL;
+   const uint32_t pass_att_count = sub->dr_info ? sub->dr_info->attachment_count
+                                   : info->pass ? info->pass->attachment_count : 0;
+   const struct pvr_pass_log_stats *st = &sub->pass_log;
+   const struct pvr_render_job *job = &sub->job;
+   char buf[1024];
+   int n = 0;
+#define PL_ADD(...) \
+   do { if (n < (int)sizeof(buf)) n += snprintf(buf + n, sizeof(buf) - n, __VA_ARGS__); } while (0)
+
+   sub->pass_log_serial = pvr_pass_log_next_serial();
+   PL_ADD("P pass=%u cb=%p res=%d chip=%s dyn=%u area=%d,%d,%ux%u samples=%u draws=%u idx=%u ind=%u clears=%u "
+          "verts=%" PRIu64 " sets=%u%s tex=%u lin=%u lin_pot=%u lin_big=%u "
+          "ycbcr=%u ext=%u nopipe=%u pipes=",
+          sub->pass_log_serial, (void *)cmd_buffer, result,
+          PVR_HAS_FEATURE(dev_info, apple_g5p) ? (PVR_HAS_FEATURE(dev_info, apple_g4p) ? "g4p" : "g5p")
+          : PVR_HAS_FEATURE(dev_info, apple_g9p) ? "g9p" : "rogue",
+          sub->dr_info != NULL, info->render_area.offset.x, info->render_area.offset.y,
+          info->render_area.extent.width, info->render_area.extent.height, hw ? hw->sample_count : 0,
+          st->draws, st->indexed, st->indirect, st->clears,
+          st->verts, st->nsets, st->sets_overflow ? "+" : "",
+          st->tex, st->tex_lin, st->tex_lin_pot, st->tex_lin_big,
+          st->ycbcr, st->ext, st->no_pipe);
+   for (uint32_t i = 0; i < st->npipes; i++)
+      PL_ADD("%s%08x", i ? "," : "", st->pipes[i]);
+   PL_ADD("%s", st->pipes_overflow ? ",+" : st->npipes ? "" : "-");
+   /* the drawn area (scissors and clear rectangles) clipped to the render area: what empty-tile skipping keeps */
+   if (st->bbox_valid) {
+      const VkRect2D *a = &info->render_area;
+      const int32_t x0 = MAX2(st->bx0, a->offset.x), y0 = MAX2(st->by0, a->offset.y);
+      const int32_t x1 = MIN2(st->bx1, a->offset.x + (int32_t)a->extent.width);
+      const int32_t y1 = MIN2(st->by1, a->offset.y + (int32_t)a->extent.height);
+      PL_ADD(" bbox=%d,%d,%dx%d", x0, y0, MAX2(x1 - x0, 0), MAX2(y1 - y0, 0));
+   } else {
+      PL_ADD(" bbox=-");
+   }
+
+   uint64_t first_target = 0;
+   char first_load = '-';
+   for (uint32_t t = 0; hw && t < hw->eot_surface_count; t++) {
+      const struct pvr_renderpass_hwsetup_eot_surface *eot = &hw->eot_surfaces[t];
+      if (eot->attachment_idx >= info->attachment_count || !info->attachments[eot->attachment_idx])
+         continue;
+      const struct pvr_image_view *iview = info->attachments[eot->attachment_idx];
+      const struct pvr_image *image = pvr_image_view_get_image(iview);
+      char load = '-', store = '?';
+      for (uint32_t i = 0; i < hw->color_init_count; i++)
+         if (hw->color_init[i].index == eot->attachment_idx)
+            load = pvr_pass_log_op(hw->color_init[i].op);
+      if (pass_att && eot->attachment_idx < pass_att_count)
+         store = pass_att[eot->attachment_idx].store_op == VK_ATTACHMENT_STORE_OP_STORE ? 'S' : 'D';
+      /* the surface: the image, its level and layer (a split pass continues the same one) */
+      if (!t) {
+         first_target = image->dev_addr.addr ^ (uint64_t)iview->vk.base_mip_level << 56 ^
+                        (uint64_t)iview->vk.base_array_layer << 40;
+         first_load = load;
+      }
+      PL_ADD(" c%u=%s:%ux%u:s%u:%s%s:load=%c:store=%c:resolve=%u:@%" PRIx64 "/l%u/a%u", t,
+             pvr_pass_log_format(iview->vk.format), iview->vk.extent.width, iview->vk.extent.height,
+             image->vk.samples, image->memlayout == PVR_MEMLAYOUT_LINEAR ? "lin" : "twd",
+             image->vk.external_handle_types ? ":ext" : "", load, store, eot->need_resolve,
+             image->dev_addr.addr, iview->vk.base_mip_level, iview->vk.base_array_layer);
+   }
+   /* colour inits of attachments that are not stored */
+   for (uint32_t i = 0; hw && i < hw->color_init_count; i++) {
+      bool stored = false;
+      for (uint32_t t = 0; t < hw->eot_surface_count; t++)
+         stored |= hw->eot_surfaces[t].attachment_idx == hw->color_init[i].index;
+      if (!stored)
+         PL_ADD(" cinit%u=%c", hw->color_init[i].index, pvr_pass_log_op(hw->color_init[i].op));
+   }
+   if (hw && hw->ds_attach_idx != VK_ATTACHMENT_UNUSED && hw->ds_attach_idx < info->attachment_count &&
+       info->attachments[hw->ds_attach_idx]) {
+      const struct pvr_image_view *iview = info->attachments[hw->ds_attach_idx];
+      PL_ADD(" ds=%s:%ux%u:dload=%c:sload=%c:dstore=%u:sstore=%u", pvr_pass_log_format(iview->vk.format),
+             iview->vk.extent.width, iview->vk.extent.height, pvr_pass_log_op(hw->depth_init),
+             pvr_pass_log_op(hw->stencil_init), hw->depth_store, hw->stencil_store);
+   }
+   if (job->has_depth_attachment || job->has_stencil_attachment)
+      PL_ADD(" zls=load:%u%u,store:%u%u", job->ds.load.d, job->ds.load.s, job->ds.store.d, job->ds.store.s);
+   /* the same first colour target as this command buffer's previous render, loaded: a split pass */
+   PL_ADD(" cont=%u", first_target && first_target == state->pass_log_prev_target && first_load == 'L');
+   state->pass_log_prev_target = first_target;
+   PL_ADD(" bstore=%u bload=%u transfer=%u", sub->barrier_store, sub->barrier_load, sub->g5p_transfer);
+   if (job->g5p.enabled)
+      PL_ADD(" g5p=%ux%u:t%u:bg=%s:partial=%u:skip_empty=%u:msaa_resolve=%u:raw=%u", job->g5p.width,
+             job->g5p.height, job->g5p.targets, job->g5p.load_background ? "load" : "clear",
+             job->g5p.partial_area, job->g5p.skip_empty_tiles, job->g5p.msaa_resolve, job->g5p.raw_words);
+   if (job->g9p.enabled)
+      PL_ADD(" g9p=%ux%u", job->g9p.width, job->g9p.height);
+   if (!job->g5p.enabled && !job->g9p.enabled)
+      PL_ADD(" empty_tiles=%u bg_tag=%u", job->process_empty_tiles, job->enable_bg_tag);
+   /* the clear rectangles apart from the draws' scissors, unclipped (clear fold study, pvr_pass_log.h) */
+   if (st->crect_valid)
+      PL_ADD(" crect=%d,%d,%dx%d cfirst=%u", st->cx0, st->cy0, MAX2(st->cx1 - st->cx0, 0),
+             MAX2(st->cy1 - st->cy0, 0), st->clear_first);
+   else
+      PL_ADD(" crect=- cfirst=0");
+#undef PL_ADD
+   pvr_pass_log_printf("%s", buf);
+}
+
 static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                                          struct pvr_cmd_buffer *cmd_buffer,
                                          struct pvr_sub_cmd_gfx *sub_cmd)
@@ -2892,10 +3231,19 @@ VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
 
       if (gfx_sub_cmd->geom_only) {
          pvr_sub_cmd_gfx_geom_only_job_init(cmd_buffer, gfx_sub_cmd);
+         if (pvr_pass_log_enabled()) {
+            gfx_sub_cmd->pass_log_serial = pvr_pass_log_next_serial();
+            pvr_pass_log_printf("P pass=%u cb=%p geom_only=1 draws=%u", gfx_sub_cmd->pass_log_serial,
+                                (void *)cmd_buffer, gfx_sub_cmd->pass_log.draws);
+         }
       } else {
+         pvr_geom_hazard_note_attachments(cmd_buffer, gfx_sub_cmd);
          result = pvr_sub_cmd_gfx_job_init(&device->pdevice->dev_info,
                                            cmd_buffer,
                                            gfx_sub_cmd);
+         if (pvr_pass_log_enabled())
+            pvr_pass_log_record(cmd_buffer, gfx_sub_cmd, result);
+         pvr_clear_fold_note_render(cmd_buffer, sub_cmd);
          if (result == VK_ERROR_FEATURE_NOT_PRESENT &&
              device->pdevice->skip_refused_work) {
             gfx_sub_cmd->g5p_refused = true;
@@ -4786,6 +5134,10 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
       attachment->stencil_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
       attachment->stencil_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
       attachment->stencil_resolve_mode = VK_RESOLVE_MODE_NONE;
+      /* clear fold (pvr_clear_fold.h): a resolve-only attachment (no imageView) is not a colour target */
+      attachment->fold_aspects = attachment_info->imageView ? VK_IMAGE_ASPECT_COLOR_BIT : 0;
+      attachment->fold_layout = attachment_info->imageLayout;
+      attachment->fold_stencil_layout = VK_IMAGE_LAYOUT_UNDEFINED;
       attachment->need_eot = true;
       /* TODO: verify logic for is_pbe_downscalable */
       attachment->is_pbe_downscalable = pvr_can_pbe_resolve_ds_attachment(
@@ -5216,6 +5568,8 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
          iview = pvr_image_view_from_handle(
             pRenderingInfo->pDepthAttachment->imageView);
          ds_attach->is_depth = true;
+         ds_attach->fold_aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+         ds_attach->fold_layout = pRenderingInfo->pDepthAttachment->imageLayout;
          ds_attach->load_op = pRenderingInfo->pDepthAttachment->loadOp;
          ds_attach->store_op = pRenderingInfo->pDepthAttachment->storeOp;
          ds_attach->resolve_mode =
@@ -5228,6 +5582,8 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
          iview = pvr_image_view_from_handle(
             pRenderingInfo->pStencilAttachment->imageView);
          ds_attach->is_stencil = true;
+         ds_attach->fold_aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+         ds_attach->fold_stencil_layout = pRenderingInfo->pStencilAttachment->imageLayout;
          ds_attach->stencil_load_op =
             pRenderingInfo->pStencilAttachment->loadOp;
          ds_attach->stencil_store_op =
@@ -6590,6 +6946,41 @@ static VkResult pvr_setup_descriptor_mappings(
                    pds_info->data_size_in_dwords);
 
          entries += sizeof(*desc_set_entry);
+         break;
+      }
+
+      case PVR_PDS_CONST_MAP_ENTRY_TYPE_CONSTANT_BUFFER: {
+         const struct pvr_const_map_entry_constant_buffer *const buffer_entry =
+            (struct pvr_const_map_entry_constant_buffer *)entries;
+         const struct pvr_descriptor_set *const descriptor_set =
+            desc_state->sets[buffer_entry->desc_set];
+         const uint64_t end = (uint64_t)buffer_entry->offset +
+                              buffer_entry->size_in_dwords * sizeof(uint32_t);
+         const uint32_t page_shift =
+            device->heaps.general_heap->log2_page_size;
+         uint64_t addr;
+         uint32_t range;
+
+         if (descriptor_set &&
+             pvr_descriptor_set_buffer(
+                descriptor_set,
+                &descriptor_set->layout->bindings[buffer_entry->binding],
+                &addr,
+                &range) &&
+             range &&
+             (range >= end || (addr + end - 1) >> page_shift ==
+                                 (addr + range - 1) >> page_shift)) {
+            addr += buffer_entry->offset;
+         } else {
+            addr = device->null_state.zero_bo->vma->dev_addr.addr;
+         }
+
+         PVR_WRITE(qword_buffer,
+                   addr,
+                   buffer_entry->const_offset,
+                   pds_info->data_size_in_dwords);
+
+         entries += sizeof(*buffer_entry);
          break;
       }
 
@@ -9971,6 +10362,54 @@ g5p_draw_result(struct pvr_cmd_buffer *cmd_buffer, VkResult result)
    vk_command_buffer_set_error(&cmd_buffer->vk, pvr_refusal_to_api(result));
 }
 
+/* PVR_DEBUG=pass_log: count a draw into the render it is recorded in (pvr_pass_log.h) */
+static inline void
+pvr_pass_log_count_draw(struct pvr_cmd_buffer *cmd_buffer, bool indexed, bool indirect, uint64_t verts)
+{
+   struct pvr_sub_cmd *sub = cmd_buffer->state.current_sub_cmd;
+   if (!sub || sub->type != PVR_SUB_CMD_TYPE_GRAPHICS)
+      return;
+   const struct pvr_graphics_pipeline *p = cmd_buffer->state.gfx_pipeline;
+   struct pvr_pass_log_stats *s = &sub->gfx.pass_log;
+   pvr_pass_log_draw(s, p ? &p->pass_log : NULL, indexed, indirect, verts);
+
+   /* the drawn area: the first scissor (the render area without one) */
+   const struct vk_dynamic_graphics_state *dyn = &cmd_buffer->vk.dynamic_graphics_state;
+   const VkRect2D *r = dyn->vp.scissor_count ? &dyn->vp.scissors[0] : &cmd_buffer->state.render_pass_info.render_area;
+   pvr_pass_log_rect(s, r->offset.x, r->offset.y, r->extent.width, r->extent.height);
+
+   /* a bound set holding an imported or multi-planar image, plus sampled-image census */
+   const uint32_t sets = p && p->base.layout ? MIN2(p->base.layout->set_count, PVR_MAX_DESCRIPTOR_SETS) : 0;
+   bool ext_seen = false;
+   for (uint32_t i = 0; i < sets; i++) {
+      const struct pvr_descriptor_set *set = cmd_buffer->state.gfx_desc_state.sets[i];
+      if (!set)
+         continue;
+      if (set->pass_log_ext)
+         ext_seen = true;
+      bool seen = false;
+      for (uint32_t j = 0; j < s->nsets; j++) {
+         if (s->sets[j] == set) {
+            seen = true;
+            break;
+         }
+      }
+      if (seen)
+         continue;
+      if (s->nsets < ARRAY_SIZE(s->sets)) {
+         s->sets[s->nsets++] = set;
+         s->tex += util_bitcount64(set->pass_log_tex);
+         s->tex_lin += util_bitcount64(set->pass_log_lin);
+         s->tex_lin_pot += util_bitcount64(set->pass_log_lin_pot);
+         s->tex_lin_big += util_bitcount64(set->pass_log_lin_big);
+      } else {
+         s->sets_overflow = true;
+      }
+   }
+   if (ext_seen)
+      s->ext++;
+}
+
 void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
                            uint32_t vertexCount,
                            uint32_t instanceCount,
@@ -9989,6 +10428,9 @@ void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   if (pvr_pass_log_enabled())
+      pvr_pass_log_count_draw(cmd_buffer, false, false, (uint64_t)vertexCount * instanceCount);
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW);
 
@@ -10079,6 +10521,9 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   if (pvr_pass_log_enabled())
+      pvr_pass_log_count_draw(cmd_buffer, true, false, (uint64_t)indexCount * instanceCount);
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDEXED);
 
@@ -10227,6 +10672,9 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
+   if (pvr_pass_log_enabled())
+      pvr_pass_log_count_draw(cmd_buffer, true, true, 0);
+
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDEXED_INDIRECT);
    PVR_G5P_HOOK(g5p_indexed_indirect)
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
@@ -10275,6 +10723,9 @@ void PVR_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
+   if (pvr_pass_log_enabled())
+      pvr_pass_log_count_draw(cmd_buffer, false, true, 0);
+
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDIRECT);
    PVR_G5P_HOOK(g5p_indirect)
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
@@ -10307,7 +10758,9 @@ end_cmd_draw_indirect:
 static VkResult
 pvr_cmd_buffer_insert_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
                                     uint32_t src_stage_mask,
-                                    uint32_t dst_stage_mask)
+                                    uint32_t dst_stage_mask,
+                                    bool geom_precise,
+                                    uint32_t geom_src_stage_mask)
 {
    VkResult result;
 
@@ -10321,6 +10774,8 @@ pvr_cmd_buffer_insert_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
       .barrier = {
          .wait_for_stage_mask = src_stage_mask,
          .wait_at_stage_mask = dst_stage_mask,
+         .geom_precise = geom_precise,
+         .geom_wait_for_stage_mask = geom_src_stage_mask,
       },
    };
 
@@ -10478,6 +10933,9 @@ void PVR_PER_ARCH(CmdDrawIndirectByteCountEXT)(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
+   if (pvr_pass_log_enabled())
+      pvr_pass_log_count_draw(cmd_buffer, false, true, 0);
+
    result = pvr_update_indirect_draw_byte_count_ext(cmd_buffer,
                                                     drawCount,
                                                     firstInstance,
@@ -10492,7 +10950,9 @@ void PVR_PER_ARCH(CmdDrawIndirectByteCountEXT)(VkCommandBuffer commandBuffer,
 
    result = pvr_cmd_buffer_insert_barrier_event(cmd_buffer,
                                                 PVR_PIPELINE_STAGE_GEOM_BIT,
-                                                PVR_PIPELINE_STAGE_GEOM_BIT);
+                                                PVR_PIPELINE_STAGE_GEOM_BIT,
+                                                false,
+                                                0);
    if (result != VK_SUCCESS)
       return;
 
@@ -10753,6 +11213,9 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
       if (!sec_sub_cmd->gfx.empty_cmd)
          primary_sub_cmd->gfx.empty_cmd = false;
 
+      /* barrier precision: the secondary's draws are the primary render's (pvr_geom_hazard.h) */
+      pvr_geom_hazard_merge(&primary_sub_cmd->gfx.geom_hz, &sec_sub_cmd->gfx.geom_hz);
+
       if (sec_sub_cmd->gfx.query_pool) {
          primary_sub_cmd->gfx.query_pool = sec_sub_cmd->gfx.query_pool;
 
@@ -10875,6 +11338,7 @@ void PVR_PER_ARCH(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    pvr_arch_g9p_merge_flush(cmd_buffer);
+   pvr_clear_fold_note_block(cmd_buffer);
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    struct pvr_cmd_buffer *last_cmd_buffer;
    VkResult result;
@@ -11285,6 +11749,7 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                        const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+   pvr_clear_fold_note_barriers(cmd_buffer, pDependencyInfo);
    /*
     * A render kept open for merging: a global barrier from
     * attachment writes to fragment-stage reads or attachment accesses is
@@ -11355,6 +11820,33 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
    src_stage_mask = pvr_stage_mask_src(&cmd_buffer->device->pdevice->dev_info, vk_src_stage_mask);
    dst_stage_mask = pvr_stage_mask_dst(&cmd_buffer->device->pdevice->dev_info, vk_dst_stage_mask);
 
+   /* Barrier precision (pvr_geom_hazard.h, PVR_GEOM_PRECISE >= 1): the union
+    * above pairs every source with every destination. The geometry stage
+    * waits only for the sources of the barriers whose destination includes
+    * it (a FRAG -> FRAG image barrier next to a TRANSFER -> VERTEX_INPUT
+    * buffer barrier no longer makes geometry wait for fragments).
+    */
+   const bool geom_precise =
+      pvr_geom_precise_level(&cmd_buffer->device->pdevice->dev_info) >= 1;
+   uint32_t geom_src_stage_mask = 0U;
+
+   if (geom_precise) {
+      const struct pvr_device_info *dev_info = &cmd_buffer->device->pdevice->dev_info;
+
+#define PVR_GEOM_PAIR(b)                                                            \
+   do {                                                                             \
+      if (pvr_stage_mask_dst(dev_info, (b)->dstStageMask) & PVR_PIPELINE_STAGE_GEOM_BIT) \
+         geom_src_stage_mask |= pvr_stage_mask_src(dev_info, (b)->srcStageMask);      \
+   } while (0)
+      for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; i++)
+         PVR_GEOM_PAIR(&pDependencyInfo->pMemoryBarriers[i]);
+      for (uint32_t i = 0; i < pDependencyInfo->bufferMemoryBarrierCount; i++)
+         PVR_GEOM_PAIR(&pDependencyInfo->pBufferMemoryBarriers[i]);
+      for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++)
+         PVR_GEOM_PAIR(&pDependencyInfo->pImageMemoryBarriers[i]);
+#undef PVR_GEOM_PAIR
+   }
+
    for (uint32_t stage = 0U; stage != PVR_NUM_SYNC_PIPELINE_STAGES; stage++) {
       if (!(dst_stage_mask & BITFIELD_BIT(stage)))
          continue;
@@ -11363,11 +11855,16 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
    }
 
    src_stage_mask &= required_stage_mask;
+   geom_src_stage_mask &= src_stage_mask;
    for (uint32_t stage = 0U; stage != PVR_NUM_SYNC_PIPELINE_STAGES; stage++) {
       if (!(dst_stage_mask & BITFIELD_BIT(stage)))
          continue;
 
-      state->barriers_needed[stage] &= ~src_stage_mask;
+      /* the geometry stage is ordered only after the sources it waits for */
+      if (geom_precise && stage == PVR_JOB_TYPE_GEOM)
+         state->barriers_needed[stage] &= ~geom_src_stage_mask;
+      else
+         state->barriers_needed[stage] &= ~src_stage_mask;
    }
 
    if (src_stage_mask == 0 || dst_stage_mask == 0) {
@@ -11468,7 +11965,9 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
    } else if (is_barrier_needed) {
       result = pvr_cmd_buffer_insert_barrier_event(cmd_buffer,
                                                    src_stage_mask,
-                                                   dst_stage_mask);
+                                                   dst_stage_mask,
+                                                   geom_precise,
+                                                   geom_src_stage_mask);
       if (result != VK_SUCCESS)
          mesa_loge("Failed to insert pipeline barrier event.");
    }
@@ -11481,6 +11980,8 @@ void PVR_PER_ARCH(CmdResetEvent2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    VK_FROM_HANDLE(pvr_event, event, _event);
    VkResult result;
+
+   pvr_clear_fold_note_block(cmd_buffer);
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
@@ -11507,6 +12008,8 @@ void PVR_PER_ARCH(CmdSetEvent2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    VK_FROM_HANDLE(pvr_event, event, _event);
    VkResult result;
+
+   pvr_clear_fold_note_block(cmd_buffer);
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
@@ -11538,6 +12041,8 @@ void PVR_PER_ARCH(CmdWaitEvents2)(VkCommandBuffer commandBuffer,
    struct pvr_event **events_array;
    uint32_t *stage_masks;
    VkResult result;
+
+   pvr_clear_fold_note_block(cmd_buffer);
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 

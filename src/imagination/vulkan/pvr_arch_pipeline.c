@@ -543,6 +543,19 @@ static VkResult pvr_pds_descriptor_program_create_and_upload(
       goto err_free_static_consts;
    }
 
+   for (unsigned u = 0; u < data->common.ubo_preload_count; ++u) {
+      const pco_ubo_preload *preload = &data->common.ubo_preloads[u];
+
+      program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
+         .type = PVR_BUFFER_TYPE_UBO,
+         .size_in_dwords = preload->range.count,
+         .destination = preload->range.start,
+         .desc_set = preload->desc_set,
+         .binding = preload->binding,
+         .source_offset = preload->first * sizeof(uint32_t),
+      };
+   }
+
    if (data->common.push_consts.range.count > 0) {
       program.buffers[program.buffer_count++] = (struct pvr_pds_buffer){
          .type = PVR_BUFFER_TYPE_PUSH_CONSTS,
@@ -2587,6 +2600,14 @@ static void pvr_init_descriptors(pco_data *data,
 
          binding_data->is_inline_ubo = layout_binding->type ==
                                        VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+
+         binding_data->can_preload_ubo =
+            (nir->info.stage == MESA_SHADER_VERTEX ||
+             nir->info.stage == MESA_SHADER_FRAGMENT) &&
+            (layout_binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+             layout_binding->type ==
+                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) &&
+            layout_binding->descriptor_count == 1;
       }
    }
 }
@@ -2718,6 +2739,14 @@ static void pvr_setup_descriptors(pco_data *data,
       };
 
       data->common.shareds += count;
+   }
+
+   for (unsigned u = 0; u < data->common.ubo_preload_count; ++u) {
+      pco_range *range = &data->common.ubo_preloads[u].range;
+
+      data->common.shareds = ALIGN_POT(data->common.shareds, 4);
+      range->start = data->common.shareds;
+      data->common.shareds += range->count;
    }
 
    if (data->common.uses.point_sampler) {
@@ -3661,6 +3690,52 @@ pvr_create_renderpass_state(const VkGraphicsPipelineCreateInfo *const info,
    };
 }
 
+/* PVR_DEBUG=pass_log: the pipeline's program ids and sampler census, and its F line (pvr_pass_log.h) */
+static void
+pvr_pass_log_pipeline(const VkGraphicsPipelineCreateInfo *pCreateInfo,
+                      struct pvr_graphics_pipeline *gfx_pipeline,
+                      const struct vk_graphics_pipeline_state *state)
+{
+   struct pvr_pass_log_pipe *pl = &gfx_pipeline->pass_log;
+   const struct vk_pipeline_layout *layout = gfx_pipeline->base.layout;
+
+   memset(pl, 0, sizeof(*pl));
+   for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
+      const VkPipelineShaderStageCreateInfo *stage = &pCreateInfo->pStages[i];
+      if (stage->stage == VK_SHADER_STAGE_FRAGMENT_BIT)
+         pl->fs_id = pvr_pass_log_stage_id(stage);
+      else if (stage->stage == VK_SHADER_STAGE_VERTEX_BIT)
+         pl->vs_id = pvr_pass_log_stage_id(stage);
+   }
+   for (uint32_t s = 0; layout && s < layout->set_count; s++) {
+      if (!layout->set_layouts[s])
+         continue;
+      const struct pvr_descriptor_set_layout *sl = vk_to_pvr_descriptor_set_layout(layout->set_layouts[s]);
+      for (uint32_t b = 0; b < sl->binding_count; b++) {
+         const struct pvr_descriptor_set_layout_binding *lb = &sl->bindings[b];
+         if (lb->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+             lb->type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
+            continue;
+         pl->samplers += lb->descriptor_count;
+         for (uint32_t i = 0; lb->immutable_samplers && i < lb->immutable_sampler_count; i++)
+            if (lb->immutable_samplers[i] && lb->immutable_samplers[i]->vk.ycbcr_conversion)
+               pl->ycbcr++;
+      }
+   }
+
+   bool blend = false;
+   uint32_t cwm = 0;
+   if (state->cb) {
+      for (uint32_t i = 0; i < state->cb->attachment_count && i < 8; i++) {
+         blend |= state->cb->attachments[i].blend_enable;
+         cwm |= (uint32_t)(state->cb->attachments[i].write_mask & 0xf) << (4 * i);
+      }
+   }
+   pvr_pass_log_printf("F pipe=%08x vs=%08x samplers=%u ycbcr=%u blend=%u ztest=%u zwrite=%u cwm=%x", pl->fs_id,
+                       pl->vs_id, pl->samplers, pl->ycbcr, blend, state->ds ? state->ds->depth.test_enable : 0,
+                       state->ds ? state->ds->depth.write_enable : 0, cwm);
+}
+
 static VkResult
 pvr_graphics_pipeline_init(struct pvr_device *device,
                            struct vk_pipeline_cache *cache,
@@ -3747,6 +3822,9 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
                                           &state);
    if (result != VK_SUCCESS)
       goto err_pipeline_finish;
+
+   if (pvr_pass_log_enabled())
+      pvr_pass_log_pipeline(pCreateInfo, gfx_pipeline, &state);
 
    return VK_SUCCESS;
 

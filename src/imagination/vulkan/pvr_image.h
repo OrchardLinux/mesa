@@ -19,6 +19,7 @@
 #include "vk_image.h"
 
 #include "pvr_common.h"
+#include "pvr_geom_hazard.h"
 #include "pvr_types.h"
 
 #define PVR_MAX_PLANE_COUNT 3
@@ -168,6 +169,31 @@ static inline const struct pvr_image *
 pvr_image_view_get_image(const struct pvr_image_view *const iview)
 {
    return vk_to_pvr_image(iview->vk.image);
+}
+
+/* Barrier precision (pvr_geom_hazard.h): the device addresses an image may
+ * occupy, from its bound address over its import offset and size (wider than
+ * the image is harmless: it only keeps a wait). Empty when unbound.
+ */
+static inline struct pvr_geom_range
+pvr_geom_image_range(const struct pvr_image *image)
+{
+   const uint64_t start = image->dev_addr.addr;
+   const uint64_t size = image->import_offset + MAX2(image->total_size, 1);
+
+   if (!start)
+      return (struct pvr_geom_range){ 0, 0 };
+   return (struct pvr_geom_range){ start, start + size };
+}
+
+/* An attachment a buffer may alias with a defined layout (Vulkan "Memory
+ * Aliasing": linear subresources are host-accessible), so its fragment writes
+ * may reach a vertex, index or uniform buffer: opaque for barrier precision.
+ */
+static inline bool
+pvr_geom_image_buffer_visible(const struct pvr_image *image)
+{
+   return image->vk.tiling != VK_IMAGE_TILING_OPTIMAL;
 }
 
 void pvr_get_image_subresource_layout(const struct pvr_image *image,

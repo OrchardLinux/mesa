@@ -3219,6 +3219,8 @@ intrinsic("load_smp_state_pco", src_comp=[1], dest_comp=0, indices=[DESC_SET, BI
 intrinsic("load_tex_meta_pco", src_comp=[1], dest_comp=0, indices=[DESC_SET, BINDING, COMPONENT], flags=[CAN_ELIMINATE, CAN_REORDER], bit_sizes=[32])
 intrinsic("load_smp_meta_pco", src_comp=[1], dest_comp=0, indices=[DESC_SET, BINDING, COMPONENT], flags=[CAN_ELIMINATE, CAN_REORDER], bit_sizes=[32])
 
+intrinsic("load_ubo_preload_pco", dest_comp=0, indices=[DESC_SET, BINDING, BASE], flags=[CAN_ELIMINATE, CAN_REORDER], bit_sizes=[32])
+
 index("uint16_t", "smp_flags_pco")
 
 # smp_pco(data, tex_state, smp_state)

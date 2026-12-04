@@ -200,6 +200,9 @@ struct pvr_device {
    struct pvr_suballocator suballoc_cmd_pds;
    struct pvr_suballocator suballoc_cmd_usc;
 
+   /* G5P submit reuse (pvr_g5p_reuse.h); NULL when off */
+   struct pvr_g5p_reuse *g5p_reuse;
+
    struct {
       struct pvr_pds_upload pds;
       struct pvr_suballoc_bo *usc;

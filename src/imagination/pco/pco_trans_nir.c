@@ -1261,6 +1261,30 @@ static pco_instr *trans_atomic_shared(trans_ctx *tctx,
    return instr;
 }
 
+static pco_instr *trans_load_ubo_preload(trans_ctx *tctx,
+                                         nir_intrinsic_instr *intr,
+                                         pco_ref dest)
+{
+   const pco_ubo_preload *preload =
+      pco_ubo_preload_find(&tctx->shader->data.common,
+                           nir_intrinsic_desc_set(intr),
+                           nir_intrinsic_binding(intr));
+   unsigned offset = nir_intrinsic_base(intr) - preload->first;
+
+   assert(offset < preload->range.count);
+
+   return trans_load_common_store(tctx,
+                                  intr,
+                                  dest,
+                                  pco_ref_null(),
+                                  0u,
+                                  false,
+                                  &(pco_range){
+                                     .start = preload->range.start + offset,
+                                     .count = preload->range.count - offset,
+                                  });
+}
+
 static pco_instr *trans_load_buffer(trans_ctx *tctx,
                                     nir_intrinsic_instr *intr,
                                     pco_ref dest,
@@ -2729,6 +2753,10 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_shared_atomic:
    case nir_intrinsic_shared_atomic_swap:
       instr = trans_atomic_shared(tctx, intr, dest, src[0], src[1], src[2]);
+      break;
+
+   case nir_intrinsic_load_ubo_preload_pco:
+      instr = trans_load_ubo_preload(tctx, intr, dest);
       break;
 
    case nir_intrinsic_load_ubo:

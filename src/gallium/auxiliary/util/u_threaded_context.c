@@ -218,6 +218,21 @@ tc_batch_renderpass_infos_resize(struct threaded_context *tc, struct tc_batch *b
    unsigned old_idx = batch->renderpass_info_idx - 1;
    bool redo = tc->renderpass_info_recording &&
                tc->renderpass_info_recording == &infos[old_idx].info;
+   /* A renderpass that rolled over from the previous batch links that batch's
+    * last info to infos[0] (tc_batch_increment_renderpass_info()). While the
+    * previous batch executes, the driver thread follows that link
+    * (threaded_context_get_renderpass_info()) and, when it is done, writes
+    * through it (tc_batch_execute() clears infos[0].prev). Moving the array
+    * under it reads and writes freed memory, so let the previous batch finish
+    * first. infos[0] has ended (this is not index 0) and is signalled, so the
+    * driver thread cannot be waiting on this thread.
+    */
+   if (infos && batch->renderpass_info_idx > 0 && infos[0].prev &&
+       util_queue_fence_is_signalled(&infos[0].ready)) {
+      const unsigned idx = batch - tc->batch_slots;
+      struct tc_batch *prev = &tc->batch_slots[(idx + TC_MAX_BATCHES - 1) % TC_MAX_BATCHES];
+      util_queue_fence_wait(&prev->fence);
+   }
    if (!util_dynarray_resize(&batch->renderpass_infos, struct tc_batch_rp_info, cur_num + 10))
       mesa_loge("tc: memory alloc fail!");
 

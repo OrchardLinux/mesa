@@ -634,20 +634,35 @@ VkResult pvr_bind_memory(struct pvr_device *device,
    assert(offset % alignment == 0);
    assert(offset < mem->bo->size);
 
-   result = device->ws->ops->heap_alloc(device->heaps.general_heap,
-                                        virt_size,
-                                        alignment,
-                                        &vma);
-   if (result != VK_SUCCESS) {
-      mesa_loge("pvr: no GPU address space for %" PRIu64 " bytes (alignment %" PRIu64 ")",
-                (uint64_t)virt_size, (uint64_t)alignment);
-      goto err_out;
-   }
+   if (mem->vk.import_handle_type && device->ws->ops->vma_map_imported) {
+      result = device->ws->ops->vma_map_imported(device->heaps.general_heap,
+                                                 mem->bo,
+                                                 offset,
+                                                 size,
+                                                 alignment,
+                                                 &vma,
+                                                 &dev_addr);
+      if (result != VK_SUCCESS) {
+         mesa_loge("pvr: mapping imported %" PRIu64 " bytes into the GPU failed (%d)",
+                   (uint64_t)size, result);
+         goto err_out;
+      }
+   } else {
+      result = device->ws->ops->heap_alloc(device->heaps.general_heap,
+                                           virt_size,
+                                           alignment,
+                                           &vma);
+      if (result != VK_SUCCESS) {
+         mesa_loge("pvr: no GPU address space for %" PRIu64 " bytes (alignment %" PRIu64 ")",
+                   (uint64_t)virt_size, (uint64_t)alignment);
+         goto err_out;
+      }
 
-   result = device->ws->ops->vma_map(vma, mem->bo, offset, size, &dev_addr);
-   if (result != VK_SUCCESS) {
-      mesa_loge("pvr: mapping %" PRIu64 " bytes into the GPU failed (%d)", (uint64_t)size, result);
-      goto err_free_vma;
+      result = device->ws->ops->vma_map(vma, mem->bo, offset, size, &dev_addr);
+      if (result != VK_SUCCESS) {
+         mesa_loge("pvr: mapping %" PRIu64 " bytes into the GPU failed (%d)", (uint64_t)size, result);
+         goto err_free_vma;
+      }
    }
 
    *dev_addr_out = dev_addr;

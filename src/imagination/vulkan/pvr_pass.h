@@ -48,6 +48,12 @@ struct pvr_render_pass_attachment {
 
    uint32_t resolve_target;
    uint32_t index;
+
+   /* clear fold (pvr_clear_fold.h): the aspects the render attaches (dynamic rendering may attach depth
+    * or stencil alone; 0: unknown) and the layout each is left in (finalLayout, or dynamic rendering's
+    * imageLayout) */
+   VkImageAspectFlags fold_aspects;
+   VkImageLayout fold_layout, fold_stencil_layout;
 };
 
 struct pvr_render_attachment {

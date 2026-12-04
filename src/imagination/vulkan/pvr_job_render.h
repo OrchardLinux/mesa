@@ -71,6 +71,9 @@ struct pvr_rt_mtile_info {
  * (although it doesn't subclass).
  */
 struct pvr_render_job {
+   /* G5P submit reuse: what this submission's last job signals (pvr_g5p_reuse.h) */
+   struct pvr_winsys_stamp g5p_stamp;
+
    struct {
       bool run_frag : 1;
       bool geometry_terminate : 1;
