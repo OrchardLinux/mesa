@@ -1372,7 +1372,7 @@ only_tex_uses(nir_def *def)
       const nir_tex_instr *tex = nir_instr_as_tex(nir_src_use_instr(src));
 
       if (tex->is_array || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ||
-          tex->sampler_dim == GLSL_SAMPLER_DIM_3D ||
+          tex->sampler_dim == GLSL_SAMPLER_DIM_3D || tex->op == nir_texop_txf_ms ||
           tex->op == nir_texop_txl || tex->op == nir_texop_txb)
          return false;
    }
@@ -2911,8 +2911,9 @@ sample_lod(struct g9p_ctx *ctx, nir_tex_instr *tex, unsigned at, int lod)
 }
 
 /*
- * The fragment shader samples a 2D array or a cube, whose coordinates take
- * r0-r3 (emit_tex_layered())
+ * The fragment shader samples a 2D array or a cube, or fetches from a
+ * multisampled texture, whose coordinates take r0-r3 (emit_tex_layered(),
+ * emit_txf_ms())
  */
 static bool
 uses_layered_tex(nir_function_impl *impl)
@@ -2920,7 +2921,7 @@ uses_layered_tex(nir_function_impl *impl)
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type == nir_instr_type_tex &&
-             (nir_instr_as_tex(instr)->is_array ||
+             (nir_instr_as_tex(instr)->is_array || nir_instr_as_tex(instr)->op == nir_texop_txf_ms ||
               nir_instr_as_tex(instr)->sampler_dim == GLSL_SAMPLER_DIM_CUBE ||
               nir_instr_as_tex(instr)->sampler_dim == GLSL_SAMPLER_DIM_3D))
             return true;
@@ -3155,6 +3156,51 @@ emit_tex_layered(struct g9p_ctx *ctx, nir_tex_instr *tex)
 }
 
 /*
+ * texelFetch of a multisampled texture: the texture unit's multisample form
+ * (g9p_pack_image_view()), dimension 4 in W0 and integer coordinates (W1 bit
+ * 6), the pixel in r0-r1 and the sample index in r2, as the background reads
+ * a multisampled target. r0-r3 are reserved in such shaders (generate()).
+ */
+static bool
+emit_txf_ms(struct g9p_ctx *ctx, nir_tex_instr *tex)
+{
+   const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   const int si = nir_tex_instr_src_index(tex, nir_tex_src_ms_index);
+   const int slot = texture_slot(ctx, tex);
+   unsigned at;
+   int dst;
+
+   if (ctx->stage != MESA_SHADER_FRAGMENT || ci < 0 || slot < 0 || tex->is_array) {
+      fprintf(stderr, "g9p: multisample fetches of 2D textures in fragment shaders only\n");
+      return false;
+   }
+   for (unsigned c = 0; c < 3; c++) {
+      const int r = c < 2 ? src_reg(ctx, nir_get_scalar(tex->src[ci].src.ssa, c))
+                    : si >= 0 ? src_reg(ctx, nir_get_scalar(tex->src[si].src.ssa, 0))
+                              : const_reg(ctx, 0);
+
+      if (r < 0)
+         return false;
+      g9p_alu2(ctx->c, G9P_OR, c, r, r, false);
+   }
+   release(ctx, &tex->instr);
+   dst = alloc_range(ctx, 4);
+   if (dst < 0)
+      return false;
+   at = ctx->c->n;
+   G9P_EMIT(ctx->c, 0xf91a, g9p_sample_w1(dst, tex_state_dword(ctx, slot)) | 0x40,
+            0x8100 | tex_sampler_dword(ctx, slot), 0x0700, 0x0200);
+   note_sample(ctx, tex, at);
+   g9p_wait(ctx->c);
+   for (unsigned c = 0; c < 4; c++) {
+      ctx->reg[key(&tex->def, c)] = dst + c;
+      if (c >= tex->def.num_components || !ctx->last_use[key(&tex->def, c)])
+         ctx->busy &= ~BITFIELD64_BIT(dst + c);
+   }
+   return true;
+}
+
+/*
  * A vertex shader's sample: explicit level (level 0 without one), the
  * coordinates in registers of their own, as r0-r1 hold the vertex and instance
  * index here.
@@ -3269,6 +3315,8 @@ emit_tex(struct g9p_ctx *ctx, nir_tex_instr *tex)
 
    if (tex->op == nir_texop_txs)
       return emit_txs(ctx, tex);
+   if (tex->op == nir_texop_txf_ms)
+      return emit_txf_ms(ctx, tex);
    if (ctx->stage == MESA_SHADER_VERTEX)
       return emit_tex_vertex(ctx, tex);
    if (tex->is_array || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ||
@@ -4949,16 +4997,23 @@ lower_coverage(nir_shader *nir, const struct g9p_coverage *coverage)
 
    if (alpha) {
       nir_def *enabled = nir_load_ubo(&b, 1, 32, index, nir_imm_int(&b, 4), .align_mul = 4, .range = 8);
-      nir_def *n = nir_f2u32(&b, nir_fadd_imm(&b, nir_fmul_imm(&b, nir_fsat(&b, alpha), 4.0f), 0.5f));
+      const float count = coverage->samples == 2 || coverage->samples == 8 ? coverage->samples : 4;
+      nir_def *n = nir_f2u32(&b, nir_fadd_imm(&b, nir_fmul_imm(&b, nir_fsat(&b, alpha), count), 0.5f));
       /*
-       * a nested set, samples 0, 3, 1 and 2 in turn: two kept are a diagonal pair
-       * (G9P_POSITIONS_4X), as the GLES driver kept them and eglcoverage expects
+       * a nested set by the count kept. 4x: samples 0, 3, 1 and 2 in turn, so two
+       * kept are a diagonal pair, as the GLES driver kept them. 8x: the centre
+       * ones first, samples 0, 1, 5, 2, 3, 6, 7 and 4 (Vulkan's positions). 2x:
+       * sample 0, then 1.
        */
-      nir_def *by_alpha = nir_bcsel(&b, nir_ieq_imm(&b, n, 0), nir_imm_int(&b, 0x0),
-                          nir_bcsel(&b, nir_ieq_imm(&b, n, 1), nir_imm_int(&b, 0x1),
-                          nir_bcsel(&b, nir_ieq_imm(&b, n, 2), nir_imm_int(&b, 0x9),
-                          nir_bcsel(&b, nir_ieq_imm(&b, n, 3), nir_imm_int(&b, 0xb),
-                                    nir_imm_int(&b, 0xf)))));
+      static const uint32_t nested2[] = { 0x0, 0x1, 0x3 };
+      static const uint32_t nested4[] = { 0x0, 0x1, 0x9, 0xb, 0xf };
+      static const uint32_t nested8[] = { 0x00, 0x01, 0x03, 0x23, 0x27, 0x2f, 0x6f, 0xef, 0xff };
+      const unsigned samples = coverage->samples == 2 || coverage->samples == 8 ? coverage->samples : 4;
+      const uint32_t *nested = samples == 2 ? nested2 : samples == 8 ? nested8 : nested4;
+      nir_def *by_alpha = nir_imm_int(&b, nested[samples]);
+
+      for (int k = samples - 1; k >= 0; k--)
+         by_alpha = nir_bcsel(&b, nir_ieq_imm(&b, n, k), nir_imm_int(&b, nested[k]), by_alpha);
 
       mask = nir_iand(&b, mask, nir_bcsel(&b, nir_ine_imm(&b, enabled, 0), by_alpha, nir_imm_int(&b, ~0)));
    }
@@ -5512,34 +5567,7 @@ lower_tg4(nir_builder *b, nir_tex_instr *tex, void *data)
 static bool
 lower_txf(nir_builder *b, nir_tex_instr *tex, void *data)
 {
-   /*
-    * A four-sample texture reads as a 2D one of twice the size, each pixel's samples
-    * its 2x2 block with the index in Morton order, y in bit 0 (g9p_pack_image_view())
-    */
-   if (tex->op == nir_texop_txs && tex->sampler_dim == GLSL_SAMPLER_DIM_MS) {
-      b->cursor = nir_after_instr(&tex->instr);
-      nir_def *half = nir_ushr_imm(b, &tex->def, 1);
-
-      nir_def_rewrite_uses_after(&tex->def, half);
-      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
-      return true;
-   }
-   if (tex->op == nir_texop_txf_ms) {
-      const int coord_i = nir_tex_instr_src_index(tex, nir_tex_src_coord);
-      const int ms_i = nir_tex_instr_src_index(tex, nir_tex_src_ms_index);
-
-      if (coord_i < 0 || ms_i < 0)
-         return false;
-      b->cursor = nir_before_instr(&tex->instr);
-      nir_def *c = tex->src[coord_i].src.ssa, *s = tex->src[ms_i].src.ssa;
-      nir_def *x = nir_iadd(b, nir_ishl_imm(b, nir_channel(b, c, 0), 1), nir_ushr_imm(b, s, 1));
-      nir_def *y = nir_iadd(b, nir_ishl_imm(b, nir_channel(b, c, 1), 1), nir_iand_imm(b, s, 1));
-
-      nir_tex_instr_remove_src(tex, ms_i);
-      nir_src_rewrite(&tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src, nir_vec2(b, x, y));
-      tex->op = nir_texop_txf;
-      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
-   }
+   /* a multisampled texture's fetch and size: emit_txf_ms() and its state's own size */
    const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
    const unsigned n = tex->coord_components - tex->is_array;

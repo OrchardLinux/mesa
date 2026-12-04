@@ -328,11 +328,12 @@ bool g9p_compile_vertex(nir_shader *nir, const struct g9p_vertex_attrib *attribs
  * pipeline to mark its draws translucent.
  */
 /*
- * A four-sample pipeline: the fragment program writes its coverage from the draw's
+ * A multisampled pipeline: the fragment program writes its coverage from the draw's
  * sample mask and alpha to coverage, the block of G9P_COVERAGE (binding 0: mask, enable)
  */
 struct g9p_coverage {
    bool dynamic;
+   uint8_t samples; /* 2, 4 or 8 */
 };
 
 bool g9p_folds_discards(const nir_shader *nir);

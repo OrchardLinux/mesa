@@ -121,8 +121,24 @@ usc_temps(unsigned regs)
    return DIV_ROUND_UP(MAX2(regs, 8), 4) << 3;
 }
 
-/* Vulkan's standard 4x positions, x | y << 4 per sample in 1/16 pixel (iOS msaa4, PR #6) */
-#define G9P_POSITIONS_4X 0xeaa26e26u
+/*
+ * Vulkan's standard sample positions, x | y << 4 per sample in 1/16 pixel (4x: iOS
+ * msaa4, PR #6), the same words the kernel gives the TA (its multisample control)
+ */
+static uint64_t
+g9p_positions(unsigned samples)
+{
+   switch (samples) {
+   case 2:
+      return 0x44ccull;
+   case 4:
+      return 0xeaa26e26ull;
+   case 8:
+      return 0x1ffb71d3359db759ull;
+   default:
+      return 0x88ull;
+   }
+}
 
 /* DOUTD control word: last, common store, destination dword, dwords */
 static uint32_t
@@ -188,11 +204,11 @@ g9p_pack_clear(VkFormat format, const float colour[4], uint32_t *words)
 }
 
 /*
- * A fragment-side kick at four samples: DOUTU's sample rate 2, data word 1 bits 1-2
+ * A fragment-side kick at several samples: DOUTU's sample rate 2, data word 1 bits 1-2
  * (src0[34:33]; iOS 0x10 -> 0x14, PR #6), for the same program. Only the kick differs.
  */
 static VkResult
-g9p_kick_4x(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_pds_upload *kick, struct pvr_pds_upload *out)
+g9p_kick_ms(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_pds_upload *kick, struct pvr_pds_upload *out)
 {
    const uint32_t *old = pvr_bo_suballoc_get_map_addr(kick->pvr_bo);
    const uint32_t data[2] = { old[0], old[1] | 2 << 1 };
@@ -213,15 +229,16 @@ g9p_shift_by(struct g9p_code *c, unsigned dst, unsigned a, unsigned n, bool righ
 }
 
 /*
- * A load at four samples, in its task per sample (g9p_kick_4x()): the pixel in
+ * A load at several samples, in its task per sample (g9p_kick_ms()): the pixel in
  * r0-r1 and the sample's index in r2, for g9p_ms_sample(). 111c 0006 is the
  * sample's y (measured: the samples of a pixel differ, where 0002 is the
- * centre's), and 211c 6800 the pixel centre, both in 1/16 pixel. The
- * positions go down in y (G9P_POSITIONS_4X), so the index is (y >> 2) & 3.
- * Uses r6 and r8.
+ * centre's), and 211c 6800 the pixel centre, both in 1/16 pixel. Each sample
+ * of a pixel has a y of its own (g9p_positions()), which gives the index: 4x
+ * (y >> 2) & 3, 2x (y 12 and 4) ((y >> 3) & 1) ^ 1, and 8x (y 5, 11, 9, 3, 13,
+ * 7, 15 and 1) a table of nibbles by y >> 1. Uses r6 and r8.
  */
 static void
-g9p_ms_load_coords(struct g9p_code *c)
+g9p_ms_load_coords(struct g9p_code *c, unsigned samples)
 {
    G9P_EMIT(c, 0x111c, 0x6900 | 2 * 6, 0x0006);
    g9p_wait(c);
@@ -229,16 +246,36 @@ g9p_ms_load_coords(struct g9p_code *c)
    g9p_wait(c);
    g9p_shift_by(c, 0, 0, 4, true, 8);
    g9p_shift_by(c, 1, 1, 4, true, 8);
-   g9p_shift_by(c, 2, 6, 2, true, 8);
-   g9p_mov_imm(c, 8, 3);
-   g9p_alu2(c, G9P_AND, 2, 2, 8, false);
+   switch (samples) {
+   case 2:
+      g9p_shift_by(c, 2, 6, 3, true, 8);
+      g9p_mov_imm(c, 8, 1);
+      g9p_alu2(c, G9P_AND, 2, 2, 8, false);
+      g9p_alu2(c, G9P_XOR, 2, 2, 8, false);
+      break;
+   case 8:
+      g9p_shift_by(c, 2, 6, 1, true, 8);
+      g9p_mov_imm(c, 8, 7);
+      g9p_alu2(c, G9P_AND, 2, 2, 8, false);
+      g9p_shift_by(c, 2, 2, 2, false, 8);
+      g9p_mov_imm(c, 8, 0x64125037);
+      g9p_shift(c, 2, 8, 2, true);
+      g9p_mov_imm(c, 8, 7);
+      g9p_alu2(c, G9P_AND, 2, 2, 8, false);
+      break;
+   default:
+      g9p_shift_by(c, 2, 6, 2, true, 8);
+      g9p_mov_imm(c, 8, 3);
+      g9p_alu2(c, G9P_AND, 2, 2, 8, false);
+      break;
+   }
 }
 
 /*
- * A sample of a four-sample texture into @dst: dimension 4 (W0 bits 9-11),
+ * A sample of a multisampled texture into @dst: dimension 4 (W0 bits 9-11),
  * integer coordinates (W1 bit 6) in r0-r1 and the sample index in r2, as the
  * GLES driver read them, with the state at common-store dword @state and the
- * sampler at @sampler. Its state is g9p_ms_texture()'s. Read as a 2D texture
+ * sampler at @sampler. Its state is g9p_pack_image_view()'s. Read as a 2D texture
  * of twice the size instead, one sample of each task of 32 lanes in a block of
  * 8 x 4 pixels came from another (measured over whole renders).
  */
@@ -247,22 +284,6 @@ g9p_ms_sample(struct g9p_code *c, bool half, unsigned dst, unsigned state, unsig
 {
    G9P_EMIT(c, half ? 0xf918 : 0xf91a, g9p_sample_w1(dst, state) | 0x40, 0x8100 | sampler, 0x0700,
             0x0200);
-}
-
-/*
- * The texture state of a four-sample image as g9p_ms_sample() reads it:
- * g9p_pack_image_view()'s with dimension 4, the pixels' size and log2(samples)
- * - 1 at bit 55
- */
-static void
-g9p_ms_texture(const struct pvr_image_view *v, uint64_t tex[2])
-{
-   const uint32_t w = v->vk.extent.width, h = v->vk.extent.height;
-   uint32_t d0 = (uint32_t)tex[0], d1 = (uint32_t)(tex[0] >> 32);
-
-   d0 = (d0 & ~(0x1fu << 27) & ~7u) | (w - 1) << 27 | 4;
-   d1 = (d1 & ~0x7fffffu) | (w - 1) >> 5 | (h - 1) << 9 | 1u << 23;
-   tex[0] = d0 | (uint64_t)d1 << 32;
 }
 
 /* --- Device programs ------------------------------------------------------ */
@@ -306,7 +327,7 @@ PVR_PER_ARCH(g9p_gfx_device_init)(struct pvr_device *device)
     * RGBA32F, 051c for RGBA16F and RGBA8, iOS capture).
     */
    for (unsigned raw = 0; raw < 2; raw++) {
-      /* A store of four samples: the emit's sample field 2 (iOS msaa4-store, PR #6) */
+      /* A store of every sample: the emit's sample field 2 (iOS msaa4-store, PR #6) */
       for (unsigned ms = 0; ms < 2; ms++) {
          c->n = 0;
          g9p_mov_imm(c, 0, 0);
@@ -422,15 +443,17 @@ PVR_PER_ARCH(g9p_gfx_device_init)(struct pvr_device *device)
       if (result != VK_SUCCESS)
          goto out;
 
-      /* at four samples: each sample its own, from the state in g9p_ms_texture()'s form */
-      c->n = 0;
-      g9p_ms_load_coords(c);
-      g9p_ms_sample(c, half, 0, 0, 8);
-      g9p_wait(c);
-      g9p_end_fragment(c, g9p_output_words(o));
-      result = upload_usc(device, c, &p->load_ms_usc[o]);
-      if (result != VK_SUCCESS)
-         goto out;
+      /* at 2, 4 and 8 samples: each sample its own, the state in the multisample form */
+      for (unsigned m = 0; m < 3; m++) {
+         c->n = 0;
+         g9p_ms_load_coords(c, 2u << m);
+         g9p_ms_sample(c, half, 0, 0, 8);
+         g9p_wait(c);
+         g9p_end_fragment(c, g9p_output_words(o));
+         result = upload_usc(device, c, &p->load_ms_usc[m][o]);
+         if (result != VK_SUCCESS)
+            goto out;
+      }
    }
 
    /*
@@ -470,8 +493,8 @@ PVR_PER_ARCH(g9p_gfx_device_init)(struct pvr_device *device)
       result = upload_kick(device, p->keep_usc[o], 8, 0, &p->keep_kick[o]);
       if (result == VK_SUCCESS)
          result = upload_kick(device, p->load_usc[o], 8, 0, &p->load_kick[o]);
-      if (result == VK_SUCCESS)
-         result = upload_kick(device, p->load_ms_usc[o], 9, 0, &p->load_ms_kick[o]);
+      for (unsigned m = 0; m < 3 && result == VK_SUCCESS; m++)
+         result = upload_kick(device, p->load_ms_usc[m][o], 9, 0, &p->load_ms_kick[m][o]);
       if (result == VK_SUCCESS)
          result = upload_kick(device, p->clear_raw_usc[o], 8, 0, &p->clear_raw_kick[o]);
    }
@@ -541,11 +564,13 @@ PVR_PER_ARCH(g9p_gfx_device_finish)(struct pvr_device *device)
    simple_mtx_destroy(&p->cached_lock);
    for (unsigned o = 0; o < G9P_OUTPUT_COUNT; o++) {
       pvr_bo_suballoc_free(p->load_usc[o]);
-      pvr_bo_suballoc_free(p->load_ms_usc[o]);
+      for (unsigned m = 0; m < 3; m++)
+         pvr_bo_suballoc_free(p->load_ms_usc[m][o]);
       pvr_bo_suballoc_free(p->keep_usc[o]);
       pvr_bo_suballoc_free(p->clear_raw_usc[o]);
       pvr_bo_suballoc_free(p->load_kick[o].pvr_bo);
-      pvr_bo_suballoc_free(p->load_ms_kick[o].pvr_bo);
+      for (unsigned m = 0; m < 3; m++)
+         pvr_bo_suballoc_free(p->load_ms_kick[m][o].pvr_bo);
       pvr_bo_suballoc_free(p->keep_kick[o].pvr_bo);
       pvr_bo_suballoc_free(p->clear_raw_kick[o].pvr_bo);
    }
@@ -1193,13 +1218,15 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
                      nir_metadata_control_flow, &zero);
          }
       }
-      /* Four samples with a coverage: the fragment program writes it (Zink: static state) */
+      /* Several samples with a coverage: the fragment program writes it (Zink: static state) */
       /* only a pipeline that drops samples writes its coverage: that takes punch-through */
       /* so does one that discards (g9p_folds_discards()) */
-      const struct g9p_coverage coverage = { true };
+      const unsigned samples = vk_state->ms ? vk_state->ms->rasterization_samples : 1;
+      const uint32_t all = BITFIELD_MASK(samples);
+      const struct g9p_coverage coverage = { true, samples };
       const struct g9p_coverage *coverage_ptr =
-         vk_state->ms && vk_state->ms->rasterization_samples == VK_SAMPLE_COUNT_4_BIT &&
-               ((vk_state->ms->sample_mask & 0xf) != 0xf || vk_state->ms->alpha_to_coverage_enable ||
+         samples > 1 &&
+               ((vk_state->ms->sample_mask & all) != all || vk_state->ms->alpha_to_coverage_enable ||
                 g9p_folds_discards(fs_nir))
             ? &coverage
             : NULL;
@@ -2928,8 +2955,8 @@ emit_draw(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics_state
     */
    struct pvr_pds_upload fs_kick = state->fs_kick;
 
-   if (g9p_current_samples(info) == 4) {
-      result = g9p_kick_4x(cmd_buffer, &state->fs_kick, &fs_kick);
+   if (g9p_current_samples(info) > 1) {
+      result = g9p_kick_ms(cmd_buffer, &state->fs_kick, &fs_kick);
       if (result != VK_SUCCESS)
          return result;
    }
@@ -3005,8 +3032,8 @@ emit_draw(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics_state
       memcpy(&ppp[blocks[nb - 1][0] + 1], dp->isp, sizeof(dp->isp));
    else
       g9p_ds_draw_isp(cmd_buffer, state, dp->scissor >= 0, &ppp[blocks[nb - 1][0]]);
-   /* Four samples: user pass 7 for every draw that shades */
-   if (g9p_current_samples(info) == 4) {
+   /* Several samples: user pass 7 for every draw that shades */
+   if (g9p_current_samples(info) > 1) {
       uint32_t *isp0 = &ppp[blocks[nb - 1][0] + 1];
 
       if (((*isp0 >> 22) & 0xf) == 0xf)
@@ -3619,15 +3646,20 @@ PVR_PER_ARCH(g9p_pack_image_view)(const struct pvr_image_view *iview, uint64_t w
        */
       const uint64_t base = image->dev_addr.addr + plane->offset + plane_offset +
                             iview->vk.base_array_layer * plane->layer_size;
-      /*
-       * Four samples, sampled: a twiddled texture of twice the size, each pixel's samples
-       * its 2x2 block (each pixel 4 samples in Morton order, y in bit 0: iOS msaa4-store)
-       */
-      const uint32_t ms = image->vk.samples == VK_SAMPLE_COUNT_4_BIT ? 2 : 1;
-      const uint32_t w0 = image->vk.extent.width * ms, h0 = image->vk.extent.height * ms;
+      const uint32_t w0 = image->vk.extent.width, h0 = image->vk.extent.height;
 
       d[0] = (d[0] & ~(0x1fu << 27)) | (w0 - 1) << 27;
       d[1] = (w0 - 1) >> 5 | (h0 - 1) << 9 | iview->vk.base_mip_level << 25;
+      /*
+       * Several samples: the texture unit's multisample form (g9p_ms_sample()),
+       * dimension 4 and log2(samples) - 1 at bit 55, the pixels' size. The
+       * surface is twiddled by pixel, each pixel's samples one after another
+       * (iOS msaa4-store at four samples).
+       */
+      if (image->vk.samples > 1) {
+         d[0] = (d[0] & ~7u) | 4;
+         d[1] |= (util_logbase2(image->vk.samples) - 1) << 23;
+      }
       d[2] = (uint32_t)(base >> 1) | (iview->vk.base_mip_level + iview->vk.level_count - 1) |
              (image->vk.mip_levels > 1 ? 0x10 : 0);
       d[3] = (uint32_t)(base >> 33);
@@ -3840,10 +3872,10 @@ g9p_background_mrt(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_render_pa
       const struct pvr_image_view *v = info->attachments[hw->eot_surfaces[0].attachment_idx];
 
       key |= (uint64_t)v->vk.extent.width << 40 | (uint64_t)v->vk.extent.height << 26;
-      if (job->g9p.samples == 4) {
+      if (job->g9p.samples > 1) {
          /* each sample its own (g9p_ms_load_coords()), the multisampled targets so read */
-         g9p_ms_load_coords(c);
-         key |= 1ull << 56;
+         g9p_ms_load_coords(c, job->g9p.samples);
+         key |= (uint64_t)util_logbase2(job->g9p.samples) << 56;
       } else {
          G9P_EMIT(c, 0x211c, 0x6800);
          g9p_wait(c);
@@ -3872,8 +3904,7 @@ g9p_background_mrt(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_render_pa
          uint64_t tex[2];
 
          PVR_PER_ARCH(g9p_pack_image_view)(v, tex);
-         if (job->g9p.samples == 4) {
-            g9p_ms_texture(v, tex);
+         if (job->g9p.samples > 1) {
             g9p_ms_sample(c, o < G9P_OUTPUT_RAW1, tmp, 8 * t, 8 * n);
          } else {
             G9P_EMIT(c, o >= G9P_OUTPUT_RAW1 ? 0xf51a : 0xf518, g9p_sample_w1(tmp, 8 * t),
@@ -3932,8 +3963,8 @@ g9p_background_mrt(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_render_pa
    }
    const uint64_t units = DIV_ROUND_UP(8 * n + 2, 16);
 
-   if (job->g9p.samples == 4) {
-      result = g9p_kick_4x(cmd_buffer, &kick, &kick);
+   if (job->g9p.samples > 1) {
+      result = g9p_kick_ms(cmd_buffer, &kick, &kick);
       if (result != VK_SUCCESS)
          return result;
    }
@@ -4031,7 +4062,7 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
    memset(&job->g9p, 0, sizeof(job->g9p));
    job->g9p.enabled = true;
    job->g9p.samples = hw_render->sample_count;
-   if (hw_render->sample_count != 1 && hw_render->sample_count != 4)
+   if (!util_is_power_of_two_nonzero(hw_render->sample_count) || hw_render->sample_count > 8)
       return g9p_feature_error(cmd_buffer, "G9P: %u samples", hw_render->sample_count);
 
    /* multiview: each view's job stores to its own layer */
@@ -4059,7 +4090,7 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
          pack_image_state(image, g9p_eot_addr(cmd_buffer, hw_render, job, 0, addr),
                           iview->vk.extent.width, iview->vk.extent.height, linear, pitch,
                           iview->vk.format);
-         if (image_obj->vk.samples == 4)
+         if (image_obj->vk.samples > 1)
             image[0] = (image[0] & ~0xfu) | 0x0c; /* 2D multisample, twiddled (iOS msaa4-store) */
          /* the other targets' blocks: their state, their output-half offset (PR #6) */
          for (unsigned t = 1; t < eot_targets; t++) {
@@ -4075,7 +4106,7 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
                              v->vk.extent.width, v->vk.extent.height,
                              im->memlayout == PVR_MEMLAYOUT_LINEAR,
                              pl->mip_levels[v->vk.base_mip_level].pitch, v->vk.format);
-            if (im->vk.samples == 4)
+            if (im->vk.samples > 1)
                image[8 * t] = (image[8 * t] & ~0xfu) | 0x0c;
             image[8 * t + 6] = 2 * g9p_render_words(info, hw_render, g9p_words_surface(hw_render, t));
             image[8 * t - 1] = 0xffffffff;
@@ -4113,9 +4144,9 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
          const uint32_t data[8] = { bo->dev_addr.addr, bo->dev_addr.addr >> 32,
                                     doutd_ctrl(0, eot_dwords, true), 0,
                                     usc_offset(device, eot_targets > 1
-                                                          ? (job->g9p.samples == 4 ? p->eot_mrt_ms_usc[eot_targets][raw]
+                                                          ? (job->g9p.samples > 1 ? p->eot_mrt_ms_usc[eot_targets][raw]
                                                                                    : p->eot_mrt_usc[eot_targets][raw])
-                                                          : (job->g9p.samples == 4 ? p->eot_ms_usc[raw & 1]
+                                                          : (job->g9p.samples > 1 ? p->eot_ms_usc[raw & 1]
                                                                                    : p->eot_usc[raw & 1])),
                                     usc_temps(8), 0, 0 };
 
@@ -4173,8 +4204,6 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
       uint64_t tex[2];
 
       PVR_PER_ARCH(g9p_pack_image_view)(iview, tex);
-      if (pvr_image_view_get_image(iview)->vk.samples == VK_SAMPLE_COUNT_4_BIT)
-         g9p_ms_texture(iview, tex);
       memcpy(bg, tex, sizeof(tex));
       {
          /*
@@ -4278,13 +4307,13 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
       if (result != VK_SUCCESS)
          return result;
    } else {
-   struct pvr_pds_upload bg_kick = load && job->g9p.samples == 4 ? p->load_ms_kick[bg_output]
+   struct pvr_pds_upload bg_kick = load && job->g9p.samples > 1 ? p->load_ms_kick[util_logbase2(job->g9p.samples) - 1][bg_output]
                                    : load   ? p->load_kick[bg_output]
                                    : bg_raw ? p->clear_raw_kick[bg_output]
                                             : p->clear_kick;
 
-   if (job->g9p.samples == 4) {
-      result = g9p_kick_4x(cmd_buffer, &bg_kick, &bg_kick);
+   if (job->g9p.samples > 1) {
+      result = g9p_kick_ms(cmd_buffer, &bg_kick, &bg_kick);
       if (result != VK_SUCCESS)
          return result;
    }
@@ -4373,7 +4402,7 @@ PVR_PER_ARCH(g9p_geom_stream)(const struct pvr_device *device,
    put64(&s, 0);
    for (unsigned i = 0; i < 6; i++)
       put64(&s, 0); /* cluster */
-   put32(&s, job->g9p.samples == 4 ? G9P_POSITIONS_4X : 0x88); /* 0xc78 */
+   put32(&s, (uint32_t)g9p_positions(job->g9p.samples)); /* 0xc78 */
    dump32("geom stream", 0, (const uint32_t *)buf, s.len / 4);
    return s.len;
 }
@@ -4568,8 +4597,8 @@ PVR_PER_ARCH(g9p_frag_stream)(const struct pvr_device *device,
    put32(&s, 0);
    put32(&s, bgobjdepth); /* ISP_BGOBJDEPTH: the depth clear */
    put32(&s, bgobjvals);  /* ISP_BGOBJVALS */
-   /* ISP_AA: no multisampling */
-   put32(&s, job->g9p.samples == 4 ? 2 : 0);
+   /* ISP_AA: log2 of the samples */
+   put32(&s, util_logbase2(job->g9p.samples));
    /*
     * ISP_CTL: bit 17 (Rogue's process_empty_tiles) runs the background object
     * on tiles without geometry too; without it a render's clear reaches
@@ -4582,8 +4611,8 @@ PVR_PER_ARCH(g9p_frag_stream)(const struct pvr_device *device,
     * small damaged part. G9P_ALL_TILES=1 keeps it on.
     */
    {
-      /* Four samples: the low bits 7, and the partition mode of the output below */
-      const bool ms = job->g9p.samples == 4;
+      /* Several samples: the low bits 7, and the partition mode of the output below */
+      const bool ms = job->g9p.samples > 1;
       const uint32_t ctl = (job->g9p.load || job->g9p.load_op == G9P_LOAD_OP_NONE) && !getenv("G9P_ALL_TILES")
                               ? 0x21000f
                               : 0x23000f;
@@ -4598,7 +4627,7 @@ PVR_PER_ARCH(g9p_frag_stream)(const struct pvr_device *device,
    *(uint32_t *)buf = s.len;
 
    put32(&s, G9P_EXTHDR_APPLE);
-   put64(&s, job->g9p.samples == 4 ? G9P_POSITIONS_4X : 0x88); /* 0xfa8 sample positions */
+   put64(&s, g9p_positions(job->g9p.samples)); /* 0xfa8 sample positions */
    for (unsigned i = 0; i < 4; i++) {
       const uint32_t view_data = job->g9p.bgnd_data_view[job->view_state.view_index];
 
@@ -4611,7 +4640,8 @@ PVR_PER_ARCH(g9p_frag_stream)(const struct pvr_device *device,
     * a depth buffer), 0x4070 and each core's word (PR #74's g5p_ru_fill_3d_width(),
     * Apple's table by width; iOS record +0x6ec): 0x1d3 is width 4
     */
-   const unsigned output_count = 0x4000 / (job->g9p.pixel_width << (job->g9p.samples == 4 ? 11 : 10));
+   /* tiles of 2048 samples when multisampled: 32 x 32 pixels at 2x, 32 x 16 at 4x, 16 x 16 at 8x */
+   const unsigned output_count = 0x4000 / (job->g9p.pixel_width << (job->g9p.samples > 1 ? 11 : 10));
    const unsigned output_code = job->g9p.pixel_width == 8 ? 0x20 : job->g9p.pixel_width == 4 ? 0x10 : 0;
 
    for (unsigned i = 0; i < 6; i++)
@@ -4628,8 +4658,11 @@ PVR_PER_ARCH(g9p_frag_stream)(const struct pvr_device *device,
       const uint32_t mx = ALIGN_POT(DIV_ROUND_UP(DIV_ROUND_UP(w, 32), 4), 4);
       const uint32_t my = ALIGN_POT(DIV_ROUND_UP(DIV_ROUND_UP(h, 32), 4), 4);
 
-      /* Four samples are 2x2 tiles per tile (PR #6's g5p_ru_rt_derive_samples()) */
-      put32(&s, DIV_ROUND_UP(mx * my * (job->g9p.samples == 4 ? 4 : 1) *
+      /*
+       * Several samples are tiles of tiles, 1x2 at 2x, 2x2 at 4x (PR #6's
+       * g5p_ru_rt_derive_samples()) and 2x4 at 8x, as the kernel's TE_AA has them
+       */
+      put32(&s, DIV_ROUND_UP(mx * my * job->g9p.samples *
                                 rogue_get_region_header_size(&device->pdevice->dev_info),
                              4));
    }
