@@ -924,6 +924,14 @@ gles_check_float_renderable(const struct gl_context *ctx,
    if (att->Texture->_IsHalfFloat && !_mesa_has_EXT_color_buffer_half_float(ctx))
       return false;
 
+   /* And in OpenGL ES 2 only as RGBA: EXT_color_buffer_half_float makes
+    * RGBA textures of type HALF_FLOAT_OES color-renderable, not RGB ones
+    * (dEQP-GLES2's fbo.completeness...rgb_half_float_oes).
+    */
+   if (att->Texture->_IsHalfFloat && att->Renderbuffer->_BaseFormat == GL_RGB &&
+       !_mesa_is_gles3(ctx))
+      return false;
+
    const struct gl_texture_object *texObj = att->Texture;
    const struct gl_texture_image *texImage =
       texObj->Image[att->CubeMapFace][att->TextureLevel];
