@@ -29,6 +29,13 @@
  *   T img=@<addr> fmt=<format> <w>x<h> levels=<n> layers=<n> layout=<lin|twd> usage=<hex> ext=<0/1>
  *                                                   first sampled-image descriptor naming an image
  *   B t=<ns> src=<hex> dst=<hex> waits=<n>          a pipeline barrier event
+ *   K pass=<serial> fold=1 by=<serial or 0> | fold=0 why=<reason>
+ *                                                   a render with no draws and no vkCmdClearAttachments,
+ *                                                   at submit: not submitted (folded into the later render
+ *                                                   "by", 0: it stores nothing) or why it runs
+ *                                                   (pvr_clear_fold.h)
+ * P lines end with crect=<x>,<y>,<w>x<h>|- cfirst=<0/1>: the vkCmdClearAttachments rectangles' union
+ * (bbox merges it with the draws' scissors) and whether the first clear preceded every draw.
  */
 
 #ifndef PVR_PASS_LOG_H
@@ -63,6 +70,10 @@ struct pvr_pass_log_stats {
    bool sets_overflow;
    const void *sets[16];
    uint32_t tex, tex_lin, tex_lin_pot, tex_lin_big; /* sampled-image bindings in those sets */
+   /* the vkCmdClearAttachments rectangles alone (crect_valid: any), and whether the first one came
+    * before any draw (a clear that a load op could do instead) */
+   bool crect_valid, clear_first;
+   int32_t cx0, cy0, cx1, cy1;
 };
 
 /* what the pipeline log needs of a graphics pipeline (struct pvr_graphics_pipeline) */

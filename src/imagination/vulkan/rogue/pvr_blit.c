@@ -2708,10 +2708,27 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
 
    /* PVR_DEBUG=pass_log: the render's clears (pvr_pass_log.h) */
    if (pvr_pass_log_enabled()) {
-      sub_cmd->pass_log.clears++;
-      for (uint32_t i = 0; i < rectCount; i++)
-         pvr_pass_log_rect(&sub_cmd->pass_log, pRects[i].rect.offset.x, pRects[i].rect.offset.y,
-                           pRects[i].rect.extent.width, pRects[i].rect.extent.height);
+      struct pvr_pass_log_stats *pl = &sub_cmd->pass_log;
+
+      if (!pl->clears && !pl->draws)
+         pl->clear_first = true;
+      pl->clears++;
+      for (uint32_t i = 0; i < rectCount; i++) {
+         const VkRect2D *r = &pRects[i].rect;
+         const int32_t x1 = r->offset.x + (int32_t)MIN2(r->extent.width, (uint32_t)INT32_MAX / 2);
+         const int32_t y1 = r->offset.y + (int32_t)MIN2(r->extent.height, (uint32_t)INT32_MAX / 2);
+
+         pvr_pass_log_rect(pl, r->offset.x, r->offset.y, r->extent.width, r->extent.height);
+         if (!pl->crect_valid) {
+            pl->cx0 = r->offset.x, pl->cy0 = r->offset.y, pl->cx1 = x1, pl->cy1 = y1;
+            pl->crect_valid = true;
+         } else {
+            pl->cx0 = MIN2(pl->cx0, r->offset.x);
+            pl->cy0 = MIN2(pl->cy0, r->offset.y);
+            pl->cx1 = MAX2(pl->cx1, x1);
+            pl->cy1 = MAX2(pl->cy1, y1);
+         }
+      }
    }
 
    /* G9P: Rogue's clear programs do not run there (they hung the geometry job) */
