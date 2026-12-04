@@ -249,6 +249,9 @@ struct sgx_context {
    const float *fs_constants;
    unsigned fs_constants_size;  /* bytes */
    bool warned_fs, debug_draw;
+   /* glGenerateMipmap's renders (sgx_generate_mipmap): their twiddled
+    * targets' padding is made the edge's once at the end, not after each */
+   bool in_genmip;
    /* SGX_DEBUG=fps: frames (swaps), renders and draws counted, and said
     * every two seconds */
    bool debug_fps, debug_sync, debug_flushes;

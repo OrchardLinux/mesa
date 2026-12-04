@@ -20,6 +20,7 @@
 #include "util/format/u_format.h"
 #include "util/half_float.h"
 #include "util/log.h"
+#include "util/u_gen_mipmap.h"
 #include "util/u_inlines.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
@@ -632,7 +633,7 @@ tw_rt_ok(const struct sgx_resource *res)
 /* whether level `level` of the copy is one the pixel back end can write
  * twiddled: a copy of the whole chain (its level 0 the texture's), the
  * level 4 x 4 and up both as it is and padded, 64-byte aligned (smaller
- * ones: the linear content's way) */
+ * ones: the linear content's way, or tw_tail) */
 bool
 sgx_resource_tw_target(const struct sgx_resource *res, unsigned level)
 {
@@ -1510,6 +1511,96 @@ sgx_buffer_bo(struct sgx_context *ctx, struct sgx_resource *res, uint32_t read_l
    return bo;
 }
 
+/* (twiddled render-to-texture) levels from `from` + 1 to `to` of the copy
+ * by the CPU, in the copy itself: each a 2 x 2 box filter of the one
+ * above, its bytes rounded -- the small ones the pixel back end does not
+ * take (under 4 x 4), a few texels each */
+static bool
+tw_tail(struct sgx_context *ctx, struct sgx_resource *res, unsigned from, unsigned to)
+{
+   const struct pipe_resource *p = &res->base;
+
+   if (sgx_batch_uses(ctx, &res->base))
+      sgx_batch_flush(ctx);
+   if (!sgx_bo_wait(res->tw, -1) || !sgx_bo_map(res->tw))
+      return false;
+   for (unsigned l = from + 1; l <= to; l++) {
+      unsigned asw = u_minify(p->width0, l - 1), ash = u_minify(p->height0, l - 1);
+      unsigned aw = u_minify(p->width0, l), ah = u_minify(p->height0, l), sw, sh, dw, dh;
+      uint32_t so, d_o;
+      struct twiddle ts, td;
+      const uint8_t *s;
+      uint8_t *d;
+
+      sgx_resource_tw_level(res, l - 1, &so, &sw, &sh);
+      sgx_resource_tw_level(res, l, &d_o, &dw, &dh);
+      if (!twiddle_init(&ts, sw, sh))
+         return false;
+      if (!twiddle_init(&td, dw, dh)) {
+         FREE(ts.mx);
+         return false;
+      }
+      s = (const uint8_t *)res->tw->map + so;
+      d = (uint8_t *)res->tw->map + d_o;
+      for (unsigned y = 0; y < ah; y++) {
+         unsigned y0 = MIN2(2 * y, ash - 1), y1 = MIN2(2 * y + 1, ash - 1);
+
+         for (unsigned x = 0; x < aw; x++) {
+            unsigned x0 = MIN2(2 * x, asw - 1), x1 = MIN2(2 * x + 1, asw - 1);
+            const uint8_t *a = s + 4 * twiddle_at(&ts, x0, y0), *b = s + 4 * twiddle_at(&ts, x1, y0);
+            const uint8_t *c = s + 4 * twiddle_at(&ts, x0, y1), *e = s + 4 * twiddle_at(&ts, x1, y1);
+            uint8_t *o = d + 4 * twiddle_at(&td, x, y);
+
+            for (unsigned k = 0; k < 4; k++)
+               o[k] = (a[k] + b[k] + c[k] + e[k] + 2) >> 2;
+         }
+      }
+      FREE(ts.mx);
+      FREE(td.mx);
+   }
+   res->seq++;
+   res->tw_seq = res->seq;
+   res->tw_gpu = true;
+   return true;
+}
+
+/* (twiddled render-to-texture) glGenerateMipmap on the GPU, for a texture
+ * renders wrote: each level drawn from the one above into its place in the
+ * copy by u_blitter's blit (bilinear, which is the box filter at half the
+ * size), the copy sampled where renders wrote it -- nothing copied; the
+ * levels under 4 x 4 by tw_tail, after a wait for the blits.  A texture
+ * the CPU wrote keeps the CPU's way for now.  False: the CPU's way. */
+static bool
+gen_mipmap_gpu(struct sgx_context *ctx, struct sgx_resource *res, enum pipe_format format,
+               unsigned base_level, unsigned last_level, unsigned first_layer,
+               unsigned last_layer)
+{
+   const struct pipe_resource *p = &res->base;
+   unsigned lg = base_level;
+   bool ok;
+
+   if (first_layer || last_layer || format != p->format || !res->gpu_written ||
+       !tw_rt_ok(res) || !sgx_resource_tw_prepare(ctx, res, base_level))
+      return false;
+   while (lg < last_level && sgx_resource_tw_target(res, lg + 1))
+      lg++;
+   /* (the padding is made the edge's once, at the end: the blits at half
+    * the size do not read it) */
+   res->tw_pad = false;
+   ctx->in_genmip = true;
+   ok = lg == base_level ||
+        util_gen_mipmap(&ctx->base, &res->base, format, base_level, lg, 0, 0,
+                        PIPE_TEX_FILTER_LINEAR);
+   ctx->in_genmip = false;
+   if (ok && lg < last_level)
+      ok = tw_tail(ctx, res, lg, last_level);
+   if (!ok)
+      return false;
+   res->tw_pad = !util_is_power_of_two_nonzero(p->width0) ||
+                 !util_is_power_of_two_nonzero(p->height0);
+   return true;
+}
+
 /* glGenerateMipmap by the CPU (M28): each level a 2 x 2 box filter of the
  * one above (one texel of it where the level above has only one across or
  * down), through util_format's floats -- the blit util_gen_mipmap would
@@ -1529,6 +1620,8 @@ sgx_generate_mipmap(struct pipe_context *pctx, struct pipe_resource *prsc,
        util_format_is_compressed(format) || util_format_is_depth_or_stencil(format) ||
        util_format_is_pure_integer(format))
       return false;
+   if (gen_mipmap_gpu(ctx, res, format, base_level, last_level, first_layer, last_layer))
+      return true;
    /* draws that write or read it go first, and renders that do */
    if (sgx_batch_uses(ctx, prsc))
       sgx_batch_flush(ctx);
