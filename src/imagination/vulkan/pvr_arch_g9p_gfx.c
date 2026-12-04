@@ -4030,14 +4030,21 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_renderpass_hwsetup_eot_surface live_eot[G9P_MAX_TARGETS];
    struct pvr_renderpass_colorinit live_init[G9P_MAX_TARGETS];
    const unsigned overflow = g9p_hw_overflow(info, hw_render);
+   /* resolves by transfer (more surfaces than an end of tile stores): no part of it either */
+   unsigned by_transfer = 0;
 
-   if (overflow) {
+   for (unsigned t = 0; t < hw_render->eot_surface_count; t++) {
+      if (hw_render->eot_surfaces[t].need_resolve &&
+          hw_render->eot_surfaces[t].resolve_type == PVR_RESOLVE_TYPE_TRANSFER)
+         by_transfer |= BITFIELD_BIT(t);
+   }
+   if (overflow || by_transfer) {
       live_render.eot_surfaces = live_eot;
       live_render.color_init = live_init;
       live_render.eot_surface_count = 0;
       live_render.color_init_count = 0;
       for (unsigned t = 0; t < hw_render->eot_surface_count; t++) {
-         if (!(overflow >> t & 1))
+         if (!((overflow | by_transfer) >> t & 1) && live_render.eot_surface_count < G9P_MAX_TARGETS)
             live_eot[live_render.eot_surface_count++] = hw_render->eot_surfaces[t];
       }
       for (unsigned i = 0; i < hw_render->color_init_count; i++) {

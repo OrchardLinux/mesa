@@ -88,6 +88,7 @@
 #include "vk_pipeline_layout.h"
 #include "vk_synchronization.h"
 #include "pvr_g9p.h"
+#include "g9p_compile.h"
 #include "vk_util.h"
 
 #define G5P_UPLOAD_BLOCK_SIZE (64u * 1024u)
@@ -4697,6 +4698,25 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
 
    dr_info->color_attachment_count = pRenderingInfo->colorAttachmentCount;
 
+   /*
+    * G9P: an end of tile stores at most four surfaces (G9P_MAX_TARGETS, the image state
+    * blocks its emits reach). Targets and resolves past that: the resolves by transfer,
+    * after the render.
+    */
+   bool g9p_transfer_resolves = false;
+
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p)) {
+      unsigned surfaces = 0;
+
+      for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
+         const VkRenderingAttachmentInfo *a = &pRenderingInfo->pColorAttachments[i];
+
+         if (a->imageView != VK_NULL_HANDLE)
+            surfaces += 1 + (a->resolveMode && a->resolveImageView != VK_NULL_HANDLE);
+      }
+      g9p_transfer_resolves = surfaces > G9P_MAX_TARGETS;
+   }
+
    if (dr_info->color_attachment_count) {
       const uint32_t size =
          sizeof(*dr_info->color_attachments) * dr_info->color_attachment_count;
@@ -4769,6 +4789,8 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
          image->vk.samples,
          attachment_info->resolveMode);
       PVR_G5P_HOOK(msaa_pbe_resolve, &cmd_buffer->device->pdevice->dev_info, attachment, iview->vk.view_format, image->vk.samples, attachment_info->resolveMode)
+      if (g9p_transfer_resolves)
+         attachment->is_pbe_downscalable = false;
       dr_info->color_attachments[i].index_color = cur_attach_idx;
       dr_info->hw_render.sample_count =
          MAX2(dr_info->hw_render.sample_count, attachment->sample_count);
