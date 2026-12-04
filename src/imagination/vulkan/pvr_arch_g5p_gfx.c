@@ -1920,6 +1920,8 @@ PVR_PER_ARCH(g5p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer, uint32_t 
     * dirty for it and again for the application's state put back */
    const bool a7 = PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3);
    const struct pvr_g5p_draw draw = { .count = 3, .instances = 1 };
+   /* the driver's own draws (g5p_mrt_draw_check() lets a clear into a colour attachment that is not stored) */
+   pvr_g5p_internal_pipeline++;
    for (uint32_t r = 0; r < rect_count && result == VK_SUCCESS; r++) {
       /* the scissor: the rectangle (within the render area: the draw intersects it) */
       dyn->vp.scissors[0] = rects[r].rect;
@@ -1931,6 +1933,7 @@ PVR_PER_ARCH(g5p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer, uint32_t 
          result = pvr_arch_g5p_cmd_draw(cmd_buffer, &draw);
       }
    }
+   pvr_g5p_internal_pipeline--;
 
    cs->gfx_pipeline = saved_pipeline;
    cs->vertex_bindings[0] = saved_binding;
