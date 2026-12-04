@@ -391,8 +391,13 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
       else
          flags &= ~(VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
                     VK_FORMAT_FEATURE_2_BLIT_DST_BIT);
-      /* blends read the tile as f16: not integers or 32-bit channels */
-      if (g9p_format_renderable(vk_format) && g9p_format_filterable(vk_format))
+      /*
+       * blends read the tile as f16, or a 32-bit float target's own words
+       * (lower_fb_fetch_instr(): raw targets keep their bits): not integers
+       */
+      if (g9p_format_renderable(vk_format) &&
+          (g9p_format_filterable(vk_format) || vk_format == VK_FORMAT_R32_SFLOAT ||
+           vk_format == VK_FORMAT_R32G32_SFLOAT || vk_format == VK_FORMAT_R32G32B32A32_SFLOAT))
          flags |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT;
       else
          flags &= ~VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT;
@@ -856,11 +861,11 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       pImageFormatProperties->maxArrayLayers = max_array_layers;
       pImageFormatProperties->sampleCounts = max_sample_bits;
       /*
-       * G9P: four samples of 32-bit channels: RGBA hangs the fragment job and RG and R
-       * come out wrong (dEQP fbo.msaa); GL ES needs no samples of these formats
+       * G9P: several samples of four raw words (RGBA32) hang the fragment job (dEQP
+       * fbo.msaa). One and two words are stored in 16-bit channels (g9p_eot_format()).
        */
       if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p) && vk_format_is_color(info->format) &&
-          g9p_format_output(info->format) >= G9P_OUTPUT_RAW1)
+          g9p_format_output(info->format) == G9P_OUTPUT_RAW4)
          pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
    }
 

@@ -6,6 +6,7 @@
  * of the pco/Rogue paths.
  */
 
+#include <inttypes.h>
 #include <string.h>
 
 #include "vk_pipeline.h"
@@ -25,6 +26,7 @@
 #include "pvr_entrypoints.h"
 #include "pvr_free_list.h"
 #include "pvr_g9p.h"
+#include "pvr_image.h"
 #include "pvr_physical_device.h"
 #include "pvr_pipeline.h"
 
@@ -50,6 +52,8 @@ PVR_PER_ARCH(g9p_device_init)(struct pvr_device *device)
    VkResult result;
 
    simple_mtx_init(&device->g9p_vmas.lock, mtx_plain);
+   simple_mtx_init(&device->g9p.zls_scratch.lock, mtx_plain);
+   simple_mtx_init(&device->g9p.barriers.lock, mtx_plain);
    util_dynarray_init(&device->g9p_vmas.vmas, NULL);
 
    for (unsigned i = 0; i < ARRAY_SIZE(empty); i++)
@@ -110,8 +114,68 @@ PVR_PER_ARCH(g9p_device_finish)(struct pvr_device *device)
    pvr_bo_suballoc_free(device->g9p.fence.pvr_bo);
    pvr_bo_suballoc_free(device->g9p.kick.pvr_bo);
    pvr_bo_suballoc_free(device->g9p.empty_kernel);
+   if (device->g9p.zls_scratch.bo) {
+      util_dynarray_delete_unordered(&device->g9p_vmas.vmas, struct pvr_winsys_vma *,
+                                     device->g9p.zls_scratch.bo->vma);
+      pvr_bo_free(device, device->g9p.zls_scratch.bo);
+   }
+   simple_mtx_destroy(&device->g9p.zls_scratch.lock);
+   if (device->g9p.barriers.bo)
+      pvr_bo_free(device, device->g9p.barriers.bo);
+   simple_mtx_destroy(&device->g9p.barriers.lock);
    util_dynarray_fini(&device->g9p_vmas.vmas);
    simple_mtx_destroy(&device->g9p_vmas.lock);
+}
+
+/*
+ * The ZLS scratch plane (device->g9p.zls_scratch): its device address, 0 if
+ * it cannot be had. Whole tiles of a level with a side under 32 pixels: 32
+ * on that side, at most 16384 on the other, 4 bytes of depth and 1 of
+ * stencil a pixel.
+ */
+uint64_t
+PVR_PER_ARCH(g9p_zls_scratch)(struct pvr_device *device)
+{
+   uint64_t addr = 0;
+
+   simple_mtx_lock(&device->g9p.zls_scratch.lock);
+   if (!device->g9p.zls_scratch.bo) {
+      struct pvr_bo *bo;
+
+      if (pvr_bo_alloc(device, device->heaps.general_heap, G9P_ZLS_SCRATCH_SIZE, 16384,
+                       PVR_BO_ALLOC_FLAG_CPU_MAPPED, &bo) == VK_SUCCESS) {
+         device->g9p.zls_scratch.bo = bo;
+         simple_mtx_lock(&device->g9p_vmas.lock);
+         util_dynarray_append_typed(&device->g9p_vmas.vmas, struct pvr_winsys_vma *, bo->vma);
+         simple_mtx_unlock(&device->g9p_vmas.lock);
+      }
+   }
+   if (device->g9p.zls_scratch.bo)
+      addr = device->g9p.zls_scratch.bo->vma->dev_addr.addr;
+   simple_mtx_unlock(&device->g9p.zls_scratch.lock);
+   return addr;
+}
+
+/* The barrier counters (device->g9p.barriers, G9P_BARRIER_COUNTERS): their device address, 0 if none */
+static uint64_t
+g9p_barrier_counters(struct pvr_device *device)
+{
+   uint64_t addr = 0;
+
+   simple_mtx_lock(&device->g9p.barriers.lock);
+   if (!device->g9p.barriers.bo) {
+      struct pvr_bo *bo;
+
+      if (pvr_bo_alloc(device, device->heaps.general_heap, 8 * G9P_BARRIER_SLOTS, 64,
+                       PVR_BO_ALLOC_FLAG_CPU_MAPPED, &bo) == VK_SUCCESS) {
+         memset(bo->bo->map, 0, 8 * G9P_BARRIER_SLOTS);
+         device->g9p.barriers.bo = bo;
+      }
+   }
+   if (device->g9p.barriers.bo)
+      addr = device->g9p.barriers.bo->vma->dev_addr.addr;
+   simple_mtx_unlock(&device->g9p.barriers.lock);
+   return addr;
 }
 
 VkResult
@@ -135,12 +199,48 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
       goto out;
 
    nir_shader *capture = getenv("G9P_CAPTURE") ? nir_shader_clone(mem_ctx, nir) : NULL;
+   nir_shader *again = nir_shader_clone(mem_ctx, nir);
 
    if (!g9p_compile_compute(nir, &shader, mem_ctx)) {
+      mesa_loge("G9P: compute shader not supported by the backend yet");
       if (capture)
          g9p_capture_failure(capture, &(struct g9p_capture_args){ .stage = MESA_SHADER_COMPUTE });
       result = vk_errorf(device, VK_ERROR_UNKNOWN,
                          "G9P: shader not supported by the backend yet");
+      goto out;
+   }
+
+   /*
+    * A workgroup's tasks are resident together, and too many registers for
+    * them hang the GPU (g9p_compute_max_tasks()). 512 invocations, the device
+    * limit, take at most 16 in bank 1.
+    */
+   const uint32_t threads =
+      shader.local_size[0] * shader.local_size[1] * shader.local_size[2];
+   /*
+    * Too many for bank 1: again with the values past what the workgroup's tasks may hold
+    * there in bank 0, as A9 compute keeps them (g9p_compile_compute_bank0()); the kick's
+    * DOUTU temps allocate bank 0
+    */
+   state->bank1_regs = 0;
+   if (DIV_ROUND_UP(threads, 32) > g9p_compute_max_tasks(shader.num_regs) && !getenv("G9P_NO_BANK0")) {
+      const unsigned tasks = DIV_ROUND_UP(threads, 32);
+      const unsigned bank1 = tasks <= 2 ? 96 : tasks <= 4 ? 64 : tasks <= 5 ? 40 : tasks <= 6 ? 32 :
+                             tasks <= 8 ? 24 : 16;
+      struct g9p_shader capped;
+
+      if (g9p_compile_compute_bank0(again, &capped, mem_ctx, bank1) &&
+          DIV_ROUND_UP(threads, 32) <= g9p_compute_max_tasks(capped.a9_bank1_regs)) {
+         shader = capped;
+         state->bank1_regs = capped.a9_bank1_regs;
+      }
+   }
+   if (DIV_ROUND_UP(threads, 32) > g9p_compute_max_tasks(state->bank1_regs ? state->bank1_regs : shader.num_regs)) {
+      mesa_loge("G9P: %u invocations of %u registers each do not fit the USC", threads,
+                shader.num_regs);
+      result = vk_errorf(device, VK_ERROR_UNKNOWN,
+                         "G9P: %u invocations of %u registers each do not fit the USC",
+                         threads, shader.num_regs);
       goto out;
    }
 
@@ -158,6 +258,16 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
    state->uses_workgroup_id = shader.uses_workgroup_id;
    memcpy(state->local_size, shader.local_size, sizeof(state->local_size));
    state->shared_size = shader.shared_size;
+   state->shared_spill_stride = shader.shared_spill_stride;
+   state->num_textures = shader.num_textures;
+   for (unsigned i = 0; i < shader.num_textures; i++) {
+      state->textures[i].set = shader.textures[i].set;
+      state->textures[i].binding = shader.textures[i].binding;
+      state->textures[i].index = shader.textures[i].index;
+      state->textures[i].sampler_set = shader.textures[i].sampler_set;
+      state->textures[i].sampler_binding = shader.textures[i].sampler_binding;
+      state->textures[i].sampler_index = shader.textures[i].sampler_index;
+   }
 
 out:
    ralloc_free(mem_ctx);
@@ -179,10 +289,46 @@ emit_record(struct pvr_csb *csb, const struct g9p_cdm_record *rec)
  * kernel, whose PDS program writes the workgroup ID into threadgroup words
  * 0-1 and kicks the USC.
  */
+/*
+ * A storage image view's record (struct g9p_storage_image): its level's
+ * texels from its first layer, the layer stride (a 3D image's slices are
+ * layers, pvr_image.c), and the twiddle box's shorter side, which the
+ * level's power-of-two physical extent gives (as the sampler and the
+ * transfers lay the texels out)
+ */
+void
+PVR_PER_ARCH(g9p_storage_image_record)(const struct pvr_image_view *iview,
+                                       struct g9p_storage_image *rec)
+{
+   const struct pvr_image *image = pvr_image_view_get_image(iview);
+   const struct pvr_image_plane *plane = pvr_single_plane_const(image);
+   const unsigned level = iview->vk.base_mip_level;
+   const bool is3d = iview->vk.view_type == VK_IMAGE_VIEW_TYPE_3D;
+
+   memset(rec, 0, sizeof(*rec));
+   rec->base = image->dev_addr.addr + plane->offset + plane->mip_levels[level].offset +
+               (is3d ? 0 : iview->vk.base_array_layer * plane->layer_size);
+   rec->layer_stride = plane->layer_size;
+   rec->width = iview->vk.extent.width;
+   rec->height = iview->vk.extent.height;
+   rec->layers = is3d ? iview->vk.extent.depth : iview->vk.layer_count;
+   if (image->memlayout == PVR_MEMLAYOUT_TWIDDLED ||
+       image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED) {
+      const uint32_t pw = u_minify(plane->physical_extent.width, level);
+      const uint32_t ph = u_minify(plane->physical_extent.height, level);
+
+      rec->bits = util_logbase2(util_next_power_of_two(MAX2(MIN2(pw, ph), 1)));
+      rec->row_bytes = vk_format_get_blocksize(iview->vk.format);
+   } else {
+      rec->row_bytes = plane->mip_levels[level].pitch;
+   }
+}
+
 VkResult
 PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
                                struct pvr_sub_cmd_compute *sub_cmd,
-                               const uint32_t group_count[static 3])
+                               const uint32_t group_count[static 3],
+                               uint64_t indirect)
 {
    struct pvr_device *device = cmd_buffer->device;
    const struct pvr_compute_pipeline *pipeline = cmd_buffer->state.compute_pipeline;
@@ -194,8 +340,8 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
    const uint32_t count = threads | threads << 16;
    struct pvr_suballoc_bo *uniforms_bo;
    uint32_t uniforms[2 * G9P_MAX_BUFFERS + 1] = { 0 };
-   uint32_t bind_data[4 * (G9P_MAX_BUFFERS + 1) + 4] = { 0 };
-   uint32_t bind_code[G9P_MAX_BUFFERS + 2];
+   uint32_t bind_data[4 * (G9P_MAX_BUFFERS + 2) + 4] = { 0 };
+   uint32_t bind_code[G9P_MAX_BUFFERS + 3];
    uint32_t kernel_data[G9P_KERNEL_DATA_DWORDS] = { 0 }, kernel_code[8];
    bool from_uniforms[G9P_MAX_BUFFERS] = { false };
    struct pvr_pds_upload bind, kernel;
@@ -203,14 +349,64 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
    VkResult result;
 
    /*
+    * Shared variables in memory (a9_spill_shared(): a shader with atomics on them):
+    * a region of the pipeline's stride per workgroup, for this dispatch
+    */
+   struct pvr_bo *shared_spill = NULL;
+
+   if (state->shared_spill_stride && indirect)
+      return vk_errorf(cmd_buffer, VK_ERROR_FEATURE_NOT_PRESENT,
+                       "G9P: an indirect dispatch of shared variables in memory");
+   if (state->shared_spill_stride) {
+      const uint64_t groups = (uint64_t)group_count[0] * group_count[1] * group_count[2];
+      struct pvr_suballoc_bo *owner;
+
+      if (groups > (64u << 20) / state->shared_spill_stride)
+         return vk_errorf(cmd_buffer, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                          "G9P: %" PRIu64 " workgroups of %u bytes of shared variables in memory",
+                          groups, state->shared_spill_stride);
+      owner = vk_zalloc(&cmd_buffer->device->vk.alloc, sizeof(*owner), 8,
+                        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!owner)
+         return vk_error(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
+      result = pvr_bo_alloc(cmd_buffer->device, cmd_buffer->device->heaps.general_heap,
+                            groups * state->shared_spill_stride, 64, PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+                            &shared_spill);
+      if (result != VK_SUCCESS) {
+         vk_free(&cmd_buffer->device->vk.alloc, owner);
+         return result;
+      }
+      /* freed with the command buffer's uploads (pvr_arch_g5p_compute.c does the same) */
+      owner->allocator = pvr_cmd_suballocator(cmd_buffer->device, &cmd_buffer->device->suballoc_general);
+      owner->bo = shared_spill;
+      owner->dev_addr = shared_spill->vma->dev_addr;
+      owner->size = groups * state->shared_spill_stride;
+      list_add(&owner->link, &cmd_buffer->bo_list);
+   }
+
+   /*
     * Values the DMA copies that are not in descriptor memory: the
     * push-constant buffer's address and the thread count.
     */
    for (unsigned k = 0; k < n; k++) {
+      if (state->buffers[k].set == G9P_SHARED_SPILL) {
+         uniforms[2 * k] = shared_spill ? shared_spill->vma->dev_addr.addr : 0;
+         uniforms[2 * k + 1] = shared_spill ? shared_spill->vma->dev_addr.addr >> 32 : 0;
+         from_uniforms[k] = true;
+      }
       if (state->buffers[k].set == G9P_NUM_WORKGROUPS) {
          /* gl_NumWorkGroups: x and y in binding 0's slot, z in binding 1's */
          uniforms[2 * k] = group_count[state->buffers[k].binding ? 2 : 0];
          uniforms[2 * k + 1] = state->buffers[k].binding ? 0 : group_count[1];
+      }
+      if (state->buffers[k].set == G9P_BARRIER_COUNTERS) {
+         const uint64_t addr = g9p_barrier_counters(cmd_buffer->device);
+
+         if (!addr)
+            return vk_error(cmd_buffer, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         uniforms[2 * k] = addr;
+         uniforms[2 * k + 1] = addr >> 32;
+         from_uniforms[k] = true;
       }
       if (state->buffers[k].set == G9P_PUSH_CONSTANTS) {
          const struct pvr_push_constants *pc =
@@ -219,10 +415,26 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
          uniforms[2 * k] = pc->dev_addr.addr;
          uniforms[2 * k + 1] = pc->dev_addr.addr >> 32;
       }
-      if (state->buffers[k].set < PVR_MAX_DESCRIPTOR_SETS) {
+      if (state->buffers[k].set < PVR_MAX_DESCRIPTOR_SETS &&
+          (state->buffers[k].binding & G9P_BINDING_DESCRIPTOR)) {
+         /* a storage image's record: the descriptor's own address */
+         const struct pvr_descriptor_set *set = desc->sets[state->buffers[k].set];
+         const unsigned element =
+            (state->buffers[k].binding & ~G9P_BINDING_FLAGS) >> G9P_BINDING_ELEMENT_SHIFT;
+         const unsigned b = state->buffers[k].binding & BITFIELD_MASK(G9P_BINDING_ELEMENT_SHIFT);
+         uint64_t addr;
+
+         if (!set || !set->layout || b >= set->layout->binding_count)
+            return vk_error(cmd_buffer, VK_ERROR_UNKNOWN);
+         addr = set->dev_addr.addr + set->layout->bindings[b].offset +
+                element * set->layout->bindings[b].stride;
+         uniforms[2 * k] = addr;
+         uniforms[2 * k + 1] = addr >> 32;
+         from_uniforms[k] = true;
+      } else if (state->buffers[k].set < PVR_MAX_DESCRIPTOR_SETS) {
          /* a dynamic buffer has no descriptor in set memory (binding offset ~0) */
          const unsigned element =
-            (state->buffers[k].binding & ~G9P_BINDING_SIZE) >> G9P_BINDING_ELEMENT_SHIFT;
+            (state->buffers[k].binding & ~G9P_BINDING_FLAGS) >> G9P_BINDING_ELEMENT_SHIFT;
          const unsigned b = state->buffers[k].binding & BITFIELD_MASK(G9P_BINDING_ELEMENT_SHIFT);
 
          if (!pvr_descriptor_set_dynamic_slot(desc->sets[state->buffers[k].set], b, element,
@@ -239,12 +451,38 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
       return result;
 
    /*
+    * The textures' states and sampler words, as the shader finds them from
+    * G9P_CS_TEX_BASE (g9p_tex_state(), g9p_tex_sampler())
+    */
+   const unsigned nt = state->num_textures;
+   uint64_t tex_src = 0;
+
+   if (nt) {
+      uint32_t block[10 * G9P_MAX_TEXTURES] = { 0 };
+      struct pvr_suballoc_bo *tex_bo;
+
+      for (unsigned t = 0; t < nt; t++)
+         PVR_PER_ARCH(g9p_texture_words)(desc, state->textures[t].set, state->textures[t].binding,
+                                         state->textures[t].index, state->textures[t].sampler_set,
+                                         state->textures[t].sampler_binding,
+                                         state->textures[t].sampler_index,
+                                         &block[g9p_tex_state(0, t)], &block[g9p_tex_sampler(0, nt, t)]);
+      result = pvr_arch_cmd_buffer_upload_general(cmd_buffer, block, 40 * nt, &tex_bo);
+      if (result != VK_SUCCESS)
+         return result;
+      tex_src = tex_bo->dev_addr.addr;
+   }
+
+   /*
     * Binding task data: the source addresses (64-bit each), then one DOUTD
     * control word per transfer: Rogue DOUTD src1, last (bit 31), common
-    * store (bit 28), destination dword << 13, dwords.
+    * store (bit 28), destination dword << 13, dwords. The textures' block,
+    * if any, is the last transfer.
     */
-   ctrl0 = 2 * (n + 1);
-   for (unsigned k = 0; k <= n; k++) {
+   const unsigned transfers = n + 1 + !!nt;
+
+   ctrl0 = 2 * transfers;
+   for (unsigned k = 0; k < transfers; k++) {
       uint64_t src;
       uint32_t dest = 2 * k, dwords = 2;
 
@@ -253,7 +491,7 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
          const struct pvr_descriptor_set *set = desc->sets[state->buffers[k].set];
          /* an array's element (Zink keeps all storage buffers in one array) */
          const unsigned element =
-            (state->buffers[k].binding & ~G9P_BINDING_SIZE) >> G9P_BINDING_ELEMENT_SHIFT;
+            (state->buffers[k].binding & ~G9P_BINDING_FLAGS) >> G9P_BINDING_ELEMENT_SHIFT;
          const struct pvr_descriptor_set_layout_binding *binding;
 
          if (!set)
@@ -263,6 +501,13 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
          /* pvr_buffer_descriptor: the address comes first, the size at byte 8 */
          src = set->dev_addr.addr + binding->offset + element * binding->stride +
                (state->buffers[k].binding & G9P_BINDING_SIZE ? 8 : 0);
+      } else if (k > n) {
+         src = tex_src;
+         dest = G9P_CS_TEX_BASE;
+         dwords = 10 * nt;
+      } else if (k < n && indirect && state->buffers[k].set == G9P_NUM_WORKGROUPS) {
+         /* an indirect dispatch's x and y, or z, straight from its arguments */
+         src = indirect + (state->buffers[k].binding ? 8 : 0);
       } else {
          src = uniforms_bo->dev_addr.addr + 8 * k;
          if (k == n)
@@ -271,12 +516,12 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
       bind_data[2 * k] = src;
       bind_data[2 * k + 1] = src >> 32;
       bind_data[ctrl0 + k] =
-         (k == n ? BITFIELD_BIT(31) : 0) | BITFIELD_BIT(28) | dest << 13 | dwords;
+         (k == transfers - 1 ? BITFIELD_BIT(31) : 0) | BITFIELD_BIT(28) | dest << 13 | dwords;
       bind_code[nc++] = g9p_pds_dout(G9P_DOUTD, k, G9P_PDS_DATA, ctrl0 + k,
-                                     k == n ? G9P_PDS_END : 0);
+                                     k == transfers - 1 ? G9P_PDS_END : 0);
    }
    bind_code[nc++] = g9p_pds_halt();
-   bind_dwords = ALIGN_POT(ctrl0 + n + 1, 4);
+   bind_dwords = ALIGN_POT(ctrl0 + transfers, 4);
 
    result = pvr_arch_cmd_buffer_upload_pds(cmd_buffer, bind_data, bind_dwords,
                                            ROGUE_CDMCTRL_KERNEL1_DATA_ADDR_ALIGNMENT,
@@ -294,6 +539,9 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
     * -> word 2 (z; COMPUTE.md "y and z", Apple's EncodeComputePDSProgram)
     */
    g9p_pds_kick_data(kernel_data, usc_offset(device, state->shader_bo));
+   /* values in bank 0 too: the DOUTU temps hold them all (A9 compute's form) */
+   if (state->bank1_regs)
+      kernel_data[1] = DIV_ROUND_UP(MAX2(state->num_regs, 8), 4) << 3;
    kernel_data[2] = 0x80000000;
    kernel_data[4] = 0x10000002;
    kernel_data[5] = 0x90004001;
@@ -325,19 +573,39 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
    const uint32_t tg_alloc = MAX2(DIV_ROUND_UP(G9P_SHARED_BASE + state->shared_size, 16), 1);
    {
       struct pvr_csb *csb = &sub_cmd->control_stream;
-      const struct g9p_cdm_record bind_rec =
-         g9p_cdm_dma_task(G9P_CDM_DATA_BLOCKS(bind_dwords / 4), bind.data_offset,
-                          bind.code_offset);
+      /* the buffers' addresses, the thread count after them and the textures' words */
+      const struct g9p_cdm_record bind_rec = g9p_cdm_dma_task(
+         G9P_CDM_DATA_BLOCKS(bind_dwords / 4), bind.data_offset, bind.code_offset,
+         nt ? g9p_tex_sampler(G9P_CS_TEX_BASE, nt, nt) : 2 * n + 1);
       const struct g9p_cdm_record kernel_rec = g9p_cdm_kernel(
-         G9P_CDM_KERNEL_REGS(state->num_regs) | G9P_CDM_ANY_CLUSTER | G9P_CDM_FENCE |
+         G9P_CDM_KERNEL_REGS(state->bank1_regs ? state->bank1_regs : state->num_regs) |
+            G9P_CDM_ANY_CLUSTER | G9P_CDM_FENCE |
             G9P_CDM_DATA_BLOCKS(G9P_KERNEL_DATA_DWORDS / 4),
          kernel.data_offset, kernel.code_offset, group_count[0], group_count[1],
-         group_count[2], threads, tg_alloc);
+         group_count[2], g9p_compute_hw_threads(threads), tg_alloc);
 
       pvr_csb_set_relocation_mark(csb);
       emit_record(csb, &bind_rec);
-      emit_record(csb, &kernel_rec);
+      uint32_t *const kernel_words = pvr_arch_csb_alloc_dwords(csb, 8);
+
+      if (kernel_words)
+         memcpy(kernel_words, kernel_rec.w, sizeof(kernel_rec.w));
       pvr_csb_clear_relocation_mark(csb);
+      if (indirect) {
+         /* the arguments may come from a job before: always waited for */
+         const struct g9p_dispatch_indirect patch = {
+            .groups = kernel_words ? kernel_words + 3 : NULL,
+            .kick = pvr_bo_suballoc_get_map_addr(kernel.pvr_bo),
+            .empty_kernel = usc_offset(device, device->g9p.empty_kernel),
+            .args = (const uint32_t *)PVR_PER_ARCH(g9p_cpu_addr)(device, indirect),
+            .gpu_written = true,
+         };
+
+         if (!patch.groups || !patch.args)
+            return vk_errorf(cmd_buffer, VK_ERROR_FEATURE_NOT_PRESENT,
+                             "G9P: an indirect dispatch's arguments without a CPU mapping");
+         util_dynarray_append_typed(&sub_cmd->g9p_indirects, struct g9p_dispatch_indirect, patch);
+      }
    }
 
    return VK_SUCCESS;
@@ -368,4 +636,37 @@ PVR_PER_ARCH(g9p_end_pass)(struct pvr_cmd_buffer *cmd_buffer,
    if (w)
       memcpy(w, words, 32 * sizeof(uint32_t));
    pvr_csb_clear_relocation_mark(csb);
+}
+
+/*
+ * An indirect dispatch's group counts from its arguments, when the job is
+ * submitted: the kernel record's words 3-5. A dispatch of no groups runs the
+ * empty kernel once instead (its record has no count of 0).
+ */
+void
+PVR_PER_ARCH(g9p_patch_indirect_dispatches)(struct pvr_sub_cmd_compute *sub_cmd)
+{
+   util_dynarray_foreach (&sub_cmd->g9p_indirects, struct g9p_dispatch_indirect, p) {
+      const uint32_t x = p->args[0], y = p->args[1], z = p->args[2];
+
+      if (!x || !y || !z) {
+         p->groups[0] = p->groups[1] = p->groups[2] = 0;
+         p->kick[0] = p->empty_kernel;
+      } else {
+         p->groups[0] = x - 1;
+         p->groups[1] = y - 1;
+         p->groups[2] = z - 1;
+      }
+   }
+}
+
+/* Arguments a GPU job before may have written */
+bool
+PVR_PER_ARCH(g9p_dispatch_indirect_needs_wait)(const struct pvr_sub_cmd_compute *sub_cmd)
+{
+   util_dynarray_foreach (&sub_cmd->g9p_indirects, struct g9p_dispatch_indirect, p) {
+      if (p->gpu_written)
+         return true;
+   }
+   return false;
 }

@@ -128,9 +128,18 @@ struct pvr_g9p_compute_state {
       unsigned set, binding;
    } buffers[40]; /* G9P_MAX_BUFFERS */
    unsigned num_regs;
+   /* registers in bank 1 (the record's field) when the rest are in bank 0; 0: all in bank 1 */
+   unsigned bank1_regs;
    bool uses_workgroup_id;
    unsigned local_size[3]; PVR_G5P_COMPUTE_STATE_FIELDS
    unsigned shared_size;
+   /* combined image samplers, their words in the common store from G9P_CS_TEX_BASE */
+   unsigned num_textures;
+   struct {
+      unsigned set, binding, index;
+      int sampler_set, sampler_binding; /* a separate sampler, binding -1 if none */
+      unsigned sampler_index;
+   } textures[16]; /* G9P_MAX_TEXTURES */
 };
 
 /* Apple G9P (has_apple_g9p): a graphics pipeline's programs (pvr_arch_g9p_gfx.c) */
@@ -148,6 +157,16 @@ struct pvr_g9p_graphics_state {
    struct pvr_suballoc_bo *vs_bo, *fs_bo;
    /* vertex kick (code and data), fragment kick bundle, DOUTI program */
    struct pvr_pds_upload vs_kick, fs_kick;
+   /*
+    * More colour words than a pixel holds: the targets in groups, a render each
+    * (g9p_target_groups()), and per group the fragment program that writes only its
+    * targets, all with the same uniforms, textures and varyings; group 0's are fs_bo
+    * and fs_kick
+    */
+   unsigned num_groups;
+   unsigned group_targets[4];
+   struct pvr_suballoc_bo *fs_group_bo[4];
+   struct pvr_pds_upload fs_group_kick[4];
    /* multiview: a vertex kick per view and its program (the view index a constant in it) */
    struct pvr_pds_upload vs_kick_views[PVR_MAX_MULTIVIEW];
    struct pvr_suballoc_bo *vs_view_bo[PVR_MAX_MULTIVIEW];
@@ -157,6 +176,11 @@ struct pvr_g9p_graphics_state {
    /* the DOUTI data in 16-byte units */
    unsigned varying_units, varying_coeffs;
    unsigned num_varyings;
+   /* the varying slots by the TA's classes (g9p_gap_varyings()), or all perspective */
+   bool varying_classes;
+   unsigned varying_persp_slots, varying_flat_slots;
+   /* per vertex binding: the end of its furthest attribute (the fetch's clamp) */
+   uint32_t vertex_binding_end[PVR_MAX_VERTEX_INPUT_BINDINGS];
    /* vertex output dwords */
    unsigned vs_outputs;
    /* vertex shader registers (VDM_STATE5 sets their allocation) */
@@ -164,6 +188,7 @@ struct pvr_g9p_graphics_state {
    /* the fragment shader may discard: punch-through pass type */
    bool uses_discard;
    bool uses_fbfetch;
+   bool punch_fbfetch;
    /* the vertex shader's common-store slots: vertex buffers, push constants, buffers */
    unsigned num_buffers;
    struct {

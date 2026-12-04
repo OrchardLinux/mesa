@@ -202,6 +202,37 @@ g9p_output_words(enum g9p_output output)
 /* A pixel holds eight output words (A10: 32 bytes) */
 #define G9P_PIXEL_WORDS 8
 
+/* Groups of targets, at most one a target (G9P_MAX_TARGETS) */
+#define G9P_MAX_GROUPS 4
+
+/*
+ * More words than a pixel holds: the targets in groups of at most G9P_PIXEL_WORDS
+ * words, in order, each group rendered by itself (the draws of the render again for
+ * each). Returns how many groups, 1 when the targets fit; @masks gets each one's
+ * targets. Every caller with the same outputs gets the same groups.
+ */
+static inline unsigned
+g9p_target_groups(const enum g9p_output *outputs, unsigned present, unsigned masks[G9P_MAX_GROUPS])
+{
+   unsigned n = 0, words = 0;
+
+   for (unsigned g = 0; g < G9P_MAX_GROUPS; g++)
+      masks[g] = 0;
+   for (unsigned t = 0; t < G9P_MAX_GROUPS; t++) {
+      const unsigned w = g9p_output_words(outputs[t]);
+
+      if (!(present >> t & 1))
+         continue;
+      if (words + w > G9P_PIXEL_WORDS && masks[n]) {
+         n++;
+         words = 0;
+      }
+      masks[n] |= 1u << t;
+      words += w;
+   }
+   return n + 1;
+}
+
 /*
  * The targets past what a pixel holds: the fragment program writes these to memory itself.
  * Only 32-bit channels, which need no packing and don't blend; four targets of the others

@@ -26,6 +26,31 @@
 #define G9P_BINDING_ELEMENT_SHIFT 8
 /* On a slot's binding: the buffer's size (the descriptor's dword 2), not its address */
 #define G9P_BINDING_SIZE (1u << 30)
+/*
+ * On a slot's binding: the address of the descriptor itself, for a storage
+ * image's record (struct g9p_storage_image)
+ */
+#define G9P_BINDING_DESCRIPTOR (1u << 29)
+#define G9P_BINDING_FLAGS (G9P_BINDING_SIZE | G9P_BINDING_DESCRIPTOR)
+
+/*
+ * A10 compute storage images are read and written as memory
+ * (lower_storage_image()): their descriptor holds this record in place of
+ * texture state. The texels of the view's level and first layer, as the
+ * sampler lays them out. Twiddled, the low @bits bits of x and y are
+ * interleaved (y in bit 0) and the rest of the longer side follows, so a
+ * texel's index is col(x) + row(y) with disjoint bits. A linear image is the
+ * same with no interleaved bits and @row_bytes per row: texel
+ * col(x) * cpp + row(y) * row_bytes, with @row_bytes the texel size when
+ * twiddled.
+ */
+struct g9p_storage_image {
+   uint64_t base;
+   uint32_t bits;
+   uint32_t row_bytes;
+   uint32_t layer_stride;
+   uint32_t width, height, layers;
+};
 #define G9P_MAX_BUFFERS 40 /* 16 vertex bindings x address and stride, 4 capture buffers, uniforms */
 #define G9P_MAX_ATTRIBS 16
 /*
@@ -44,6 +69,12 @@
  * fragment code does).
  */
 #define G9P_VS_TEX_BASE (2 * G9P_MAX_BUFFERS)
+/*
+ * Compute shaders: the textures' words from dword 96, past the buffers' address slots and the
+ * thread count after them (2 * G9P_MAX_BUFFERS + 1 dwords), so that 16 textures end at 255,
+ * the last dword a sample's state and sampler fields reach
+ */
+#define G9P_CS_TEX_BASE 96
 /*
  * Vertex shaders: the first dwords of each buffer they read at constant offsets, copied into
  * the common store per draw from g9p_vs_buf_base() (the buffers in slot order,
@@ -103,6 +134,12 @@ g9p_fs_buf_base(unsigned n)
 #define G9P_BLEND_CONSTANTS (~5u)
 /* The set of target t's memory (binding t) when it overflows: address, pitch (3 dwords) */
 #define G9P_OVERFLOW_TARGETS (~20u)
+/*
+ * The set of the device's barrier counters (binding 0), for workgroups of more
+ * than one task: G9P_BARRIER_SLOTS slots of a count and a generation
+ */
+#define G9P_BARRIER_COUNTERS (~27u)
+#define G9P_BARRIER_SLOTS 4096u
 /* The set of a draw's coverage state (binding 0): the sample mask, alpha to coverage */
 #define G9P_COVERAGE (~21u)
 /* The set of the front face state: one word, ~0 for clockwise */
@@ -161,6 +198,8 @@ struct g9p_target {
    uint8_t write_mask;
    /* past what a pixel holds: the program writes it to memory */
    bool overflow;
+   /* R5G6B5: the PBE keeps floor(v * 2^bits), the shader rounds for it (lower_rgb565_output()) */
+   bool rgb565;
 };
 
 struct g9p_shader {
@@ -208,6 +247,8 @@ struct g9p_shader {
    unsigned num_varyings;
    bool varying_perspective[G9P_MAX_VARYINGS];
    bool varying_flat[G9P_MAX_VARYINGS];
+   /* Fragment: noperspective inputs, by varying (find_flat_varyings()) */
+   bool varying_linear[G9P_MAX_VARYINGS];
    /* Fragment: what the first render target takes; integers its low 16 bits */
    enum g9p_output output;
    bool output_int;
@@ -230,6 +271,11 @@ struct g9p_shader {
    /* writes its coverage (sample mask, alpha to coverage) */
    bool writes_coverage;
    bool uses_fbfetch;
+   /*
+    * Fragment: reads the tile and may discard, with a depth/stencil attachment:
+    * the punch-through pass type, so a discarded pixel writes no depth or stencil
+    */
+   bool punch_fbfetch;
    /*
     * Fragment: premultiplied source-over blended at the end with Apple's
     * half-precision sequence (g9p_blend_src_over()) instead of
@@ -264,6 +310,7 @@ int g9p_buffer_slot(struct g9p_shader *out, unsigned set, unsigned binding);
  * stderr for anything the backend does not handle yet.
  */
 bool g9p_compile_compute(nir_shader *nir, struct g9p_shader *out, void *mem_ctx);
+bool g9p_compile_compute_bank0(nir_shader *nir, struct g9p_shader *out, void *mem_ctx, unsigned bank1);
 
 /* The varying slot after the vertex shader's own: gl_FragCoord's */
 unsigned g9p_frag_coord_slot(const nir_shader *vs);
@@ -288,17 +335,20 @@ bool g9p_compile_vertex(nir_shader *nir, const struct g9p_vertex_attrib *attribs
  * pipeline to mark its draws translucent.
  */
 /*
- * A four-sample pipeline: the fragment program writes its coverage from the draw's
+ * A multisampled pipeline: the fragment program writes its coverage from the draw's
  * sample mask and alpha to coverage, the block of G9P_COVERAGE (binding 0: mask, enable)
  */
 struct g9p_coverage {
    bool dynamic;
+   uint8_t samples; /* 2, 4 or 8 */
 };
+
+bool g9p_folds_discards(const nir_shader *nir);
 
 bool g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
                           const nir_lower_blend_options *blend, const struct g9p_coverage *coverage,
-                          const struct g9p_target targets[G9P_MAX_TARGETS], struct g9p_shader *out,
-                          void *mem_ctx);
+                          const struct g9p_target targets[G9P_MAX_TARGETS], bool zs_attachment,
+                          struct g9p_shader *out, void *mem_ctx);
 
 /*
  * A shader the backend refused, with what its compile was given, for replaying it offline
@@ -312,6 +362,7 @@ struct g9p_capture_args {
    nir_lower_blend_options blend;
    struct g9p_coverage coverage;
    struct g9p_target targets[G9P_MAX_TARGETS];
+   uint8_t zs_attachment;
 };
 
 #define G9P_CAPTURE_MAGIC 0x43503947u /* "G9PC" */

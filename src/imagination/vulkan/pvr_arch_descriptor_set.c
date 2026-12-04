@@ -23,6 +23,8 @@
 #include "pvr_physical_device.h"
 #include "pvr_sampler.h"
 #include "pvr_g5p_compute_state.h"
+#include "pvr_g9p.h"
+#include "g9p_compile.h"
 static void
 write_buffer(const struct pvr_descriptor_set *set,
              const VkDescriptorBufferInfo *buffer_info,
@@ -299,6 +301,17 @@ write_storage_image(const struct pvr_descriptor_set *set,
    }
 
    VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
+
+   /* G9P: the record its compute shaders address the texels with */
+   if (PVR_HAS_FEATURE(dev_info, apple_g9p)) {
+      struct g9p_storage_image rec;
+
+      static_assert(sizeof(rec) <= sizeof(struct pvr_image_descriptor),
+                    "a storage image's record fits its descriptor");
+      PVR_PER_ARCH(g9p_storage_image_record)(image_view, &rec);
+      memcpy(desc_mapping, &rec, sizeof(rec));
+      return;
+   }
 
    bool is_cube = image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
                   image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;

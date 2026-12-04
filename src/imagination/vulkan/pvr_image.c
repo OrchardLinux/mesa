@@ -311,12 +311,17 @@ static void pvr_image_setup_mip_levels(struct pvr_image *image)
    }
 
    image->total_size = offset;
-   /* G9P: the stencil plane of D32F_S8 (pvr_image_plane_setup_mip_levels()) */
+   /*
+    * G9P: the stencil plane of D32F_S8 (pvr_image_plane_setup_mip_levels()),
+    * at an aligned offset: the ZLS's stencil base is 16-byte aligned, and a
+    * chain of levels ends at a 4-byte one (its stencil stored over the depth
+    * plane's 1x1 level)
+    */
    if (PVR_HAS_FEATURE(&container_of(image->vk.base.device, struct pvr_device, vk)
                            ->pdevice->dev_info,
                        apple_g9p) &&
        image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT)
-      image->total_size *= 2;
+      image->total_size = align64(image->total_size, 64) * 2;
 }
 
 static unsigned get_pbe_stride_align(const struct pvr_device_info *dev_info);

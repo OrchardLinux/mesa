@@ -195,6 +195,8 @@ struct pvr_sub_cmd_gfx {
 
    /* G9P: vertex bindings to copy when the job is submitted */
    struct util_dynarray g9p_realigns;
+   /* G9P: indirect draws to fill when the job is submitted (struct g9p_indirect) */
+   struct util_dynarray g9p_indirects;
    /* G9P: clears of targets the fragment program writes to memory (struct g9p_fill) */
    struct util_dynarray g9p_fills;
    /*
@@ -205,6 +207,14 @@ struct pvr_sub_cmd_gfx {
    struct util_dynarray g9p_view_kicks;
    uint64_t g9p_view_stream[PVR_MAX_MULTIVIEW];
    struct util_dynarray g9p_view_bos;
+   /*
+    * G9P: a render of target groups (more colour words than a pixel holds): each
+    * draw's state words per group (struct g9p_group_ppp), and per group past the first
+    * a copy of the control stream naming them (pvr_arch_g9p_build_group_streams()), its
+    * buffers in g9p_view_bos
+    */
+   struct util_dynarray g9p_group_ppps;
+   uint64_t g9p_group_stream[4];
 
    /* Control stream builder object */
    struct pvr_csb control_stream;
@@ -289,6 +299,24 @@ struct pvr_sub_cmd_compute {
    bool g5p_kernel_since_end;
    struct pvr_g5p_dispatch_log *g5p_log_first, *g5p_log_last;
    unsigned g5p_log_count;
+   /*
+    * G9P: indirect dispatches, their kernel records' group counts filled from
+    * the arguments when the job is submitted (struct g9p_dispatch_indirect)
+    */
+   struct util_dynarray g9p_indirects;
+};
+
+/* An indirect dispatch's words to fill at submission (g9p_patch_indirect_dispatches()) */
+struct g9p_dispatch_indirect {
+   /* the kernel record's words 3-5: groups - 1 */
+   uint32_t *groups;
+   /* the kernel's PDS data: its USC program, the empty kernel for no groups */
+   uint32_t *kick;
+   uint32_t empty_kernel;
+   /* VkDispatchIndirectCommand, CPU-mapped */
+   const uint32_t *args;
+   /* the arguments' buffer can be written by the GPU: wait for the jobs before */
+   bool gpu_written;
 };
 
 struct pvr_sub_cmd_transfer {

@@ -731,6 +731,18 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
    }
    PVR_G5P_HOOK(xfb_before_job, device, cmd_buffer, sub_cmd)
 
+   if (util_dynarray_num_elements(&sub_cmd->g9p_indirects, char)) {
+      struct vk_sync *wait = queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM];
+
+      if (wait && PVR_PER_ARCH(g9p_indirect_needs_wait)(sub_cmd)) {
+         VkResult result = vk_sync_wait(&device->vk, wait, 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+
+         if (result != VK_SUCCESS)
+            return result;
+      }
+      PVR_PER_ARCH(g9p_patch_indirect_draws)(sub_cmd);
+   }
+
    if (util_dynarray_num_elements(&sub_cmd->g9p_realigns, char)) {
       struct vk_sync *wait = queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM];
 
@@ -779,6 +791,40 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
       /* PVR_DEBUG=pass_log: the winsys' submit lines name this render (pvr_pass_log.h) */
       if (pvr_pass_log_enabled())
          pvr_pass_log_set_current(sub_cmd->pass_log_serial);
+      /*
+       * G9P target groups (more colour words than a pixel holds): the render once per
+       * group, each with its own end of tile and background and its copy of the stream
+       */
+      if (sub_cmd->job.g9p.enabled && sub_cmd->job.g9p_groups > 1) {
+         const uint64_t oclqry = sub_cmd->job.g9p.oclqry_base;
+         const pvr_dev_addr_t stream = sub_cmd->job.ctrl_stream_addr;
+         const uint32_t eot_data = sub_cmd->job.view_state.view[view_idx].pds_pixel_event_data_offset;
+
+         for (unsigned g = 0; g < sub_cmd->job.g9p_groups; g++) {
+            if (g && !sub_cmd->g9p_group_stream[g])
+               break;
+            sub_cmd->job.g9p = sub_cmd->job.g9p_group[g];
+            sub_cmd->job.g9p.oclqry_base = oclqry;
+            sub_cmd->job.view_state.view[view_idx].pds_pixel_event_data_offset =
+               sub_cmd->job.g9p_group_eot_data[g];
+            if (g)
+               sub_cmd->job.ctrl_stream_addr.addr = sub_cmd->g9p_group_stream[g];
+            result = pvr_process_graphics_cmd_for_view(device, queue, cmd_buffer, sub_cmd, view_idx);
+            sub_cmd->job.ds.addr = ds_addr;
+            sub_cmd->job.ctrl_stream_addr = stream;
+            if (result != VK_SUCCESS) {
+               if (pvr_pass_log_enabled())
+                  pvr_pass_log_set_current(0);
+               return result;
+            }
+         }
+         sub_cmd->job.g9p = sub_cmd->job.g9p_group[0];
+         sub_cmd->job.g9p.oclqry_base = oclqry;
+         sub_cmd->job.view_state.view[view_idx].pds_pixel_event_data_offset = eot_data;
+         if (pvr_pass_log_enabled())
+            pvr_pass_log_set_current(0);
+         continue;
+      }
       result = pvr_process_graphics_cmd_for_view(device,
                                                  queue,
                                                  cmd_buffer,
@@ -806,6 +852,36 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
    result = pvr_g5p_sync_get(device, &sync);
    if (result != VK_SUCCESS)
       return result;
+
+   /*
+    * G9P: a compute job queued while another runs hangs the A10's firmware
+    * (two or three dispatches with barriers between them in one submission:
+    * "hang: compute job 1"), though the job waits for the one before it.
+    * The CPU waits for the previous compute job first.
+    */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) &&
+       queue->last_job_signal_sync[PVR_JOB_TYPE_COMPUTE]) {
+      result = vk_sync_wait(&device->vk, queue->last_job_signal_sync[PVR_JOB_TYPE_COMPUTE], 0,
+                            VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      if (result != VK_SUCCESS) {
+         pvr_g5p_sync_put(device, sync);
+         return result;
+      }
+   }
+   /* G9P: indirect dispatches' group counts, once what writes their arguments is done */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) &&
+       util_dynarray_num_elements(&sub_cmd->g9p_indirects, char)) {
+      struct vk_sync *wait = queue->next_job_wait_sync[PVR_JOB_TYPE_COMPUTE];
+
+      if (wait && PVR_PER_ARCH(g9p_dispatch_indirect_needs_wait)(sub_cmd)) {
+         result = vk_sync_wait(&device->vk, wait, 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+         if (result != VK_SUCCESS) {
+            pvr_g5p_sync_put(device, sync);
+            return result;
+         }
+      }
+      PVR_PER_ARCH(g9p_patch_indirect_dispatches)(sub_cmd);
+   }
 
    sub_cmd->g5p_stamp = pvr_g5p_queue_stamp_next(queue);
    result = pvr_arch_compute_job_submit(

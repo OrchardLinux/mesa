@@ -28,6 +28,7 @@
 #include "compiler/spirv/nir_spirv.h"
 #include "util/bitset.h"
 #include "util/ralloc.h"
+#include "pvr_limits.h"
 #include "util/u_math.h"
 
 #include <vulkan/vulkan_core.h>
@@ -349,7 +350,8 @@ struct g9p_ctx {
    bool repeat_loads;   /* an attempt after running out of registers */
    bool point_size;     /* a point pipeline's vertex shader: the size is the last output */
    int psize_reg;
-   int vertex_reg, instance_reg; /* vertex shaders: r0-r1, or copies of them */
+   /* vertex shaders: r0-r1, or copies of them; compute: the local index's copy, or r0 */
+   int vertex_reg, instance_reg;
    bool reserve_st_low; /* the mask stack is r15, reserved (compile_back()) */
    unsigned reserve_low;    /* r11-r14 for address work, after running out (compile_back()) */
    unsigned ip;
@@ -1371,7 +1373,7 @@ only_tex_uses(nir_def *def)
       const nir_tex_instr *tex = nir_instr_as_tex(nir_src_use_instr(src));
 
       if (tex->is_array || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ||
-          tex->sampler_dim == GLSL_SAMPLER_DIM_3D ||
+          tex->sampler_dim == GLSL_SAMPLER_DIM_3D || tex->op == nir_texop_txf_ms ||
           tex->op == nir_texop_txl || tex->op == nir_texop_txb)
          return false;
    }
@@ -1445,6 +1447,8 @@ emit_vec(struct g9p_ctx *ctx, nir_alu_instr *alu)
    return true;
 }
 #include "g9p_a9_alu.h"
+static int shift_amount(struct g9p_ctx *ctx, nir_alu_instr *alu, int amount);
+
 static bool
 emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
 {
@@ -1585,6 +1589,11 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
          if (r[0] < 0)
             return false;
       }
+      if (alu->op == nir_op_ishl || alu->op == nir_op_ushr || alu->op == nir_op_ishr) {
+         r[1] = shift_amount(ctx, alu, r[1]);
+         if (r[1] < 0)
+            return false;
+      }
       release(ctx, &alu->instr);
       dst = alloc_reg(ctx);
       if (dst < 0)
@@ -1623,6 +1632,27 @@ fs_dword(struct g9p_ctx *ctx, unsigned slot, unsigned dword)
                       : fs_buffer_base(ctx, slot) + dword;
 }
 
+/*
+ * A shift's amount, masked to 0-31 as NIR's shifts are: the hardware's shifts
+ * by 32 or more give 0 (measured: 1 << 0xfffffffe read 0, not 1 << 30).
+ * Called before the sources are released: its temporaries must not land on
+ * the value being shifted (textureSize's size >> lod read 1 for 40 >> 0).
+ */
+static int
+shift_amount(struct g9p_ctx *ctx, nir_alu_instr *alu, int amount)
+{
+   int mask, t;
+
+   if (nir_src_is_const(alu->src[1].src))
+      return amount;
+   mask = const_reg(ctx, 31);
+   t = alloc_temp(ctx);
+   if (mask < 0 || t < 0)
+      return -1;
+   g9p_alu2(ctx->c, G9P_AND, t, amount, mask, false);
+   return t;
+}
+
 /* The op itself, sources in @r, destination @dst */
 static bool
 emit_alu_op(struct g9p_ctx *ctx, nir_alu_instr *alu, const int *r, int dst)
@@ -1655,10 +1685,11 @@ emit_alu_op(struct g9p_ctx *ctx, nir_alu_instr *alu, const int *r, int dst)
       if (a < 0)
          return false;
       /* the A8: a constant amount in Apple's literal form (g9p_shift_imm()) */
-      if (g5p_usc_g4p && !ctx->c->fragment && nir_src_is_const(alu->src[1].src))
+      if (g5p_usc_g4p && !ctx->c->fragment && nir_src_is_const(alu->src[1].src)) {
          g9p_shift_imm(ctx->c, dst, a, nir_alu_src_as_uint(alu->src[1]) & 31, false);
-      else
+      } else {
          g9p_shift(ctx->c, dst, a, r[1], false);
+      }
       return true;
    }
    case nir_op_ushr: {
@@ -1667,10 +1698,11 @@ emit_alu_op(struct g9p_ctx *ctx, nir_alu_instr *alu, const int *r, int dst)
       if (a < 0)
          return false;
       /* the A8: a constant amount in Apple's literal form (g9p_shift_imm()) */
-      if (g5p_usc_g4p && !ctx->c->fragment && nir_src_is_const(alu->src[1].src))
+      if (g5p_usc_g4p && !ctx->c->fragment && nir_src_is_const(alu->src[1].src)) {
          g9p_shift_imm(ctx->c, dst, a, nir_alu_src_as_uint(alu->src[1]) & 31, true);
-      else
+      } else {
          g9p_shift(ctx->c, dst, a, r[1], true);
+      }
       return true;
    }
    case nir_op_ishr:
@@ -2105,7 +2137,12 @@ emit_attrib_load(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
    offset = (a->offset & ~3u) + 4 * nir_intrinsic_component(intr) +
             16 * nir_src_as_uint(*offset_src);
 
-   /* the stride from its slot: the address form with 0 added (rs:rs+1) */
+   /*
+    * The stride from its slot, the address form with 0 added: the stride in
+    * rs and the binding's last whole element in rs + 1 (buffer_addrs()). The
+    * element is clamped to that, since robust buffer access is advertised
+    * and a fetch far past the buffer faults the GPU.
+    */
    zero = const_reg(ctx, 0);
    zero = zero < 0 ? zero : low_reg(ctx, zero);
    rs = alloc_pair(ctx);
@@ -2114,12 +2151,16 @@ emit_attrib_load(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
       return false;
    g9p_addr(ctx->c, rs, 2 * stride_slot, zero, 0, false);
    {
-      const int element = divided ? src_reg(ctx, nir_get_scalar(intr->src[0].ssa, 0))
-                                  : a->per_instance ? ctx->instance_reg : ctx->vertex_reg;
+      int element = divided ? src_reg(ctx, nir_get_scalar(intr->src[0].ssa, 0))
+                            : a->per_instance ? ctx->instance_reg : ctx->vertex_reg;
+      int clamped;
 
-      if (element < 0)
+      element = element < 0 ? element : low_reg(ctx, element);
+      clamped = element < 0 ? element : alloc_low_temp(ctx);
+      if (clamped < 0)
          return false;
-      g9p_alu2(ctx->c, G9P_IMUL, t, element, rs, false);
+      emit_select(ctx, G9P_ULT, false, element, rs + 1, element, rs + 1, clamped);
+      g9p_alu2(ctx->c, G9P_IMUL, t, clamped, rs, false);
    }
    ctx->busy &= ~BITFIELD64_RANGE(rs, 2);
    if (offset) {
@@ -2185,6 +2226,7 @@ emit_varying_load(struct g9p_ctx *ctx, nir_intrinsic_instr *intr, bool persp)
               gl_varying_slot_name_for_stage(sem.location, MESA_SHADER_FRAGMENT));
       return false;
    }
+
    persp = persp && !ctx->out->varying_flat[n];
    ctx->out->num_varyings = MAX2(ctx->out->num_varyings, n + 1);
    ctx->out->varying_perspective[n] = persp;
@@ -2686,17 +2728,25 @@ count_textures(nir_function_impl *impl)
    return n;
 }
 
+/* Where the textures' words start in the common store (g9p_tex_state()) */
+static unsigned
+tex_base(const struct g9p_ctx *ctx)
+{
+   return ctx->stage == MESA_SHADER_VERTEX ? G9P_VS_TEX_BASE
+          : ctx->stage == MESA_SHADER_COMPUTE ? G9P_CS_TEX_BASE
+                                              : 0;
+}
+
 static unsigned
 tex_state_dword(const struct g9p_ctx *ctx, unsigned slot)
 {
-   return g9p_tex_state(ctx->stage == MESA_SHADER_VERTEX ? G9P_VS_TEX_BASE : 0, slot);
+   return g9p_tex_state(tex_base(ctx), slot);
 }
 
 static unsigned
 tex_sampler_dword(const struct g9p_ctx *ctx, unsigned slot)
 {
-   return g9p_tex_sampler(ctx->stage == MESA_SHADER_VERTEX ? G9P_VS_TEX_BASE : 0,
-                          ctx->tex_total, slot);
+   return g9p_tex_sampler(tex_base(ctx), ctx->tex_total, slot);
 }
 
 /* The varying component an SSA scalar is a plain load of, or -1 */
@@ -2870,16 +2920,20 @@ sample_lod(struct g9p_ctx *ctx, nir_tex_instr *tex, unsigned at, int lod)
 }
 
 /*
- * The fragment shader samples a 2D array or a cube, whose coordinates take
- * r0-r3 (emit_tex_layered())
+ * The fragment shader samples a 2D array or a cube, or fetches from a
+ * multisampled texture, whose coordinates take r0-r3 (emit_tex_layered(),
+ * emit_txf_ms())
  */
 static bool
 uses_layered_tex(nir_function_impl *impl)
 {
+   const bool fragment = impl->function->shader->info.stage == MESA_SHADER_FRAGMENT;
+
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type == nir_instr_type_tex &&
              (nir_instr_as_tex(instr)->is_array ||
+              (fragment && nir_instr_as_tex(instr)->op == nir_texop_txf_ms) ||
               nir_instr_as_tex(instr)->sampler_dim == GLSL_SAMPLER_DIM_CUBE ||
               nir_instr_as_tex(instr)->sampler_dim == GLSL_SAMPLER_DIM_3D))
             return true;
@@ -3114,6 +3168,96 @@ emit_tex_layered(struct g9p_ctx *ctx, nir_tex_instr *tex)
 }
 
 /*
+ * texelFetch of a multisampled texture: the texture unit's multisample form
+ * (g9p_pack_image_view()), dimension 4 in W0 and integer coordinates (W1 bit
+ * 6), the pixel in r0-r1 and the sample index in r2, as the background reads
+ * a multisampled target. r0-r3 are reserved in such shaders (generate()).
+ */
+static bool
+emit_txf_ms(struct g9p_ctx *ctx, nir_tex_instr *tex)
+{
+   const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   const int si = nir_tex_instr_src_index(tex, nir_tex_src_ms_index);
+   const int slot = texture_slot(ctx, tex);
+   unsigned at;
+   int dst;
+
+   if (ci < 0 || slot < 0 || tex->is_array) {
+      fprintf(stderr, "g9p: multisample fetches of 2D textures only\n");
+      return false;
+   }
+   /*
+    * Vertex and compute shaders: the vertex form (g9p_sample_vertex()) at level 0, with
+    * dimension 4 and integer coordinates as above, the pixel in r[coord]-r[coord + 1] and
+    * the sample index in r[coord + 2]. Measured: the level operand is not read for these,
+    * a level of the sample index read the same values.
+    */
+   if (ctx->stage != MESA_SHADER_FRAGMENT) {
+      int coord, lod;
+
+      coord = alloc_low_range(ctx, 4);
+      if (coord < 0)
+         return false;
+      ctx->temps |= BITFIELD64_RANGE(coord, 4);
+      for (unsigned c = 0; c < 3; c++) {
+         const int r = c < 2 ? src_reg(ctx, nir_get_scalar(tex->src[ci].src.ssa, c))
+                       : si >= 0 ? src_reg(ctx, nir_get_scalar(tex->src[si].src.ssa, 0))
+                                 : const_reg(ctx, 0);
+
+         if (r < 0)
+            return false;
+         g9p_alu2(ctx->c, G9P_OR, coord + c, r, r, false);
+      }
+      lod = const_reg(ctx, 0);
+      lod = lod < 0 ? lod : low_reg(ctx, lod);
+      if (lod < 0)
+         return false;
+      dst = alloc_range(ctx, 4);
+      if (dst < 0)
+         return false;
+      at = ctx->c->n;
+      g9p_sample_vertex(ctx->c, dst, tex_state_dword(ctx, slot), tex_sampler_dword(ctx, slot),
+                        coord, lod);
+      (*g9p_code_word(ctx->c, at)) = ((*g9p_code_word(ctx->c, at)) & ~0x0f00) | G9P_TEX_2D_MS << 8;
+      (*g9p_code_word(ctx->c, at + 1)) |= 0x40;
+      g9p_wait(ctx->c);
+      release(ctx, &tex->instr);
+      ctx->temps &= ~BITFIELD64_RANGE(coord, 4);
+      ctx->busy &= ~BITFIELD64_RANGE(coord, 4);
+      for (unsigned c = 0; c < 4; c++) {
+         ctx->reg[key(&tex->def, c)] = dst + c;
+         if (c >= tex->def.num_components || !ctx->last_use[key(&tex->def, c)])
+            ctx->busy &= ~BITFIELD64_BIT(dst + c);
+      }
+      return true;
+   }
+   for (unsigned c = 0; c < 3; c++) {
+      const int r = c < 2 ? src_reg(ctx, nir_get_scalar(tex->src[ci].src.ssa, c))
+                    : si >= 0 ? src_reg(ctx, nir_get_scalar(tex->src[si].src.ssa, 0))
+                              : const_reg(ctx, 0);
+
+      if (r < 0)
+         return false;
+      g9p_alu2(ctx->c, G9P_OR, c, r, r, false);
+   }
+   release(ctx, &tex->instr);
+   dst = alloc_range(ctx, 4);
+   if (dst < 0)
+      return false;
+   at = ctx->c->n;
+   G9P_EMIT(ctx->c, 0xf91a, g9p_sample_w1(dst, tex_state_dword(ctx, slot)) | 0x40,
+            0x8100 | tex_sampler_dword(ctx, slot), 0x0700, 0x0200);
+   note_sample(ctx, tex, at);
+   g9p_wait(ctx->c);
+   for (unsigned c = 0; c < 4; c++) {
+      ctx->reg[key(&tex->def, c)] = dst + c;
+      if (c >= tex->def.num_components || !ctx->last_use[key(&tex->def, c)])
+         ctx->busy &= ~BITFIELD64_BIT(dst + c);
+   }
+   return true;
+}
+
+/*
  * A vertex shader's sample: explicit level (level 0 without one), the
  * coordinates in registers of their own, as r0-r1 hold the vertex and instance
  * index here.
@@ -3228,7 +3372,10 @@ emit_tex(struct g9p_ctx *ctx, nir_tex_instr *tex)
 
    if (tex->op == nir_texop_txs)
       return emit_txs(ctx, tex);
-   if (ctx->stage == MESA_SHADER_VERTEX)
+   if (tex->op == nir_texop_txf_ms)
+      return emit_txf_ms(ctx, tex);
+   /* compute samples as vertex shaders do: explicit levels, no derivatives */
+   if (ctx->stage == MESA_SHADER_VERTEX || ctx->stage == MESA_SHADER_COMPUTE)
       return emit_tex_vertex(ctx, tex);
    if (tex->is_array || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ||
        tex->sampler_dim == GLSL_SAMPLER_DIM_3D)
@@ -3309,8 +3456,8 @@ emit_intrinsic(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
    G9P_A9_INTRINSICS
    switch (intr->intrinsic) {
    case nir_intrinsic_load_local_invocation_index:
-      /* r0 at entry; reserved from the start when used */
-      ctx->reg[key(&intr->def, 0)] = 0;
+      /* r0 at entry; reserved from the start when used, or its copy (generate()) */
+      ctx->reg[key(&intr->def, 0)] = ctx->stage == MESA_SHADER_COMPUTE ? ctx->vertex_reg : 0;
       return true;
 
    case nir_intrinsic_load_workgroup_id:
@@ -3393,9 +3540,44 @@ emit_intrinsic(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
       return true;
    }
 
-   case nir_intrinsic_get_ssbo_size: {
-      /* compute: the size the binding DMA copies from the descriptor (pvr_arch_g9p.c) */
-      const int slot = ctx->stage == MESA_SHADER_COMPUTE
+   case nir_intrinsic_ssbo_atomic_swap: {
+      /*
+       * Compare-and-swap, which has no device atomic of its own: the A9's
+       * loop (g5p_device_cas()), each lane in turn loading the word,
+       * comparing it and storing the new value
+       */
+      if (ctx->stage != MESA_SHADER_COMPUTE || intr->def.bit_size != 32 ||
+          nir_intrinsic_atomic_op(intr) != nir_atomic_op_cmpxchg) {
+         fprintf(stderr, "g9p: ssbo compare-and-swap in stage %d not supported yet\n", ctx->stage);
+         return false;
+      }
+      const int slot = buffer_slot(ctx, intr->src[0]);
+      const int off = src_reg(ctx, nir_get_scalar(intr->src[1].ssa, 0));
+      const int cmp = src_reg(ctx, nir_get_scalar(intr->src[2].ssa, 0));
+      const int val = src_reg(ctx, nir_get_scalar(intr->src[3].ssa, 0));
+      const int pair = alloc_pair(ctx), i = alloc_temp(ctx), dst = alloc_reg(ctx);
+
+      if (slot < 0 || off < 0 || cmp < 0 || val < 0 || pair < 0 || i < 0 || dst < 0 ||
+          pair > 30 || dst > 31 || i > 31)
+         return false;
+      ctx->temps |= BITFIELD64_RANGE(pair, 2);
+      g9p_addr(ctx->c, pair, 2 * slot, off, 0, false);
+      g5p_device_cas(ctx->c, pair, dst, cmp, val, i, ctx->st);
+      release(ctx, &intr->instr);
+      ctx->reg[key(&intr->def, 0)] = dst;
+      ctx->busy &= ~ctx->temps;
+      ctx->temps = 0;
+      return true;
+   }
+
+   case nir_intrinsic_get_ssbo_size:
+   case nir_intrinsic_get_ubo_size: {
+      /*
+       * The size from the descriptor: compute's binding DMA copies it
+       * (pvr_arch_g9p.c), and a draw fills the vertex shader's slot
+       * (buffer_addrs())
+       */
+      const int slot = ctx->stage == MESA_SHADER_COMPUTE || ctx->stage == MESA_SHADER_VERTEX
                           ? buffer_slot_flags(ctx, intr->src[0], G9P_BINDING_SIZE) : -1;
       int zero = const_reg(ctx, 0), r;
 
@@ -3621,7 +3803,11 @@ emit_intrinsic(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_load_input:
       if (ctx->stage == MESA_SHADER_VERTEX)
          return emit_attrib_load(ctx, intr);
-      return emit_varying_load(ctx, intr, true);
+      {
+         const unsigned n = nir_intrinsic_io_semantics(intr).location - VARYING_SLOT_VAR0;
+
+         return emit_varying_load(ctx, intr, n >= G9P_MAX_VARYINGS || !ctx->out->varying_linear[n]);
+      }
    case nir_intrinsic_load_frag_coord:
       return emit_frag_coord(ctx, intr);
    case nir_intrinsic_load_point_coord:
@@ -4157,6 +4343,28 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
       g9p_alu2(ctx->c, G9P_OR, ctx->vertex_reg, 0, 0, false);
       g9p_alu2(ctx->c, G9P_OR, ctx->instance_reg, 1, 1, false);
    }
+   /*
+    * A10 compute takes the vertex form's samples (emit_tex_vertex()), whose cubes use r0-r3
+    * too: the local index, r0 at entry, then in a copy
+    */
+   if (ctx->stage == MESA_SHADER_COMPUTE && !ctx->out->a9 && uses_layered_tex(impl)) {
+      bool local_index = false;
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block)
+            local_index |= instr->type == nir_instr_type_intrinsic &&
+                           nir_instr_as_intrinsic(instr)->intrinsic ==
+                              nir_intrinsic_load_local_invocation_index;
+      }
+      ctx->busy |= BITFIELD64_RANGE(0, 4), ctx->pinned |= BITFIELD64_RANGE(0, 4);
+      if (local_index) {
+         ctx->vertex_reg = alloc_reg(ctx);
+         if (ctx->vertex_reg < 0)
+            return false;
+         ctx->pinned |= BITFIELD64_BIT(ctx->vertex_reg);
+         g9p_alu2(ctx->c, G9P_OR, ctx->vertex_reg, 0, 0, false);
+      }
+   }
 
    /* compute: r0 holds the local index from the start when it is used. Pinned: every
     * load_local_invocation_index reads r0 without code, so r0 must not be reallocated after
@@ -4603,14 +4811,83 @@ lower_fb_fetch_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       comps[i] = nir_bcsel(b, low, nir_imm_int(b, 0),
                            nir_bcsel(b, nir_uge_imm(b, h, 0x3c00),
                                      nir_imm_int(b, 0x3f800000), bits));
+      /* R5G6B5: the level lower_rgb565_output() wrote, as the stored value */
+      if (out->targets[read_target].rgb565 && k < 3) {
+         const unsigned scale = k == 1 ? 64 : 32;
+
+         comps[i] = nir_fmul_imm(b, nir_fmin(b, nir_ffloor(b, nir_fmul_imm(b, comps[i], scale)),
+                                             nir_imm_float(b, scale - 1)),
+                                 1.0 / (scale - 1));
+      }
    }
    nir_def_replace(&intr->def, nir_vec(b, comps, intr->def.num_components));
    return true;
 }
 
-/* One function, globals as locals; buffers and push constants lowered */
+/*
+ * R5G6B5 targets: the PBE stores floor(v * 2^bits) of each channel (measured: a
+ * 0-255 ramp blitted from RGBA8 took the top bits, a level low for 52 of 256
+ * values in 5 bits and 42 in 6). The shader writes the middle of the level
+ * nearest to v instead, (round(v * m) + 0.5) / 2^bits, which that keeps.
+ */
+static bool
+lower_rgb565_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct g9p_target *targets = data;
+
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+   const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   const unsigned t = sem.location == FRAG_RESULT_COLOR ? 0 : sem.location - FRAG_RESULT_DATA0;
+
+   if ((sem.location != FRAG_RESULT_COLOR && sem.location < FRAG_RESULT_DATA0) ||
+       t >= G9P_MAX_TARGETS || !targets[t].rgb565 || intr->src[0].ssa->bit_size != 32)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *v = intr->src[0].ssa;
+   nir_def *comps[4];
+
+   for (unsigned i = 0; i < v->num_components; i++) {
+      const unsigned k = nir_intrinsic_component(intr) + i;
+      const unsigned scale = k == 1 ? 64 : 32;
+
+      comps[i] = nir_channel(b, v, i);
+      if (k < 3) {
+         nir_def *level = nir_ffloor(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_fsat(b, comps[i]), scale - 1), 0.5));
+
+         comps[i] = nir_fmul_imm(b, nir_fadd_imm(b, level, 0.5), 1.0 / scale);
+      }
+   }
+   nir_src_rewrite(&intr->src[0], nir_vec(b, comps, v->num_components));
+   return true;
+}
+
+/*
+ * The buffer accesses robust access bounds: every storage buffer access,
+ * and the uniform buffer loads at an offset only known when the shader runs
+ */
+static bool
+robust_access_filter(const nir_intrinsic_instr *intr, const void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+      return true;
+   case nir_intrinsic_load_ubo:
+      return !nir_src_is_const(intr->src[1]);
+   default:
+      return false;
+   }
+}
+
+/*
+ * One function, globals as locals; buffers and push constants lowered,
+ * bounded with @robust
+ */
 static void
-lower_front(nir_shader *nir)
+lower_front(nir_shader *nir, bool robust)
 {
    NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
    NIR_PASS(_, nir, nir_lower_returns);
@@ -4641,6 +4918,17 @@ lower_front(nir_shader *nir)
             nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, zero_descriptor_offset,
             nir_metadata_control_flow, NULL);
+   /*
+    * Robust buffer access: the memory accesses of A10 compute and vertex
+    * shaders stay inside their buffers (loads past the end read its start,
+    * stores and atomics there are dropped), since far past a buffer they
+    * fault the GPU. Fragment shaders read their uniform buffers from the
+    * common store.
+    */
+   if (robust) {
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_lower_robust_access, robust_access_filter, NULL);
+   }
 }
 
 /*
@@ -4678,6 +4966,53 @@ lower_io(nir_shader *nir)
 }
 
 /*
+ * A discard at four samples keeps only sample 0 of the pixels it lets through
+ * (measured: a conditional discard never taken left a quarter of every pixel,
+ * at either sample rate, also with the full mask written). So a multisampled
+ * shader's discards become its coverage: a mask of 0 where one is taken, and
+ * the shader runs on. Not a shader that writes memory, whose stores and
+ * atomics a discarded pixel must not make.
+ */
+bool
+g9p_folds_discards(const nir_shader *nir)
+{
+   bool discards = false;
+
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_terminate:
+            case nir_intrinsic_terminate_if:
+            case nir_intrinsic_demote:
+            case nir_intrinsic_demote_if:
+               discards = true;
+               break;
+            case nir_intrinsic_store_ssbo:
+            case nir_intrinsic_ssbo_atomic:
+            case nir_intrinsic_ssbo_atomic_swap:
+            case nir_intrinsic_store_global:
+            case nir_intrinsic_global_atomic:
+            case nir_intrinsic_global_atomic_swap:
+            case nir_intrinsic_image_deref_store:
+            case nir_intrinsic_image_deref_atomic:
+            case nir_intrinsic_image_deref_atomic_swap:
+            case nir_intrinsic_image_store:
+            case nir_intrinsic_image_atomic:
+            case nir_intrinsic_image_atomic_swap:
+               return false;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   return discards;
+}
+
+/*
  * Sample coverage and alpha to coverage: what the fragment writes as its mask, the word
  * `6104 half` reads (metal-tt: Apple's alpha to coverage is this mask computed in the
  * program). The alpha is the colour's before blending; 0, 1, 3, 7 or 15 samples by it.
@@ -4686,9 +5021,37 @@ static void
 lower_coverage(nir_shader *nir, const struct g9p_coverage *coverage)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
    nir_def *alpha = NULL;
+   nir_variable *kept = NULL;
 
+   if (g9p_folds_discards(nir)) {
+      kept = nir_local_variable_create(impl, glsl_bool_type(), "kept");
+      nir_store_var(&b, kept, nir_imm_true(&b), 1);
+      nir_foreach_block_safe (block, impl) {
+         nir_foreach_instr_safe (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+            b.cursor = nir_before_instr(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_demote:
+            case nir_intrinsic_terminate:
+               nir_store_var(&b, kept, nir_imm_false(&b), 1);
+               break;
+            case nir_intrinsic_demote_if:
+            case nir_intrinsic_terminate_if:
+               nir_store_var(&b, kept, nir_iand(&b, nir_load_var(&b, kept), nir_inot(&b, intr->src[0].ssa)), 1);
+               break;
+            default:
+               continue;
+            }
+            nir_instr_remove(instr);
+         }
+      }
+   }
+   b.cursor = nir_after_impl(impl);
    nir_foreach_block (block, impl) {
       nir_foreach_instr (instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -4714,11 +5077,28 @@ lower_coverage(nir_shader *nir, const struct g9p_coverage *coverage)
 
    if (alpha) {
       nir_def *enabled = nir_load_ubo(&b, 1, 32, index, nir_imm_int(&b, 4), .align_mul = 4, .range = 8);
-      nir_def *n = nir_f2u32(&b, nir_fadd_imm(&b, nir_fmul_imm(&b, nir_fsat(&b, alpha), 4.0f), 0.5f));
-      nir_def *by_alpha = nir_iadd_imm(&b, nir_ishl(&b, nir_imm_int(&b, 1), n), -1);
+      const float count = coverage->samples == 2 || coverage->samples == 8 ? coverage->samples : 4;
+      nir_def *n = nir_f2u32(&b, nir_fadd_imm(&b, nir_fmul_imm(&b, nir_fsat(&b, alpha), count), 0.5f));
+      /*
+       * a nested set by the count kept. 4x: samples 0, 3, 1 and 2 in turn, so two
+       * kept are a diagonal pair, as the GLES driver kept them. 8x: the centre
+       * ones first, samples 0, 1, 5, 2, 3, 6, 7 and 4 (Vulkan's positions). 2x:
+       * sample 0, then 1.
+       */
+      static const uint32_t nested2[] = { 0x0, 0x1, 0x3 };
+      static const uint32_t nested4[] = { 0x0, 0x1, 0x9, 0xb, 0xf };
+      static const uint32_t nested8[] = { 0x00, 0x01, 0x03, 0x23, 0x27, 0x2f, 0x6f, 0xef, 0xff };
+      const unsigned samples = coverage->samples == 2 || coverage->samples == 8 ? coverage->samples : 4;
+      const uint32_t *nested = samples == 2 ? nested2 : samples == 8 ? nested8 : nested4;
+      nir_def *by_alpha = nir_imm_int(&b, nested[samples]);
+
+      for (int k = samples - 1; k >= 0; k--)
+         by_alpha = nir_bcsel(&b, nir_ieq_imm(&b, n, k), nir_imm_int(&b, nested[k]), by_alpha);
 
       mask = nir_iand(&b, mask, nir_bcsel(&b, nir_ine_imm(&b, enabled, 0), by_alpha, nir_imm_int(&b, ~0)));
    }
+   if (kept)
+      mask = nir_bcsel(&b, nir_load_var(&b, kept), mask, nir_imm_int(&b, 0));
    nir_store_output(&b, mask, nir_imm_int(&b, 0), .base = FRAG_RESULT_SAMPLE_MASK,
                     .src_type = nir_type_uint32,
                     .io_semantics.location = FRAG_RESULT_SAMPLE_MASK, .io_semantics.num_slots = 1);
@@ -4733,6 +5113,12 @@ static thread_local bool g9p_no_schedule;
  * 100 registers with homes on the first attempt, 4 instances, geometry 10x slower)
  */
 static thread_local bool g9p_no_homes;
+/*
+ * A10 compute whose registers are too many for its workgroup in bank 1: values in bank 1
+ * below this many (the mask stack after them), the rest parked in bank 0 as A9 compute
+ * does (g9p_compile_compute_bank0()); 0: everything in bank 1
+ */
+static thread_local unsigned g9p_bank1_cap;
 /* vertex shaders: attribute loads moved next to their uses (g9p_compile_vertex() tries both) */
 static thread_local bool g9p_move_inputs;
 
@@ -4825,6 +5211,9 @@ rematerialize_loads(nir_shader *nir, bool every_use)
              intr->intrinsic != nir_intrinsic_load_interpolated_input &&
              intr->intrinsic != nir_intrinsic_load_frag_coord &&
              intr->intrinsic != nir_intrinsic_load_point_coord &&
+             /* compute: the dispatch's words, read again where used (lower_task_barrier()) */
+             intr->intrinsic != nir_intrinsic_load_workgroup_id &&
+             intr->intrinsic != nir_intrinsic_load_num_workgroups &&
              !(intr->intrinsic == nir_intrinsic_load_input &&
                (nir->info.stage == MESA_SHADER_FRAGMENT || every_use)))
             continue;
@@ -4861,27 +5250,68 @@ rematerialize_loads(nir_shader *nir, bool every_use)
  * operands with a fixed index: a load at a computed offset becomes a chain of
  * selects over the offsets it can have (GL's uniform arrays indexed in a loop)
  */
+/* A dword of a fragment shader's buffer at a constant offset (the common store) */
+static nir_def *
+ubo_dword(nir_builder *b, nir_intrinsic_instr *intr, unsigned at)
+{
+   return nir_load_ubo(b, 1, 32, intr->src[0].ssa, nir_imm_int(b, at), .align_mul = 4,
+                       .align_offset = 0, .range_base = nir_intrinsic_range_base(intr),
+                       .range = nir_intrinsic_range(intr));
+}
+
+/*
+ * Entries @lo .. @lo + @size - 1 of @count, at @first + @step x entry,
+ * chosen by the bits of @j below @size: a binary tree built depth first, so
+ * a few partial results are live at once. Entries past @count read entry 0.
+ */
+static nir_def *
+ubo_select_tree(nir_builder *b, nir_intrinsic_instr *intr, nir_def *j, unsigned lo,
+                unsigned size, unsigned count, unsigned first, unsigned step)
+{
+   if (size == 1)
+      return ubo_dword(b, intr, first + step * (lo < count ? lo : 0));
+
+   nir_def *low = ubo_select_tree(b, intr, j, lo, size / 2, count, first, step);
+   nir_def *high = ubo_select_tree(b, intr, j, lo + size / 2, size / 2, count, first, step);
+
+   return nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, j, size / 2), 0), high, low);
+}
+
+/*
+ * A fragment shader reads its buffers from the common store, as uniform
+ * operands with a fixed index: a load at a computed offset becomes a
+ * selection among the dwords it can reach, those its alignment allows
+ * (one component of a vec4 array: every fourth), by the bits of its entry
+ * number. An offset past them reads the same component of the buffer's
+ * first vec4, as robust access gives the vector loads of other stages.
+ */
 static bool
 lower_dynamic_ubo_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   nir_def *value;
-   unsigned n;
-
    if (intr->intrinsic != nir_intrinsic_load_ubo || nir_src_is_const(intr->src[1]) ||
        intr->def.num_components != 1 || intr->def.bit_size != 32)
       return false;
-   n = MIN2(nir_intrinsic_range(intr) / 4, G9P_FS_BUF_DWORDS);
-   b->cursor = nir_before_instr(&intr->instr);
-   value = nir_imm_int(b, 0);
-   for (unsigned k = 0; k < n; k++) {
-      const unsigned at = nir_intrinsic_range_base(intr) + 4 * k;
-      nir_def *load = nir_load_ubo(b, 1, 32, intr->src[0].ssa, nir_imm_int(b, at),
-                                   .align_mul = 4, .align_offset = 0,
-                                   .range_base = nir_intrinsic_range_base(intr),
-                                   .range = nir_intrinsic_range(intr));
 
-      value = nir_bcsel(b, nir_ieq_imm(b, intr->src[1].ssa, at), load, value);
-   }
+   const unsigned end = nir_intrinsic_range_base(intr) +
+                        4 * MIN2(nir_intrinsic_range(intr) / 4, G9P_FS_BUF_DWORDS);
+   const unsigned step = MAX2(nir_intrinsic_align_mul(intr), 4);
+   const unsigned phase = nir_intrinsic_align_offset(intr) % step;
+   /* the first reachable dword at or after the range's start */
+   const unsigned first = phase + ALIGN_POT(MAX2(nir_intrinsic_range_base(intr), phase) - phase, step);
+   const unsigned count = end > first ? DIV_ROUND_UP(end - first, step) : 1;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   /* the entry: an offset below the first wraps past count */
+   nir_def *j = nir_udiv_imm(b, nir_iadd_imm(b, intr->src[1].ssa, -(int)first), step);
+   nir_def *value = ubo_select_tree(b, intr, j, 0, util_next_power_of_two(count), count, first, step);
+
+   /* past them: the same component of the first vec4, whatever the alignment says */
+   nir_def *oob = ubo_dword(b, intr, nir_intrinsic_range_base(intr));
+
+   for (unsigned c = 1; c < 4; c++)
+      oob = nir_bcsel(b, nir_ieq_imm(b, nir_iand_imm(b, intr->src[1].ssa, 12), 4 * c),
+                      ubo_dword(b, intr, nir_intrinsic_range_base(intr) + 4 * c), oob);
+   value = nir_bcsel(b, nir_ult_imm(b, j, count), value, oob);
    nir_def_replace(&intr->def, value);
    return true;
 }
@@ -5115,37 +5545,115 @@ lower_image_packed_load(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+/*
+ * Framebuffer fetch through input attachments (VK_KHR_dynamic_rendering_local_read,
+ * Zink's fbfetch): a subpass load of input attachment i reads colour attachment
+ * i from the tile, as blending does (lower_fb_fetch_instr()); @data: the outputs'
+ * bases by colour attachment
+ */
+static bool
+lower_subpass_load(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const int *base = data;
+
+   if (intr->intrinsic != nir_intrinsic_image_deref_input_attachment_load ||
+       nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_SUBPASS)
+      return false;
+   /* the input attachment index; the identity map to colour attachments */
+   const unsigned i = nir_intrinsic_base(intr);
+
+   b->cursor = nir_before_instr(&intr->instr);
+   if (i >= G9P_MAX_TARGETS || base[i] < 0) {
+      nir_def_replace(&intr->def, nir_imm_zero(b, intr->def.num_components, intr->def.bit_size));
+      return true;
+   }
+   nir_def *v = nir_load_output(b, 4, 32, nir_imm_int(b, 0), .base = base[i], .component = 0,
+                                .dest_type = nir_intrinsic_dest_type(intr),
+                                .io_semantics.location = FRAG_RESULT_DATA0 + i,
+                                .io_semantics.num_slots = 1);
+
+   nir_def_replace(&intr->def, nir_trim_vector(b, v, intr->def.num_components));
+   b->shader->info.fs.uses_fbfetch_output = true;
+   return true;
+}
+
+/*
+ * textureGather (tg4) of 2D textures and arrays: the four texels of the
+ * bilinear footprint, each sampled at its centre at level 0, in the order
+ * (i0, j1), (i1, j1), (i1, j0), (i0, j0). The sampler's wrap applies to
+ * texels outside the level, a linear filter at a texel's centre reads that
+ * texel alone, and a shadow sampler compares each one.
+ */
+static bool
+lower_tg4(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   static const int corner[4][2] = { { 0, 1 }, { 1, 1 }, { 1, 0 }, { 0, 0 } };
+   const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   const int oi = nir_tex_instr_src_index(tex, nir_tex_src_offset);
+
+   if (tex->op != nir_texop_tg4 || tex->sampler_dim != GLSL_SAMPLER_DIM_2D || ci < 0)
+      return false;
+   b->cursor = nir_before_instr(&tex->instr);
+
+   nir_def *coord = tex->src[ci].src.ssa;
+   nir_def *size = nir_i2f32(b, nir_get_texture_size(b, tex));
+   nir_def *x = nir_fadd_imm(b, nir_fmul(b, nir_channel(b, coord, 0), nir_channel(b, size, 0)), -0.5);
+   nir_def *y = nir_fadd_imm(b, nir_fmul(b, nir_channel(b, coord, 1), nir_channel(b, size, 1)), -0.5);
+   nir_def *i0 = nir_ffloor(b, x), *j0 = nir_ffloor(b, y);
+   nir_def *texel[4];
+
+   if (oi >= 0) {
+      nir_def *off = nir_i2f32(b, tex->src[oi].src.ssa);
+
+      i0 = nir_fadd(b, i0, nir_channel(b, off, 0));
+      j0 = nir_fadd(b, j0, nir_channel(b, off, 1));
+   }
+   for (unsigned k = 0; k < 4; k++) {
+      int di = corner[k][0], dj = corner[k][1];
+      unsigned n = 0;
+
+      if (nir_tex_instr_has_explicit_tg4_offsets(tex)) {
+         /* textureGatherOffsets: each texel's own footprint, its (i0, j0) */
+         di = tex->tg4_offsets[k][0];
+         dj = tex->tg4_offsets[k][1];
+      }
+
+      nir_def *cx = nir_fdiv(b, nir_fadd_imm(b, i0, di + 0.5), nir_channel(b, size, 0));
+      nir_def *cy = nir_fdiv(b, nir_fadd_imm(b, j0, dj + 0.5), nir_channel(b, size, 1));
+      nir_def *comps[3] = { cx, cy, tex->is_array ? nir_channel(b, coord, 2) : NULL };
+      nir_tex_instr *s = nir_tex_instr_create(b->shader, tex->num_srcs + 1);
+
+      for (unsigned i = 0; i < tex->num_srcs; i++) {
+         if (tex->src[i].src_type == nir_tex_src_coord || tex->src[i].src_type == nir_tex_src_offset)
+            continue;
+         s->src[n].src_type = tex->src[i].src_type;
+         s->src[n++].src = nir_src_for_ssa(tex->src[i].src.ssa);
+      }
+      s->src[n].src_type = nir_tex_src_coord;
+      s->src[n++].src = nir_src_for_ssa(nir_vec(b, comps, tex->is_array ? 3 : 2));
+      s->src[n].src_type = nir_tex_src_lod;
+      s->src[n++].src = nir_src_for_ssa(nir_imm_float(b, 0.0f));
+      s->num_srcs = n;
+      s->op = nir_texop_txl;
+      s->sampler_dim = tex->sampler_dim;
+      s->is_array = tex->is_array;
+      s->is_shadow = tex->is_shadow;
+      s->coord_components = tex->is_array ? 3 : 2;
+      s->dest_type = tex->dest_type;
+      s->texture_index = tex->texture_index;
+      s->sampler_index = tex->sampler_index;
+      nir_def_init(&s->instr, &s->def, 4, tex->def.bit_size);
+      nir_builder_instr_insert(b, &s->instr);
+      texel[k] = nir_channel(b, &s->def, tex->is_shadow ? 0 : tex->component);
+   }
+   nir_def_replace(&tex->def, nir_vec(b, texel, 4));
+   return true;
+}
+
 static bool
 lower_txf(nir_builder *b, nir_tex_instr *tex, void *data)
 {
-   /*
-    * A four-sample texture reads as a 2D one of twice the size, each pixel's samples
-    * its 2x2 block with the index in Morton order, y in bit 0 (g9p_pack_image_view())
-    */
-   if (tex->op == nir_texop_txs && tex->sampler_dim == GLSL_SAMPLER_DIM_MS) {
-      b->cursor = nir_after_instr(&tex->instr);
-      nir_def *half = nir_ushr_imm(b, &tex->def, 1);
-
-      nir_def_rewrite_uses_after(&tex->def, half);
-      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
-      return true;
-   }
-   if (tex->op == nir_texop_txf_ms) {
-      const int coord_i = nir_tex_instr_src_index(tex, nir_tex_src_coord);
-      const int ms_i = nir_tex_instr_src_index(tex, nir_tex_src_ms_index);
-
-      if (coord_i < 0 || ms_i < 0)
-         return false;
-      b->cursor = nir_before_instr(&tex->instr);
-      nir_def *c = tex->src[coord_i].src.ssa, *s = tex->src[ms_i].src.ssa;
-      nir_def *x = nir_iadd(b, nir_ishl_imm(b, nir_channel(b, c, 0), 1), nir_ushr_imm(b, s, 1));
-      nir_def *y = nir_iadd(b, nir_ishl_imm(b, nir_channel(b, c, 1), 1), nir_iand_imm(b, s, 1));
-
-      nir_tex_instr_remove_src(tex, ms_i);
-      nir_src_rewrite(&tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src, nir_vec2(b, x, y));
-      tex->op = nir_texop_txf;
-      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
-   }
+   /* a multisampled texture's fetch and size: emit_txf_ms() and its state's own size */
    const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
    const unsigned n = tex->coord_components - tex->is_array;
@@ -5156,21 +5664,33 @@ lower_txf(nir_builder *b, nir_tex_instr *tex, void *data)
    b->cursor = nir_before_instr(&tex->instr);
    lod = li >= 0 ? tex->src[li].src.ssa : nir_imm_int(b, 0);
    size = nir_get_texture_size(b, tex);
-   coord = nir_i2f32(b, tex->src[ci].src.ssa);
+   /*
+    * Robust image access: a texel outside the level reads 0, where the
+    * sample would wrap or clamp to one inside (Zink bounds the level itself)
+    */
+   nir_def *icoord = tex->src[ci].src.ssa, *inside = nir_imm_true(b);
+   coord = nir_i2f32(b, icoord);
    for (unsigned c = 0; c < n; c++) {
       nir_def *level_size = nir_imax_imm(b, nir_ishr(b, nir_channel(b, size, c), lod), 1);
 
+      inside = nir_iand(b, inside, nir_ult(b, nir_channel(b, icoord, c), level_size));
       comps[c] = nir_fdiv(b, nir_fadd_imm(b, nir_channel(b, coord, c), 0.5),
                           nir_i2f32(b, level_size));
    }
-   if (tex->is_array)
+   if (tex->is_array) {
+      inside = nir_iand(b, inside, nir_ult(b, nir_channel(b, icoord, n), nir_channel(b, size, n)));
       comps[n] = nir_channel(b, coord, n);
+   }
    nir_src_rewrite(&tex->src[ci].src, nir_vec(b, comps, tex->coord_components));
    if (li >= 0)
       nir_src_rewrite(&tex->src[li].src, nir_i2f32(b, lod));
    else
       nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_imm_float(b, 0.0f));
    tex->op = nir_texop_txl;
+   b->cursor = nir_after_instr(&tex->instr);
+   nir_def *robust = nir_bcsel(b, inside, &tex->def, nir_imm_zero(b, tex->def.num_components,
+                                                                   tex->def.bit_size));
+   nir_def_rewrite_uses_after(&tex->def, robust);
    return true;
 }
 
@@ -5265,10 +5785,12 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
 
    /* texture2DProj */
    {
+      if (!out->a9)
+         NIR_PASS(_, nir, nir_shader_tex_pass, lower_tg4, nir_metadata_control_flow, NULL);
       const nir_lower_tex_options tex = {
          .lower_txp = ~0u,
          .lower_txs_lod = true,
-         .lower_txd = stage == MESA_SHADER_VERTEX,
+         .lower_txd = stage == MESA_SHADER_VERTEX || (stage == MESA_SHADER_COMPUTE && !out->a9),
          .lower_txd_cb = lower_txd_to_level,
          /* A9: 1D textures are 2D ones of height 1 (lower_image_1d()) */
          .lower_1d = out->a9,
@@ -5277,7 +5799,7 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
       NIR_PASS(_, nir, nir_lower_tex, &tex);
       if (out->a9)
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_image_1d, nir_metadata_control_flow, NULL);
-      if (stage == MESA_SHADER_VERTEX) {
+      if (stage == MESA_SHADER_VERTEX || (stage == MESA_SHADER_COMPUTE && !out->a9)) {
          /* after the gradients became levels above */
          const nir_lower_tex_options offsets = {
             .lower_offset_filter = vertex_compare_offset,
@@ -5298,6 +5820,12 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
       NIR_PASS(_, nir, nir_shader_instructions_pass, lower_half_packing, nir_metadata_control_flow,
                (void *)(uintptr_t)(out->a9 && stage == MESA_SHADER_COMPUTE));
    }
+   /*
+    * gl_PointSize in the advertised range: the hardware's size field is 9
+    * bits (measured: 512 drew nothing and 1000 drew 488 pixels wide)
+    */
+   if (stage == MESA_SHADER_VERTEX)
+      NIR_PASS(_, nir, nir_lower_point_size, PVR_POINT_SIZE_RANGE_MIN, PVR_POINT_SIZE_RANGE_MAX);
    /* integer division through floats: no such instruction (GLSL ES 1.00 int and ivec /) */
    {
       const nir_lower_idiv_options idiv = { .allow_fp16 = false };
@@ -5321,6 +5849,8 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
       optimize(nir);
    }
    if (stage == MESA_SHADER_FRAGMENT) {
+      /* the alignments the offsets prove: the dwords a computed offset can reach */
+      NIR_PASS(_, nir, nir_opt_load_store_update_alignments);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_dynamic_ubo_instr,
                nir_metadata_control_flow, NULL);
       optimize(nir);
@@ -5384,13 +5914,15 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
    ctx.c->w = ctx.c->initial_w;
    ctx.c->capacity = G9P_INITIAL_CODE_WORDS;
    ctx.c->fragment = stage == MESA_SHADER_FRAGMENT;
-   ctx.c->high_bank0 = stage == MESA_SHADER_COMPUTE && out->a9;
+   ctx.c->high_bank0 = stage == MESA_SHADER_COMPUTE && (out->a9 || g9p_bank1_cap);
    ctx.c->a9_stack = stage == MESA_SHADER_COMPUTE && out->a9;
    /* A9 compute: values in bank 1 up to the workgroup's limit, the mask stack after them; the rest in
     * bank-0 homes (g9p_a9_bank1_limit()) */
    if (stage == MESA_SHADER_COMPUTE && out->a9)
       ctx.value_cap = g9p_a9_bank1_limit(MAX2(out->local_size[0], 1) * MAX2(out->local_size[1], 1) *
                                          MAX2(out->local_size[2], 1)) - 1;
+   else if (stage == MESA_SHADER_COMPUTE && g9p_bank1_cap)
+      ctx.value_cap = g9p_bank1_cap - 1;
    ctx.reg = ralloc_array(mem_ctx, int8_t, impl->ssa_alloc * 4);
    ctx.uni = ralloc_array(mem_ctx, int16_t, impl->ssa_alloc * 4);
    memset(ctx.uni, -1, impl->ssa_alloc * 4 * sizeof(*ctx.uni));
@@ -5522,9 +6054,13 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
          ctx.reserve_st_low = true;
          continue;
       }
-      /* A9 compute parks values above its bank-1 limit in bank 0. */
-      if (!ctx.oom || (stage == MESA_SHADER_COMPUTE && !(out->a9)) ||
-          g9p_no_homes)
+      /*
+       * A9 compute parks values above its bank-1 limit in bank 0. A10 compute parks them
+       * above r31 as graphics code does: measured up to r95 (93 registers) at 64
+       * invocations. The pipeline refuses workgroups too large for the registers
+       * (g9p_compute_max_tasks()).
+       */
+      if (!ctx.oom || g9p_no_homes)
          return backend_failure(out, &ctx);
       stuck = ctx.oom_ip == last_oom_ip ? stuck + 1 : 0;
       last_oom_ip = ctx.oom_ip;
@@ -5790,6 +6326,403 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
    return true;
 }
 
+static nir_def *f32_to_half(nir_builder *b, nir_def *f);
+
+/*
+ * A storage image format whose channels are R, G, B, A in order, each
+ * 8, 16 or 32 bits wide: what the texel words of lower_storage_image() hold
+ */
+static const struct util_format_description *
+storage_format(enum pipe_format fmt)
+{
+   const struct util_format_description *desc = util_format_description(fmt);
+   const unsigned bits = desc ? util_format_get_blocksizebits(fmt) : 0;
+
+   if (!desc || desc->layout != UTIL_FORMAT_LAYOUT_PLAIN || (bits != 32 && bits != 64 && bits != 128))
+      return NULL;
+   for (unsigned i = 0; i < desc->nr_channels; i++) {
+      const struct util_format_channel_description *ch = &desc->channel[i];
+
+      if (desc->swizzle[i] != i || (ch->size != 8 && ch->size != 16 && ch->size != 32) ||
+          (ch->type == UTIL_FORMAT_TYPE_FLOAT && ch->size == 8))
+         return NULL;
+   }
+   return desc;
+}
+
+/*
+ * A texel's words from the shader's value, in 32-bit integer code (the
+ * backend has no 16-bit values, which nir_format_pack_rgba() would give):
+ * normalized channels rounded, integer channels clamped to their range
+ */
+static nir_def *
+storage_pack(nir_builder *b, const struct util_format_description *desc, nir_def *value)
+{
+   nir_def *word[4] = { NULL };
+
+   for (unsigned i = 0; i < desc->nr_channels; i++) {
+      const struct util_format_channel_description *ch = &desc->channel[i];
+      nir_def *v = nir_channel(b, value, i), *bits;
+      const unsigned n = ch->size;
+
+      if (ch->type == UTIL_FORMAT_TYPE_FLOAT) {
+         bits = n == 32 ? v : f32_to_half(b, v);
+      } else if (ch->normalized && ch->type == UTIL_FORMAT_TYPE_UNSIGNED) {
+         const float m = (float)BITFIELD_MASK(n);
+
+         bits = nir_f2u32(b, nir_ffloor(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_fsat(b, v), m), 0.5)));
+      } else if (ch->normalized) {
+         const float m = (float)BITFIELD_MASK(n - 1);
+         nir_def *c = nir_fmin(b, nir_fmax(b, v, nir_imm_float(b, -1.0f)), nir_imm_float(b, 1.0f));
+
+         bits = nir_f2i32(b, nir_fround_even(b, nir_fmul_imm(b, c, m)));
+      } else if (ch->type == UTIL_FORMAT_TYPE_UNSIGNED) {
+         bits = n == 32 ? v : nir_umin(b, v, nir_imm_int(b, BITFIELD_MASK(n)));
+      } else {
+         bits = n == 32 ? v
+                        : nir_imin(b, nir_imax(b, v, nir_imm_int(b, -(1 << (n - 1)))),
+                                   nir_imm_int(b, BITFIELD_MASK(n - 1)));
+      }
+      if (n < 32)
+         bits = nir_ishl_imm(b, nir_iand_imm(b, bits, BITFIELD_MASK(n)), ch->shift % 32);
+      word[ch->shift / 32] = word[ch->shift / 32] ? nir_ior(b, word[ch->shift / 32], bits) : bits;
+   }
+   for (unsigned i = 0; i < util_format_get_blocksizebits(desc->format) / 32; i++) {
+      if (!word[i])
+         word[i] = nir_imm_int(b, 0);
+   }
+   return nir_vec(b, word, util_format_get_blocksizebits(desc->format) / 32);
+}
+
+/* The shader's value of a texel's words: storage_pack() backwards, 0, 0, 0, 1 where missing */
+static nir_def *
+storage_unpack(nir_builder *b, const struct util_format_description *desc, nir_def *words)
+{
+   const bool is_int = desc->channel[0].type != UTIL_FORMAT_TYPE_FLOAT && !desc->channel[0].normalized;
+   nir_def *rgba[4];
+
+   for (unsigned i = 0; i < 4; i++) {
+      const struct util_format_channel_description *ch = &desc->channel[i];
+
+      if (i >= desc->nr_channels) {
+         rgba[i] = i == 3 ? (is_int ? nir_imm_int(b, 1) : nir_imm_float(b, 1.0f)) : nir_imm_int(b, 0);
+         continue;
+      }
+
+      const unsigned n = ch->size;
+      nir_def *w = nir_channel(b, words, ch->shift / 32);
+      nir_def *u = n == 32 ? w : nir_ubitfield_extract_imm(b, w, ch->shift % 32, n);
+      nir_def *sx = n == 32 ? w : nir_ibitfield_extract_imm(b, w, ch->shift % 32, n);
+
+      if (ch->type == UTIL_FORMAT_TYPE_FLOAT)
+         rgba[i] = n == 32 ? w : half_to_f32(b, u);
+      else if (ch->normalized && ch->type == UTIL_FORMAT_TYPE_UNSIGNED)
+         rgba[i] = nir_fmul_imm(b, nir_u2f32(b, u), 1.0f / BITFIELD_MASK(n));
+      else if (ch->normalized)
+         rgba[i] = nir_fmax(b, nir_fmul_imm(b, nir_i2f32(b, sx), 1.0f / BITFIELD_MASK(n - 1)),
+                            nir_imm_float(b, -1.0f));
+      else
+         rgba[i] = ch->type == UTIL_FORMAT_TYPE_UNSIGNED ? u : sx;
+   }
+   return nir_vec(b, rgba, 4);
+}
+
+/* The low 16 bits of @v spread to the even bits */
+static nir_def *
+spread_bits(nir_builder *b, nir_def *v)
+{
+   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 8)), 0x00ff00ff);
+   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 4)), 0x0f0f0f0f);
+   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 2)), 0x33333333);
+   return nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 1)), 0x55555555);
+}
+
+/*
+ * A10 compute storage images, as memory: each access reads the view's
+ * record from its descriptor (struct g9p_storage_image, at the slot of
+ * G9P_BINDING_DESCRIPTOR), then loads, stores or an atomic on the texel's
+ * raw words in the format the shader declares (storage_pack()).
+ * Outside the view a store or atomic is dropped and a load reads 0, as
+ * robust image access asks. @data: set when an access cannot be lowered.
+ */
+static bool
+lower_storage_image(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   bool *failed = data;
+
+   switch (in->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_size:
+   case nir_intrinsic_image_deref_samples:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+      break;
+   default:
+      return false;
+   }
+   nir_deref_instr *deref = nir_src_as_deref(in->src[0]);
+   unsigned element = 0;
+
+   if (deref && deref->deref_type == nir_deref_type_array) {
+      if (!nir_src_is_const(deref->arr.index)) {
+         *failed = true;
+         return false;
+      }
+      element = nir_src_as_uint(deref->arr.index);
+      deref = nir_deref_instr_parent(deref);
+   }
+   nir_variable *var = deref && deref->deref_type == nir_deref_type_var ? deref->var : NULL;
+
+   if (!var || var->data.binding >= BITFIELD_BIT(G9P_BINDING_ELEMENT_SHIFT)) {
+      *failed = true;
+      return false;
+   }
+   b->cursor = nir_before_instr(&in->instr);
+   if (in->intrinsic == nir_intrinsic_image_deref_samples) {
+      nir_def_replace(&in->def, nir_imm_int(b, 1));
+      return true;
+   }
+
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
+   const bool array = nir_intrinsic_image_array(in);
+   nir_def *rec = nir_vulkan_resource_index(b, 2, 32, nir_imm_int(b, element),
+                                            .desc_set = var->data.descriptor_set,
+                                            .binding = var->data.binding | G9P_BINDING_DESCRIPTOR,
+                                            .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+   nir_def *word[8];
+
+   /* as uniform loads, which rematerialize_loads() repeats where they are used */
+   for (unsigned i = 2; i < 8; i++)
+      word[i] = nir_load_ubo(b, 1, 32, rec, nir_imm_int(b, 4 * i), .align_mul = 4,
+                             .align_offset = 0, .range_base = 0,
+                             .range = sizeof(struct g9p_storage_image));
+
+   nir_def *tbits = word[2], *row_bytes = word[3], *stride = word[4];
+   nir_def *w = word[5], *h = word[6], *n = word[7];
+
+   if (in->intrinsic == nir_intrinsic_image_deref_size) {
+      nir_def *size[3];
+      unsigned k = 0;
+
+      size[k++] = w;
+      if (dim != GLSL_SAMPLER_DIM_1D)
+         size[k++] = h;
+      if (dim == GLSL_SAMPLER_DIM_3D || array)
+         size[k++] = dim == GLSL_SAMPLER_DIM_CUBE ? nir_udiv_imm(b, n, 6) : n;
+      while (k < in->def.num_components)
+         size[k++] = nir_imm_int(b, 1);
+      nir_def_replace(&in->def, nir_u2uN(b, nir_vec(b, size, in->def.num_components),
+                                         in->def.bit_size));
+      return true;
+   }
+
+   enum pipe_format fmt = nir_intrinsic_format(in);
+
+   if (fmt == PIPE_FORMAT_NONE)
+      fmt = var->data.image.format;
+   const struct util_format_description *desc =
+      fmt == PIPE_FORMAT_NONE ? NULL : storage_format(fmt);
+
+   if (!desc) {
+      *failed = true;
+      return false;
+   }
+   const unsigned bits = util_format_get_blocksizebits(fmt), words = bits / 32;
+
+   nir_def *c = in->src[1].ssa;
+   nir_def *x = nir_channel(b, c, 0);
+   nir_def *y = dim == GLSL_SAMPLER_DIM_1D ? nir_imm_int(b, 0) : nir_channel(b, c, 1);
+   /* layers (3D slices, cube faces): only when there are any, for fewer live values */
+   const bool layered = array || dim == GLSL_SAMPLER_DIM_3D || dim == GLSL_SAMPLER_DIM_CUBE;
+   nir_def *z = dim == GLSL_SAMPLER_DIM_1D && array ? nir_channel(b, c, 1) : nir_channel(b, c, 2);
+   nir_def *inside = nir_iand(b, nir_ult(b, x, w), nir_ult(b, y, h));
+
+   if (layered)
+      inside = nir_iand(b, inside, nir_ult(b, z, n));
+   nir_def *mask = nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), tbits), -1);
+   nir_def *col = nir_ior(b, nir_ishl_imm(b, spread_bits(b, nir_iand(b, x, mask)), 1),
+                          nir_ishl(b, nir_iand(b, x, nir_inot(b, mask)), tbits));
+   nir_def *row = nir_ior(b, spread_bits(b, nir_iand(b, y, mask)),
+                          nir_ishl(b, nir_iand(b, y, nir_inot(b, mask)), tbits));
+   nir_def *off = nir_iadd(b, nir_imul_imm(b, col, bits / 8), nir_imul(b, row, row_bytes));
+   nir_def *texels = nir_vulkan_resource_index(b, 2, 32, nir_imm_int(b, element),
+                                               .desc_set = var->data.descriptor_set,
+                                               .binding = var->data.binding,
+                                               .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+
+   if (layered)
+      off = nir_iadd(b, off, nir_imul(b, z, stride));
+   /* before the ifs: a phi must come first in the block after one */
+   nir_def *zero = nir_imm_int(b, 0);
+
+   if (in->intrinsic == nir_intrinsic_image_deref_atomic ||
+       in->intrinsic == nir_intrinsic_image_deref_atomic_swap) {
+      nir_def *r;
+
+      if (bits != 32 || in->def.bit_size != 32) {
+         *failed = true;
+         return false;
+      }
+      /*
+       * Outside the view, the first texel with an operand that changes
+       * nothing (the result is undefined there): no branch, whose phi would
+       * hold a register for the whole program. Exchange has none.
+       */
+      const nir_atomic_op op = nir_intrinsic_atomic_op(in);
+      nir_def *data = in->src[3].ssa, *keep;
+
+      switch (op) {
+      case nir_atomic_op_iadd: case nir_atomic_op_ior: case nir_atomic_op_ixor:
+      case nir_atomic_op_umax:
+         keep = nir_imm_int(b, 0);
+         break;
+      case nir_atomic_op_iand: case nir_atomic_op_umin:
+         keep = nir_imm_int(b, ~0);
+         break;
+      case nir_atomic_op_imin:
+         keep = nir_imm_int(b, INT32_MAX);
+         break;
+      case nir_atomic_op_imax:
+         keep = nir_imm_int(b, INT32_MIN);
+         break;
+      default:
+         keep = NULL;
+         break;
+      }
+      if (in->intrinsic == nir_intrinsic_image_deref_atomic_swap) {
+         /* storing the compared value back changes nothing */
+         r = nir_ssbo_atomic_swap(b, 32, texels, nir_bcsel(b, inside, off, zero), data,
+                                  nir_bcsel(b, inside, in->src[4].ssa, data), .atomic_op = op);
+      } else if (keep) {
+         r = nir_ssbo_atomic(b, 32, texels, nir_bcsel(b, inside, off, zero),
+                             nir_bcsel(b, inside, data, keep), .atomic_op = op);
+      } else {
+         nir_push_if(b, inside);
+         r = nir_ssbo_atomic(b, 32, texels, off, data, .atomic_op = op);
+         nir_pop_if(b, NULL);
+         r = nir_if_phi(b, r, zero);
+      }
+      nir_def_replace(&in->def, r);
+      return true;
+   }
+   if (in->intrinsic == nir_intrinsic_image_deref_store) {
+      nir_def *raw = storage_pack(b, desc, in->src[3].ssa);
+
+      nir_push_if(b, inside);
+      for (unsigned i = 0; i < words; i++)
+         nir_store_ssbo(b, nir_channel(b, raw, i), texels, nir_iadd_imm(b, off, 4 * i),
+                        .write_mask = 1, .align_mul = 4, .align_offset = 0);
+      nir_pop_if(b, NULL);
+      nir_instr_remove(&in->instr);
+      return true;
+   }
+
+   /*
+    * A load outside reads the first texel and gives 0: no branch, whose phis
+    * would hold registers for the whole program
+    */
+   nir_def *raw[4];
+
+   off = nir_bcsel(b, inside, off, zero);
+   for (unsigned i = 0; i < words; i++)
+      raw[i] = nir_bcsel(b, inside,
+                         nir_load_ssbo(b, 1, 32, texels, nir_iadd_imm(b, off, 4 * i),
+                                       .align_mul = 4, .align_offset = 0),
+                         zero);
+
+   nir_def *rgba = storage_unpack(b, desc, nir_vec(b, raw, words));
+
+   if (rgba->bit_size != in->def.bit_size)
+      rgba = nir_u2uN(b, rgba, in->def.bit_size);
+   nir_def_replace(&in->def, nir_trim_vector(b, rgba, in->def.num_components));
+   return true;
+}
+
+static bool a9_spill_shared(nir_builder *b, nir_intrinsic_instr *in, void *data);
+
+/*
+ * A workgroup barrier of a group of more than one task. The tasks of a group
+ * run apart, so the barrier the hardware does (a wait for memory) left
+ * eglcompute's sums through shared memory wrong from 128 invocations up. As
+ * the GLES driver did it, with coherent atomics on a word of the device's
+ * counters (G9P_BARRIER_COUNTERS): lane 0 of each task adds 1, whose low byte
+ * counts the tasks in. The last one adds 256 - tasks, which sets the count
+ * back to 0 and advances the generation above it, and the others wait for the
+ * generation to change. A task's lanes run in step, so they wait with their
+ * lane 0. One word, so that the barrier keeps few registers. Words by
+ * workgroup modulo G9P_BARRIER_SLOTS: so many groups are never resident at
+ * once.
+ */
+static bool
+lower_task_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const unsigned *tasks = data;
+
+   if (intr->intrinsic != nir_intrinsic_barrier ||
+       nir_intrinsic_execution_scope(intr) != SCOPE_WORKGROUP)
+      return false;
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *index = nir_vulkan_resource_index(b, 2, 32, nir_imm_int(b, 0),
+                                              .desc_set = G9P_BARRIER_COUNTERS, .binding = 0,
+                                              .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+   nir_def *lane0 = nir_ieq_imm(b, nir_iand_imm(b, nir_load_local_invocation_index(b), 31), 0);
+
+   nir_push_if(b, lane0);
+   {
+      nir_def *id = nir_load_workgroup_id(b);
+      nir_def *groups = nir_load_num_workgroups(b);
+      nir_def *flat = nir_iadd(b, nir_channel(b, id, 0),
+                               nir_imul(b, nir_channel(b, groups, 0),
+                                        nir_iadd(b, nir_channel(b, id, 1),
+                                                 nir_imul(b, nir_channel(b, groups, 1),
+                                                          nir_channel(b, id, 2)))));
+      nir_def *word = nir_ishl_imm(b, nir_iand_imm(b, flat, G9P_BARRIER_SLOTS - 1), 2);
+      nir_def *old = nir_ssbo_atomic(b, 32, index, word, nir_imm_int(b, 1),
+                                     .atomic_op = nir_atomic_op_iadd);
+
+      nir_push_if(b, nir_ieq_imm(b, nir_iand_imm(b, old, 0xff), *tasks - 1));
+      {
+         nir_ssbo_atomic(b, 32, index, word, nir_imm_int(b, 256 - *tasks),
+                         .atomic_op = nir_atomic_op_iadd);
+      }
+      nir_push_else(b, NULL);
+      {
+         nir_def *generation = nir_ushr_imm(b, old, 8);
+         nir_loop *loop = nir_push_loop(b);
+         {
+            nir_def *now = nir_ssbo_atomic(b, 32, index, word, nir_imm_int(b, 0),
+                                           .atomic_op = nir_atomic_op_iadd);
+
+            nir_break_if(b, nir_ine(b, nir_ushr_imm(b, now, 8), generation));
+         }
+         nir_pop_loop(b, loop);
+      }
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_if(b, NULL);
+   /* the memory the other tasks wrote before the barrier, after it */
+   nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_intrinsic_memory_modes(intr));
+   return true;
+}
+
+/*
+ * A10: the same with at most @bank1 registers in bank 1, the kernel record's register field;
+ * the values past them in bank 0, which the kick's DOUTU temps (out->num_regs) allocate.
+ * out->a9_bank1_regs: the bank-1 count.
+ */
+bool
+g9p_compile_compute_bank0(nir_shader *nir, struct g9p_shader *out, void *mem_ctx, unsigned bank1)
+{
+   bool ok;
+
+   g9p_bank1_cap = bank1;
+   ok = g9p_compile_compute(nir, out, mem_ctx);
+   g9p_bank1_cap = 0;
+   return ok;
+}
+
 bool
 g9p_compile_compute(nir_shader *nir, struct g9p_shader *out, void *mem_ctx)
 {
@@ -5799,7 +6732,48 @@ g9p_compile_compute(nir_shader *nir, struct g9p_shader *out, void *mem_ctx)
    };
 
    memset(out, 0, sizeof(*out));
-   lower_front(nir);
+   lower_front(nir, true);
+   {
+      bool failed = false;
+
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_storage_image, nir_metadata_none,
+               &failed);
+      if (failed)
+         return g9p_fail(out, "a storage image access without a format of RGBA channels of 8, 16 "
+                              "or 32 bits, or of an image array by a computed index");
+      NIR_PASS(_, nir, nir_opt_dce);
+      NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_image, NULL);
+   }
+   /*
+    * Atomics on shared variables: the A10 has none for its shared memory, so such a
+    * shader keeps its shared variables in memory, a region per workgroup, where the
+    * storage-buffer atomics work (a9_spill_shared(), as the A9's go past its size)
+    */
+   {
+      bool shared_atomics = false;
+
+      nir_foreach_function_impl (impl, nir)
+         nir_foreach_block (block, impl)
+            nir_foreach_instr (instr, block)
+               if (instr->type == nir_instr_type_intrinsic &&
+                   (nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_shared_atomic ||
+                    nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_shared_atomic_swap))
+                  shared_atomics = true;
+      if (shared_atomics && nir->info.shared_size) {
+         out->shared_spill_stride = ALIGN_POT(nir->info.shared_size, 64);
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, a9_spill_shared, nir_metadata_control_flow,
+                  &out->shared_spill_stride);
+         nir->info.shared_size = 0;
+      }
+   }
+   {
+      const unsigned threads = nir->info.workgroup_size[0] * nir->info.workgroup_size[1] *
+                               nir->info.workgroup_size[2];
+      unsigned tasks = DIV_ROUND_UP(threads, 32);
+
+      if (tasks > 1 && !getenv("G9P_NO_TASK_BARRIER"))
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_task_barrier, nir_metadata_none, &tasks);
+   }
    NIR_PASS(_, nir, nir_lower_compute_system_values, &csv);
    return compile_back(nir, out, MESA_SHADER_COMPUTE, NULL, 0, false, false, mem_ctx, false, false);
 }
@@ -6133,7 +7107,7 @@ g9p_compile_vertex(nir_shader *nir, const struct g9p_vertex_attrib *attribs,
    NIR_PASS(_, nir, nir_fixup_deref_modes);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_opt_dce);
-   lower_front(nir);
+   lower_front(nir, true);
    if (frag_coord_slot >= 0)
       add_frag_coord_output(nir, frag_coord_slot, point_coord);
    lower_io(nir);
@@ -6245,17 +7219,33 @@ discards_to_if(nir_shader *nir)
  * Discards left inside control flow (nested, or with more around them):
  * each sets a flag instead, and one discard_if on it ends the shader. The
  * shader runs on for such pixels, which only matters for side effects
- * (none in the shaders seen so far).
+ * (none in the shaders seen so far). A shader with more than one discard
+ * folds every one of them into the flag: two hardware discards in a shader
+ * kill pixels where neither condition holds (measured: an opaque,
+ * depth-tested draw whose shader had a uniform's discard and a texture's,
+ * neither taken, lost about 90% of its pixels in random tiles; either one
+ * alone drew every pixel).
  */
 static bool
 discards_to_flag(nir_shader *nir)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_variable *flag = NULL;
+   unsigned num_discards = 0;
    nir_builder b;
 
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             (nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_demote ||
+              nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_terminate ||
+              nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_demote_if ||
+              nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_terminate_if))
+            num_discards++;
+      }
+   }
    nir_foreach_block_safe(block, impl) {
-      if (block->cf_node.parent->type == nir_cf_node_function)
+      if (block->cf_node.parent->type == nir_cf_node_function && num_discards < 2)
          continue;
       nir_foreach_instr_safe(instr, block) {
          nir_intrinsic_instr *intr;
@@ -6306,8 +7296,8 @@ static bool
 discards_to_select(nir_shader *nir, bool zero)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   nir_intrinsic_instr *discards[16], *stores[8];
-   unsigned num_discards = 0, num_stores = 0;
+   nir_intrinsic_instr *discards[16], *stores[32], *writes[32];
+   unsigned num_discards = 0, num_stores = 0, num_writes = 0;
    nir_def *cond = NULL;
    nir_builder b;
 
@@ -6335,6 +7325,12 @@ discards_to_select(nir_shader *nir, bool zero)
                 intr->src[0].ssa->bit_size != 32)
                return nir_no_progress(impl);
             stores[num_stores++] = intr;
+            break;
+         case nir_intrinsic_store_ssbo:
+            /* a target past what a pixel holds (lower_overflow_target()) */
+            if (!top || num_writes == ARRAY_SIZE(writes))
+               return nir_no_progress(impl);
+            writes[num_writes++] = intr;
             break;
          default:
             break;
@@ -6375,6 +7371,15 @@ discards_to_select(nir_shader *nir, bool zero)
                        .src_type = nir_intrinsic_src_type(st),
                        .io_semantics = nir_intrinsic_io_semantics(st));
       nir_instr_remove(&st->instr);
+   }
+   /* a discarded pixel writes no memory either: those stores at the end, where it is kept */
+   if (num_writes) {
+      nir_push_if(&b, nir_inot(&b, cond));
+      for (unsigned i = 0; i < num_writes; i++) {
+         nir_instr_remove(&writes[i]->instr);
+         nir_builder_instr_insert(&b, &writes[i]->instr);
+      }
+      nir_pop_if(&b, NULL);
    }
    return nir_progress(true, impl, nir_metadata_none);
 }
@@ -6461,18 +7466,27 @@ lower_centroid(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
-/* Flat inputs, by varying: NIR's loads do not say */
+/*
+ * Flat and noperspective inputs, by varying: NIR's loads do not say (they are
+ * load_input, without a barycentric whose mode perspective() could read)
+ */
 static void
 find_flat_varyings(nir_shader *nir, struct g9p_shader *out)
 {
    nir_foreach_variable_with_modes(var, nir, nir_var_shader_in) {
-      if (var->data.interpolation != INTERP_MODE_FLAT || var->data.location < VARYING_SLOT_VAR0)
+      if ((var->data.interpolation != INTERP_MODE_FLAT &&
+           var->data.interpolation != INTERP_MODE_NOPERSPECTIVE) ||
+          var->data.location < VARYING_SLOT_VAR0)
          continue;
       const unsigned first = var->data.location - VARYING_SLOT_VAR0;
       const unsigned slots = glsl_count_attribute_slots(var->type, false);
 
-      for (unsigned i = first; i < MIN2(first + slots, G9P_MAX_VARYINGS); i++)
-         out->varying_flat[i] = true;
+      for (unsigned i = first; i < MIN2(first + slots, G9P_MAX_VARYINGS); i++) {
+         if (var->data.interpolation == INTERP_MODE_FLAT)
+            out->varying_flat[i] = true;
+         else
+            out->varying_linear[i] = true;
+      }
    }
 }
 
@@ -6489,8 +7503,8 @@ layer_id_zero(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 bool
 g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
                      const nir_lower_blend_options *blend, const struct g9p_coverage *coverage,
-                     const struct g9p_target targets[G9P_MAX_TARGETS], struct g9p_shader *out,
-                     void *mem_ctx)
+                     const struct g9p_target targets[G9P_MAX_TARGETS], bool zs_attachment,
+                     struct g9p_shader *out, void *mem_ctx)
 {
    /* Targets past what a pixel holds are no part of its output */
    struct g9p_target live[G9P_MAX_TARGETS];
@@ -6518,12 +7532,24 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
    out->output = targets[0].output;
    out->output_int = targets[0].integer;
    out->output_float = targets[0].is_float;
-   lower_front(nir);
+   lower_front(nir, false);
    NIR_PASS(_, nir, discards_to_if);
    NIR_PASS(_, nir, discards_to_flag);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_centroid, nir_metadata_control_flow, NULL);
    find_flat_varyings(nir, out);
-   lower_io(nir);
+   {
+      /* the colour outputs present: lower_io() makes a location the base */
+      int base[G9P_MAX_TARGETS] = { -1, -1, -1, -1 };
+
+      nir_foreach_shader_out_variable(var, nir) {
+         if (var->data.location >= FRAG_RESULT_DATA0 &&
+             var->data.location < FRAG_RESULT_DATA0 + G9P_MAX_TARGETS)
+            base[var->data.location - FRAG_RESULT_DATA0] = var->data.location;
+      }
+      lower_io(nir);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_subpass_load, nir_metadata_control_flow,
+               base);
+   }
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_overflow_target, nir_metadata_control_flow, (void *)targets);
    if (coverage)
       lower_coverage(nir, coverage);
@@ -6533,7 +7559,7 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
    out->native_blend = out->native_blend_kind != G9P_BLEND_NONE &&
                        out->output == G9P_OUTPUT_HALF2 &&
                        !out->output_float && !targets[1].present && !targets[2].present &&
-                       !targets[3].present && !getenv("G9P_NO_NATIVE_BLEND");
+                       !targets[3].present && !targets[0].rgb565 && !getenv("G9P_NO_NATIVE_BLEND");
    if (blend && !out->native_blend && getenv("G9P_PASSLOG")) {
       const nir_lower_blend_rt *rt = &blend->rt[0];
 
@@ -6548,9 +7574,19 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_blend_constant,
                nir_metadata_control_flow, NULL);
    }
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_rgb565_output, nir_metadata_control_flow,
+            (void *)targets);
    out->uses_fbfetch = nir->info.fs.uses_fbfetch_output || out->native_blend;
-   if (out->uses_fbfetch)
+   /*
+    * With a depth/stencil attachment the discards stay: a select keeps the
+    * tile's colour, but the pixel would still write its depth and stencil
+    * (our GLES 3 multi-target test: a blended draw's discarded pixels hid
+    * the later draws behind them). Such a shader runs as punch-through
+    * (punch_fbfetch), where the hardware discard works with tile reads.
+    */
+   if (out->uses_fbfetch && !zs_attachment)
       NIR_PASS(_, nir, discards_to_select, out->native_blend);
+   out->punch_fbfetch = out->uses_fbfetch && zs_attachment;
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_fb_fetch_instr, nir_metadata_control_flow,
             out);
    nir_shader *copy = nir_shader_clone(mem_ctx, nir);

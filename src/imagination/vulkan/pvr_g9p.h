@@ -56,6 +56,25 @@ struct pvr_g9p_draw {
    uint64_t index_addr;
    unsigned index_size;
    uint32_t count, instances, offset;
+   /* an indirect draw: its arguments (CPU), from @indirect_buffer; the index buffer's end */
+   const uint8_t *indirect;
+   struct pvr_buffer *indirect_buffer;
+   uint64_t index_end;
+};
+
+/*
+ * An indirect draw's INDEX_LIST, filled from its arguments when its job is
+ * submitted (pvr_arch_g9p_gfx.c): the A10's VDM is given the counts in its
+ * words
+ */
+struct g9p_indirect {
+   uint32_t *words;          /* INDEX_LIST's first word */
+   uint32_t *first_instance; /* the vertex shader's G9P_DRAW_PARAMS slot, or NULL */
+   const uint8_t *args;
+   struct pvr_buffer *buffer; /* where the arguments are, if the GPU may write them */
+   uint64_t index_addr, index_end;
+   unsigned index_size;
+   bool indexed;
 };
 
 #ifdef PVR_PER_ARCH
@@ -67,11 +86,31 @@ VkResult PVR_PER_ARCH(g9p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer,
 
 VkResult PVR_PER_ARCH(g9p_device_init)(struct pvr_device *device);
 
+/* The ZLS scratch plane's device address (pvr_arch_g9p.c), 0 if none */
+#define G9P_ZLS_SCRATCH_SIZE (16384u * 32u * 5u)
+uint64_t PVR_PER_ARCH(g9p_zls_scratch)(struct pvr_device *device);
+
+/*
+ * The end of the scratch plane: a slot per colour target, for a level the end
+ * of tile can't store to (g9p_job_init()). The levels past a chain's first
+ * level under 64 bytes, each under 64 bytes (four samples: 256).
+ */
+#define G9P_COLOUR_SCRATCH_SLOT 256u
+static inline uint64_t
+g9p_colour_scratch_slot(uint64_t scratch, unsigned t)
+{
+   return scratch + G9P_ZLS_SCRATCH_SIZE - G9P_COLOUR_SCRATCH_SLOT * (t + 1);
+}
+
 /* The CPU address of a device address in a bound buffer or image, or NULL */
 uint8_t *PVR_PER_ARCH(g9p_cpu_addr)(struct pvr_device *device, uint64_t addr);
 struct pvr_sub_cmd_gfx;
 void PVR_PER_ARCH(g9p_run_fills)(struct pvr_device *device, struct pvr_sub_cmd_gfx *sub_cmd);
 void PVR_PER_ARCH(g9p_device_finish)(struct pvr_device *device);
+
+/* Fill a render's indirect draws from their arguments; before its job is submitted */
+void PVR_PER_ARCH(g9p_patch_indirect_draws)(struct pvr_sub_cmd_gfx *sub_cmd);
+bool PVR_PER_ARCH(g9p_indirect_needs_wait)(const struct pvr_sub_cmd_gfx *sub_cmd);
 
 /* Copy a render's unaligned vertex bindings; before its job is submitted */
 void PVR_PER_ARCH(g9p_realign_vertex_bindings)(struct pvr_sub_cmd_gfx *sub_cmd);
@@ -84,7 +123,11 @@ VkResult PVR_PER_ARCH(g9p_compute_pipeline_compile)(
 
 VkResult PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
                                         struct pvr_sub_cmd_compute *sub_cmd,
-                                        const uint32_t group_count[static 3]);
+                                        const uint32_t group_count[static 3],
+                                        uint64_t indirect);
+/* The group counts of a compute job's indirect dispatches, from their arguments */
+void PVR_PER_ARCH(g9p_patch_indirect_dispatches)(struct pvr_sub_cmd_compute *sub_cmd);
+bool PVR_PER_ARCH(g9p_dispatch_indirect_needs_wait)(const struct pvr_sub_cmd_compute *sub_cmd);
 
 void PVR_PER_ARCH(g9p_end_pass)(struct pvr_cmd_buffer *cmd_buffer,
                                 struct pvr_sub_cmd_compute *sub_cmd);
@@ -116,6 +159,21 @@ struct g9p_view_kick {
 struct pvr_sub_cmd_gfx;
 VkResult PVR_PER_ARCH(g9p_build_view_streams)(struct pvr_cmd_buffer *cmd_buffer,
                                               struct pvr_sub_cmd_gfx *sub_cmd);
+
+/*
+ * A draw in a render of target groups: where its state-word pointers are in the
+ * control stream (each PPP_STATE's address word), and per group its state words
+ */
+#define G9P_DRAW_PPP_BLOCKS 12
+struct g9p_group_ppp {
+   struct pvr_bo *bo;
+   unsigned n;
+   uint32_t dword[G9P_DRAW_PPP_BLOCKS], offset[G9P_DRAW_PPP_BLOCKS], words[G9P_DRAW_PPP_BLOCKS];
+   uint64_t addr[4];
+};
+
+VkResult PVR_PER_ARCH(g9p_build_group_streams)(struct pvr_cmd_buffer *cmd_buffer,
+                                               struct pvr_sub_cmd_gfx *sub_cmd);
 
 /* The job streams with the Apple register block; return their length */
 uint32_t PVR_PER_ARCH(g9p_geom_stream)(const struct pvr_device *device,
@@ -168,7 +226,15 @@ void PVR_PER_ARCH(g9p_xfb_free)(struct pvr_cmd_buffer *cmd_buffer);
 
 struct pvr_image_view;
 void PVR_PER_ARCH(g9p_pack_image_view)(const struct pvr_image_view *iview, uint64_t words[2]);
+struct g9p_storage_image;
+void PVR_PER_ARCH(g9p_storage_image_record)(const struct pvr_image_view *iview,
+                                            struct g9p_storage_image *rec);
 uint64_t PVR_PER_ARCH(g9p_pack_sampler)(const VkSamplerCreateInfo *info);
+struct pvr_descriptor_state;
+void PVR_PER_ARCH(g9p_texture_words)(const struct pvr_descriptor_state *desc, unsigned set_idx,
+                                     unsigned binding, unsigned index, int sampler_set,
+                                     int sampler_binding, unsigned sampler_index,
+                                     uint32_t state[4], uint32_t sampler[2]);
 
 struct pvr_sub_cmd_transfer;
 struct vk_sync;
@@ -205,6 +271,7 @@ bool PVR_PER_ARCH(g9p_meta_upload)(struct pvr_cmd_buffer *cmd_buffer, const VkCo
 #   define pvr_arch_g9p_cmd_draw PVR_PER_ARCH(g9p_cmd_draw)
 #   define pvr_arch_g9p_job_init PVR_PER_ARCH(g9p_job_init)
 #   define pvr_arch_g9p_build_view_streams PVR_PER_ARCH(g9p_build_view_streams)
+#   define pvr_arch_g9p_build_group_streams PVR_PER_ARCH(g9p_build_group_streams)
 #   define pvr_arch_g9p_geom_stream PVR_PER_ARCH(g9p_geom_stream)
 #   define pvr_arch_g9p_frag_stream PVR_PER_ARCH(g9p_frag_stream)
 #   define pvr_arch_g9p_device_init PVR_PER_ARCH(g9p_device_init)
@@ -212,6 +279,8 @@ bool PVR_PER_ARCH(g9p_meta_upload)(struct pvr_cmd_buffer *cmd_buffer, const VkCo
 #   define pvr_arch_g9p_compute_pipeline_compile \
       PVR_PER_ARCH(g9p_compute_pipeline_compile)
 #   define pvr_arch_g9p_cmd_dispatch PVR_PER_ARCH(g9p_cmd_dispatch)
+#   define pvr_arch_g9p_patch_indirect_dispatches PVR_PER_ARCH(g9p_patch_indirect_dispatches)
+#   define pvr_arch_g9p_dispatch_indirect_needs_wait PVR_PER_ARCH(g9p_dispatch_indirect_needs_wait)
 #   define pvr_arch_g9p_end_pass PVR_PER_ARCH(g9p_end_pass)
 
 #endif /* PVR_PER_ARCH */

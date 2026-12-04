@@ -89,6 +89,7 @@
 #include "vk_pipeline_layout.h"
 #include "vk_synchronization.h"
 #include "pvr_g9p.h"
+#include "g9p_compile.h"
 #include "vk_util.h"
 
 #define G5P_UPLOAD_BLOCK_SIZE (64u * 1024u)
@@ -219,8 +220,10 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
 
          util_dynarray_fini(&sub_cmd->gfx.sec_query_indices);
          util_dynarray_fini(&sub_cmd->gfx.g9p_realigns);
+         util_dynarray_fini(&sub_cmd->gfx.g9p_indirects);
          util_dynarray_fini(&sub_cmd->gfx.g9p_fills);
          util_dynarray_fini(&sub_cmd->gfx.g9p_view_kicks);
+         util_dynarray_fini(&sub_cmd->gfx.g9p_group_ppps);
          util_dynarray_foreach (&sub_cmd->gfx.g9p_view_bos, struct pvr_bo *, bo)
             pvr_bo_free(cmd_buffer->device, *bo);
          util_dynarray_fini(&sub_cmd->gfx.g9p_view_bos);
@@ -240,6 +243,7 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
 
       case PVR_SUB_CMD_TYPE_COMPUTE:
       case PVR_SUB_CMD_TYPE_QUERY:
+         util_dynarray_fini(&sub_cmd->compute.g9p_indirects);
          vk_free(&cmd_buffer->vk.pool->alloc, sub_cmd->compute.g9p_query);
          for (struct pvr_g5p_dispatch_log *l = sub_cmd->compute.g5p_log_first, *next; l; l = next) {
             next = l->next;
@@ -1479,6 +1483,14 @@ static bool pvr_sub_cmd_gfx_requires_ds_subtile_alignment(
 
    rogue_get_zls_tile_size_xy(dev_info, &zls_tile_size_x, &zls_tile_size_y);
    PVR_G5P_HOOK(ds_subtile_alignment, dev_info)
+   /*
+    * G9P: the ZLS's surface is the attachment's level and layer, sized for
+    * the ZLS (g9p_ds_addr(), g9p_zls_pixels(), pvr_image.c). The
+    * tile-rounded buffer would be copied by CPU transfers, which cannot
+    * reach the general heap.
+    */
+   if (PVR_HAS_FEATURE(dev_info, apple_g9p))
+      return false;
    if (ds_plane->physical_extent.width >= zls_tile_size_x &&
        ds_plane->physical_extent.height >= zls_tile_size_y) {
       return false;
@@ -1501,6 +1513,124 @@ static bool pvr_sub_cmd_gfx_requires_ds_subtile_alignment(
    }
 
    return true;
+}
+
+/*
+ * G9P: a D32F_S8 level of a chain with a side under 32 pixels. Its stencil
+ * plane takes ZLS_PIXELS aligned to 32 (g9p_zls_pixels()), which would
+ * store whole tiles past the level, so the render loads and stores a
+ * scratch plane of whole tiles instead (as iOS), copied in before it when
+ * it loads and back after it when it stores, by CPU transfers serialized
+ * with the fragment jobs, so renders take the scratch plane one at a time.
+ */
+static VkResult
+g9p_ds_scratch(struct pvr_cmd_buffer *const cmd_buffer, struct pvr_sub_cmd_gfx *const gfx_sub_cmd)
+{
+   struct pvr_sub_cmd *const prev_sub_cmd = container_of(gfx_sub_cmd, struct pvr_sub_cmd, gfx);
+   struct pvr_ds_attachment *const ds = &gfx_sub_cmd->job.ds;
+   const struct pvr_image *const image = pvr_image_view_get_image(ds->iview);
+   const struct pvr_image_plane *const plane = pvr_single_plane_const(image);
+   const uint32_t level = ds->iview->vk.base_mip_level;
+   const uint32_t layer = ds->iview->vk.base_array_layer;
+   const uint32_t pw = u_minify(plane->physical_extent.width, level);
+   const uint32_t ph = u_minify(plane->physical_extent.height, level);
+   const uint32_t sbw = MAX2(pw, 32), sbh = MAX2(ph, 32);
+   const uint64_t stencil = (uint64_t)sbw * sbh * 4;
+   VkResult result;
+
+   ds->g9p_scratch = 0;
+   if (image->vk.format != VK_FORMAT_D32_SFLOAT_S8_UINT || image->vk.mip_levels == 1 ||
+       (pw >= 32 && ph >= 32) || !pvr_ds_attachment_requires_zls(ds))
+      return VK_SUCCESS;
+
+   const uint64_t scratch = PVR_PER_ARCH(g9p_zls_scratch)(cmd_buffer->device);
+
+   if (!scratch || stencil + (uint64_t)sbw * sbh > G9P_ZLS_SCRATCH_SIZE)
+      return g9p_feature_error(cmd_buffer, "G9P: no scratch plane for a %ux%u stencil level", pw, ph);
+
+   if (ds->load.d || ds->load.s) {
+      struct pvr_sub_cmd *new_sub_cmd;
+
+      cmd_buffer->state.current_sub_cmd = NULL;
+      result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_TRANSFER);
+      if (result != VK_SUCCESS)
+         return result;
+      new_sub_cmd = cmd_buffer->state.current_sub_cmd;
+      result = pvr_g9p_ds_scratch_transfer(cmd_buffer, image, level, layer, scratch, sbw, sbh,
+                                           stencil, true);
+      if (result != VK_SUCCESS)
+         return result;
+      new_sub_cmd->transfer.serialize_with_frag = true;
+      result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+      if (result != VK_SUCCESS)
+         return result;
+      /* before the render (list_move_to() places it after the entry given) */
+      list_move_to(&new_sub_cmd->link, prev_sub_cmd->link.prev);
+      cmd_buffer->state.current_sub_cmd = prev_sub_cmd;
+   }
+   if (ds->store.d || ds->store.s) {
+      cmd_buffer->state.current_sub_cmd = NULL;
+      result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_TRANSFER);
+      if (result != VK_SUCCESS)
+         return result;
+      result = pvr_g9p_ds_scratch_transfer(cmd_buffer, image, level, layer, scratch, sbw, sbh,
+                                           stencil, false);
+      if (result != VK_SUCCESS)
+         return result;
+      /* after the render's fragment job */
+      cmd_buffer->state.current_sub_cmd->transfer.serialize_with_frag = true;
+      result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+      if (result != VK_SUCCESS)
+         return result;
+      cmd_buffer->state.current_sub_cmd = prev_sub_cmd;
+   }
+   ds->g9p_scratch = scratch;
+   ds->g9p_scratch_stencil = stencil;
+   return VK_SUCCESS;
+}
+
+/*
+ * G9P: the colour targets that store to a scratch slot (g9p_eot_addr()): the
+ * level copied in before the render, so that its tiles left unrendered keep
+ * it, and back after it, by CPU transfers serialized with the fragment jobs
+ * as g9p_ds_scratch()'s are.
+ */
+static VkResult
+g9p_colour_scratch(struct pvr_cmd_buffer *const cmd_buffer, struct pvr_sub_cmd_gfx *const gfx_sub_cmd,
+                   const struct pvr_render_pass_info *info,
+                   const struct pvr_renderpass_hwsetup_render *hw_render)
+{
+   struct pvr_sub_cmd *const prev_sub_cmd = container_of(gfx_sub_cmd, struct pvr_sub_cmd, gfx);
+   const uint64_t scratch = PVR_PER_ARCH(g9p_zls_scratch)(cmd_buffer->device);
+   VkResult result;
+
+   for (unsigned before = 0; before < 2; before++) {
+      cmd_buffer->state.current_sub_cmd = NULL;
+      result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_TRANSFER);
+      if (result != VK_SUCCESS)
+         return result;
+      struct pvr_sub_cmd *const new_sub_cmd = cmd_buffer->state.current_sub_cmd;
+
+      u_foreach_bit (t, gfx_sub_cmd->job.g9p.colour_scratch) {
+         const struct pvr_image_view *iview = info->attachments[hw_render->eot_surfaces[t].attachment_idx];
+
+         result = pvr_g9p_colour_scratch_transfer(cmd_buffer, pvr_image_view_get_image(iview),
+                                                  iview->vk.base_mip_level,
+                                                  iview->vk.base_array_layer,
+                                                  g9p_colour_scratch_slot(scratch, t), before);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+      new_sub_cmd->transfer.serialize_with_frag = true;
+      result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+      if (result != VK_SUCCESS)
+         return result;
+      /* the copy in before the render (list_move_to() places it after the entry given) */
+      if (before)
+         list_move_to(&new_sub_cmd->link, prev_sub_cmd->link.prev);
+   }
+   cmd_buffer->state.current_sub_cmd = prev_sub_cmd;
+   return VK_SUCCESS;
 }
 
 static VkResult
@@ -2461,11 +2591,21 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
             if (result != VK_SUCCESS)
                return result;
          }
+         if (PVR_HAS_FEATURE(dev_info, apple_g9p)) {
+            result = g9p_ds_scratch(cmd_buffer, sub_cmd);
+            if (result != VK_SUCCESS)
+               return result;
+         }
       }
    } else {
       job->has_depth_attachment = false;
       job->has_stencil_attachment = false;
       job->ds_clear_value = default_ds_clear_value;
+   }
+   if (PVR_HAS_FEATURE(dev_info, apple_g9p) && job->g9p.colour_scratch) {
+      result = g9p_colour_scratch(cmd_buffer, sub_cmd, render_pass_info, hw_render);
+      if (result != VK_SUCCESS)
+         return result;
    }
 
    if (hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED) {
@@ -3075,6 +3215,8 @@ VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
       /* G9P: per-view copies of the stream instead (Rogue's PDS program is not G9P's) */
       if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p)) {
          result = pvr_arch_g9p_build_view_streams(cmd_buffer, gfx_sub_cmd);
+         if (result == VK_SUCCESS)
+            result = pvr_arch_g9p_build_group_streams(cmd_buffer, gfx_sub_cmd);
          if (result != VK_SUCCESS)
             return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
       } else if (gfx_sub_cmd->view_index_wanted) {
@@ -3433,8 +3575,11 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
 
       sub_cmd->gfx.sec_query_indices = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.g9p_realigns = UTIL_DYNARRAY_INIT;
+      sub_cmd->gfx.g9p_indirects = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.g9p_fills = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.g9p_view_kicks = UTIL_DYNARRAY_INIT;
+      sub_cmd->gfx.g9p_group_ppps = UTIL_DYNARRAY_INIT;
+      memset(sub_cmd->gfx.g9p_group_stream, 0, sizeof(sub_cmd->gfx.g9p_group_stream));
       sub_cmd->gfx.g9p_view_bos = UTIL_DYNARRAY_INIT;
       memset(sub_cmd->gfx.g9p_view_stream, 0, sizeof(sub_cmd->gfx.g9p_view_stream));
       sub_cmd->gfx.unbound_deferred_clears = UTIL_DYNARRAY_INIT;
@@ -3445,6 +3590,7 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
       pvr_csb_init(device,
                    PVR_CMD_STREAM_TYPE_COMPUTE,
                    &sub_cmd->compute.control_stream);
+      sub_cmd->compute.g9p_indirects = UTIL_DYNARRAY_INIT;
       break;
 
    case PVR_SUB_CMD_TYPE_TRANSFER:
@@ -4905,6 +5051,25 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
 
    dr_info->color_attachment_count = pRenderingInfo->colorAttachmentCount;
 
+   /*
+    * G9P: an end of tile stores at most four surfaces (G9P_MAX_TARGETS, the image state
+    * blocks its emits reach). Targets and resolves past that: the resolves by transfer,
+    * after the render.
+    */
+   bool g9p_transfer_resolves = false;
+
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p)) {
+      unsigned surfaces = 0;
+
+      for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
+         const VkRenderingAttachmentInfo *a = &pRenderingInfo->pColorAttachments[i];
+
+         if (a->imageView != VK_NULL_HANDLE)
+            surfaces += 1 + (a->resolveMode && a->resolveImageView != VK_NULL_HANDLE);
+      }
+      g9p_transfer_resolves = surfaces > G9P_MAX_TARGETS;
+   }
+
    if (dr_info->color_attachment_count) {
       const uint32_t size =
          sizeof(*dr_info->color_attachments) * dr_info->color_attachment_count;
@@ -4981,6 +5146,8 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
          image->vk.samples,
          attachment_info->resolveMode);
       PVR_G5P_HOOK(msaa_pbe_resolve, &cmd_buffer->device->pdevice->dev_info, attachment, iview->vk.view_format, image->vk.samples, attachment_info->resolveMode)
+      if (g9p_transfer_resolves)
+         attachment->is_pbe_downscalable = false;
       dr_info->color_attachments[i].index_color = cur_attach_idx;
       dr_info->hw_render.sample_count =
          MAX2(dr_info->hw_render.sample_count, attachment->sample_count);
@@ -5882,6 +6049,21 @@ static bool g9p_merge_compatible(const struct pvr_cmd_buffer *cmd_buffer, const 
        info->layerCount != state->g9p_merge.layers || info->viewMask != state->g9p_merge.view_mask ||
        info->colorAttachmentCount > state->g9p_merge.color_count)
       return false;
+   /*
+    * Every colour attachment of the open render in the new one too: draws of a
+    * render without it ran in the open render and wrote it (eglcoverage's draw
+    * into a framebuffer with the depth buffer alone, after a clear of colour
+    * and depth: the clear's render took the draw, which coloured the target)
+    */
+   for (uint32_t i = 0; i < state->g9p_merge.color_count; i++) {
+      if (!state->g9p_merge.color[i].image)
+         continue;
+      if (i >= info->colorAttachmentCount)
+         return false;
+      g9p_merge_attachment(&info->pColorAttachments[i], &image, &level, &layer);
+      if (!image)
+         return false;
+   }
    for (uint32_t i = 0; i < info->colorAttachmentCount; i++) {
       const VkRenderingAttachmentInfo *a = &info->pColorAttachments[i];
 
@@ -7657,8 +7839,8 @@ static void pvr_cmd_dispatch(
       return;
    PVR_G5P_HOOK(compute_dispatch)
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
-      /* Indirect dispatches and base groups are not supported yet */
-      result = pvr_arch_g9p_cmd_dispatch(cmd_buffer, sub_cmd, workgroup_size);
+      /* base groups are not supported yet */
+      result = pvr_arch_g9p_cmd_dispatch(cmd_buffer, sub_cmd, workgroup_size, indirect_addr.addr);
       if (result != VK_SUCCESS)
          pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
       goto end_cmd_dispatch;
@@ -10360,15 +10542,26 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
          return;
 
       const unsigned size = vk_index_type_to_bytes(state->index_buffer_binding.type);
+      /*
+       * Robust buffer access: only the indices inside the buffer are drawn.
+       * The VDM reads every index it is given, and far past the buffer that
+       * faults the GPU.
+       */
+      const uint64_t in_buffer = (state->index_buffer_binding.buffer->vk.size -
+                                  state->index_buffer_binding.offset) / size;
+      const uint32_t count = firstIndex < in_buffer ? MIN2(indexCount, in_buffer - firstIndex) : 0;
       const struct pvr_g9p_draw draw = {
          .indexed = true,
          .index_addr = state->index_buffer_binding.buffer->dev_addr.addr +
                        state->index_buffer_binding.offset + (uint64_t)firstIndex * size,
          .index_size = size,
-         .count = indexCount,
+         .count = count,
          .instances = instanceCount,
          .offset = vertexOffset,
       };
+
+      if (!count)
+         goto end_cmd_draw_indexed;
 
       /* the vertex shader's G9P_DRAW_PARAMS slot */
       state->draw_state.base_instance = firstInstance;
@@ -10409,6 +10602,56 @@ end_cmd_draw_indexed:
    PVR_TRACE_END_DRAW(cmd_buffer);
 }
 
+/*
+ * G9P: indirect draws, each recorded with its words filled from its
+ * arguments when the job is submitted (g9p_patch_indirect_draws()): the
+ * arguments are read by the CPU, which waits first for a GPU job that may
+ * have written them
+ */
+static void
+g9p_draw_indirect(struct pvr_cmd_buffer *cmd_buffer, struct pvr_buffer *buffer,
+                  VkDeviceSize offset, uint32_t count, uint32_t stride, bool indexed)
+{
+   struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   const unsigned size = indexed ? sizeof(VkDrawIndexedIndirectCommand)
+                                 : sizeof(VkDrawIndirectCommand);
+   VkResult result;
+
+   if (!state->gfx_pipeline || !count)
+      return;
+   result = pvr_flush_push_descriptors(cmd_buffer, &state->gfx_desc_state);
+   for (uint32_t i = 0; i < count && result == VK_SUCCESS; i++) {
+      const uint64_t at = offset + (uint64_t)i * stride;
+      const uint8_t *args =
+         at + size <= buffer->vk.size
+            ? PVR_PER_ARCH(g9p_cpu_addr)(cmd_buffer->device, buffer->dev_addr.addr + at)
+            : NULL;
+      struct pvr_g9p_draw draw = {
+         .indexed = indexed,
+         .count = 1,
+         .instances = 1,
+         .indirect = args,
+         .indirect_buffer = buffer,
+      };
+
+      if (!args) {
+         result = g9p_feature_error(cmd_buffer, "G9P: indirect draw arguments the CPU cannot read");
+         break;
+      }
+      if (indexed) {
+         const struct pvr_buffer *ib = state->index_buffer_binding.buffer;
+
+         draw.index_size = vk_index_type_to_bytes(state->index_buffer_binding.type);
+         draw.index_addr = ib->dev_addr.addr + state->index_buffer_binding.offset;
+         draw.index_end = ib->dev_addr.addr + ib->vk.size;
+      }
+      state->draw_state.base_instance = 0;
+      result = pvr_arch_g9p_cmd_draw(cmd_buffer, &draw);
+   }
+   if (result != VK_SUCCESS)
+      vk_command_buffer_set_error(&cmd_buffer->vk, result);
+}
+
 void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
                                           VkBuffer _buffer,
                                           VkDeviceSize offset,
@@ -10434,6 +10677,10 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDEXED_INDIRECT);
    PVR_G5P_HOOK(g5p_indexed_indirect)
+   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
+      g9p_draw_indirect(cmd_buffer, buffer, offset, drawCount, stride, true);
+      goto end_cmd_draw_indexed_indirect;
+   }
    pvr_update_draw_state(state, &draw_state);
 
    result = pvr_validate_draw_state(cmd_buffer);
@@ -10481,6 +10728,10 @@ void PVR_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer,
 
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDIRECT);
    PVR_G5P_HOOK(g5p_indirect)
+   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
+      g9p_draw_indirect(cmd_buffer, buffer, offset, drawCount, stride, false);
+      goto end_cmd_draw_indirect;
+   }
    pvr_update_draw_state(state, &draw_state);
 
    result = pvr_validate_draw_state(cmd_buffer);
@@ -11633,6 +11884,14 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
          if (!render_pass)
             break;
 
+         /*
+          * G9P: a fragment shader's tile reads see the draws before it in
+          * order (lower_subpass_load()); Rogue's transparent object is not an
+          * A10 draw
+          */
+         if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p))
+            break;
+
          assert(current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS);
 
          /* Flush all fragment work up to this point. */
@@ -11657,6 +11916,18 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
           *     anything new.
           */
          PVR_G5P_HOOK(compute_barrier)
+         /*
+          * G9P: Rogue's data fence and fence kernel crash the A10's firmware
+          * (two dispatches with a barrier between them in one job): the job
+          * ends here, and the next dispatch starts one after it
+          */
+         if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
+            VkResult result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+
+            if (result != VK_SUCCESS)
+               pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+            break;
+         }
          /* Issue Data Fence, Wait for Data Fence (IDFWDF) makes the PDS wait
           * for data.
           */

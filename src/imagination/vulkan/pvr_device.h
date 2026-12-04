@@ -119,6 +119,9 @@ struct pvr_device {
          /* load op: the old target sampled at the pixel position, and its kick */
          struct pvr_suballoc_bo *load_usc[G9P_OUTPUT_COUNT];
          struct pvr_pds_upload load_kick[G9P_OUTPUT_COUNT];
+         /* the same at 2, 4 and 8 samples, each sample its own (g9p_ms_load_coords()) */
+         struct pvr_suballoc_bo *load_ms_usc[3][G9P_OUTPUT_COUNT];
+         struct pvr_pds_upload load_ms_kick[3][G9P_OUTPUT_COUNT];
          /* depth/stencil clear draws: the tile's colour unchanged, and its kick */
          struct pvr_suballoc_bo *keep_usc[G9P_OUTPUT_COUNT];
          struct pvr_pds_upload keep_kick[G9P_OUTPUT_COUNT];
@@ -155,6 +158,24 @@ struct pvr_device {
        * free list (pvr_arch_render_target_dataset_create())
        */
       struct pvr_free_list *free_list;
+      /*
+       * A stencil level under a tile's 32 pixels renders here, in whole tiles
+       * (g9p_ds_scratch()): allocated at its first use, CPU-mapped, its vma in
+       * g9p_vmas for the CPU transfers in and out
+       */
+      struct {
+         simple_mtx_t lock;
+         struct pvr_bo *bo;
+      } zls_scratch;
+      /*
+       * The counters of compute barriers across tasks (G9P_BARRIER_COUNTERS):
+       * allocated zeroed at the first such pipeline, each count back at 0
+       * after its barrier
+       */
+      struct {
+         simple_mtx_t lock;
+         struct pvr_bo *bo;
+      } barriers;
    } g9p;
 
    /* Compute shaders for queries. */

@@ -636,6 +636,10 @@ static bool pvr_physical_device_get_properties(
 
    UNUSED const uint32_t max_sample_bits = ((max_multisample << 1) - 1);
 
+   /* the A10 renders 2, 4 and 8 samples a pixel (its kernel's TE_AA 1, 5, 7), the others 4 */
+   const VkSampleCountFlags sample_counts =
+      PVR_HAS_FEATURE(dev_info, apple_g9p) ? max_sample_bits : VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+
    UNUSED const uint32_t max_user_vertex_components =
       pvr_get_max_user_vertex_output_components(dev_info);
 
@@ -760,11 +764,16 @@ static bool pvr_physical_device_get_properties(
       /* G5P: 256 (AGXMetalA9: 512 per threadgroup, maxThreadsPerThreadgroup; Rogue's CDM: 32 lanes x 16
        * tasks per USC). Barriers above 32 lanes are Apple's software barrier (g5p_barrier.h); a pipeline whose
        * temporaries cannot keep every task of a barriered workgroup resident is refused at creation
-       * (pvr_arch_g5p_compute.c). */
-      .maxComputeWorkGroupInvocations = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 256U : 128U,
+       * (pvr_arch_g5p_compute.c). G9P: 512, 16 tasks with 16 registers each in bank 1 and the rest
+       * in bank 0 (pvr_arch_g9p.c). */
+      .maxComputeWorkGroupInvocations =
+         PVR_HAS_FEATURE(dev_info, apple_g9p) ? 512U :
+         PVR_HAS_FEATURE(dev_info, apple_g5p) ? 256U : 128U,
       .maxComputeWorkGroupSize = {
-        [0] = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 256U : 128U,
-        [1] = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 256U : 128U,
+        [0] = PVR_HAS_FEATURE(dev_info, apple_g9p) ? 512U :
+              PVR_HAS_FEATURE(dev_info, apple_g5p) ? 256U : 128U,
+        [1] = PVR_HAS_FEATURE(dev_info, apple_g9p) ? 512U :
+              PVR_HAS_FEATURE(dev_info, apple_g5p) ? 256U : 128U,
         [2] = 64U,
       },
 
@@ -808,15 +817,15 @@ static bool pvr_physical_device_get_properties(
       .maxFramebufferLayers = 256U,
 
       /* Note: update nir_shader_compiler_options.max_samples when changing this. */
-      .framebufferColorSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
-      .framebufferDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
-      .framebufferStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
-      .framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
+      .framebufferColorSampleCounts = sample_counts,
+      .framebufferDepthSampleCounts = sample_counts,
+      .framebufferStencilSampleCounts = sample_counts,
+      .framebufferNoAttachmentsSampleCounts = sample_counts,
       .maxColorAttachments = PVR_HAS_FEATURE(dev_info, apple_g5p) ? 8U : 4U, /* G5P: 5..8 compact UNORM8 targets (pvr_g5p_mrt.h) */
-      .sampledImageColorSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
-      .sampledImageIntegerSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
-      .sampledImageDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
-      .sampledImageStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
+      .sampledImageColorSampleCounts = sample_counts,
+      .sampledImageIntegerSampleCounts = sample_counts,
+      .sampledImageDepthSampleCounts = sample_counts,
+      .sampledImageStencilSampleCounts = sample_counts,
       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT, /* Requires shaderStorageImageMultisample */
       .maxSampleMaskWords = 1U,
       .timestampComputeAndGraphics = false,
@@ -883,8 +892,7 @@ static bool pvr_physical_device_get_properties(
       .maxDescriptorSetUpdateAfterBindInputAttachments = 0,
       .filterMinmaxSingleComponentFormats = false,
       .filterMinmaxImageComponentMapping = false,
-      .framebufferIntegerColorSampleCounts =
-         VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
+      .framebufferIntegerColorSampleCounts = sample_counts,
 
       /* Vulkan 1.0 / VK_KHR_maintenance2 */
       .pointClippingBehavior =
@@ -1318,6 +1326,23 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       supported_extensions.EXT_color_write_enable = false;
    pvr_physical_device_get_supported_features(&pdevice->dev_info,
                                               &supported_features);
+   /*
+    * G9P: a texel fetch outside its level reads 0 (lower_txf()), and a
+    * storage image access outside the view reads 0 or is dropped
+    * (lower_storage_image()), so image accesses are robust. With robust
+    * buffer access, Zink then offers GL_KHR_robustness.
+    */
+   if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p)) {
+      supported_extensions.EXT_image_robustness = true;
+      supported_features.robustImageAccess = true;
+      /*
+       * G9P: a subpass load reads the colour attachment from the tile, as
+       * blending does (lower_subpass_load()), in the order the draws were
+       * given, so Zink offers framebuffer fetch and advanced blending
+       */
+      supported_extensions.KHR_dynamic_rendering_local_read = true;
+      supported_features.dynamicRenderingLocalRead = true;
+   }
    if (!pvr_physical_device_get_properties(pdevice, &supported_properties)) {
       result = vk_errorf(instance,
                          VK_ERROR_INITIALIZATION_FAILED,

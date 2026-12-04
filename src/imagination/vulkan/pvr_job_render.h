@@ -122,6 +122,13 @@ struct pvr_render_job {
       const struct pvr_image_view *iview;
 
       bool has_alignment_transfers;
+
+      /*
+       * G9P: the ZLS's surface instead of the level, a scratch plane of whole
+       * 32-pixel tiles (g9p_ds_scratch()), and its stencil plane's offset; 0
+       * for none
+       */
+      uint64_t g9p_scratch, g9p_scratch_stencil;
    } ds;
 
    VkClearDepthStencilValue ds_clear_value;
@@ -145,7 +152,7 @@ struct pvr_render_job {
    #define G9P_LOAD_OP_NONE (-1)
 
 /* Apple G9P (pvr_arch_g9p_gfx.c): what the kernel's Apple register block takes */
-   struct {
+   struct pvr_g9p_job {
       bool enabled;
       /* end-of-tile PDS code; its data is the view's pds_pixel_event_data_offset */
       uint32_t eot_code;
@@ -168,11 +175,28 @@ struct pvr_render_job {
       /* the background loads the target (load op load) */
       bool load;
       /*
+       * the colour targets whose level the end of tile can't store to (an
+       * address not 64-byte aligned): they store to a scratch slot
+       * (g9p_colour_scratch_slot())
+       */
+      uint32_t colour_scratch;
+      /*
        * the first colour attachment's load op, G9P_LOAD_OP_NONE without one
        * (don't care: the render pass setup initializes nothing)
        */
       int load_op;
+      /* a target group's render before the last: depth and stencil loaded, not stored */
+      bool zs_keep;
    } g9p;
+
+   /*
+    * More colour words than a pixel holds: the render once per group of targets
+    * (g9p_target_groups()), each with its own background and end of tile and its
+    * own copy of the control stream (but group 0); group 0's are in g9p
+    */
+   unsigned g9p_groups;
+   struct pvr_g9p_job g9p_group[4];
+   uint32_t g9p_group_eot_data[4];
 
    /*
     * G9P_SYNC: the pipelines of the job's first draws, reported on a timeout;

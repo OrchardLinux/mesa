@@ -121,8 +121,24 @@ usc_temps(unsigned regs)
    return DIV_ROUND_UP(MAX2(regs, 8), 4) << 3;
 }
 
-/* Vulkan's standard 4x positions, x | y << 4 per sample in 1/16 pixel (iOS msaa4, PR #6) */
-#define G9P_POSITIONS_4X 0xeaa26e26u
+/*
+ * Vulkan's standard sample positions, x | y << 4 per sample in 1/16 pixel (4x: iOS
+ * msaa4, PR #6), the same words the kernel gives the TA (its multisample control)
+ */
+static uint64_t
+g9p_positions(unsigned samples)
+{
+   switch (samples) {
+   case 2:
+      return 0x44ccull;
+   case 4:
+      return 0xeaa26e26ull;
+   case 8:
+      return 0x1ffb71d3359db759ull;
+   default:
+      return 0x88ull;
+   }
+}
 
 /* DOUTD control word: last, common store, destination dword, dwords */
 static uint32_t
@@ -188,11 +204,11 @@ g9p_pack_clear(VkFormat format, const float colour[4], uint32_t *words)
 }
 
 /*
- * A fragment-side kick at four samples: DOUTU's sample rate 2, data word 1 bits 1-2
+ * A fragment-side kick at several samples: DOUTU's sample rate 2, data word 1 bits 1-2
  * (src0[34:33]; iOS 0x10 -> 0x14, PR #6), for the same program. Only the kick differs.
  */
 static VkResult
-g9p_kick_4x(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_pds_upload *kick, struct pvr_pds_upload *out)
+g9p_kick_ms(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_pds_upload *kick, struct pvr_pds_upload *out)
 {
    const uint32_t *old = pvr_bo_suballoc_get_map_addr(kick->pvr_bo);
    const uint32_t data[2] = { old[0], old[1] | 2 << 1 };
@@ -202,6 +218,72 @@ g9p_kick_4x(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_pds_upload *kick
    };
 
    return pvr_arch_cmd_buffer_upload_pds(cmd_buffer, data, ARRAY_SIZE(data), 16, code, ARRAY_SIZE(code), 32, 64, out);
+}
+
+/* dst = a << n or a >> n (logical) in fragment code: the amount in register @tmp */
+static void
+g9p_shift_by(struct g9p_code *c, unsigned dst, unsigned a, unsigned n, bool right, unsigned tmp)
+{
+   g9p_mov_imm(c, tmp, n);
+   g9p_shift(c, dst, a, tmp, right);
+}
+
+/*
+ * A load at several samples, in its task per sample (g9p_kick_ms()): the pixel in
+ * r0-r1 and the sample's index in r2, for g9p_ms_sample(). 111c 0006 is the
+ * sample's y (measured: the samples of a pixel differ, where 0002 is the
+ * centre's), and 211c 6800 the pixel centre, both in 1/16 pixel. Each sample
+ * of a pixel has a y of its own (g9p_positions()), which gives the index: 4x
+ * (y >> 2) & 3, 2x (y 12 and 4) ((y >> 3) & 1) ^ 1, and 8x (y 5, 11, 9, 3, 13,
+ * 7, 15 and 1) a table of nibbles by y >> 1. Uses r6 and r8.
+ */
+static void
+g9p_ms_load_coords(struct g9p_code *c, unsigned samples)
+{
+   G9P_EMIT(c, 0x111c, 0x6900 | 2 * 6, 0x0006);
+   g9p_wait(c);
+   G9P_EMIT(c, 0x211c, 0x6800);
+   g9p_wait(c);
+   g9p_shift_by(c, 0, 0, 4, true, 8);
+   g9p_shift_by(c, 1, 1, 4, true, 8);
+   switch (samples) {
+   case 2:
+      g9p_shift_by(c, 2, 6, 3, true, 8);
+      g9p_mov_imm(c, 8, 1);
+      g9p_alu2(c, G9P_AND, 2, 2, 8, false);
+      g9p_alu2(c, G9P_XOR, 2, 2, 8, false);
+      break;
+   case 8:
+      g9p_shift_by(c, 2, 6, 1, true, 8);
+      g9p_mov_imm(c, 8, 7);
+      g9p_alu2(c, G9P_AND, 2, 2, 8, false);
+      g9p_shift_by(c, 2, 2, 2, false, 8);
+      g9p_mov_imm(c, 8, 0x64125037);
+      g9p_shift(c, 2, 8, 2, true);
+      g9p_mov_imm(c, 8, 7);
+      g9p_alu2(c, G9P_AND, 2, 2, 8, false);
+      break;
+   default:
+      g9p_shift_by(c, 2, 6, 2, true, 8);
+      g9p_mov_imm(c, 8, 3);
+      g9p_alu2(c, G9P_AND, 2, 2, 8, false);
+      break;
+   }
+}
+
+/*
+ * A sample of a multisampled texture into @dst: dimension 4 (W0 bits 9-11),
+ * integer coordinates (W1 bit 6) in r0-r1 and the sample index in r2, as the
+ * GLES driver read them, with the state at common-store dword @state and the
+ * sampler at @sampler. Its state is g9p_pack_image_view()'s. Read as a 2D texture
+ * of twice the size instead, one sample of each task of 32 lanes in a block of
+ * 8 x 4 pixels came from another (measured over whole renders).
+ */
+static void
+g9p_ms_sample(struct g9p_code *c, bool half, unsigned dst, unsigned state, unsigned sampler)
+{
+   G9P_EMIT(c, half ? 0xf918 : 0xf91a, g9p_sample_w1(dst, state) | 0x40, 0x8100 | sampler, 0x0700,
+            0x0200);
 }
 
 /* --- Device programs ------------------------------------------------------ */
@@ -245,7 +327,7 @@ PVR_PER_ARCH(g9p_gfx_device_init)(struct pvr_device *device)
     * RGBA32F, 051c for RGBA16F and RGBA8, iOS capture).
     */
    for (unsigned raw = 0; raw < 2; raw++) {
-      /* A store of four samples: the emit's sample field 2 (iOS msaa4-store, PR #6) */
+      /* A store of every sample: the emit's sample field 2 (iOS msaa4-store, PR #6) */
       for (unsigned ms = 0; ms < 2; ms++) {
          c->n = 0;
          g9p_mov_imm(c, 0, 0);
@@ -360,6 +442,18 @@ PVR_PER_ARCH(g9p_gfx_device_init)(struct pvr_device *device)
       result = upload_usc(device, c, &p->load_usc[o]);
       if (result != VK_SUCCESS)
          goto out;
+
+      /* at 2, 4 and 8 samples: each sample its own, the state in the multisample form */
+      for (unsigned m = 0; m < 3; m++) {
+         c->n = 0;
+         g9p_ms_load_coords(c, 2u << m);
+         g9p_ms_sample(c, half, 0, 0, 8);
+         g9p_wait(c);
+         g9p_end_fragment(c, g9p_output_words(o));
+         result = upload_usc(device, c, &p->load_ms_usc[m][o]);
+         if (result != VK_SUCCESS)
+            goto out;
+      }
    }
 
    /*
@@ -399,6 +493,8 @@ PVR_PER_ARCH(g9p_gfx_device_init)(struct pvr_device *device)
       result = upload_kick(device, p->keep_usc[o], 8, 0, &p->keep_kick[o]);
       if (result == VK_SUCCESS)
          result = upload_kick(device, p->load_usc[o], 8, 0, &p->load_kick[o]);
+      for (unsigned m = 0; m < 3 && result == VK_SUCCESS; m++)
+         result = upload_kick(device, p->load_ms_usc[m][o], 9, 0, &p->load_ms_kick[m][o]);
       if (result == VK_SUCCESS)
          result = upload_kick(device, p->clear_raw_usc[o], 8, 0, &p->clear_raw_kick[o]);
    }
@@ -468,9 +564,13 @@ PVR_PER_ARCH(g9p_gfx_device_finish)(struct pvr_device *device)
    simple_mtx_destroy(&p->cached_lock);
    for (unsigned o = 0; o < G9P_OUTPUT_COUNT; o++) {
       pvr_bo_suballoc_free(p->load_usc[o]);
+      for (unsigned m = 0; m < 3; m++)
+         pvr_bo_suballoc_free(p->load_ms_usc[m][o]);
       pvr_bo_suballoc_free(p->keep_usc[o]);
       pvr_bo_suballoc_free(p->clear_raw_usc[o]);
       pvr_bo_suballoc_free(p->load_kick[o].pvr_bo);
+      for (unsigned m = 0; m < 3; m++)
+         pvr_bo_suballoc_free(p->load_ms_kick[m][o].pvr_bo);
       pvr_bo_suballoc_free(p->keep_kick[o].pvr_bo);
       pvr_bo_suballoc_free(p->clear_raw_kick[o].pvr_bo);
    }
@@ -538,16 +638,26 @@ g9p_keep_kick(struct pvr_device *device, unsigned words, struct pvr_pds_upload *
 static const struct pvr_renderpass_hwsetup_render *
 g9p_current_hw_render(const struct pvr_render_pass_info *info);
 
-/* The targets of a render the fragment program writes to memory (g9p_overflow_targets()) */
+static unsigned g9p_render_groups(const struct pvr_render_pass_info *info,
+                                  const struct pvr_renderpass_hwsetup_render *hw,
+                                  unsigned masks[G9P_MAX_GROUPS]);
+
+/*
+ * The targets of a render the fragment program writes to memory (g9p_overflow_targets()),
+ * none when the render runs once per group of them
+ */
 static unsigned
 g9p_hw_overflow(const struct pvr_render_pass_info *info, const struct pvr_renderpass_hwsetup_render *hw)
 {
    enum g9p_output outputs[8] = { 0 };
-   unsigned present = 0;
+   unsigned present = 0, masks[G9P_MAX_GROUPS];
+
+   if (g9p_render_groups(info, hw, masks) > 1)
+      return 0;
 
    for (unsigned t = 0; hw && t < MIN2(hw->eot_surface_count, 8); t++) {
       outputs[t] = g9p_format_output(info->attachments[hw->eot_surfaces[t].attachment_idx]->vk.format);
-      present |= BITFIELD_BIT(t);
+      present |= hw->eot_surfaces[t].need_resolve ? 0 : BITFIELD_BIT(t);
    }
    return g9p_overflow_targets(outputs, present);
 }
@@ -600,7 +710,79 @@ g9p_render_words(const struct pvr_render_pass_info *info,
    unsigned words = 0;
 
    for (unsigned t = 0; hw && t < MIN2(hw->eot_surface_count, first); t++) {
-      if (!(overflow >> t & 1))
+      if (!(overflow >> t & 1) && !hw->eot_surfaces[t].need_resolve)
+         words += g9p_output_words(g9p_format_output(info->attachments[hw->eot_surfaces[t].attachment_idx]->vk.format));
+   }
+   return words;
+}
+
+/*
+ * A resolve's end-of-tile surface (a multisampled target stored once more,
+ * resolved): no words of its own in the tile, its source's. The surface whose
+ * words surface @t stores.
+ */
+static unsigned
+g9p_words_surface(const struct pvr_renderpass_hwsetup_render *hw, unsigned t)
+{
+   if (!hw->eot_surfaces[t].need_resolve)
+      return t;
+   for (unsigned s = 0; s < hw->eot_surface_count; s++) {
+      if (!hw->eot_surfaces[s].need_resolve &&
+          hw->eot_surfaces[s].attachment_idx == hw->eot_surfaces[t].src_attachment_idx)
+         return s;
+   }
+   return t;
+}
+
+/* Colour attachment @j's end-of-tile surface: the j-th that is not a resolve, or -1 */
+static int
+g9p_colour_surface(const struct pvr_renderpass_hwsetup_render *hw, unsigned j)
+{
+   for (unsigned t = 0; hw && t < hw->eot_surface_count; t++) {
+      if (!hw->eot_surfaces[t].need_resolve && j-- == 0)
+         return t;
+   }
+   return -1;
+}
+
+/*
+ * A render's target groups (g9p_target_groups()) over its colour targets, numbered as a
+ * pipeline's: with more words than a pixel holds, the draws run once per group. Not
+ * with multiview; G9P_NO_GROUPS: never (the targets past a pixel go to memory then).
+ */
+static unsigned
+g9p_render_groups(const struct pvr_render_pass_info *info, const struct pvr_renderpass_hwsetup_render *hw,
+                  unsigned masks[G9P_MAX_GROUPS])
+{
+   enum g9p_output outputs[8] = { 0 };
+   unsigned present = 0;
+
+   for (unsigned j = 0; hw && j < G9P_MAX_TARGETS; j++) {
+      const int t = g9p_colour_surface(hw, j);
+
+      if (t < 0)
+         break;
+      outputs[j] = g9p_format_output(info->attachments[hw->eot_surfaces[t].attachment_idx]->vk.format);
+      present |= BITFIELD_BIT(j);
+   }
+   const unsigned n = g9p_target_groups(outputs, present, masks);
+
+   return n > 1 && util_bitcount(hw->view_mask) <= 1 && !getenv("G9P_NO_GROUPS") ? n : 1;
+}
+
+/* The words of colour targets @mask before colour target @upto */
+static unsigned
+g9p_group_words(const struct pvr_render_pass_info *info, const struct pvr_renderpass_hwsetup_render *hw,
+                unsigned mask, unsigned upto)
+{
+   unsigned words = 0;
+
+   for (unsigned j = 0; hw && j < MIN2(upto, G9P_MAX_TARGETS); j++) {
+      const int t = g9p_colour_surface(hw, j);
+
+      if (t < 0)
+         break;
+      if (mask >> j & 1)
          words += g9p_output_words(g9p_format_output(info->attachments[hw->eot_surfaces[t].attachment_idx]->vk.format));
    }
    return words;
@@ -764,7 +946,8 @@ compile_stage(struct pvr_device *device, nir_shader *nir,
               const VkPipelineShaderStageCreateInfo *stage,
               const struct g9p_vertex_attrib *attribs, int frag_coord_slot, bool point_coord,
               const nir_lower_blend_options *blend, const struct g9p_coverage *coverage,
-              const struct g9p_target *targets, struct g9p_shader *out, bool point_size, void *mem_ctx)
+              const struct g9p_target *targets, bool zs_attachment, struct g9p_shader *out,
+              bool point_size, void *mem_ctx)
 {
    bool ok, capture_ok = false;
    /* G9P_CAPTURE: the shader as the backend got it, kept for a refusal (g9p_replay) */
@@ -774,7 +957,8 @@ compile_stage(struct pvr_device *device, nir_shader *nir,
       ok = g9p_compile_vertex(nir, attribs, frag_coord_slot, point_coord, out, point_size,
                               mem_ctx);
    else
-      ok = g9p_compile_fragment(nir, frag_coord_slot, blend, coverage, targets, out, mem_ctx);
+      ok = g9p_compile_fragment(nir, frag_coord_slot, blend, coverage, targets, zs_attachment, out,
+                                mem_ctx);
    /* G9P_CAPTURE_REGS=N: also the shaders that compiled to N registers or more */
    if (ok && capture && getenv("G9P_CAPTURE_REGS") &&
        out->num_regs >= (unsigned)atoi(getenv("G9P_CAPTURE_REGS")))
@@ -787,6 +971,7 @@ compile_stage(struct pvr_device *device, nir_shader *nir,
          .point_size = point_size,
          .has_blend = blend != NULL,
          .has_coverage = coverage != NULL,
+         .zs_attachment = zs_attachment,
       };
 
       if (attribs)
@@ -808,19 +993,31 @@ compile_stage(struct pvr_device *device, nir_shader *nir,
 }
 
 /*
+ * The varyings by the TA's classes (TA_STATE_VARYING0: perspective, flat and
+ * screen-linear dwords, in that order in the vertex): perspective ones first
+ * (and those only the vertex shader writes), then flat ones (flat or
+ * integer), then noperspective ones, gl_FragCoord's after them all. With one
+ * count for all of them the TA took every varying as perspective, which it
+ * is not where it clips: a clipped triangle's flat values came from a new
+ * vertex, and noperspective ones were wrong (our flat varying clipping test).
+ * Sets the slots of the first two classes. Not with transform feedback,
+ * whose layout names the locations: everything is perspective then.
+ *
  * A varying without W (flat or noperspective) right after one with W loses that one's last
  * component: its first iterate lands there (dEQP fragment_out). An unused slot between
- * them, in both stages' locations. Returns whether the last varying has W, which wants
- * the same gap before gl_FragCoord's. Not with transform feedback, whose layout names
- * the locations.
+ * them, in both stages' locations, counted with the perspective ones. Returns whether the
+ * last varying has W, which wants the same gap before gl_FragCoord's.
  */
 static bool
-g9p_gap_varyings(nir_shader *vs, nir_shader *fs)
+g9p_gap_varyings(nir_shader *vs, nir_shader *fs, unsigned *persp_slots, unsigned *flat_slots)
 {
    bool with_w[G9P_MAX_VARYINGS], used[G9P_MAX_VARYINGS] = { 0 };
-   unsigned shift[G9P_MAX_VARYINGS];
+   uint8_t cls[G9P_MAX_VARYINGS] = { 0 }; /* 0 perspective, 1 flat, 2 screen-linear */
+   unsigned shift[G9P_MAX_VARYINGS], order[G9P_MAX_VARYINGS], num = 0;
    bool prev = false;
 
+   *persp_slots = G9P_MAX_VARYINGS;
+   *flat_slots = 0;
    for (unsigned s = 0; s < G9P_MAX_VARYINGS; s++)
       with_w[s] = true;
    nir_foreach_variable_with_modes(var, fs, nir_var_shader_in) {
@@ -828,13 +1025,14 @@ g9p_gap_varyings(nir_shader *vs, nir_shader *fs)
          continue;
       const unsigned first = var->data.location - VARYING_SLOT_VAR0;
       const unsigned n = glsl_count_attribute_slots(var->type, false);
-      const bool w = var->data.interpolation != INTERP_MODE_FLAT &&
-                     var->data.interpolation != INTERP_MODE_NOPERSPECTIVE &&
-                     !glsl_type_is_integer(glsl_without_array(var->type));
+      const bool flat = var->data.interpolation == INTERP_MODE_FLAT ||
+                        glsl_type_is_integer(glsl_without_array(var->type));
+      const bool w = !flat && var->data.interpolation != INTERP_MODE_NOPERSPECTIVE;
 
       for (unsigned s = first; s < MIN2(first + n, G9P_MAX_VARYINGS); s++) {
          with_w[s] = w;
          used[s] = true;
+         cls[s] = w ? 0 : flat ? 1 : 2;
       }
    }
    nir_foreach_variable_with_modes(var, vs, nir_var_shader_out) {
@@ -846,24 +1044,47 @@ g9p_gap_varyings(nir_shader *vs, nir_shader *fs)
       for (unsigned s = first; s < MIN2(first + n, G9P_MAX_VARYINGS); s++)
          used[s] = true;
    }
-   unsigned gap = 0;
-
-   for (unsigned s = 0; s < G9P_MAX_VARYINGS; s++) {
-      if (used[s]) {
-         gap += prev && !with_w[s];
-         prev = with_w[s];
-      }
-      shift[s] = gap;
-   }
    if (vs->xfb_info)
       return false;
+   /* the used slots by class, each class in its slots' order */
+   for (unsigned c = 0; c < 3; c++) {
+      for (unsigned s = 0; s < G9P_MAX_VARYINGS; s++) {
+         if (used[s] && cls[s] == c)
+            order[num++] = s;
+      }
+   }
+   /* new locations: in that order, with the gap where W ends */
+   unsigned next = 0;
+
+   for (unsigned i = 0; i < num; i++) {
+      const unsigned s = order[i];
+
+      if (prev && !with_w[s])
+         next++;
+      if (cls[s] == 1 && *persp_slots == G9P_MAX_VARYINGS)
+         *persp_slots = next;
+      if (cls[s] == 2 && *persp_slots == G9P_MAX_VARYINGS)
+         *persp_slots = next;
+      if (cls[s] == 1)
+         (*flat_slots)++;
+      prev = with_w[s];
+      shift[s] = next++;
+   }
+   if (*persp_slots == G9P_MAX_VARYINGS)
+      *persp_slots = next;
+   /* past the last slot: no room for the gap, every varying stays where it is, as perspective */
+   if (next > G9P_MAX_VARYINGS) {
+      *persp_slots = G9P_MAX_VARYINGS;
+      *flat_slots = 0;
+      return false;
+   }
    nir_foreach_variable_with_modes(var, vs, nir_var_shader_out) {
       if (var->data.location >= VARYING_SLOT_VAR0 && var->data.location - VARYING_SLOT_VAR0 < G9P_MAX_VARYINGS)
-         var->data.location += shift[var->data.location - VARYING_SLOT_VAR0];
+         var->data.location = VARYING_SLOT_VAR0 + shift[var->data.location - VARYING_SLOT_VAR0];
    }
    nir_foreach_variable_with_modes(var, fs, nir_var_shader_in) {
       if (var->data.location >= VARYING_SLOT_VAR0 && var->data.location - VARYING_SLOT_VAR0 < G9P_MAX_VARYINGS)
-         var->data.location += shift[var->data.location - VARYING_SLOT_VAR0];
+         var->data.location = VARYING_SLOT_VAR0 + shift[var->data.location - VARYING_SLOT_VAR0];
    }
    return prev;
 }
@@ -929,6 +1150,75 @@ upload_varyings(struct pvr_device *device, struct pvr_g9p_graphics_state *state,
    return VK_SUCCESS;
 }
 
+/* The fragment shader stores to memory: run once per group of targets, it would store again */
+static bool
+g9p_writes_memory(const nir_shader *nir)
+{
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_store_ssbo:
+            case nir_intrinsic_ssbo_atomic:
+            case nir_intrinsic_ssbo_atomic_swap:
+            case nir_intrinsic_store_global:
+            case nir_intrinsic_global_atomic:
+            case nir_intrinsic_global_atomic_swap:
+            case nir_intrinsic_image_deref_store:
+            case nir_intrinsic_image_deref_atomic:
+            case nir_intrinsic_image_deref_atomic_swap:
+            case nir_intrinsic_image_store:
+            case nir_intrinsic_image_atomic:
+            case nir_intrinsic_image_atomic_swap:
+               return true;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   return false;
+}
+
+/* Group @g's targets of @all: the others absent, their outputs dropped (into @buf) */
+static const struct g9p_target *
+g9p_group_of(const struct g9p_target *all, const struct pvr_g9p_graphics_state *state, unsigned g,
+             struct g9p_target *buf)
+{
+   if (state->num_groups <= 1)
+      return all;
+   for (unsigned t = 0; t < G9P_MAX_TARGETS; t++) {
+      buf[t] = all[t];
+      buf[t].present = all[t].present && (state->group_targets[g] >> t & 1);
+   }
+   return buf;
+}
+
+/*
+ * Two groups' fragment programs take the same uniforms, textures and varyings and run
+ * as the same pass type: a draw's state words serve both but for the kick
+ */
+static bool
+g9p_same_interface(const struct g9p_shader *a, const struct g9p_shader *b)
+{
+   if (a->num_buffers != b->num_buffers || a->num_fs_runs != b->num_fs_runs ||
+       a->num_varyings != b->num_varyings || a->num_textures != b->num_textures ||
+       a->uses_frag_coord != b->uses_frag_coord || a->uses_point_coord != b->uses_point_coord ||
+       a->point_coord_slot != b->point_coord_slot || a->uses_discard != b->uses_discard ||
+       a->writes_depth != b->writes_depth || a->uses_derivatives != b->uses_derivatives ||
+       a->straight_samples != b->straight_samples || a->writes_coverage != b->writes_coverage ||
+       a->uses_fbfetch != b->uses_fbfetch || a->punch_fbfetch != b->punch_fbfetch)
+      return false;
+   return !memcmp(a->buffers, b->buffers, a->num_buffers * sizeof(a->buffers[0])) &&
+          !memcmp(a->fs_runs, b->fs_runs, a->num_fs_runs * sizeof(a->fs_runs[0])) &&
+          !memcmp(a->varying_perspective, b->varying_perspective, sizeof(a->varying_perspective)) &&
+          !memcmp(a->varying_flat, b->varying_flat, sizeof(a->varying_flat)) &&
+          !memcmp(a->varying_linear, b->varying_linear, sizeof(a->varying_linear)) &&
+          !memcmp(a->textures, b->textures, a->num_textures * sizeof(a->textures[0]));
+}
+
 static VkResult
 g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo *create_info,
                   struct pvr_graphics_pipeline *pipeline,
@@ -978,6 +1268,9 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
          }
          const struct vk_vertex_binding_state *b = &vk_state->vi->bindings[a->binding];
 
+         state->vertex_binding_end[a->binding] =
+            MAX2(state->vertex_binding_end[a->binding],
+                 a->offset + vk_format_get_blocksize(a->format));
          attribs[loc] = (struct g9p_vertex_attrib){
             .present = true,
             .per_instance = b->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE,
@@ -1021,7 +1314,13 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
                                nir_instr_as_tex(instr)->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
       }
       {
-         const bool last_with_w = g9p_gap_varyings(vs_nir, fs_nir) && !vs_nir->xfb_info;
+         unsigned persp_slots, flat_slots;
+         const bool last_with_w = g9p_gap_varyings(vs_nir, fs_nir, &persp_slots, &flat_slots) &&
+                                  !vs_nir->xfb_info;
+
+         state->varying_classes = persp_slots < G9P_MAX_VARYINGS;
+         state->varying_persp_slots = persp_slots;
+         state->varying_flat_slots = flat_slots;
 
          slot = MIN2(g9p_frag_coord_slot(vs_nir) + last_with_w, G9P_MAX_VARYINGS - 1);
       }
@@ -1041,22 +1340,27 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
                      nir_metadata_control_flow, &zero);
          }
       }
-      /* Four samples with a coverage: the fragment program writes it (Zink: static state) */
+      /* Several samples with a coverage: the fragment program writes it (Zink: static state) */
       /* only a pipeline that drops samples writes its coverage: that takes punch-through */
-      const struct g9p_coverage coverage = { true };
+      /* so does one that discards (g9p_folds_discards()) */
+      const unsigned samples = vk_state->ms ? vk_state->ms->rasterization_samples : 1;
+      const uint32_t all = BITFIELD_MASK(samples);
+      const struct g9p_coverage coverage = { true, samples };
       const struct g9p_coverage *coverage_ptr =
-         vk_state->ms && vk_state->ms->rasterization_samples == VK_SAMPLE_COUNT_4_BIT &&
-               ((vk_state->ms->sample_mask & 0xf) != 0xf || vk_state->ms->alpha_to_coverage_enable)
+         samples > 1 &&
+               ((vk_state->ms->sample_mask & all) != all || vk_state->ms->alpha_to_coverage_enable ||
+                g9p_folds_discards(fs_nir))
             ? &coverage
             : NULL;
-      struct g9p_target targets[G9P_MAX_TARGETS] = { 0 };
+      struct g9p_target targets[G9P_MAX_TARGETS] = { 0 }, group_targets[G9P_MAX_TARGETS];
 
       for (unsigned t = 0; vk_state->rp && t < MIN2(vk_state->rp->color_attachment_count, G9P_MAX_TARGETS); t++) {
          const VkFormat f = vk_state->rp->color_attachment_formats[t];
 
          if (f != VK_FORMAT_UNDEFINED)
             targets[t] = (struct g9p_target){ true, g9p_format_output(f), vk_format_is_int(f),
-                                              vk_format_is_float(f), .write_mask = 0xf };
+                                              vk_format_is_float(f), .write_mask = 0xf,
+                                              .rgb565 = f == VK_FORMAT_R5G6B5_UNORM_PACK16 };
       }
       for (unsigned t = 0; vk_state->cb && t < MIN2(vk_state->cb->attachment_count, G9P_MAX_TARGETS); t++)
       {
@@ -1067,17 +1371,80 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
       /* no attachment: as for BGRA8, the first target's programs stay valid */
       if (!targets[0].present && !targets[1].present && !targets[2].present && !targets[3].present)
          targets[0] = (struct g9p_target){ true, G9P_OUTPUT_HALF2, false, false };
+      const bool zs_attachment =
+         vk_state->rp && (vk_state->rp->depth_attachment_format != VK_FORMAT_UNDEFINED ||
+                          vk_state->rp->stencil_attachment_format != VK_FORMAT_UNDEFINED);
+
+      /*
+       * More words than a pixel holds: a fragment program per group of targets
+       * (g9p_target_groups()), each writing only its own, when the draws can run once
+       * per group: no memory writes, transform feedback or multiview
+       */
+      {
+         enum g9p_output outputs[8] = { 0 };
+         unsigned present = 0;
+
+         for (unsigned t = 0; t < G9P_MAX_TARGETS; t++) {
+            outputs[t] = targets[t].output;
+            present |= targets[t].present ? BITFIELD_BIT(t) : 0;
+         }
+         state->num_groups = g9p_target_groups(outputs, present, state->group_targets);
+         if (state->num_groups > 1 &&
+             (g9p_writes_memory(fs_nir) || vs_xfb || vs_views[1] || getenv("G9P_NO_GROUPS")))
+            state->num_groups = 1;
+      }
+      nir_shader *fs_all = state->num_groups > 1 ? nir_shader_clone(mem_ctx, fs_nir) : NULL;
+
       result = compile_stage(device, fs_nir, fs_info, NULL, slot, false,
-                             blend_options(vk_state, &blend) ? &blend : NULL, coverage_ptr, targets, &fs, false,
-                             mem_ctx);
+                             blend_options(vk_state, &blend) ? &blend : NULL, coverage_ptr,
+                             g9p_group_of(targets, state, 0, group_targets),
+                             zs_attachment, &fs, false, mem_ctx);
+      for (unsigned g = 1; result == VK_SUCCESS && g < state->num_groups; g++) {
+         struct g9p_shader *gs = rzalloc(mem_ctx, struct g9p_shader);
+
+         result = compile_stage(device, nir_shader_clone(mem_ctx, fs_all), fs_info, NULL, slot, false,
+                                blend_options(vk_state, &blend) ? &blend : NULL, coverage_ptr,
+                                g9p_group_of(targets, state, g, group_targets),
+                                zs_attachment, gs, false, mem_ctx);
+         if (result != VK_SUCCESS) {
+            state->num_groups = 1;
+            result = VK_SUCCESS;
+            break;
+         }
+         if (!g9p_same_interface(&fs, gs)) {
+            if (getenv("G9P_PASSLOG"))
+               fprintf(stderr, "g9p: target group %u's program differs: no groups\n", g);
+            state->num_groups = 1;
+            break;
+         }
+         if (result == VK_SUCCESS)
+            result = pvr_gpu_upload_usc(device, gs->code, gs->code_size, 64, &state->fs_group_bo[g]);
+         if (result == VK_SUCCESS)
+            result = upload_kick(device, state->fs_group_bo[g], gs->num_regs, 0, &state->fs_group_kick[g]);
+      }
+      /* a group's program differs or failed: all targets in one, those past a pixel to memory */
+      if (fs_all && state->num_groups == 1) {
+         for (unsigned g = 1; g < ARRAY_SIZE(state->fs_group_bo); g++) {
+            if (state->fs_group_kick[g].pvr_bo)
+               pvr_bo_suballoc_free(state->fs_group_kick[g].pvr_bo);
+            if (state->fs_group_bo[g])
+               pvr_bo_suballoc_free(state->fs_group_bo[g]);
+         }
+         memset(state->fs_group_bo, 0, sizeof(state->fs_group_bo));
+         memset(state->fs_group_kick, 0, sizeof(state->fs_group_kick));
+         memset(&fs, 0, sizeof(fs));
+         result = compile_stage(device, fs_all, fs_info, NULL, slot, false,
+                                blend_options(vk_state, &blend) ? &blend : NULL, coverage_ptr, targets,
+                                zs_attachment, &fs, false, mem_ctx);
+      }
       if (result == VK_SUCCESS)
          result = compile_stage(device, vs_nir, vs_info, attribs,
-                                fs.uses_frag_coord ? (int)slot : -1, fs.uses_point_coord, NULL, NULL, NULL, &vs,
+                                fs.uses_frag_coord ? (int)slot : -1, fs.uses_point_coord, NULL, NULL, NULL, false, &vs,
                                 point_size, mem_ctx);
       for (unsigned v = 1; result == VK_SUCCESS && vs_views[1] && v < PVR_MAX_MULTIVIEW; v++) {
          result = compile_stage(device, vs_views[v], vs_info, attribs,
                                 fs.uses_frag_coord ? (int)slot : -1, fs.uses_point_coord, NULL, NULL, NULL,
-                                &vs_view[v], point_size, mem_ctx);
+                                false, &vs_view[v], point_size, mem_ctx);
          if (result == VK_SUCCESS)
             vs.num_regs = MAX2(vs.num_regs, vs_view[v].num_regs);
       }
@@ -1193,6 +1560,7 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
    state->straight_samples = fs.straight_samples;
    state->writes_coverage = fs.writes_coverage;
    state->uses_fbfetch = fs.uses_fbfetch;
+   state->punch_fbfetch = fs.punch_fbfetch;
    /*
     * Whole blocks of 4: 17 and 18 registers drew wrong values with the field
     * in VDM_STATE5 covering them, 20 did not (dEQP vertex shaders).
@@ -1311,6 +1679,12 @@ g9p_state_destroy(struct pvr_g9p_graphics_state *state)
          pvr_bo_suballoc_free(state->vs_view_bo[v]);
    }
    pvr_bo_suballoc_free(state->fs_bo);
+   for (unsigned g = 1; g < ARRAY_SIZE(state->fs_group_bo); g++) {
+      if (state->fs_group_kick[g].pvr_bo)
+         pvr_bo_suballoc_free(state->fs_group_kick[g].pvr_bo);
+      if (state->fs_group_bo[g])
+         pvr_bo_suballoc_free(state->fs_group_bo[g]);
+   }
    pvr_bo_suballoc_free(state->vs_bo);
 }
 
@@ -1425,6 +1799,34 @@ tex_sampler_at(const struct pvr_descriptor_state *desc, unsigned set_idx, unsign
    *offset = separate ? b->offset + sampler_index * b->stride
                       : b->offset + index * b->stride + sizeof(struct pvr_image_descriptor);
    return set;
+}
+
+/*
+ * A texture slot's words for a common store: the image's state and its sampler word, from the
+ * bound descriptor sets (as the vertex shader's block takes them); zero when unbound. Compute
+ * dispatches copy them to G9P_CS_TEX_BASE.
+ */
+void
+PVR_PER_ARCH(g9p_texture_words)(const struct pvr_descriptor_state *desc, unsigned set_idx,
+                                unsigned binding, unsigned index, int sampler_set,
+                                int sampler_binding, unsigned sampler_index, uint32_t state[4],
+                                uint32_t sampler[2])
+{
+   const struct pvr_descriptor_set *set = desc->sets[set_idx];
+   const struct pvr_descriptor_set *ss;
+   unsigned so = 0;
+
+   memset(state, 0, 16);
+   memset(sampler, 0, 8);
+   if (set && set->mapping) {
+      const struct pvr_descriptor_set_layout_binding *b = &set->layout->bindings[binding];
+
+      memcpy(state, (const uint8_t *)set->mapping + b->offset + index * b->stride, 16);
+   }
+   ss = tex_sampler_at(desc, set_idx, binding, index, sampler_set, sampler_binding, sampler_index,
+                       &so);
+   if (ss && ss->mapping)
+      memcpy(sampler, (const uint8_t *)ss->mapping + so, 8);
 }
 
 #define TEX_SAMPLER_AT(desc, tex, offset)                                                  \
@@ -1667,6 +2069,24 @@ descriptor_buffer_addr(const struct pvr_descriptor_set *ds, unsigned slot_bindin
       ->addr;
 }
 
+/* The size of the buffer behind a descriptor (get_ssbo_size, get_ubo_size) */
+static uint32_t
+descriptor_buffer_size(const struct pvr_descriptor_set *ds, unsigned slot_binding)
+{
+   const unsigned element = slot_binding >> G9P_BINDING_ELEMENT_SHIFT;
+   const unsigned index = slot_binding & BITFIELD_MASK(G9P_BINDING_ELEMENT_SHIFT);
+   const struct pvr_descriptor_set_layout_binding *b = &ds->layout->bindings[index];
+
+   if (index >= ds->layout->binding_count)
+      return 0;
+   if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+       b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
+      return ds->dynamic_buffers[b->dynamic_buffer_idx + element].size;
+   return ((const struct pvr_buffer_descriptor *)((const uint8_t *)ds->mapping + b->offset +
+                                                  element * b->stride))
+      ->size;
+}
+
 /*
  * Vertex fetch reads words from the buffer's address + index x stride + the
  * attribute's offset, and only the offset's bytes are handled in the shader. A
@@ -1692,6 +2112,72 @@ binding_needs_copy(const struct pvr_vertex_binding *vb, uint32_t stride)
  * before the draw (they run on the CPU at submission) may be what fills it.
  */
 /* struct g9p_realign: pvr_g9p.h (G5P's draws queue them too) */
+
+/*
+ * An indirect draw's words from its arguments: the index list's address
+ * from firstIndex, the counts (indices past the index buffer not drawn, as
+ * a direct draw), the first vertex or vertex offset, and the first
+ * instance. A draw of no instances gets a count of 0, which draws nothing
+ * (measured, points too).
+ */
+static void
+patch_indirect(const struct g9p_indirect *p)
+{
+   uint32_t count, instances, offset, first_instance;
+   uint32_t *w = p->words;
+
+   if (!w)
+      return;
+   if (p->indexed) {
+      VkDrawIndexedIndirectCommand c;
+
+      memcpy(&c, p->args, sizeof(c));
+      const uint64_t in_buffer = (p->index_end - p->index_addr) / p->index_size;
+      const uint64_t addr = p->index_addr + (uint64_t)c.firstIndex * p->index_size;
+
+      count = c.firstIndex < in_buffer ? MIN2(c.indexCount, in_buffer - c.firstIndex) : 0;
+      instances = c.instanceCount;
+      offset = c.vertexOffset;
+      first_instance = c.firstInstance;
+      w[0] = (w[0] & ~0xffu) | (uint32_t)(addr >> 32);
+      w[1] = (uint32_t)addr;
+      w += 2;
+   } else {
+      VkDrawIndirectCommand c;
+
+      memcpy(&c, p->args, sizeof(c));
+      count = c.vertexCount;
+      instances = c.instanceCount;
+      offset = c.firstVertex;
+      first_instance = c.firstInstance;
+      w += 1;
+   }
+   if (!instances)
+      count = 0;
+   w[0] = count;
+   w[1] = MAX2(instances, 1) - 1;
+   w[2] = offset;
+   if (p->first_instance)
+      *p->first_instance = first_instance;
+}
+
+void
+PVR_PER_ARCH(g9p_patch_indirect_draws)(struct pvr_sub_cmd_gfx *sub_cmd)
+{
+   util_dynarray_foreach (&sub_cmd->g9p_indirects, struct g9p_indirect, p)
+      patch_indirect(p);
+}
+
+/* As g9p_realign_needs_wait(): arguments a GPU job before may have written */
+bool
+PVR_PER_ARCH(g9p_indirect_needs_wait)(const struct pvr_sub_cmd_gfx *sub_cmd)
+{
+   util_dynarray_foreach (&sub_cmd->g9p_indirects, struct g9p_indirect, p) {
+      if (p->buffer && p->buffer->g9p_gpu_written)
+         return true;
+   }
+   return false;
+}
 
 static void
 realign_copy(const struct g9p_realign *r)
@@ -1780,6 +2266,27 @@ realign_vertex_binding(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_verte
 }
 
 /*
+ * The last element of vertex binding @binding whose attributes all lie in
+ * the bound range, which the vertex shader clamps its element to (0 when
+ * not even the first does: the fetch stays at the binding's start)
+ */
+static uint32_t
+vertex_binding_last(const struct pvr_cmd_buffer *cmd_buffer, unsigned binding, uint32_t stride)
+{
+   const struct pvr_vertex_binding *vb = &cmd_buffer->state.vertex_bindings[binding];
+   const struct pvr_graphics_pipeline *pipeline = cmd_buffer->state.gfx_pipeline;
+   const uint64_t end = pipeline ? pipeline->g9p.vertex_binding_end[binding] : 0;
+   uint64_t size;
+
+   if (!vb->buffer || !stride)
+      return 0;
+   size = vb->size == VK_WHOLE_SIZE ? vb->buffer->vk.size - vb->offset : vb->size;
+   if (size < end)
+      return 0;
+   return MIN2((size - end) / stride, UINT32_MAX);
+}
+
+/*
  * The addresses of a stage's buffers by common-store slot (vertex buffers
  * and strides, push constants, the viewport, descriptor set buffers)
  */
@@ -1814,9 +2321,12 @@ buffer_addrs(struct pvr_cmd_buffer *cmd_buffer, unsigned n, const unsigned (*set
                dump32("vertex buffer", addrs[k], v, 16);
          }
       } else if (set == G9P_VERTEX_STRIDES) {
-         addrs[k] = cmd_buffer->vk.dynamic_graphics_state.vi_binding_strides[binding];
-         if (binding_needs_copy(&cs->vertex_bindings[binding], addrs[k]))
-            addrs[k] = realigned_stride(addrs[k]);
+         const uint32_t stride = cmd_buffer->vk.dynamic_graphics_state.vi_binding_strides[binding];
+
+         addrs[k] = binding_needs_copy(&cs->vertex_bindings[binding], stride)
+                       ? realigned_stride(stride)
+                       : stride;
+         addrs[k] |= (uint64_t)vertex_binding_last(cmd_buffer, binding, stride) << 32;
       } else if (set == G9P_PUSH_CONSTANTS) {
          struct pvr_push_constants *pc = &cs->push_consts[stage];
 
@@ -1843,7 +2353,8 @@ buffer_addrs(struct pvr_cmd_buffer *cmd_buffer, unsigned n, const unsigned (*set
       } else if (set == G9P_OVERFLOW_TARGETS) {
          const struct pvr_render_pass_info *info = &cs->render_pass_info;
          const struct pvr_renderpass_hwsetup_render *hw = g9p_current_hw_render(info);
-         const struct pvr_image_view *v = info->attachments[hw->eot_surfaces[binding].attachment_idx];
+         const int surface = g9p_colour_surface(hw, binding);
+         const struct pvr_image_view *v = info->attachments[hw->eot_surfaces[surface >= 0 ? surface : binding].attachment_idx];
          const struct pvr_image *im = pvr_image_view_get_image(v);
          const struct pvr_image_plane *pl = pvr_single_plane_const(im);
          const uint64_t addr = im->dev_addr.addr + pl->offset + pl->mip_levels[v->vk.base_mip_level].offset +
@@ -1897,7 +2408,9 @@ buffer_addrs(struct pvr_cmd_buffer *cmd_buffer, unsigned n, const unsigned (*set
       } else {
          const struct pvr_descriptor_set *ds = cs->gfx_desc_state.sets[set];
 
-         if (ds && ds->layout)
+         if (ds && ds->layout && (binding & G9P_BINDING_SIZE))
+            addrs[k] = descriptor_buffer_size(ds, binding & ~G9P_BINDING_SIZE);
+         else if (ds && ds->layout)
             addrs[k] = descriptor_buffer_addr(ds, binding);
          if (addrs[k] && dumping()) {
             const uint32_t *v = (const uint32_t *)PVR_PER_ARCH(g9p_cpu_addr)(cmd_buffer->device,
@@ -2100,6 +2613,8 @@ struct g9p_draw_programs {
    /* the depth test (a depth attachment and the test enabled), its write and compare op */
    bool depth_test, depth_write;
    VkCompareOp depth_compare;
+   /* an indirect draw: the vertex shader's G9P_DRAW_PARAMS slot, filled at submission */
+   uint32_t *first_instance;
 };
 
 /*
@@ -2276,7 +2791,7 @@ g9p_ds_draw_isp(const struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_gr
 {
    const struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
    const struct pvr_renderpass_hwsetup_render *hw = g9p_current_hw_render(info);
-   const unsigned pass = state->uses_fbfetch && !state->writes_coverage ? 1u : state->writes_depth ? 5u : state->uses_discard ? 4u : 0u;
+   const unsigned pass = state->uses_fbfetch && !state->writes_coverage && !(state->punch_fbfetch && state->uses_discard) ? 1u : state->writes_depth ? 5u : state->uses_discard ? 4u : 0u;
 
    if (!hw || hw->ds_attach_idx == VK_ATTACHMENT_UNUSED ||
        !vk_format_has_stencil(info->attachments[hw->ds_attach_idx]->vk.format))
@@ -2471,6 +2986,11 @@ g9p_cmd_draw_now(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_draw *d
    result = upload_vs_uniforms(cmd_buffer, state, &dma, &vs_block);
    if (result != VK_SUCCESS)
       return result;
+   /* the addresses come first in the uploaded block, two dwords each */
+   for (unsigned k = 0; draw->indirect && vs_block && k < state->num_buffers; k++) {
+      if (state->buffers[k].set == G9P_DRAW_PARAMS)
+         dp.first_instance = (uint32_t *)vs_block + 2 * k;
+   }
    if (state->has_xfb) {
       result = xfb_draw(cmd_buffer, state, draw, vs_block, false);
       if (result != VK_SUCCESS)
@@ -2634,8 +3154,19 @@ emit_draw(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics_state
       at += ALIGN_POT(ARRAY_SIZE(_w), 4);                                     \
    } while (0)
 
-   /* 0: varying words (f32_linear = the varyings' components) */
-   PPP_BLOCK(0x001c0000, 4 * state->num_varyings, 0, 0);
+   /*
+    * 0: varying words by class (g9p_gap_varyings()): f32_linear (perspective),
+    * f32_flat, f32_npc (screen-linear)
+    */
+   {
+      const unsigned persp = state->varying_classes ? MIN2(state->varying_persp_slots, state->num_varyings)
+                                                    : state->num_varyings;
+      const unsigned flat = state->varying_classes ? MIN2(state->varying_flat_slots, state->num_varyings - persp)
+                                                   : 0;
+
+      PPP_BLOCK(0x001c0000, 4 * persp | 4 * flat << 8 | 4 * (state->num_varyings - persp - flat) << 16,
+                0, 0);
+   }
    /*
     * 1: PDS state pointers 0-1: shader base, texture/uniform program,
     * SIZEINFO1 (uniform data in 16-byte units, varying sizes), SIZEINFO2
@@ -2643,11 +3174,14 @@ emit_draw(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics_state
     */
    struct pvr_pds_upload fs_kick = state->fs_kick;
 
-   if (g9p_current_samples(info) == 4) {
-      result = g9p_kick_4x(cmd_buffer, &state->fs_kick, &fs_kick);
+   if (g9p_current_samples(info) > 1) {
+      result = g9p_kick_ms(cmd_buffer, &state->fs_kick, &fs_kick);
       if (result != VK_SUCCESS)
          return result;
    }
+   /* the fragment kick's word, for the copies of a render of target groups */
+   const unsigned fs_kick_at = at + 1;
+
    PPP_BLOCK(0xc0, fs_kick.data_offset, tex ? tex->code_offset : p->halt.code_offset,
              (tex ? MAX2(tex->data_size / 4, 1) : 1) << 23 |
                 (state->num_varyings
@@ -2686,7 +3220,7 @@ emit_draw(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics_state
     */
    /* a shader's depth (iOS `fragdepth`): pass 5, and bit 20 of the ISPA words off */
    /* a written coverage with tile reads: punch-through, or the samples it drops are lost */
-   pass = state->uses_fbfetch && !state->writes_coverage ? 1u : state->writes_depth ? 5u : state->uses_discard ? 4u : 0u;
+   pass = state->uses_fbfetch && !state->writes_coverage && !(state->punch_fbfetch && state->uses_discard) ? 1u : state->writes_depth ? 5u : state->uses_discard ? 4u : 0u;
    const uint32_t obj = g9p_isp_objtype(&cmd_buffer->vk.dynamic_graphics_state) << 28 |
                         g9p_isp_line_width(&cmd_buffer->vk.dynamic_graphics_state) << 8;
 
@@ -2720,14 +3254,17 @@ emit_draw(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics_state
       memcpy(&ppp[blocks[nb - 1][0] + 1], dp->isp, sizeof(dp->isp));
    else
       g9p_ds_draw_isp(cmd_buffer, state, dp->scissor >= 0, &ppp[blocks[nb - 1][0]]);
-   /* Four samples: user pass 7 for every draw that shades */
-   if (g9p_current_samples(info) == 4) {
+   /* Several samples: user pass 7 for every draw that shades */
+   if (g9p_current_samples(info) > 1) {
       uint32_t *isp0 = &ppp[blocks[nb - 1][0] + 1];
 
       if (((*isp0 >> 22) & 0xf) == 0xf)
          *isp0 = (*isp0 & ~(0xfu << 22)) | 7u << 22;
    }
-   /* An occlusion query counts draws; never the clears (isp_set) */
+   /* An occlusion query counts draws; never the clears (isp_set). Target groups: in group 0. */
+   const unsigned isp_at = blocks[nb - 1][0] + 1;
+   const uint32_t isp_uncounted = ppp[isp_at];
+
    if (cmd_buffer->state.vis_test_enabled && !dp->isp_set && !dp->discard) {
       ppp[blocks[nb - 1][0] + 1] |= BITFIELD_BIT(15) | cmd_buffer->state.vis_reg;
    }
@@ -2747,8 +3284,19 @@ emit_draw(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics_state
                 fui(dp->vp[0]), fui(dp->vp[1]), fui(dp->vp[2]), fui(dp->vp[3]),
                 fui(dp->vp[4]), fui(dp->vp[5]));
    }
-   /* 5: w clamp (1e-20) and PPP control */
-   PPP_BLOCK(0x00210000, 0x1e3ce508, 0x4a0 | dp->cull);
+   /*
+    * 5: w clamp (1e-20) and PPP control: bits 7-8 the provoking vertex + 1, whose flat
+    * values the triangles of a clipped one keep (0x4a0 kept the first: GL's last lost
+    * them where the TA clipped, in our flat varying clipping test)
+    */
+   {
+      const struct vk_dynamic_graphics_state *dyn = &cmd_buffer->vk.dynamic_graphics_state;
+      const uint32_t pv = dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT ? 2
+                          : dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ? 1
+                                                                                               : 0;
+
+      PPP_BLOCK(0x00210000, 0x1e3ce508, 0x420 | (pv + 1) << 7 | dp->cull);
+   }
    /* 6: depth bias / scissor index (ISPCTL bit 16 enables the scissor) */
    PPP_BLOCK(0x20, (dp->dbias >= 0 ? (uint32_t)dp->dbias << 16 : 0) |
                       (dp->scissor >= 0 ? (uint32_t)dp->scissor : 0));
@@ -2759,6 +3307,42 @@ emit_draw(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics_state
    result = pvr_arch_cmd_buffer_upload_general(cmd_buffer, ppp, 4 * at, &ppp_bo);
    if (result != VK_SUCCESS)
       return result;
+   /*
+    * A render of target groups: per group past the first the same words with that group's
+    * fragment kick, the occlusion query left out (g9p_build_group_streams() names them)
+    */
+   unsigned group_masks[G9P_MAX_GROUPS];
+   const unsigned groups = g9p_render_groups(info, g9p_current_hw_render(info), group_masks);
+   uint64_t group_addr[G9P_MAX_GROUPS] = { ppp_bo->dev_addr.addr };
+
+   if (groups <= 1 && state->num_groups > 1)
+      mesa_logw_once("G9P: a program of target groups in a render without them (multiview)");
+   if (groups > 1) {
+      const bool own = state->num_groups == groups &&
+                       !memcmp(state->group_targets, group_masks, groups * sizeof(group_masks[0]));
+
+      if (!own)
+         mesa_logw_once("G9P: a draw whose program writes all targets in a render of target groups");
+      for (unsigned g = 1; g < groups; g++) {
+         const struct pvr_pds_upload *kick = own ? &state->fs_group_kick[g] : &state->fs_kick;
+         struct pvr_pds_upload ms_kick = *kick;
+         struct pvr_suballoc_bo *bo;
+         uint32_t words[ARRAY_SIZE(ppp)];
+
+         if (g9p_current_samples(info) > 1) {
+            result = g9p_kick_ms(cmd_buffer, kick, &ms_kick);
+            if (result != VK_SUCCESS)
+               return result;
+         }
+         memcpy(words, ppp, 4 * at);
+         words[fs_kick_at] = ms_kick.data_offset;
+         words[isp_at] = isp_uncounted;
+         result = pvr_arch_cmd_buffer_upload_general(cmd_buffer, words, 4 * at, &bo);
+         if (result != VK_SUCCESS)
+            return result;
+         group_addr[g] = bo->dev_addr.addr;
+      }
+   }
    for (unsigned i = 0; i < nb; i++)
       dump32("ppp", ppp_bo->dev_addr.addr + 4 * blocks[i][0], &ppp[blocks[i][0]], blocks[i][1]);
    dump_pds("draw dma", dma);
@@ -2862,11 +3446,37 @@ emit_draw(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics_state
                (draw->indexed ? util_logbase2(draw->index_size) : 2u) << 17;
       if (draw->indexed)
          w[n++] = (uint32_t)draw->index_addr;
+      const unsigned list = n;
+
       w[n++] = draw->count;
       w[n++] = MAX2(draw->instances, 1) - 1;
       w[n++] = draw->offset;
       w[n++] = 0xaa;
-      emit_words(csb, w, n);
+      if (draw->indirect) {
+         uint32_t *dst = pvr_arch_csb_alloc_dwords(csb, n);
+         const struct g9p_indirect ind = {
+            .words = dst ? dst + list - (draw->indexed ? 2 : 1) : NULL,
+            .first_instance = dp->first_instance,
+            .args = draw->indirect,
+            .buffer = draw->indirect_buffer,
+            .index_addr = draw->index_addr,
+            .index_end = draw->index_end,
+            .index_size = draw->index_size,
+            .indexed = draw->indexed,
+         };
+
+         if (!dst)
+            return csb->status;
+         memcpy(dst, w, 4 * n);
+         /* a secondary's render joins its primary's job: filled now */
+         if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)
+            patch_indirect(&ind);
+         else
+            util_dynarray_append_typed(&cs->current_sub_cmd->gfx.g9p_indirects,
+                                       struct g9p_indirect, ind);
+      } else {
+         emit_words(csb, w, n);
+      }
    }
    /*
     * Multiview: where this draw's kick word ended up (the whole draw sits in the current
@@ -2892,8 +3502,144 @@ emit_draw(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics_state
          util_dynarray_append_typed(&cs->current_sub_cmd->gfx.g9p_view_kicks, struct g9p_view_kick, k);
       }
    }
+   /* Target groups: where each of the draw's state-word pointers ended up */
+   if (groups > 1 && csb->status == VK_SUCCESS) {
+      struct g9p_group_ppp r = { .bo = csb->pvr_bo, .n = nb };
+      const uint32_t *start = csb->start;
+
+      memcpy(r.addr, group_addr, sizeof(r.addr));
+      for (unsigned i = 0; i < nb; i++) {
+         const uint64_t a = ppp_bo->dev_addr.addr + 4 * blocks[i][0];
+         const uint32_t hi = blocks[i][1] << 8 | (uint32_t)(a >> 32), lo = (uint32_t)a;
+         const uint32_t *q = csb->next;
+
+         while (--q > start && !(q[0] == lo && q[-1] == hi))
+            ;
+         if (q <= start) {
+            mesa_logw_once("G9P: a draw's state words not found for its target groups");
+            r.n = 0;
+            break;
+         }
+         r.dword[i] = q - start;
+         r.offset[i] = 4 * blocks[i][0];
+         r.words[i] = blocks[i][1];
+      }
+      if (r.n)
+         util_dynarray_append_typed(&cs->current_sub_cmd->gfx.g9p_group_ppps, struct g9p_group_ppp, r);
+   }
    pvr_csb_clear_relocation_mark(csb);
    return csb->status;
+}
+
+/*
+ * A copy of a sub-command's control stream buffers @orig into @copy (kept with the
+ * sub-command), each one's link to the next naming the next copy
+ */
+static VkResult
+g9p_copy_stream(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd_gfx *sub_cmd,
+                struct pvr_bo *const *orig, unsigned nbo, struct pvr_bo **copy)
+{
+   struct pvr_device *device = cmd_buffer->device;
+   unsigned i;
+
+   for (i = 0; i < nbo; i++) {
+      VkResult result = pvr_bo_alloc(device, device->heaps.general_heap, orig[i]->bo->size,
+                                     pvr_get_slc_cache_line_size(&device->pdevice->dev_info),
+                                     PVR_BO_ALLOC_FLAG_CPU_MAPPED, &copy[i]);
+
+      if (result != VK_SUCCESS)
+         return result;
+      util_dynarray_append_typed(&sub_cmd->g9p_view_bos, struct pvr_bo *, copy[i]);
+      memcpy(copy[i]->bo->map, orig[i]->bo->map, orig[i]->bo->size);
+   }
+   /* each buffer's link to the next, packed as pvr_csb_emit_link_unmarked() does */
+   for (i = 0; i + 1 < nbo; i++) {
+      uint32_t from[2], to[2], *w = copy[i]->bo->map;
+      const unsigned n = orig[i]->bo->size / 4;
+      unsigned j;
+
+      pvr_csb_pack (&from[0], VDMCTRL_STREAM_LINK0, link)
+         link.link_addrmsb = orig[i + 1]->vma->dev_addr;
+      pvr_csb_pack (&from[1], VDMCTRL_STREAM_LINK1, link)
+         link.link_addrlsb = orig[i + 1]->vma->dev_addr;
+      pvr_csb_pack (&to[0], VDMCTRL_STREAM_LINK0, link)
+         link.link_addrmsb = copy[i + 1]->vma->dev_addr;
+      pvr_csb_pack (&to[1], VDMCTRL_STREAM_LINK1, link)
+         link.link_addrlsb = copy[i + 1]->vma->dev_addr;
+      for (j = 0; j + 1 < n && !(w[j] == from[0] && w[j + 1] == from[1]); j++)
+         ;
+      if (j + 1 == n)
+         return vk_errorf(cmd_buffer, VK_ERROR_UNKNOWN, "G9P: control stream link not found");
+      w[j] = to[0];
+      w[j + 1] = to[1];
+   }
+   /* indirect draws: their words in the copy are filled at submission too (patch_indirect()) */
+   const unsigned num_indirects = util_dynarray_num_elements(&sub_cmd->g9p_indirects, struct g9p_indirect);
+
+   for (unsigned k = 0; k < num_indirects; k++) {
+      struct g9p_indirect ind =
+         *util_dynarray_element(&sub_cmd->g9p_indirects, struct g9p_indirect, k);
+
+      for (i = 0; i < nbo; i++) {
+         const uint32_t *map = orig[i]->bo->map;
+
+         if (ind.words >= map && ind.words < map + orig[i]->bo->size / 4) {
+            ind.words = (uint32_t *)copy[i]->bo->map + (ind.words - map);
+            util_dynarray_append_typed(&sub_cmd->g9p_indirects, struct g9p_indirect, ind);
+            break;
+         }
+      }
+   }
+   return VK_SUCCESS;
+}
+
+/*
+ * A render of target groups: per group past the first a copy of the sub-command's control
+ * stream whose draws name that group's state words (struct g9p_group_ppp)
+ */
+VkResult
+PVR_PER_ARCH(g9p_build_group_streams)(struct pvr_cmd_buffer *cmd_buffer,
+                                      struct pvr_sub_cmd_gfx *sub_cmd)
+{
+   struct pvr_csb *csb = &sub_cmd->control_stream;
+   const unsigned nbo = list_length(&csb->pvr_bo_list);
+   struct pvr_bo *orig[64], *copy[64];
+   unsigned i = 0, groups = 1;
+
+   util_dynarray_foreach (&sub_cmd->g9p_group_ppps, struct g9p_group_ppp, r) {
+      for (unsigned g = 1; g < G9P_MAX_GROUPS; g++)
+         groups = r->addr[g] ? MAX2(groups, g + 1) : groups;
+   }
+   if (groups <= 1)
+      return VK_SUCCESS;
+   if (csb->stream_type != PVR_CMD_STREAM_TYPE_GRAPHICS || nbo > ARRAY_SIZE(orig)) {
+      mesa_logw_once("G9P: target groups not rendered for this command buffer");
+      return VK_SUCCESS;
+   }
+   list_for_each_entry (struct pvr_bo, bo, &csb->pvr_bo_list, link)
+      orig[i++] = bo;
+   for (unsigned g = 1; g < groups; g++) {
+      VkResult result = g9p_copy_stream(cmd_buffer, sub_cmd, orig, nbo, copy);
+
+      if (result != VK_SUCCESS)
+         return result;
+      util_dynarray_foreach (&sub_cmd->g9p_group_ppps, struct g9p_group_ppp, r) {
+         for (i = 0; i < nbo && orig[i] != r->bo; i++)
+            ;
+         if (i == nbo || !r->addr[g])
+            continue;
+         uint32_t *w = copy[i]->bo->map;
+
+         for (unsigned b = 0; b < r->n; b++) {
+            const uint64_t a = r->addr[g] + r->offset[b];
+
+            w[r->dword[b] - 1] = r->words[b] << 8 | (uint32_t)(a >> 32);
+            w[r->dword[b]] = (uint32_t)a;
+         }
+      }
+      sub_cmd->g9p_group_stream[g] = copy[0]->vma->dev_addr.addr;
+   }
+   return VK_SUCCESS;
 }
 
 /*
@@ -2905,7 +3651,6 @@ VkResult
 PVR_PER_ARCH(g9p_build_view_streams)(struct pvr_cmd_buffer *cmd_buffer,
                                      struct pvr_sub_cmd_gfx *sub_cmd)
 {
-   struct pvr_device *device = cmd_buffer->device;
    struct pvr_csb *csb = &sub_cmd->control_stream;
    const unsigned nbo = list_length(&csb->pvr_bo_list);
    struct pvr_bo *orig[64], *copy[64];
@@ -2921,37 +3666,10 @@ PVR_PER_ARCH(g9p_build_view_streams)(struct pvr_cmd_buffer *cmd_buffer,
       orig[i++] = bo;
 
    u_foreach_bit (view, sub_cmd->view_mask) {
-      for (i = 0; i < nbo; i++) {
-         VkResult result = pvr_bo_alloc(device, device->heaps.general_heap, orig[i]->bo->size,
-                                        pvr_get_slc_cache_line_size(&device->pdevice->dev_info),
-                                        PVR_BO_ALLOC_FLAG_CPU_MAPPED, &copy[i]);
+      VkResult result = g9p_copy_stream(cmd_buffer, sub_cmd, orig, nbo, copy);
 
-         if (result != VK_SUCCESS)
-            return result;
-         util_dynarray_append_typed(&sub_cmd->g9p_view_bos, struct pvr_bo *, copy[i]);
-         memcpy(copy[i]->bo->map, orig[i]->bo->map, orig[i]->bo->size);
-      }
-      /* each buffer's link to the next, packed as pvr_csb_emit_link_unmarked() does */
-      for (i = 0; i + 1 < nbo; i++) {
-         uint32_t from[2], to[2], *w = copy[i]->bo->map;
-         const unsigned n = orig[i]->bo->size / 4;
-         unsigned j;
-
-         pvr_csb_pack (&from[0], VDMCTRL_STREAM_LINK0, link)
-            link.link_addrmsb = orig[i + 1]->vma->dev_addr;
-         pvr_csb_pack (&from[1], VDMCTRL_STREAM_LINK1, link)
-            link.link_addrlsb = orig[i + 1]->vma->dev_addr;
-         pvr_csb_pack (&to[0], VDMCTRL_STREAM_LINK0, link)
-            link.link_addrmsb = copy[i + 1]->vma->dev_addr;
-         pvr_csb_pack (&to[1], VDMCTRL_STREAM_LINK1, link)
-            link.link_addrlsb = copy[i + 1]->vma->dev_addr;
-         for (j = 0; j + 1 < n && !(w[j] == from[0] && w[j + 1] == from[1]); j++)
-            ;
-         if (j + 1 == n)
-            return vk_errorf(cmd_buffer, VK_ERROR_UNKNOWN, "G9P: control stream link not found");
-         w[j] = to[0];
-         w[j + 1] = to[1];
-      }
+      if (result != VK_SUCCESS)
+         return result;
       util_dynarray_foreach (&sub_cmd->g9p_view_kicks, struct g9p_view_kick, k) {
          for (i = 0; i < nbo && orig[i] != k->bo; i++)
             ;
@@ -2966,6 +3684,39 @@ PVR_PER_ARCH(g9p_build_view_streams)(struct pvr_cmd_buffer *cmd_buffer,
                  sub_cmd->g9p_view_stream[view], nbo,
                  (unsigned)util_dynarray_num_elements(&sub_cmd->g9p_view_kicks, struct g9p_view_kick));
    }
+   return VK_SUCCESS;
+}
+
+/*
+ * A clear draw in a render of target groups: per group a program that keeps the tile's
+ * words, or clears colour target @colour's from the common store in its group (-1: none)
+ */
+static VkResult
+g9p_clear_group_kicks(struct pvr_cmd_buffer *cmd_buffer, int colour, struct pvr_g9p_graphics_state *state)
+{
+   const struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
+   const struct pvr_renderpass_hwsetup_render *hw = g9p_current_hw_render(info);
+   unsigned masks[G9P_MAX_GROUPS];
+   const unsigned n = g9p_render_groups(info, hw, masks);
+
+   if (n <= 1)
+      return VK_SUCCESS;
+   for (unsigned g = 0; g < n; g++) {
+      const unsigned words = g9p_group_words(info, hw, masks[g], G9P_MAX_TARGETS);
+      VkResult result;
+
+      if (colour >= 0 && (masks[g] >> colour & 1))
+         result = g9p_clear_one_kick(cmd_buffer->device, words, g9p_group_words(info, hw, masks[g], colour),
+                                     g9p_group_words(info, hw, BITFIELD_BIT(colour), G9P_MAX_TARGETS),
+                                     &state->fs_group_kick[g]);
+      else
+         result = g9p_keep_kick(cmd_buffer->device, words, &state->fs_group_kick[g]);
+      if (result != VK_SUCCESS)
+         return result;
+      state->group_targets[g] = masks[g];
+   }
+   state->num_groups = n;
+   state->fs_kick = state->fs_group_kick[0];
    return VK_SUCCESS;
 }
 
@@ -3010,6 +3761,8 @@ g9p_ds_clear(struct pvr_cmd_buffer *cmd_buffer, const VkClearAttachment *att,
    if (targets > 1) {
       VkResult keep = g9p_keep_kick(cmd_buffer->device, g9p_render_words(info, hw, targets), &state.fs_kick);
 
+      if (keep == VK_SUCCESS)
+         keep = g9p_clear_group_kicks(cmd_buffer, -1, &state);
       if (keep != VK_SUCCESS)
          return keep;
    }
@@ -3187,14 +3940,15 @@ PVR_PER_ARCH(g9p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer, uint32_t 
    {
       const struct pvr_renderpass_hwsetup_render *hw = g9p_current_hw_render(info);
 
-      if (hw && colour->colorAttachment < hw->eot_surface_count &&
-          (g9p_hw_overflow(info, hw) >> colour->colorAttachment & 1)) {
-         g9p_fill_target(cmd_buffer, info->attachments[hw->eot_surfaces[colour->colorAttachment].attachment_idx],
+      const int surface = g9p_colour_surface(hw, colour->colorAttachment);
+
+      if (surface >= 0 && (g9p_hw_overflow(info, hw) >> surface & 1)) {
+         g9p_fill_target(cmd_buffer, info->attachments[hw->eot_surfaces[surface].attachment_idx],
                          colour->clearValue.color.uint32);
          return VK_SUCCESS;
       }
-      if (hw && colour->colorAttachment < hw->eot_surface_count) {
-         const unsigned t = colour->colorAttachment;
+      if (surface >= 0) {
+         const unsigned t = surface;
          const VkFormat format = info->attachments[hw->eot_surfaces[t].attachment_idx]->vk.format;
 
          if (hw->eot_surface_count > 1) {
@@ -3204,6 +3958,8 @@ PVR_PER_ARCH(g9p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer, uint32_t 
                                         g9p_render_words(info, hw, hw->eot_surface_count),
                                         g9p_render_words(info, hw, t),
                                         g9p_output_words(g9p_format_output(format)), &state.fs_kick);
+            if (result == VK_SUCCESS)
+               result = g9p_clear_group_kicks(cmd_buffer, colour->colorAttachment, &state);
             if (result != VK_SUCCESS)
                return result;
             state.uses_fbfetch = true;
@@ -3296,15 +4052,20 @@ PVR_PER_ARCH(g9p_pack_image_view)(const struct pvr_image_view *iview, uint64_t w
        */
       const uint64_t base = image->dev_addr.addr + plane->offset + plane_offset +
                             iview->vk.base_array_layer * plane->layer_size;
-      /*
-       * Four samples, sampled: a twiddled texture of twice the size, each pixel's samples
-       * its 2x2 block (each pixel 4 samples in Morton order, y in bit 0: iOS msaa4-store)
-       */
-      const uint32_t ms = image->vk.samples == VK_SAMPLE_COUNT_4_BIT ? 2 : 1;
-      const uint32_t w0 = image->vk.extent.width * ms, h0 = image->vk.extent.height * ms;
+      const uint32_t w0 = image->vk.extent.width, h0 = image->vk.extent.height;
 
       d[0] = (d[0] & ~(0x1fu << 27)) | (w0 - 1) << 27;
       d[1] = (w0 - 1) >> 5 | (h0 - 1) << 9 | iview->vk.base_mip_level << 25;
+      /*
+       * Several samples: the texture unit's multisample form (g9p_ms_sample()),
+       * dimension 4 and log2(samples) - 1 at bit 55, the pixels' size. The
+       * surface is twiddled by pixel, each pixel's samples one after another
+       * (iOS msaa4-store at four samples).
+       */
+      if (image->vk.samples > 1) {
+         d[0] = (d[0] & ~7u) | 4;
+         d[1] |= (util_logbase2(image->vk.samples) - 1) << 23;
+      }
       d[2] = (uint32_t)(base >> 1) | (iview->vk.base_mip_level + iview->vk.level_count - 1) |
              (image->vk.mip_levels > 1 ? 0x10 : 0);
       d[3] = (uint32_t)(base >> 33);
@@ -3416,6 +4177,26 @@ PVR_PER_ARCH(g9p_pack_sampler)(const VkSamplerCreateInfo *info)
  * dword 5 0xc0000000, as iPadOS writes them.
  */
 
+/*
+ * The format an end of tile stores a target as. The emit of every sample takes the
+ * tile in 16-bit channels: R32F stored as itself came out wrong. A target of one or two
+ * raw words goes out as 16-bit integers then, bit for bit (RG16 and RGBA16 uint).
+ */
+static VkFormat
+g9p_eot_format(VkFormat format, unsigned samples)
+{
+   if (samples <= 1)
+      return format;
+   switch (g9p_format_output(format)) {
+   case G9P_OUTPUT_RAW1:
+      return VK_FORMAT_R16G16_UINT;
+   case G9P_OUTPUT_RAW2:
+      return VK_FORMAT_R16G16B16A16_UINT;
+   default:
+      return format;
+   }
+}
+
 static void
 pack_image_state(uint32_t *w, uint64_t addr, uint32_t width, uint32_t height,
                  bool linear, uint32_t pitch, VkFormat format)
@@ -3459,13 +4240,22 @@ g9p_ds_check(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwse
    if (!g9p_ds_format(iview->vk.format))
       return g9p_feature_error(cmd_buffer,
                        "G9P: depth/stencil format %s", vk_Format_to_str(iview->vk.format));
-   /* Sides under 32 pixels: the image holds the ZLS's whole tiles (pvr_image.c) */
-   if (iview->vk.base_mip_level || iview->vk.base_array_layer)
+   /*
+    * A stencil plane takes ZLS_PIXELS aligned to 32 (g9p_zls_pixels()): in a
+    * chain of levels one under 32 pixels would be stored past its end. D32F_S8
+    * renders such a level in a scratch plane (g9p_ds_scratch()).
+    */
+   const struct pvr_image *image = pvr_image_view_get_image(iview);
+   const unsigned level = iview->vk.base_mip_level;
+
+   if (vk_format_has_stencil(iview->vk.format) && iview->vk.format != VK_FORMAT_D32_SFLOAT_S8_UINT &&
+       image->vk.mip_levels > 1 &&
+       (u_minify(plane->physical_extent.width, level) < 32 ||
+        u_minify(plane->physical_extent.height, level) < 32))
       return g9p_feature_error(cmd_buffer,
-                       "G9P: a depth/stencil attachment of %ux%u (level %u, layer %u): "
-                       "level 0, layer 0 only",
-                       plane->physical_extent.width, plane->physical_extent.height,
-                       iview->vk.base_mip_level, iview->vk.base_array_layer);
+                       "G9P: level %u of a %ux%u depth/stencil chain: "
+                       "stencil levels of 32 pixels and more only",
+                       level, plane->physical_extent.width, plane->physical_extent.height);
    return VK_SUCCESS;
 }
 
@@ -3498,6 +4288,9 @@ g9p_background_mrt(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_render_pa
    for (unsigned t = 0; t < n; t++) {
       const uint32_t idx = hw->eot_surfaces[t].attachment_idx;
 
+      /* a resolve has no words of its own (g9p_words_surface()) */
+      if (hw->eot_surfaces[t].need_resolve)
+         continue;
       for (unsigned j = 0; j < hw->color_init_count; j++)
          loads |= (hw->color_init[j].index == idx && hw->color_init[j].op == VK_ATTACHMENT_LOAD_OP_LOAD) << t;
    }
@@ -3505,14 +4298,20 @@ g9p_background_mrt(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_render_pa
       const struct pvr_image_view *v = info->attachments[hw->eot_surfaces[0].attachment_idx];
 
       key |= (uint64_t)v->vk.extent.width << 40 | (uint64_t)v->vk.extent.height << 26;
-      G9P_EMIT(c, 0x211c, 0x6800);
-      g9p_wait(c);
-      g9p_convert(c, 2, 0, G9P_U2F);
-      g9p_convert(c, 3, 1, G9P_U2F);
-      g9p_mov_imm(c, 4, fui(1.0f / (16 * v->vk.extent.width)));
-      g9p_mov_imm(c, 5, fui(1.0f / (16 * v->vk.extent.height)));
-      g9p_alu2(c, G9P_FMUL, 0, 2, 4, false);
-      g9p_alu2(c, G9P_FMUL, 1, 3, 5, false);
+      if (job->g9p.samples > 1) {
+         /* each sample its own (g9p_ms_load_coords()), the multisampled targets so read */
+         g9p_ms_load_coords(c, job->g9p.samples);
+         key |= (uint64_t)util_logbase2(job->g9p.samples) << 56;
+      } else {
+         G9P_EMIT(c, 0x211c, 0x6800);
+         g9p_wait(c);
+         g9p_convert(c, 2, 0, G9P_U2F);
+         g9p_convert(c, 3, 1, G9P_U2F);
+         g9p_mov_imm(c, 4, fui(1.0f / (16 * v->vk.extent.width)));
+         g9p_mov_imm(c, 5, fui(1.0f / (16 * v->vk.extent.height)));
+         g9p_alu2(c, G9P_FMUL, 0, 2, 4, false);
+         g9p_alu2(c, G9P_FMUL, 1, 3, 5, false);
+      }
    }
    for (unsigned t = 0; t < n; t++) {
       const uint32_t idx = hw->eot_surfaces[t].attachment_idx;
@@ -3520,15 +4319,24 @@ g9p_background_mrt(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_render_pa
       const enum g9p_output o = g9p_format_output(v->vk.format);
       const unsigned w = g9p_output_words(o);
 
+      if (hw->eot_surfaces[t].need_resolve) {
+         key |= (uint64_t)1 << (20 + t);
+         continue;
+      }
+
       key |= (uint64_t)(o | (loads >> t & 1) << 3) << (4 * t);
       at[t] = tmp;
       if (loads >> t & 1) {
          uint64_t tex[2];
 
          PVR_PER_ARCH(g9p_pack_image_view)(v, tex);
+         if (job->g9p.samples > 1) {
+            g9p_ms_sample(c, o < G9P_OUTPUT_RAW1, tmp, 8 * t, 8 * n);
+         } else {
+            G9P_EMIT(c, o >= G9P_OUTPUT_RAW1 ? 0xf51a : 0xf518, g9p_sample_w1(tmp, 8 * t),
+                     0x8100 | 8 * n, 0x0700, 0x0200);
+         }
          memcpy(&data[8 * t], tex, sizeof(tex));
-         G9P_EMIT(c, o >= G9P_OUTPUT_RAW1 ? 0xf51a : 0xf518, g9p_sample_w1(tmp, 8 * t),
-                  0x8100 | 8 * n, 0x0700, 0x0200);
          tmp += 4;
       } else {
          float clear[4] = { 0 };
@@ -3555,6 +4363,9 @@ g9p_background_mrt(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_render_pa
       for (unsigned t = 0; t < n; t++) {
          const unsigned w = g9p_output_words(g9p_format_output(info->attachments[hw->eot_surfaces[t].attachment_idx]->vk.format));
 
+         if (hw->eot_surfaces[t].need_resolve)
+            continue;
+
          for (unsigned k = 0; k < w; k++)
             g9p_alu2(c, G9P_OR, base + k, at[t] + k, at[t] + k, false);
          base += w;
@@ -3578,8 +4389,8 @@ g9p_background_mrt(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_render_pa
    }
    const uint64_t units = DIV_ROUND_UP(8 * n + 2, 16);
 
-   if (job->g9p.samples == 4) {
-      result = g9p_kick_4x(cmd_buffer, &kick, &kick);
+   if (job->g9p.samples > 1) {
+      result = g9p_kick_ms(cmd_buffer, &kick, &kick);
       if (result != VK_SUCCESS)
          return result;
    }
@@ -3590,10 +4401,102 @@ g9p_background_mrt(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_render_pa
    return VK_SUCCESS;
 }
 
+/*
+ * Where the end of tile stores colour target @t, at @addr in its level. Its
+ * emit takes only a 64-byte aligned address: a level at 0x1550 in a 64x16
+ * RGBA8 chain (2x1) or at 0xa0 in a 16x2 one (4x1) kept none of a render's
+ * pixels, where every level at a multiple of 64 bytes was exact, and the
+ * sampler reads them all where they are. Such levels (a chain's tail, past
+ * its first level under 64 bytes) store to a scratch slot instead, which
+ * g9p_colour_scratch() fills from the level before the render and copies
+ * back after it. Not with multiview: the views share the slot.
+ */
+static uint64_t
+g9p_eot_addr(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwsetup_render *hw,
+             struct pvr_render_job *job, unsigned t, uint64_t addr)
+{
+   uint64_t scratch;
+
+   if (!(addr & 63))
+      return addr;
+   if (util_bitcount(hw->view_mask) > 1) {
+      mesa_logw_once("G9P: multiview render into a level not 64-byte aligned");
+      return addr;
+   }
+   scratch = PVR_PER_ARCH(g9p_zls_scratch)(cmd_buffer->device);
+   if (!scratch)
+      return addr;
+   job->g9p.colour_scratch |= BITFIELD_BIT(t);
+   return g9p_colour_scratch_slot(scratch, t);
+}
+
+static VkResult
+g9p_job_init_targets(struct pvr_cmd_buffer *cmd_buffer,
+                     const struct pvr_renderpass_hwsetup_render *hw_render,
+                     struct pvr_render_job *job);
+
+/*
+ * A render's job. With target groups (g9p_render_groups()) the same for each group's
+ * surfaces alone, a render each (pvr_process_graphics_cmd()): only the last stores depth
+ * and stencil, the others load what the render started with.
+ */
 VkResult
 PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
                            const struct pvr_renderpass_hwsetup_render *hw_render,
                            struct pvr_render_job *job)
+{
+   const struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
+   unsigned masks[G9P_MAX_GROUPS];
+   const unsigned n = g9p_render_groups(info, hw_render, masks);
+
+   job->g9p_groups = 1;
+   if (n <= 1)
+      return g9p_job_init_targets(cmd_buffer, hw_render, job);
+   for (unsigned g = n; g-- > 0;) {
+      struct pvr_renderpass_hwsetup_render part = *hw_render;
+      struct pvr_renderpass_hwsetup_eot_surface eot[2 * G9P_MAX_TARGETS];
+      struct pvr_renderpass_colorinit init[2 * G9P_MAX_TARGETS];
+      VkResult result;
+
+      part.eot_surfaces = eot;
+      part.color_init = init;
+      part.eot_surface_count = 0;
+      part.color_init_count = 0;
+      for (unsigned t = 0; t < hw_render->eot_surface_count && part.eot_surface_count < ARRAY_SIZE(eot); t++) {
+         /* a surface's colour target, a resolve's its source's */
+         const unsigned s = g9p_words_surface(hw_render, t);
+         unsigned j = 0;
+
+         for (unsigned k = 0; k < s; k++)
+            j += !hw_render->eot_surfaces[k].need_resolve;
+         if (masks[g] >> j & 1)
+            eot[part.eot_surface_count++] = hw_render->eot_surfaces[t];
+      }
+      for (unsigned i = 0; i < hw_render->color_init_count && part.color_init_count < ARRAY_SIZE(init); i++) {
+         for (unsigned t = 0; t < part.eot_surface_count; t++) {
+            if (!eot[t].need_resolve && eot[t].attachment_idx == hw_render->color_init[i].index) {
+               init[part.color_init_count++] = hw_render->color_init[i];
+               break;
+            }
+         }
+      }
+      result = g9p_job_init_targets(cmd_buffer, &part, job);
+      if (result != VK_SUCCESS)
+         return result;
+      if (job->g9p.colour_scratch)
+         mesa_logw_once("G9P: target groups with a level the end of tile can't store to");
+      job->g9p.zs_keep = g + 1 < n;
+      job->g9p_group[g] = job->g9p;
+      job->g9p_group_eot_data[g] = job->view_state.view[0].pds_pixel_event_data_offset;
+   }
+   job->g9p_groups = n;
+   return VK_SUCCESS;
+}
+
+static VkResult
+g9p_job_init_targets(struct pvr_cmd_buffer *cmd_buffer,
+                     const struct pvr_renderpass_hwsetup_render *hw_render,
+                     struct pvr_render_job *job)
 {
    struct pvr_device *device = cmd_buffer->device;
    const struct pvr_g9p_gfx_programs *p = &device->g9p.gfx;
@@ -3616,14 +4519,21 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_renderpass_hwsetup_eot_surface live_eot[G9P_MAX_TARGETS];
    struct pvr_renderpass_colorinit live_init[G9P_MAX_TARGETS];
    const unsigned overflow = g9p_hw_overflow(info, hw_render);
+   /* resolves by transfer (more surfaces than an end of tile stores): no part of it either */
+   unsigned by_transfer = 0;
 
-   if (overflow) {
+   for (unsigned t = 0; t < hw_render->eot_surface_count; t++) {
+      if (hw_render->eot_surfaces[t].need_resolve &&
+          hw_render->eot_surfaces[t].resolve_type == PVR_RESOLVE_TYPE_TRANSFER)
+         by_transfer |= BITFIELD_BIT(t);
+   }
+   if (overflow || by_transfer) {
       live_render.eot_surfaces = live_eot;
       live_render.color_init = live_init;
       live_render.eot_surface_count = 0;
       live_render.color_init_count = 0;
       for (unsigned t = 0; t < hw_render->eot_surface_count; t++) {
-         if (!(overflow >> t & 1))
+         if (!((overflow | by_transfer) >> t & 1) && live_render.eot_surface_count < G9P_MAX_TARGETS)
             live_eot[live_render.eot_surface_count++] = hw_render->eot_surfaces[t];
       }
       for (unsigned i = 0; i < hw_render->color_init_count; i++) {
@@ -3648,7 +4558,7 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
    memset(&job->g9p, 0, sizeof(job->g9p));
    job->g9p.enabled = true;
    job->g9p.samples = hw_render->sample_count;
-   if (hw_render->sample_count != 1 && hw_render->sample_count != 4)
+   if (!util_is_power_of_two_nonzero(hw_render->sample_count) || hw_render->sample_count > 8)
       return g9p_feature_error(cmd_buffer, "G9P: %u samples", hw_render->sample_count);
 
    /* multiview: each view's job stores to its own layer */
@@ -3673,9 +4583,10 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
          job->g9p.target_addr = addr;
          job->g9p.target_pitch = pitch;
          job->g9p.target_linear = linear;
-         pack_image_state(image, addr, iview->vk.extent.width, iview->vk.extent.height, linear,
-                          pitch, iview->vk.format);
-         if (image_obj->vk.samples == 4)
+         pack_image_state(image, g9p_eot_addr(cmd_buffer, hw_render, job, 0, addr),
+                          iview->vk.extent.width, iview->vk.extent.height, linear, pitch,
+                          g9p_eot_format(iview->vk.format, image_obj->vk.samples));
+         if (image_obj->vk.samples > 1)
             image[0] = (image[0] & ~0xfu) | 0x0c; /* 2D multisample, twiddled (iOS msaa4-store) */
          /* the other targets' blocks: their state, their output-half offset (PR #6) */
          for (unsigned t = 1; t < eot_targets; t++) {
@@ -3684,14 +4595,17 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
             const struct pvr_image_plane *pl = pvr_single_plane_const(im);
 
             pack_image_state(&image[8 * t],
-                             im->dev_addr.addr + pl->offset + pl->mip_levels[v->vk.base_mip_level].offset +
-                                (v->vk.base_array_layer + view) * pl->layer_size,
+                             g9p_eot_addr(cmd_buffer, hw_render, job, t,
+                                          im->dev_addr.addr + pl->offset +
+                                             pl->mip_levels[v->vk.base_mip_level].offset +
+                                             (v->vk.base_array_layer + view) * pl->layer_size),
                              v->vk.extent.width, v->vk.extent.height,
                              im->memlayout == PVR_MEMLAYOUT_LINEAR,
-                             pl->mip_levels[v->vk.base_mip_level].pitch, v->vk.format);
-            if (im->vk.samples == 4)
+                             pl->mip_levels[v->vk.base_mip_level].pitch,
+                             g9p_eot_format(v->vk.format, im->vk.samples));
+            if (im->vk.samples > 1)
                image[8 * t] = (image[8 * t] & ~0xfu) | 0x0c;
-            image[8 * t + 6] = 2 * g9p_render_words(info, hw_render, t);
+            image[8 * t + 6] = 2 * g9p_render_words(info, hw_render, g9p_words_surface(hw_render, t));
             image[8 * t - 1] = 0xffffffff;
          }
          job->g9p.width = iview->vk.extent.width;
@@ -3720,16 +4634,17 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
             const VkFormat f =
                info->attachments[hw_render->eot_surfaces[t].attachment_idx]->vk.format;
 
-            if (g9p_format_output(f) >= G9P_OUTPUT_RAW1)
+            /* several samples: the emit of 16-bit channels (g9p_eot_format()) */
+            if (g9p_format_output(f) >= G9P_OUTPUT_RAW1 && job->g9p.samples == 1)
                raw |= BITFIELD_BIT(t);
          }
 
          const uint32_t data[8] = { bo->dev_addr.addr, bo->dev_addr.addr >> 32,
                                     doutd_ctrl(0, eot_dwords, true), 0,
                                     usc_offset(device, eot_targets > 1
-                                                          ? (job->g9p.samples == 4 ? p->eot_mrt_ms_usc[eot_targets][raw]
+                                                          ? (job->g9p.samples > 1 ? p->eot_mrt_ms_usc[eot_targets][raw]
                                                                                    : p->eot_mrt_usc[eot_targets][raw])
-                                                          : (job->g9p.samples == 4 ? p->eot_ms_usc[raw & 1]
+                                                          : (job->g9p.samples > 1 ? p->eot_ms_usc[raw & 1]
                                                                                    : p->eot_usc[raw & 1])),
                                     usc_temps(8), 0, 0 };
 
@@ -3890,12 +4805,13 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
       if (result != VK_SUCCESS)
          return result;
    } else {
-   struct pvr_pds_upload bg_kick = load     ? p->load_kick[bg_output]
+   struct pvr_pds_upload bg_kick = load && job->g9p.samples > 1 ? p->load_ms_kick[util_logbase2(job->g9p.samples) - 1][bg_output]
+                                   : load   ? p->load_kick[bg_output]
                                    : bg_raw ? p->clear_raw_kick[bg_output]
                                             : p->clear_kick;
 
-   if (job->g9p.samples == 4) {
-      result = g9p_kick_4x(cmd_buffer, &bg_kick, &bg_kick);
+   if (job->g9p.samples > 1) {
+      result = g9p_kick_ms(cmd_buffer, &bg_kick, &bg_kick);
       if (result != VK_SUCCESS)
          return result;
    }
@@ -3984,7 +4900,7 @@ PVR_PER_ARCH(g9p_geom_stream)(const struct pvr_device *device,
    put64(&s, 0);
    for (unsigned i = 0; i < 6; i++)
       put64(&s, 0); /* cluster */
-   put32(&s, job->g9p.samples == 4 ? G9P_POSITIONS_4X : 0x88); /* 0xc78 */
+   put32(&s, (uint32_t)g9p_positions(job->g9p.samples)); /* 0xc78 */
    dump32("geom stream", 0, (const uint32_t *)buf, s.len / 4);
    return s.len;
 }
@@ -4014,9 +4930,31 @@ PVR_PER_ARCH(g9p_geom_stream)(const struct pvr_device *device,
  * Zink renders GL's DEPTH24_STENCIL8 with D32F_S8.
  * Sampled as the matching colour format.
  * Sides under 32 pixels: the ZLS writes whole 32-pixel tiles, so such an
- * image is allocated with them (pvr_image.c). Refused by name: mip levels
- * and layers other than the first.
+ * image is allocated with them (pvr_image.c). In a chain of levels, a depth
+ * plane alone takes its level's exact size instead, and stencil levels under
+ * 32 pixels are refused by name.
  */
+
+/*
+ * The ZLS's surface: the attachment's level and layer, at the offsets the
+ * sampler reads them from (g9p_pack_image_view())
+ */
+static uint64_t
+g9p_ds_addr(const struct pvr_render_job *job)
+{
+   const struct pvr_image_view *iview = job->ds.iview;
+   const struct pvr_image *img;
+   const struct pvr_image_plane *pl;
+
+   if (job->ds.g9p_scratch)
+      return job->ds.g9p_scratch;
+   if (!iview)
+      return job->ds.addr.addr;
+   img = pvr_image_view_get_image(iview);
+   pl = pvr_single_plane_const(img);
+   return img->dev_addr.addr + pl->offset + pl->mip_levels[iview->vk.base_mip_level].offset +
+          iview->vk.base_array_layer * pl->layer_size;
+}
 
 /* The stencil plane's offset in a D32F_S8 image: the second half, after the depth's whole chain */
 static uint64_t
@@ -4051,9 +4989,9 @@ g9p_ds_zls(const struct pvr_render_job *job, uint64_t *zlsctl, uint64_t *stencil
                                           ? ROGUE_CR_ZLS_FORMAT_TYPE_16BITINT
                                           : ROGUE_CR_ZLS_FORMAT_TYPE_F32Z;
       z.zloaden = job->has_depth_attachment && job->ds.load.d;
-      z.zstoreen = job->has_depth_attachment && job->ds.store.d;
+      z.zstoreen = job->has_depth_attachment && job->ds.store.d && !job->g9p.zs_keep;
       z.sloaden = job->has_stencil_attachment && job->ds.load.s;
-      z.sstoreen = job->has_stencil_attachment && job->ds.store.s;
+      z.sstoreen = job->has_stencil_attachment && job->ds.store.s && !job->g9p.zs_keep;
       z.forcezload = z.zloaden || z.sloaden;
       z.forcezstore = z.zstoreen || z.sstoreen;
       z.loadtwiddled = z.storetwiddled = true;
@@ -4061,7 +4999,8 @@ g9p_ds_zls(const struct pvr_render_job *job, uint64_t *zlsctl, uint64_t *stencil
    memcpy(zlsctl, ctl, sizeof(ctl));
    if (job->has_stencil_attachment) {
       pvr_csb_pack (&base, CR_ISP_STENCIL_LOAD_BASE, s) {
-         s.addr = PVR_DEV_ADDR_OFFSET(job->ds.addr, g9p_ds_stencil_offset(img));
+         s.addr = PVR_DEV_ADDR(g9p_ds_addr(job) + (job->ds.g9p_scratch ? job->ds.g9p_scratch_stencil
+                                                                       : g9p_ds_stencil_offset(img)));
          s.enable = true;
       }
    }
@@ -4091,6 +5030,14 @@ g9p_zls_pixels(const struct pvr_render_job *job)
    const bool stencil = job->ds.iview && vk_format_has_stencil(job->ds.iview->vk.format);
    uint32_t w = job->ds.physical_extent.width, h = job->ds.physical_extent.height;
 
+   /*
+    * A depth plane alone in a chain of levels: its level's exact size, the
+    * ZLS stores a level smaller than a tile then (measured down to 1x1),
+    * where the whole tiles would reach into the next level
+    */
+   if (!stencil && job->ds.iview &&
+       pvr_image_view_get_image(job->ds.iview)->vk.mip_levels > 1)
+      return (w - 1) | (uint64_t)(h - 1) << 15;
    if (stencil || w < 32 || h < 32) {
       w = ALIGN_POT(w, 32);
       h = ALIGN_POT(h, 32);
@@ -4130,7 +5077,7 @@ PVR_PER_ARCH(g9p_frag_stream)(const struct pvr_device *device,
 
    g9p_ds_zls(job, &zlsctl, &stencil_base, &bgobjdepth, &bgobjvals);
    put64(&s, zlsctl);
-   put64(&s, job->has_depth_attachment ? job->ds.addr.addr : 0);
+   put64(&s, job->has_depth_attachment ? g9p_ds_addr(job) : 0);
    /*
     * The stencil base. The kernel's Apple record takes the depth base for
     * 0xf50/0xf58 (Z load and store) and this one for 0xf60/0xf68; a stencil
@@ -4148,8 +5095,8 @@ PVR_PER_ARCH(g9p_frag_stream)(const struct pvr_device *device,
    put32(&s, 0);
    put32(&s, bgobjdepth); /* ISP_BGOBJDEPTH: the depth clear */
    put32(&s, bgobjvals);  /* ISP_BGOBJVALS */
-   /* ISP_AA: no multisampling */
-   put32(&s, job->g9p.samples == 4 ? 2 : 0);
+   /* ISP_AA: log2 of the samples */
+   put32(&s, util_logbase2(job->g9p.samples));
    /*
     * ISP_CTL: bit 17 (Rogue's process_empty_tiles) runs the background object
     * on tiles without geometry too; without it a render's clear reaches
@@ -4162,8 +5109,8 @@ PVR_PER_ARCH(g9p_frag_stream)(const struct pvr_device *device,
     * small damaged part. G9P_ALL_TILES=1 keeps it on.
     */
    {
-      /* Four samples: the low bits 7, and the partition mode of the output below */
-      const bool ms = job->g9p.samples == 4;
+      /* Several samples: the low bits 7, and the partition mode of the output below */
+      const bool ms = job->g9p.samples > 1;
       const uint32_t ctl = (job->g9p.load || job->g9p.load_op == G9P_LOAD_OP_NONE) && !getenv("G9P_ALL_TILES")
                               ? 0x21000f
                               : 0x23000f;
@@ -4178,7 +5125,7 @@ PVR_PER_ARCH(g9p_frag_stream)(const struct pvr_device *device,
    *(uint32_t *)buf = s.len;
 
    put32(&s, G9P_EXTHDR_APPLE);
-   put64(&s, job->g9p.samples == 4 ? G9P_POSITIONS_4X : 0x88); /* 0xfa8 sample positions */
+   put64(&s, g9p_positions(job->g9p.samples)); /* 0xfa8 sample positions */
    for (unsigned i = 0; i < 4; i++) {
       const uint32_t view_data = job->g9p.bgnd_data_view[job->view_state.view_index];
 
@@ -4191,7 +5138,8 @@ PVR_PER_ARCH(g9p_frag_stream)(const struct pvr_device *device,
     * a depth buffer), 0x4070 and each core's word (PR #74's g5p_ru_fill_3d_width(),
     * Apple's table by width; iOS record +0x6ec): 0x1d3 is width 4
     */
-   const unsigned output_count = 0x4000 / (job->g9p.pixel_width << (job->g9p.samples == 4 ? 11 : 10));
+   /* tiles of 2048 samples when multisampled: 32 x 32 pixels at 2x, 32 x 16 at 4x, 16 x 16 at 8x */
+   const unsigned output_count = 0x4000 / (job->g9p.pixel_width << (job->g9p.samples > 1 ? 11 : 10));
    const unsigned output_code = job->g9p.pixel_width == 8 ? 0x20 : job->g9p.pixel_width == 4 ? 0x10 : 0;
 
    for (unsigned i = 0; i < 6; i++)
@@ -4208,8 +5156,11 @@ PVR_PER_ARCH(g9p_frag_stream)(const struct pvr_device *device,
       const uint32_t mx = ALIGN_POT(DIV_ROUND_UP(DIV_ROUND_UP(w, 32), 4), 4);
       const uint32_t my = ALIGN_POT(DIV_ROUND_UP(DIV_ROUND_UP(h, 32), 4), 4);
 
-      /* Four samples are 2x2 tiles per tile (PR #6's g5p_ru_rt_derive_samples()) */
-      put32(&s, DIV_ROUND_UP(mx * my * (job->g9p.samples == 4 ? 4 : 1) *
+      /*
+       * Several samples are tiles of tiles, 1x2 at 2x, 2x2 at 4x (PR #6's
+       * g5p_ru_rt_derive_samples()) and 2x4 at 8x, as the kernel's TE_AA has them
+       */
+      put32(&s, DIV_ROUND_UP(mx * my * job->g9p.samples *
                                 rogue_get_region_header_size(&device->pdevice->dev_info),
                              4));
    }

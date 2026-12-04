@@ -130,13 +130,18 @@ static inline struct g9p_cdm_record g9p_cdm_task(uint32_t k0, uint32_t data, uin
 /*
  * A DMA-only task loading constants into the USC common store (the buffer
  * binding; iPadOS's constants record). Word 6 = 0x40000001 as observed on
- * every captured DMA task (low bit: Rogue's common-store allocation, open).
+ * every captured DMA task. Its low bits are the common store the kernels
+ * after it have, in blocks of 16 dwords (decoded + tested on the A10: with
+ * one block, kernels read other values from dword 16 on, and buffer
+ * addresses there lost the GPU; 16 blocks, 256 dwords, read right).
+ * @dwords is the store the kernels read.
  */
-static inline struct g9p_cdm_record g9p_cdm_dma_task(uint32_t k0, uint32_t data, uint32_t code)
+static inline struct g9p_cdm_record g9p_cdm_dma_task(uint32_t k0, uint32_t data, uint32_t code,
+						     uint32_t dwords)
 {
 	struct g9p_cdm_record r = g9p_cdm_task(k0, data, G9P_CDM_K1_DMA, code);
 
-	r.w[6] |= 1;
+	r.w[6] |= dwords ? (dwords + 15) / 16 : 1;
 	return r;
 }
 
@@ -152,9 +157,37 @@ static inline struct g9p_cdm_record g9p_cdm_kernel(uint32_t k0, uint32_t data, u
 						   uint32_t threads, uint32_t tg_alloc)
 {
 	struct g9p_cdm_record r = { { k0, data, code, gx - 1, gy - 1, gz - 1,
-				      (threads % 32) << 27 | tg_alloc, (threads - 1) << 20 } };
+				      (threads < 32 ? threads : 0) << 27 | tg_alloc, (threads - 1) << 20 } };
 
 	return r;
+}
+
+/*
+ * The threads a kernel record launches for a workgroup of @threads: past one
+ * task, whole tasks of 32, as the A9 launches them (g5p_cdm_workgroup_threads()).
+ * The program's prologue turns off the lanes past the workgroup (g9p_prologue()
+ * compares the index with the count in the common store). Measured on the A10
+ * with 64 workgroups: launched as they were, groups past 128 invocations and 8
+ * past a multiple of 16 (136, 152 ... 248) hung the GPU, and with registers
+ * above r31 so did 40, 56 and 72. As whole tasks every size tested ran.
+ */
+static inline uint32_t g9p_compute_hw_threads(uint32_t threads)
+{
+	return threads > 32 ? (threads + 31) & ~31u : threads;
+}
+
+/*
+ * The most tasks of 32 a workgroup of programs of @regs registers may have.
+ * Measured on the A10 with 64 workgroups of whole tasks, registers in eights:
+ * 16 ran at 512 invocations, 24 at 256, 40 at 160 (192 hung one run in two),
+ * 48 and 64 at 128 (48 hung at 160), 72 to 96 at 64 (72 hung at 96). 32 is
+ * not measured and keeps the 192 invocations the earlier rule allowed.
+ */
+static inline unsigned g9p_compute_max_tasks(unsigned regs)
+{
+	const unsigned r = (regs + 7) & ~7u;
+
+	return r <= 16 ? 16 : r <= 24 ? 8 : r <= 32 ? 6 : r <= 40 ? 5 : r <= 64 ? 4 : r <= 96 ? 2 : 1;
 }
 
 /* --- Internal programs and the end of a compute pass --------------------- */

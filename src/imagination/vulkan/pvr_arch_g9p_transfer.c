@@ -72,12 +72,31 @@ struct surface {
    uint8_t *base;
    enum pipe_format format;
    unsigned bpp, stride, width, height;
-   /* 1 or 4; four samples are a twiddled surface of twice the size (2x2 per pixel) */
-   unsigned samples;
+   /*
+    * 1, 2, 4 or 8. A multisampled surface is twiddled by pixel, each pixel's
+    * samples one after another; its texels here are the samples, sx x sy of
+    * them a pixel (ms_shape()), and width and height count them.
+    */
+   unsigned samples, sx, sy;
+   /* the pixels' width and height */
+   unsigned pw, ph;
    /* D32F_S8: from the depth to the stencil, 0 when unknown */
    uint64_t stencil_offset;
    bool twiddled;
 };
+
+/* A surface's samples, with its width and height in pixels: then counted in samples */
+static void
+surface_samples(struct surface *out, unsigned samples)
+{
+   out->samples = samples == 2 || samples == 4 || samples == 8 ? samples : 1;
+   out->sx = out->samples >= 4 ? 2 : 1;
+   out->sy = out->samples / out->sx;
+   out->pw = out->width;
+   out->ph = out->height;
+   out->width *= out->sx;
+   out->height *= out->sy;
+}
 
 static bool
 surface_init(struct pvr_device *device, const struct pvr_transfer_cmd_surface *s,
@@ -90,12 +109,8 @@ surface_init(struct pvr_device *device, const struct pvr_transfer_cmd_surface *s
    out->width = s->width;
    out->height = s->height;
    out->twiddled = s->mem_layout == PVR_MEMLAYOUT_TWIDDLED;
-   out->samples = s->sample_count == 4 ? 4 : 1;
    out->stencil_offset = s->g9p_stencil_offset;
-   if (out->samples == 4) {
-      out->width *= 2;
-      out->height *= 2;
-   }
+   surface_samples(out, s->sample_count);
    if (!out->base)
       mesa_loge("G9P transfer: no CPU mapping for %#" PRIx64, s->dev_addr.addr);
    return out->base != NULL;
@@ -118,12 +133,34 @@ twiddle(unsigned x, unsigned y, unsigned w, unsigned h)
 }
 
 /*
+ * Sample k's place in its pixel's block of sx x sy texels, and back: 2x
+ * one above the other, 4x 2x2 with y in bit 0 (the twiddled order of a
+ * surface of twice the size), 8x 2x4 with y in bits 0 and 2
+ */
+static void
+ms_sample_xy(const struct surface *s, unsigned k, unsigned *dx, unsigned *dy)
+{
+   *dx = s->samples >= 4 ? (k >> 1) & 1 : 0;
+   *dy = s->samples == 2 ? k : s->samples == 8 ? (k & 1) | ((k >> 2) & 1) << 1 : k & 1;
+}
+
+static unsigned
+ms_sample_bits(const struct surface *s, unsigned dx, unsigned dy)
+{
+   return (s->samples >= 4 ? dx << 1 : 0) | (s->samples == 8 ? (dy & 1) | (dy >> 1) << 2 : dy);
+}
+
+/*
  * A texel's byte offset is a column part plus a row part: in twiddled
- * surfaces the x and y bits of the index are interleaved, disjoint
+ * surfaces the x and y bits of the index are interleaved, disjoint, and
+ * a multisampled one's pixel index (times the samples) and sample index too
  */
 static size_t
 column_offset(const struct surface *s, unsigned x)
 {
+   if (s->twiddled && s->samples > 1)
+      return ((size_t)twiddle(x / s->sx, 0, s->pw, s->ph) * s->samples +
+              ms_sample_bits(s, x % s->sx, 0)) * s->bpp;
    if (s->twiddled)
       return (size_t)twiddle(x, 0, s->width, s->height) * s->bpp;
    return (size_t)x * s->bpp;
@@ -132,6 +169,9 @@ column_offset(const struct surface *s, unsigned x)
 static size_t
 row_offset(const struct surface *s, unsigned y)
 {
+   if (s->twiddled && s->samples > 1)
+      return ((size_t)twiddle(0, y / s->sy, s->pw, s->ph) * s->samples +
+              ms_sample_bits(s, 0, y % s->sy)) * s->bpp;
    if (s->twiddled)
       return (size_t)twiddle(0, y, s->width, s->height) * s->bpp;
    return (size_t)y * s->stride * s->bpp;
@@ -140,9 +180,8 @@ row_offset(const struct surface *s, unsigned y)
 static void
 fill(const struct pvr_transfer_cmd *cmd, const struct surface *dst)
 {
-   const unsigned ms = dst->samples == 4 ? 2 : 1;
-   const VkRect2D scaled = { { cmd->scissor.offset.x * ms, cmd->scissor.offset.y * ms },
-                             { cmd->scissor.extent.width * ms, cmd->scissor.extent.height * ms } };
+   const VkRect2D scaled = { { cmd->scissor.offset.x * dst->sx, cmd->scissor.offset.y * dst->sy },
+                             { cmd->scissor.extent.width * dst->sx, cmd->scissor.extent.height * dst->sy } };
    const VkRect2D *r = &scaled;
    uint8_t packed[16] = { 0 };
 
@@ -513,15 +552,16 @@ done:
    free(src_cols);
 }
 
-/* A rectangle in a four-sample surface's texels (2x2 per pixel) */
+/* A rectangle in a multisampled surface's texels (sx x sy per pixel) */
 static VkRect2D
-ms_rect(const VkRect2D *r)
+ms_rect(const VkRect2D *r, const struct surface *s)
 {
-   return (VkRect2D){ { r->offset.x * 2, r->offset.y * 2 }, { r->extent.width * 2, r->extent.height * 2 } };
+   return (VkRect2D){ { r->offset.x * s->sx, r->offset.y * s->sy },
+                      { r->extent.width * s->sx, r->extent.height * s->sy } };
 }
 
 /*
- * Four samples into one: the average, or sample 0 for integers and depth/stencil. Nearest
+ * Several samples into one: the average, or sample 0 for integers and depth/stencil. Nearest
  * for a scaled mapping, as a resolve has none in Vulkan.
  */
 static void
@@ -538,23 +578,30 @@ resolve(const struct pvr_rect_mapping *m, const struct surface *src, const struc
          uint8_t *d = row + column_offset(dst, m->dst_rect.offset.x + x);
 
          if (first) {
-            memcpy(d, src->base + row_offset(src, 2 * sy) + column_offset(src, 2 * sx), dst->bpp);
+            memcpy(d, src->base + row_offset(src, src->sy * sy) + column_offset(src, src->sx * sx),
+                   dst->bpp);
             continue;
          }
 
-         float sum[4] = { 0 };
+         /* in double, divided once: eight float sums of a value / 8 lost its last bit */
+         double sum[4] = { 0 };
+         float mean[4];
 
-         for (unsigned s = 0; s < 4; s++) {
+         for (unsigned s = 0; s < src->samples; s++) {
             float texel[4];
+            unsigned dx, dy;
 
+            ms_sample_xy(src, s, &dx, &dy);
             util_format_unpack_rgba(src->format, texel,
-                                    src->base + row_offset(src, 2 * sy + (s & 1)) +
-                                       column_offset(src, 2 * sx + (s >> 1)),
+                                    src->base + row_offset(src, src->sy * sy + dy) +
+                                       column_offset(src, src->sx * sx + dx),
                                     1);
             for (unsigned c = 0; c < 4; c++)
-               sum[c] += texel[c] / 4;
+               sum[c] += texel[c];
          }
-         util_format_pack_rgba(dst->format, d, sum, 1);
+         for (unsigned c = 0; c < 4; c++)
+            mean[c] = sum[c] / src->samples;
+         util_format_pack_rgba(dst->format, d, mean, 1);
       }
    }
 }
@@ -563,19 +610,19 @@ resolve(const struct pvr_rect_mapping *m, const struct surface *src, const struc
 static void
 copy_samples(const struct pvr_rect_mapping *m, const struct surface *src, const struct surface *dst)
 {
-   if (src->samples == 4 && dst->samples == 1) {
+   if (src->samples > 1 && dst->samples == 1) {
       resolve(m, src, dst);
-   } else if (src->samples == dst->samples && src->samples == 4) {
+   } else if (src->samples == dst->samples && src->samples > 1) {
       struct pvr_rect_mapping scaled = *m;
 
-      scaled.src_rect = ms_rect(&m->src_rect);
-      scaled.dst_rect = ms_rect(&m->dst_rect);
+      scaled.src_rect = ms_rect(&m->src_rect, src);
+      scaled.dst_rect = ms_rect(&m->dst_rect, dst);
       copy(&scaled, src, dst);
-   } else if (dst->samples == 4) {
-      /* one sample into all four */
+   } else if (dst->samples > 1) {
+      /* one sample into all of them */
       struct pvr_rect_mapping scaled = *m;
 
-      scaled.dst_rect = ms_rect(&m->dst_rect);
+      scaled.dst_rect = ms_rect(&m->dst_rect, dst);
       copy(&scaled, src, dst);
    } else {
       copy(m, src, dst);
@@ -706,6 +753,8 @@ host_image_surface(struct pvr_device *device, const struct pvr_image *image,
    out->width = MAX2(image->vk.extent.width >> sub->mipLevel, 1);
    out->height = MAX2(image->vk.extent.height >> sub->mipLevel, 1);
    out->twiddled = image->memlayout == PVR_MEMLAYOUT_TWIDDLED;
+   out->stencil_offset = 0;
+   surface_samples(out, image->vk.samples);
    return out->base != NULL;
 }
 
@@ -721,6 +770,8 @@ host_memory_surface(const struct pvr_image *image, const void *ptr, uint32_t row
    out->width = out->stride;
    out->height = image_height ? image_height : extent->height;
    out->twiddled = false;
+   out->stencil_offset = 0;
+   surface_samples(out, 1);
 }
 
 static VkResult
@@ -738,8 +789,8 @@ host_copy(struct pvr_device *device, const struct pvr_image *image, bool to_imag
          return vk_error(device, VK_ERROR_MEMORY_MAP_FAILED);
       if (flags & VK_HOST_IMAGE_COPY_MEMCPY_BIT) {
          /* the subresource as it is laid out, back to back per layer */
-         const size_t size = (size_t)img.stride * (img.twiddled ? util_next_power_of_two(img.height)
-                                                                : img.height) * img.bpp;
+         const size_t size = (size_t)img.stride * (img.twiddled ? util_next_power_of_two(img.ph)
+                                                                : img.ph) * img.bpp * img.samples;
          uint8_t *host = (uint8_t *)ptr + l * size;
 
          if (to_image)
@@ -781,7 +832,7 @@ host_copy(struct pvr_device *device, const struct pvr_image *image, bool to_imag
       const struct pvr_rect_mapping m = { .src_rect = to_image ? at_memory : at_image,
                                           .dst_rect = to_image ? at_image : at_memory };
 
-      copy(&m, to_image ? &mem : &img, to_image ? &img : &mem);
+      copy_samples(&m, to_image ? &mem : &img, to_image ? &img : &mem);
    }
    return VK_SUCCESS;
 }
@@ -845,7 +896,7 @@ PVR_PER_ARCH(CopyImageToImage)(VkDevice _device, const VkCopyImageToImageInfo *i
             .dst_rect = { { r->dstOffset.x, r->dstOffset.y }, { r->extent.width, r->extent.height } },
          };
 
-         copy(&m, &src, &dst);
+         copy_samples(&m, &src, &dst);
       }
    }
    return VK_SUCCESS;
