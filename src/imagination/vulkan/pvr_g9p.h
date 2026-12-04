@@ -226,6 +226,11 @@ struct g9p_storage_image;
 void PVR_PER_ARCH(g9p_storage_image_record)(const struct pvr_image_view *iview,
                                             struct g9p_storage_image *rec);
 uint64_t PVR_PER_ARCH(g9p_pack_sampler)(const VkSamplerCreateInfo *info);
+struct pvr_descriptor_state;
+void PVR_PER_ARCH(g9p_texture_words)(const struct pvr_descriptor_state *desc, unsigned set_idx,
+                                     unsigned binding, unsigned index, int sampler_set,
+                                     int sampler_binding, unsigned sampler_index,
+                                     uint32_t state[4], uint32_t sampler[2]);
 
 struct pvr_sub_cmd_transfer;
 struct vk_sync;

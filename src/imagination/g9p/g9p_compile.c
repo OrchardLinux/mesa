@@ -350,7 +350,8 @@ struct g9p_ctx {
    bool repeat_loads;   /* an attempt after running out of registers */
    bool point_size;     /* a point pipeline's vertex shader: the size is the last output */
    int psize_reg;
-   int vertex_reg, instance_reg; /* vertex shaders: r0-r1, or copies of them */
+   /* vertex shaders: r0-r1, or copies of them; compute: the local index's copy, or r0 */
+   int vertex_reg, instance_reg;
    bool reserve_st_low; /* the mask stack is r15, reserved (compile_back()) */
    unsigned reserve_low;    /* r11-r14 for address work, after running out (compile_back()) */
    unsigned ip;
@@ -2727,17 +2728,25 @@ count_textures(nir_function_impl *impl)
    return n;
 }
 
+/* Where the textures' words start in the common store (g9p_tex_state()) */
+static unsigned
+tex_base(const struct g9p_ctx *ctx)
+{
+   return ctx->stage == MESA_SHADER_VERTEX ? G9P_VS_TEX_BASE
+          : ctx->stage == MESA_SHADER_COMPUTE ? G9P_CS_TEX_BASE
+                                              : 0;
+}
+
 static unsigned
 tex_state_dword(const struct g9p_ctx *ctx, unsigned slot)
 {
-   return g9p_tex_state(ctx->stage == MESA_SHADER_VERTEX ? G9P_VS_TEX_BASE : 0, slot);
+   return g9p_tex_state(tex_base(ctx), slot);
 }
 
 static unsigned
 tex_sampler_dword(const struct g9p_ctx *ctx, unsigned slot)
 {
-   return g9p_tex_sampler(ctx->stage == MESA_SHADER_VERTEX ? G9P_VS_TEX_BASE : 0,
-                          ctx->tex_total, slot);
+   return g9p_tex_sampler(tex_base(ctx), ctx->tex_total, slot);
 }
 
 /* The varying component an SSA scalar is a plain load of, or -1 */
@@ -3317,7 +3326,8 @@ emit_tex(struct g9p_ctx *ctx, nir_tex_instr *tex)
       return emit_txs(ctx, tex);
    if (tex->op == nir_texop_txf_ms)
       return emit_txf_ms(ctx, tex);
-   if (ctx->stage == MESA_SHADER_VERTEX)
+   /* compute samples as vertex shaders do: explicit levels, no derivatives */
+   if (ctx->stage == MESA_SHADER_VERTEX || ctx->stage == MESA_SHADER_COMPUTE)
       return emit_tex_vertex(ctx, tex);
    if (tex->is_array || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ||
        tex->sampler_dim == GLSL_SAMPLER_DIM_3D)
@@ -3398,8 +3408,8 @@ emit_intrinsic(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
    G9P_A9_INTRINSICS
    switch (intr->intrinsic) {
    case nir_intrinsic_load_local_invocation_index:
-      /* r0 at entry; reserved from the start when used */
-      ctx->reg[key(&intr->def, 0)] = 0;
+      /* r0 at entry; reserved from the start when used, or its copy (generate()) */
+      ctx->reg[key(&intr->def, 0)] = ctx->stage == MESA_SHADER_COMPUTE ? ctx->vertex_reg : 0;
       return true;
 
    case nir_intrinsic_load_workgroup_id:
@@ -4284,6 +4294,28 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
       ctx->pinned |= BITFIELD64_RANGE(ctx->vertex_reg, 2);
       g9p_alu2(ctx->c, G9P_OR, ctx->vertex_reg, 0, 0, false);
       g9p_alu2(ctx->c, G9P_OR, ctx->instance_reg, 1, 1, false);
+   }
+   /*
+    * A10 compute takes the vertex form's samples (emit_tex_vertex()), whose cubes use r0-r3
+    * too: the local index, r0 at entry, then in a copy
+    */
+   if (ctx->stage == MESA_SHADER_COMPUTE && !ctx->out->a9 && uses_layered_tex(impl)) {
+      bool local_index = false;
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block)
+            local_index |= instr->type == nir_instr_type_intrinsic &&
+                           nir_instr_as_intrinsic(instr)->intrinsic ==
+                              nir_intrinsic_load_local_invocation_index;
+      }
+      ctx->busy |= BITFIELD64_RANGE(0, 4), ctx->pinned |= BITFIELD64_RANGE(0, 4);
+      if (local_index) {
+         ctx->vertex_reg = alloc_reg(ctx);
+         if (ctx->vertex_reg < 0)
+            return false;
+         ctx->pinned |= BITFIELD64_BIT(ctx->vertex_reg);
+         g9p_alu2(ctx->c, G9P_OR, ctx->vertex_reg, 0, 0, false);
+      }
    }
 
    /* compute: r0 holds the local index from the start when it is used. Pinned: every
@@ -5710,7 +5742,7 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
       const nir_lower_tex_options tex = {
          .lower_txp = ~0u,
          .lower_txs_lod = true,
-         .lower_txd = stage == MESA_SHADER_VERTEX,
+         .lower_txd = stage == MESA_SHADER_VERTEX || (stage == MESA_SHADER_COMPUTE && !out->a9),
          .lower_txd_cb = lower_txd_to_level,
          /* A9: 1D textures are 2D ones of height 1 (lower_image_1d()) */
          .lower_1d = out->a9,
@@ -5719,7 +5751,7 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
       NIR_PASS(_, nir, nir_lower_tex, &tex);
       if (out->a9)
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_image_1d, nir_metadata_control_flow, NULL);
-      if (stage == MESA_SHADER_VERTEX) {
+      if (stage == MESA_SHADER_VERTEX || (stage == MESA_SHADER_COMPUTE && !out->a9)) {
          /* after the gradients became levels above */
          const nir_lower_tex_options offsets = {
             .lower_offset_filter = vertex_compare_offset,

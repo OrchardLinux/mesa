@@ -70,6 +70,12 @@ struct g9p_storage_image {
  */
 #define G9P_VS_TEX_BASE (2 * G9P_MAX_BUFFERS)
 /*
+ * Compute shaders: the textures' words from dword 96, past the buffers' address slots and the
+ * thread count after them (2 * G9P_MAX_BUFFERS + 1 dwords), so that 16 textures end at 255,
+ * the last dword a sample's state and sampler fields reach
+ */
+#define G9P_CS_TEX_BASE 96
+/*
  * Vertex shaders: the first dwords of each buffer they read at constant offsets, copied into
  * the common store per draw from g9p_vs_buf_base() (the buffers in slot order,
  * buffers[k].dwords each) and read as uniform operands instead of a memory load and a wait

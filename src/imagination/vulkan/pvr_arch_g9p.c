@@ -258,6 +258,15 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
    memcpy(state->local_size, shader.local_size, sizeof(state->local_size));
    state->shared_size = shader.shared_size;
    state->shared_spill_stride = shader.shared_spill_stride;
+   state->num_textures = shader.num_textures;
+   for (unsigned i = 0; i < shader.num_textures; i++) {
+      state->textures[i].set = shader.textures[i].set;
+      state->textures[i].binding = shader.textures[i].binding;
+      state->textures[i].index = shader.textures[i].index;
+      state->textures[i].sampler_set = shader.textures[i].sampler_set;
+      state->textures[i].sampler_binding = shader.textures[i].sampler_binding;
+      state->textures[i].sampler_index = shader.textures[i].sampler_index;
+   }
 
 out:
    ralloc_free(mem_ctx);
@@ -330,8 +339,8 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
    const uint32_t count = threads | threads << 16;
    struct pvr_suballoc_bo *uniforms_bo;
    uint32_t uniforms[2 * G9P_MAX_BUFFERS + 1] = { 0 };
-   uint32_t bind_data[4 * (G9P_MAX_BUFFERS + 1) + 4] = { 0 };
-   uint32_t bind_code[G9P_MAX_BUFFERS + 2];
+   uint32_t bind_data[4 * (G9P_MAX_BUFFERS + 2) + 4] = { 0 };
+   uint32_t bind_code[G9P_MAX_BUFFERS + 3];
    uint32_t kernel_data[G9P_KERNEL_DATA_DWORDS] = { 0 }, kernel_code[8];
    bool from_uniforms[G9P_MAX_BUFFERS] = { false };
    struct pvr_pds_upload bind, kernel;
@@ -441,12 +450,38 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
       return result;
 
    /*
+    * The textures' states and sampler words, as the shader finds them from
+    * G9P_CS_TEX_BASE (g9p_tex_state(), g9p_tex_sampler())
+    */
+   const unsigned nt = state->num_textures;
+   uint64_t tex_src = 0;
+
+   if (nt) {
+      uint32_t block[10 * G9P_MAX_TEXTURES] = { 0 };
+      struct pvr_suballoc_bo *tex_bo;
+
+      for (unsigned t = 0; t < nt; t++)
+         PVR_PER_ARCH(g9p_texture_words)(desc, state->textures[t].set, state->textures[t].binding,
+                                         state->textures[t].index, state->textures[t].sampler_set,
+                                         state->textures[t].sampler_binding,
+                                         state->textures[t].sampler_index,
+                                         &block[g9p_tex_state(0, t)], &block[g9p_tex_sampler(0, nt, t)]);
+      result = pvr_arch_cmd_buffer_upload_general(cmd_buffer, block, 40 * nt, &tex_bo);
+      if (result != VK_SUCCESS)
+         return result;
+      tex_src = tex_bo->dev_addr.addr;
+   }
+
+   /*
     * Binding task data: the source addresses (64-bit each), then one DOUTD
     * control word per transfer: Rogue DOUTD src1, last (bit 31), common
-    * store (bit 28), destination dword << 13, dwords.
+    * store (bit 28), destination dword << 13, dwords. The textures' block,
+    * if any, is the last transfer.
     */
-   ctrl0 = 2 * (n + 1);
-   for (unsigned k = 0; k <= n; k++) {
+   const unsigned transfers = n + 1 + !!nt;
+
+   ctrl0 = 2 * transfers;
+   for (unsigned k = 0; k < transfers; k++) {
       uint64_t src;
       uint32_t dest = 2 * k, dwords = 2;
 
@@ -465,6 +500,10 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
          /* pvr_buffer_descriptor: the address comes first, the size at byte 8 */
          src = set->dev_addr.addr + binding->offset + element * binding->stride +
                (state->buffers[k].binding & G9P_BINDING_SIZE ? 8 : 0);
+      } else if (k > n) {
+         src = tex_src;
+         dest = G9P_CS_TEX_BASE;
+         dwords = 10 * nt;
       } else if (k < n && indirect && state->buffers[k].set == G9P_NUM_WORKGROUPS) {
          /* an indirect dispatch's x and y, or z, straight from its arguments */
          src = indirect + (state->buffers[k].binding ? 8 : 0);
@@ -476,12 +515,12 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
       bind_data[2 * k] = src;
       bind_data[2 * k + 1] = src >> 32;
       bind_data[ctrl0 + k] =
-         (k == n ? BITFIELD_BIT(31) : 0) | BITFIELD_BIT(28) | dest << 13 | dwords;
+         (k == transfers - 1 ? BITFIELD_BIT(31) : 0) | BITFIELD_BIT(28) | dest << 13 | dwords;
       bind_code[nc++] = g9p_pds_dout(G9P_DOUTD, k, G9P_PDS_DATA, ctrl0 + k,
-                                     k == n ? G9P_PDS_END : 0);
+                                     k == transfers - 1 ? G9P_PDS_END : 0);
    }
    bind_code[nc++] = g9p_pds_halt();
-   bind_dwords = ALIGN_POT(ctrl0 + n + 1, 4);
+   bind_dwords = ALIGN_POT(ctrl0 + transfers, 4);
 
    result = pvr_arch_cmd_buffer_upload_pds(cmd_buffer, bind_data, bind_dwords,
                                            ROGUE_CDMCTRL_KERNEL1_DATA_ADDR_ALIGNMENT,
@@ -533,10 +572,10 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
    const uint32_t tg_alloc = MAX2(DIV_ROUND_UP(G9P_SHARED_BASE + state->shared_size, 16), 1);
    {
       struct pvr_csb *csb = &sub_cmd->control_stream;
-      /* the buffers' addresses and the thread count after them */
-      const struct g9p_cdm_record bind_rec =
-         g9p_cdm_dma_task(G9P_CDM_DATA_BLOCKS(bind_dwords / 4), bind.data_offset,
-                          bind.code_offset, 2 * n + 1);
+      /* the buffers' addresses, the thread count after them and the textures' words */
+      const struct g9p_cdm_record bind_rec = g9p_cdm_dma_task(
+         G9P_CDM_DATA_BLOCKS(bind_dwords / 4), bind.data_offset, bind.code_offset,
+         nt ? g9p_tex_sampler(G9P_CS_TEX_BASE, nt, nt) : 2 * n + 1);
       const struct g9p_cdm_record kernel_rec = g9p_cdm_kernel(
          G9P_CDM_KERNEL_REGS(state->bank1_regs ? state->bank1_regs : state->num_regs) |
             G9P_CDM_ANY_CLUSTER | G9P_CDM_FENCE |

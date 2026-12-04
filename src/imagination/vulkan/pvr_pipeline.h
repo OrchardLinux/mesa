@@ -132,6 +132,13 @@ struct pvr_g9p_compute_state {
    bool uses_workgroup_id;
    unsigned local_size[3]; PVR_G5P_COMPUTE_STATE_FIELDS
    unsigned shared_size;
+   /* combined image samplers, their words in the common store from G9P_CS_TEX_BASE */
+   unsigned num_textures;
+   struct {
+      unsigned set, binding, index;
+      int sampler_set, sampler_binding; /* a separate sampler, binding -1 if none */
+      unsigned sampler_index;
+   } textures[16]; /* G9P_MAX_TEXTURES */
 };
 
 /* Apple G9P (has_apple_g9p): a graphics pipeline's programs (pvr_arch_g9p_gfx.c) */

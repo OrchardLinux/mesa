@@ -1801,6 +1801,34 @@ tex_sampler_at(const struct pvr_descriptor_state *desc, unsigned set_idx, unsign
    return set;
 }
 
+/*
+ * A texture slot's words for a common store: the image's state and its sampler word, from the
+ * bound descriptor sets (as the vertex shader's block takes them); zero when unbound. Compute
+ * dispatches copy them to G9P_CS_TEX_BASE.
+ */
+void
+PVR_PER_ARCH(g9p_texture_words)(const struct pvr_descriptor_state *desc, unsigned set_idx,
+                                unsigned binding, unsigned index, int sampler_set,
+                                int sampler_binding, unsigned sampler_index, uint32_t state[4],
+                                uint32_t sampler[2])
+{
+   const struct pvr_descriptor_set *set = desc->sets[set_idx];
+   const struct pvr_descriptor_set *ss;
+   unsigned so = 0;
+
+   memset(state, 0, 16);
+   memset(sampler, 0, 8);
+   if (set && set->mapping) {
+      const struct pvr_descriptor_set_layout_binding *b = &set->layout->bindings[binding];
+
+      memcpy(state, (const uint8_t *)set->mapping + b->offset + index * b->stride, 16);
+   }
+   ss = tex_sampler_at(desc, set_idx, binding, index, sampler_set, sampler_binding, sampler_index,
+                       &so);
+   if (ss && ss->mapping)
+      memcpy(sampler, (const uint8_t *)ss->mapping + so, 8);
+}
+
 #define TEX_SAMPLER_AT(desc, tex, offset)                                                  \
    tex_sampler_at(desc, (tex).set, (tex).binding, (tex).index, (tex).sampler_set,         \
                   (tex).sampler_binding, (tex).sampler_index, offset)
