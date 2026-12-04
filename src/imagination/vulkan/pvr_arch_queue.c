@@ -336,25 +336,31 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
 
    /* FIXME: DoShadowLoadOrStore() */
 
-   /* G5P: a render that changes nothing (pvr_g5p_job.noop) is not submitted. It still orders the queue: wait for
-    * what it would have waited for, then signal its syncs, so later work waits for the same work as before. */
+   /* G5P: a render that changes nothing (pvr_g5p_job.noop) is not submitted. It still orders the queue: its
+    * syncs signal when what it would have waited for and the last job of its kind have, so later work, and a
+    * fence on this submission, still wait for the work before it. Signalled at once, they replaced the last
+    * render's syncs, and a fence could signal while that render was still queued: the application then freed
+    * its control stream under it (a VDM page fault in a freed stream). */
    if (job->g5p.noop) {
-      for (unsigned t = 0; t < 2; t++) {
-         struct vk_sync *w = queue->next_job_wait_sync[t ? PVR_JOB_TYPE_FRAG : PVR_JOB_TYPE_GEOM];
-         if (w) {
-            result = vk_sync_wait(&device->vk, w, 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
-            if (result != VK_SUCCESS)
-               goto err_destroy_frag_sync;
+      static const enum pvr_job_type types[2] = { PVR_JOB_TYPE_GEOM, PVR_JOB_TYPE_FRAG };
+      struct vk_sync *merged[2] = { NULL, NULL };
+
+      for (unsigned t = 0; t < (job->run_frag ? 2u : 1u); t++) {
+         result = g5p_merge_syncs(device, queue->last_job_signal_sync[types[t]], queue->next_job_wait_sync[types[t]],
+                                  &merged[t]);
+         if (result != VK_SUCCESS) {
+            if (merged[0])
+               pvr_g5p_sync_put(device, merged[0]);
+            goto err_destroy_frag_sync;
          }
       }
-      result = vk_sync_signal(&device->vk, geom_signal_sync, 0);
-      if (result == VK_SUCCESS && frag_signal_sync)
-         result = vk_sync_signal(&device->vk, frag_signal_sync, 0);
-      if (result != VK_SUCCESS)
-         goto err_destroy_frag_sync;
-      pvr_update_job_syncs(device, queue, geom_signal_sync, PVR_JOB_TYPE_GEOM);
+      pvr_g5p_sync_put(device, geom_signal_sync);
+      if (frag_signal_sync)
+         pvr_g5p_sync_put(device, frag_signal_sync);
+      pvr_update_job_syncs(device, queue, merged[0], PVR_JOB_TYPE_GEOM);
       if (job->run_frag) {
-         pvr_update_job_syncs(device, queue, frag_signal_sync, PVR_JOB_TYPE_FRAG);
+         pvr_update_job_syncs(device, queue, merged[1], PVR_JOB_TYPE_FRAG);
+         /* now ordered behind the last fragment job, so this is only conservative */
          queue->geom_defer.frag_last_noop = true;
       }
       return VK_SUCCESS;
