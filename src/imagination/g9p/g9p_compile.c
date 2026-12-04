@@ -7192,8 +7192,8 @@ static bool
 discards_to_select(nir_shader *nir, bool zero)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   nir_intrinsic_instr *discards[16], *stores[8];
-   unsigned num_discards = 0, num_stores = 0;
+   nir_intrinsic_instr *discards[16], *stores[32], *writes[32];
+   unsigned num_discards = 0, num_stores = 0, num_writes = 0;
    nir_def *cond = NULL;
    nir_builder b;
 
@@ -7221,6 +7221,12 @@ discards_to_select(nir_shader *nir, bool zero)
                 intr->src[0].ssa->bit_size != 32)
                return nir_no_progress(impl);
             stores[num_stores++] = intr;
+            break;
+         case nir_intrinsic_store_ssbo:
+            /* a target past what a pixel holds (lower_overflow_target()) */
+            if (!top || num_writes == ARRAY_SIZE(writes))
+               return nir_no_progress(impl);
+            writes[num_writes++] = intr;
             break;
          default:
             break;
@@ -7261,6 +7267,15 @@ discards_to_select(nir_shader *nir, bool zero)
                        .src_type = nir_intrinsic_src_type(st),
                        .io_semantics = nir_intrinsic_io_semantics(st));
       nir_instr_remove(&st->instr);
+   }
+   /* a discarded pixel writes no memory either: those stores at the end, where it is kept */
+   if (num_writes) {
+      nir_push_if(&b, nir_inot(&b, cond));
+      for (unsigned i = 0; i < num_writes; i++) {
+         nir_instr_remove(&writes[i]->instr);
+         nir_builder_instr_insert(&b, &writes[i]->instr);
+      }
+      nir_pop_if(&b, NULL);
    }
    return nir_progress(true, impl, nir_metadata_none);
 }
