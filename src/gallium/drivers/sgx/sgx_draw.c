@@ -2618,7 +2618,7 @@ gpu_vs_can_draw(struct sgx_context *ctx, const struct pipe_draw_info *info)
 {
    const struct pipe_rasterizer_state *r = ctx->rast;
 
-   if (!ctx->draw_fs || !r || !ctx->velems || !ctx->vs || !ctx->vs->nir)
+   if (ctx->cpu_vs_only || !ctx->draw_fs || !r || !ctx->velems || !ctx->vs || !ctx->vs->nir)
       return false;
    if (info->mode != MESA_PRIM_TRIANGLES && info->mode != MESA_PRIM_TRIANGLE_STRIP &&
        info->mode != MESA_PRIM_TRIANGLE_FAN)
@@ -3019,6 +3019,32 @@ each_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
    sgx_batch_flush(ctx);
 }
 
+/* A draw on the GPU's vertex side, in pieces where it reads more vertices
+ * than 16-bit indices reach (gpu_vs_draw's limit): a list of triangles,
+ * which splits at any multiple of three -- glmark2 refract's bunny is one
+ * glDrawArrays of 208 998 vertices, all of it the draw module's before.
+ * The vertices it drew: all of them, or fewer when a piece could not go. */
+static unsigned
+gpu_vs_pieces(struct sgx_context *ctx, const struct pipe_draw_info *info,
+              const struct pipe_draw_start_count_bias *draw)
+{
+   /* (a multiple of three, its last index 0xfffe) */
+   const unsigned piece = 0xffff;
+   unsigned done;
+
+   if (info->index_size || info->mode != MESA_PRIM_TRIANGLES || draw->count <= 0x10000)
+      return gpu_vs_draw(ctx, info, draw) ? draw->count : 0;
+   for (done = 0; done < draw->count; done += piece) {
+      struct pipe_draw_start_count_bias p = *draw;
+
+      p.start = draw->start + done;
+      p.count = MIN2(draw->count - done, piece);
+      if (!gpu_vs_draw(ctx, info, &p))
+         return done;
+   }
+   return draw->count;
+}
+
 void
 sgx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
              unsigned drawid_offset, const struct pipe_draw_indirect_info *indirect,
@@ -3073,9 +3099,25 @@ sgx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
 
    /* the vertex shader on the GPU, where it can be (M18) */
    if (gpu_vs_can_draw(ctx, info)) {
-      for (i = 0; i < num_draws; i++)
-         if (!gpu_vs_draw(ctx, info, &draws[i]))
+      for (i = 0; i < num_draws; i++) {
+         unsigned done = gpu_vs_pieces(ctx, info, &draws[i]);
+
+         if (done == draws[i].count)
+            continue;
+         if (!done)
             break;
+         /* (a piece the GPU's side could not take, after others it did:
+          * the rest the draw module's) */
+         {
+            struct pipe_draw_start_count_bias rest = draws[i];
+
+            rest.start += done;
+            rest.count -= done;
+            ctx->cpu_vs_only = true;
+            sgx_draw_vbo(pctx, info, drawid_offset, NULL, &rest, 1);
+            ctx->cpu_vs_only = false;
+         }
+      }
       if (i == num_draws) {
          if (ctx->debug_each)
             each_draw(ctx, info, draws, num_draws, true);
