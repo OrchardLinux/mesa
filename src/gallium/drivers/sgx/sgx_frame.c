@@ -343,6 +343,10 @@ struct sgx_eot {
     * background object's load of it as a texture's format and swizzle */
    uint32_t pbe, bytes, bg_fmt, bg_swizzle;
    enum sgx_rt_kind kind;
+   /* (twiddled render-to-texture) the pixel back end's word 4 -- log2 of
+    * the padded height and width less 4, bits 31:28 and 27:24 -- and the
+    * padded size; 0 for a linear target */
+   uint32_t r4, tw_w, tw_h;
 };
 
 /* The render target formats (M43).  The pixel back end's format words are
@@ -1368,6 +1372,24 @@ target_eot(const struct sgx_frame_target *t)
 
    if (!rt_format(r->base.format, &to))
       rt_format(PIPE_FORMAT_B8G8R8A8_UNORM, &to);
+   /* (twiddled render-to-texture, sgx_resource_tw_prepare) the level's
+    * place in the copy: GXM's swizzled surface (bit 27), the padded
+    * width's stride, word 4 iOS's (the same capture: 64 x 64 0x22000000,
+    * 128 x 64 0x23000000, 64 x 128 0x32000000, 16 x 16 and 8 x 8 0) */
+   if (r->tw_rt && sgx_resource_tw_target(r, t->level)) {
+      uint32_t off;
+      unsigned dw, dh, lw, lh;
+
+      sgx_resource_tw_level(r, t->level, &off, &dw, &dh);
+      lw = util_logbase2(dw);
+      lh = util_logbase2(dh);
+      to.va = r->tw->va + off;
+      to.stride = dw * to.bytes;
+      to.pbe |= 0x08000000u;
+      to.r4 = (lh > 4 ? lh - 4 : 0) << 28 | (lw > 4 ? lw - 4 : 0) << 24;
+      to.tw_w = dw;
+      to.tw_h = dh;
+   }
    return to;
 }
 
@@ -1559,7 +1581,8 @@ kick(struct sgx_frame *f, const struct sgx_frame_target *t, float depth,
       return -EINVAL;
    memcpy(cmd, pack, pack[0]);
    memcpy(hs, f->handles, n * sizeof(uint32_t));
-   hs[n++] = t->res->bo->handle;
+   hs[n++] = (t->res->tw_rt && sgx_resource_tw_target(t->res, t->level) ? t->res->tw :
+                                                                           t->res->bo)->handle;
    if (!(s = rt_set(f, to.w, to.h)))
       return -ENOMEM;
    blk_va = s->blk_va;
@@ -1667,7 +1690,7 @@ static uint32_t
 eot_program(struct sgx_frame *f, const struct sgx_eot *want)
 {
    const uint32_t pbe[6] = {
-      want->pbe, want->va, want->stride / want->bytes / 2 - 1, 0, 0,
+      want->pbe, want->va, want->stride / want->bytes / 2 - 1, 0, want->r4,
       (want->h - 1) << 12 | (want->w - 1),
    };
    uint64_t prog[11];
@@ -2015,6 +2038,14 @@ begin_render(struct sgx_frame *f, const struct sgx_frame_target *t, struct sgx_e
       bg[3] |= 0x80000000u;
    bg[2] = to.va;
    bg[3] = to.bg_swizzle << 28;
+   /* (twiddled render-to-texture) the background loads the twiddled
+    * level: type 0 (or 5, twiddled of any size), clamped, nearest */
+   if (to.tw_w) {
+      bg[0] = 31u << 21 | 0x90;
+      bg[1] = (to.w == to.tw_w && to.h == to.tw_h) ?
+              to.bg_fmt << 24 | util_logbase2(to.tw_w) << 16 | util_logbase2(to.tw_h) :
+              5u << 29 | to.bg_fmt << 24 | (to.w - 1) << 12 | (to.h - 1);
+   }
    d0 = doutu(f, eot);
 
    if (o) {

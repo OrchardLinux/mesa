@@ -60,6 +60,12 @@ struct sgx_resource {
    struct sgx_bo *sampled;                        /* what the last state words point at */
    bool external;                                 /* shared: others may write it */
    bool gpu_written;                              /* a render has written it */
+   /* renders into it go into the twiddled copy, at the level's place
+    * (sgx_resource_tw_prepare: iOS's twiddled render-to-texture), the
+    * copy then newer than the linear content (tw_gpu) and, for a size not
+    * a power of two, its padding's first column and row not the edge's
+    * yet (tw_pad) */
+   bool tw_rt, tw_gpu, tw_pad;
    /* a depth buffer's tiles (M24), each level's face or layer its own
     * (M43: a depth texture's levels rendered to), level * array_size +
     * layer; made at their first use */
@@ -115,6 +121,26 @@ bool sgx_resource_linear(const struct sgx_resource *res, const struct pipe_sampl
 bool sgx_resource_texture(struct sgx_context *ctx, struct sgx_resource *res,
                           const struct pipe_sampler_view *view,
                           const struct pipe_sampler_state *ss, uint32_t words[4]);
+
+/* Twiddled render-to-texture (iOS's: its texture targets' pixel back end
+ * writes GXM's swizzled layout, the sampler's).  Whether renders into
+ * level `level` of res go into its twiddled copy: made ready (the copy of
+ * all its levels, up to date) and res->tw_rt set when they can; else the
+ * linear content made current and res->tw_rt cleared.  Called at a
+ * render's first draw into res. */
+bool sgx_resource_tw_prepare(struct sgx_context *ctx, struct sgx_resource *res, unsigned level);
+/* whether level `level`'s renders can go into the copy as it is now (4 x 4
+ * and up, aligned, the copy the whole chain's): tw_prepare's test, and the
+ * frame's and the render's end's, so the three agree */
+bool sgx_resource_tw_target(const struct sgx_resource *res, unsigned level);
+/* Where level `level` is in the twiddled copy: its byte offset and its
+ * padded size (powers of two) */
+void sgx_resource_tw_level(const struct sgx_resource *res, unsigned level, uint32_t *offset,
+                           unsigned *w, unsigned *h);
+/* The linear content made current from a twiddled copy renders wrote
+ * (the CPU's read or write of it, a render into a level the copy's
+ * target cannot take) */
+void sgx_resource_bo_current(struct sgx_resource *res);
 
 /* (M46) a buffer's CPU copy brought up to date with what was written into
  * its GPU copy alone: before the CPU reads data (a draw's constants, its
