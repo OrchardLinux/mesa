@@ -225,6 +225,8 @@ static void summary_locked(struct pvr_bo_log *log, const char *why, bool tables)
       const uint64_t rt_count = dev->rt_dataset_cache_count;
       const uint64_t rt_bytes = dev->rt_dataset_cache_bytes;
       const uint64_t rt_trimmed = dev->rt_dataset_trimmed;
+      const uint64_t rt_created = dev->rt_dataset_created;
+      const uint64_t rt_cap_evicted = dev->rt_dataset_cap_evicted;
       simple_mtx_unlock(&dev->rt_cache_mtx);
       /* PVR_MEM_LAZY_ZLS: bound lazily and backed since; the difference is
        * memory no GPU mapping ever touched. PVR_MEM_RT_TRIM: the idle
@@ -232,14 +234,17 @@ static void summary_locked(struct pvr_bo_log *log, const char *why, bool tables)
       mesa_logi("pvr bo summary-memcut lazy_zls=%u lazy_bound_kib=%" PRIu64
                 " lazy_backed_kib=%" PRIu64 " lazy_saved_kib=%" PRIu64
                 " rt_trim=%u rt_trim_ms=%u rt_cache=%" PRIu64
-                " rt_cache_kib=%" PRIu64 " rt_trimmed=%" PRIu64 "\n",
+                " rt_cache_kib=%" PRIu64 " rt_trimmed=%" PRIu64
+                " rt_cache_max=%u rt_created=%" PRIu64 " rt_cap_evicted=%" PRIu64 "\n",
                 dev->mem_cut.lazy_zls,
                 p_atomic_read(&dev->mem_cut.lazy_bound_bytes) >> 10,
                 p_atomic_read(&dev->mem_cut.lazy_backed_bytes) >> 10,
                 (p_atomic_read(&dev->mem_cut.lazy_bound_bytes) -
                  p_atomic_read(&dev->mem_cut.lazy_backed_bytes)) >> 10,
                 dev->mem_cut.rt_trim, dev->mem_cut.rt_trim_ms,
-                rt_count, rt_bytes >> 10, rt_trimmed);
+                rt_count, rt_bytes >> 10, rt_trimmed,
+                dev->mem_cut.rt_cache_max ? dev->mem_cut.rt_cache_max : 64,
+                rt_created, rt_cap_evicted);
    }
    mesa_logi("pvr bo summary-zls passes=%" PRIu64 " load=%" PRIu64 " store=%" PRIu64 " neither=%" PRIu64
              " (renders with a depth/stencil attachment; neither: memory a lazy allocation would never commit)\n",

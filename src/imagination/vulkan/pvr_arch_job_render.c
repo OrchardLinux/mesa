@@ -692,6 +692,10 @@ VkResult pvr_arch_render_target_dataset_create(
 
    pvr_arch_rt_mtile_info_init(dev_info, &mtile_info, width, height, samples);
 
+   simple_mtx_lock(&device->rt_cache_mtx);
+   device->rt_dataset_created++;
+   simple_mtx_unlock(&device->rt_cache_mtx);
+
    rt_dataset = vk_zalloc(&device->vk.alloc,
                           sizeof(*rt_dataset),
                           8,
