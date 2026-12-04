@@ -583,7 +583,9 @@ resolve(const struct pvr_rect_mapping *m, const struct surface *src, const struc
             continue;
          }
 
-         float sum[4] = { 0 };
+         /* in double, divided once: eight float sums of a value / 8 lost its last bit */
+         double sum[4] = { 0 };
+         float mean[4];
 
          for (unsigned s = 0; s < src->samples; s++) {
             float texel[4];
@@ -595,9 +597,11 @@ resolve(const struct pvr_rect_mapping *m, const struct surface *src, const struc
                                        column_offset(src, src->sx * sx + dx),
                                     1);
             for (unsigned c = 0; c < 4; c++)
-               sum[c] += texel[c] / src->samples;
+               sum[c] += texel[c];
          }
-         util_format_pack_rgba(dst->format, d, sum, 1);
+         for (unsigned c = 0; c < 4; c++)
+            mean[c] = sum[c] / src->samples;
+         util_format_pack_rgba(dst->format, d, mean, 1);
       }
    }
 }
