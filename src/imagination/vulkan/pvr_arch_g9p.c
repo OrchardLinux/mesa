@@ -199,6 +199,7 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
       goto out;
 
    nir_shader *capture = getenv("G9P_CAPTURE") ? nir_shader_clone(mem_ctx, nir) : NULL;
+   nir_shader *again = nir_shader_clone(mem_ctx, nir);
 
    if (!g9p_compile_compute(nir, &shader, mem_ctx)) {
       mesa_loge("G9P: compute shader not supported by the backend yet");
@@ -216,7 +217,24 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
     */
    const uint32_t threads =
       shader.local_size[0] * shader.local_size[1] * shader.local_size[2];
-   if (DIV_ROUND_UP(threads, 32) > g9p_compute_max_tasks(shader.num_regs)) {
+   /*
+    * Too many for bank 1: again with the values past what the workgroup's tasks may hold
+    * there in bank 0, as A9 compute keeps them (g9p_compile_compute_bank0()); the kick's
+    * DOUTU temps allocate bank 0
+    */
+   state->bank1_regs = 0;
+   if (DIV_ROUND_UP(threads, 32) > g9p_compute_max_tasks(shader.num_regs) && !getenv("G9P_NO_BANK0")) {
+      const unsigned tasks = DIV_ROUND_UP(threads, 32);
+      const unsigned bank1 = tasks <= 2 ? 96 : tasks <= 4 ? 64 : tasks <= 5 ? 40 : tasks <= 6 ? 32 : 24;
+      struct g9p_shader capped;
+
+      if (g9p_compile_compute_bank0(again, &capped, mem_ctx, bank1) &&
+          DIV_ROUND_UP(threads, 32) <= g9p_compute_max_tasks(capped.a9_bank1_regs)) {
+         shader = capped;
+         state->bank1_regs = capped.a9_bank1_regs;
+      }
+   }
+   if (DIV_ROUND_UP(threads, 32) > g9p_compute_max_tasks(state->bank1_regs ? state->bank1_regs : shader.num_regs)) {
       mesa_loge("G9P: %u invocations of %u registers each do not fit the USC", threads,
                 shader.num_regs);
       result = vk_errorf(device, VK_ERROR_UNKNOWN,
@@ -481,6 +499,9 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
     * -> word 2 (z; COMPUTE.md "y and z", Apple's EncodeComputePDSProgram)
     */
    g9p_pds_kick_data(kernel_data, usc_offset(device, state->shader_bo));
+   /* values in bank 0 too: the DOUTU temps hold them all (A9 compute's form) */
+   if (state->bank1_regs)
+      kernel_data[1] = DIV_ROUND_UP(MAX2(state->num_regs, 8), 4) << 3;
    kernel_data[2] = 0x80000000;
    kernel_data[4] = 0x10000002;
    kernel_data[5] = 0x90004001;
@@ -516,7 +537,8 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
          g9p_cdm_dma_task(G9P_CDM_DATA_BLOCKS(bind_dwords / 4), bind.data_offset,
                           bind.code_offset);
       const struct g9p_cdm_record kernel_rec = g9p_cdm_kernel(
-         G9P_CDM_KERNEL_REGS(state->num_regs) | G9P_CDM_ANY_CLUSTER | G9P_CDM_FENCE |
+         G9P_CDM_KERNEL_REGS(state->bank1_regs ? state->bank1_regs : state->num_regs) |
+            G9P_CDM_ANY_CLUSTER | G9P_CDM_FENCE |
             G9P_CDM_DATA_BLOCKS(G9P_KERNEL_DATA_DWORDS / 4),
          kernel.data_offset, kernel.code_offset, group_count[0], group_count[1],
          group_count[2], g9p_compute_hw_threads(threads), tg_alloc);

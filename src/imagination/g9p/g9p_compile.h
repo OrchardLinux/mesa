@@ -304,6 +304,7 @@ int g9p_buffer_slot(struct g9p_shader *out, unsigned set, unsigned binding);
  * stderr for anything the backend does not handle yet.
  */
 bool g9p_compile_compute(nir_shader *nir, struct g9p_shader *out, void *mem_ctx);
+bool g9p_compile_compute_bank0(nir_shader *nir, struct g9p_shader *out, void *mem_ctx, unsigned bank1);
 
 /* The varying slot after the vertex shader's own: gl_FragCoord's */
 unsigned g9p_frag_coord_slot(const nir_shader *vs);

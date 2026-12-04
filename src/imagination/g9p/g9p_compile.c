@@ -5033,6 +5033,12 @@ static thread_local bool g9p_no_schedule;
  * 100 registers with homes on the first attempt, 4 instances, geometry 10x slower)
  */
 static thread_local bool g9p_no_homes;
+/*
+ * A10 compute whose registers are too many for its workgroup in bank 1: values in bank 1
+ * below this many (the mask stack after them), the rest parked in bank 0 as A9 compute
+ * does (g9p_compile_compute_bank0()); 0: everything in bank 1
+ */
+static thread_local unsigned g9p_bank1_cap;
 /* vertex shaders: attribute loads moved next to their uses (g9p_compile_vertex() tries both) */
 static thread_local bool g9p_move_inputs;
 
@@ -5828,13 +5834,15 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
    ctx.c->w = ctx.c->initial_w;
    ctx.c->capacity = G9P_INITIAL_CODE_WORDS;
    ctx.c->fragment = stage == MESA_SHADER_FRAGMENT;
-   ctx.c->high_bank0 = stage == MESA_SHADER_COMPUTE && out->a9;
+   ctx.c->high_bank0 = stage == MESA_SHADER_COMPUTE && (out->a9 || g9p_bank1_cap);
    ctx.c->a9_stack = stage == MESA_SHADER_COMPUTE && out->a9;
    /* A9 compute: values in bank 1 up to the workgroup's limit, the mask stack after them; the rest in
     * bank-0 homes (g9p_a9_bank1_limit()) */
    if (stage == MESA_SHADER_COMPUTE && out->a9)
       ctx.value_cap = g9p_a9_bank1_limit(MAX2(out->local_size[0], 1) * MAX2(out->local_size[1], 1) *
                                          MAX2(out->local_size[2], 1)) - 1;
+   else if (stage == MESA_SHADER_COMPUTE && g9p_bank1_cap)
+      ctx.value_cap = g9p_bank1_cap - 1;
    ctx.reg = ralloc_array(mem_ctx, int8_t, impl->ssa_alloc * 4);
    ctx.uni = ralloc_array(mem_ctx, int16_t, impl->ssa_alloc * 4);
    memset(ctx.uni, -1, impl->ssa_alloc * 4 * sizeof(*ctx.uni));
@@ -6617,6 +6625,22 @@ lower_task_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_WORKGROUP,
                .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_intrinsic_memory_modes(intr));
    return true;
+}
+
+/*
+ * A10: the same with at most @bank1 registers in bank 1, the kernel record's register field;
+ * the values past them in bank 0, which the kick's DOUTU temps (out->num_regs) allocate.
+ * out->a9_bank1_regs: the bank-1 count.
+ */
+bool
+g9p_compile_compute_bank0(nir_shader *nir, struct g9p_shader *out, void *mem_ctx, unsigned bank1)
+{
+   bool ok;
+
+   g9p_bank1_cap = bank1;
+   ok = g9p_compile_compute(nir, out, mem_ctx);
+   g9p_bank1_cap = 0;
+   return ok;
 }
 
 bool

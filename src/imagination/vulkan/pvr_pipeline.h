@@ -127,6 +127,8 @@ struct pvr_g9p_compute_state {
       unsigned set, binding;
    } buffers[40]; /* G9P_MAX_BUFFERS */
    unsigned num_regs;
+   /* registers in bank 1 (the record's field) when the rest are in bank 0; 0: all in bank 1 */
+   unsigned bank1_regs;
    bool uses_workgroup_id;
    unsigned local_size[3]; PVR_G5P_COMPUTE_STATE_FIELDS
    unsigned shared_size;
