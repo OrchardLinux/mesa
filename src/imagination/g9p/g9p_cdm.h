@@ -179,15 +179,15 @@ static inline uint32_t g9p_compute_hw_threads(uint32_t threads)
 /*
  * The most tasks of 32 a workgroup of programs of @regs registers may have.
  * Measured on the A10 with 64 workgroups of whole tasks, registers in eights:
- * 24 ran at 256 invocations, 40 at 160 (192 hung one run in two), 48 and 64 at
- * 128 (48 hung at 160), 72 to 96 at 64 (72 hung at 96). 32 is not measured
- * and keeps the 192 invocations the earlier rule allowed.
+ * 16 ran at 512 invocations, 24 at 256, 40 at 160 (192 hung one run in two),
+ * 48 and 64 at 128 (48 hung at 160), 72 to 96 at 64 (72 hung at 96). 32 is
+ * not measured and keeps the 192 invocations the earlier rule allowed.
  */
 static inline unsigned g9p_compute_max_tasks(unsigned regs)
 {
 	const unsigned r = (regs + 7) & ~7u;
 
-	return r <= 24 ? 8 : r <= 32 ? 6 : r <= 40 ? 5 : r <= 64 ? 4 : r <= 96 ? 2 : 1;
+	return r <= 16 ? 16 : r <= 24 ? 8 : r <= 32 ? 6 : r <= 40 ? 5 : r <= 64 ? 4 : r <= 96 ? 2 : 1;
 }
 
 /* --- Internal programs and the end of a compute pass --------------------- */

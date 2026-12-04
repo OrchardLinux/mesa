@@ -212,8 +212,8 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
 
    /*
     * A workgroup's tasks are resident together, and too many registers for
-    * them hang the GPU (g9p_compute_max_tasks()). 512 invocations hang even at
-    * 10 registers: the device limit is 256.
+    * them hang the GPU (g9p_compute_max_tasks()). 512 invocations, the device
+    * limit, take at most 16 in bank 1.
     */
    const uint32_t threads =
       shader.local_size[0] * shader.local_size[1] * shader.local_size[2];
@@ -225,7 +225,8 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
    state->bank1_regs = 0;
    if (DIV_ROUND_UP(threads, 32) > g9p_compute_max_tasks(shader.num_regs) && !getenv("G9P_NO_BANK0")) {
       const unsigned tasks = DIV_ROUND_UP(threads, 32);
-      const unsigned bank1 = tasks <= 2 ? 96 : tasks <= 4 ? 64 : tasks <= 5 ? 40 : tasks <= 6 ? 32 : 24;
+      const unsigned bank1 = tasks <= 2 ? 96 : tasks <= 4 ? 64 : tasks <= 5 ? 40 : tasks <= 6 ? 32 :
+                             tasks <= 8 ? 24 : 16;
       struct g9p_shader capped;
 
       if (g9p_compile_compute_bank0(again, &capped, mem_ctx, bank1) &&
