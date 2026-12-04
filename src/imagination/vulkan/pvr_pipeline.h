@@ -147,6 +147,16 @@ struct pvr_g9p_graphics_state {
    struct pvr_suballoc_bo *vs_bo, *fs_bo;
    /* vertex kick (code and data), fragment kick bundle, DOUTI program */
    struct pvr_pds_upload vs_kick, fs_kick;
+   /*
+    * More colour words than a pixel holds: the targets in groups, a render each
+    * (g9p_target_groups()), and per group the fragment program that writes only its
+    * targets, all with the same uniforms, textures and varyings; group 0's are fs_bo
+    * and fs_kick
+    */
+   unsigned num_groups;
+   unsigned group_targets[4];
+   struct pvr_suballoc_bo *fs_group_bo[4];
+   struct pvr_pds_upload fs_group_kick[4];
    /* multiview: a vertex kick per view and its program (the view index a constant in it) */
    struct pvr_pds_upload vs_kick_views[PVR_MAX_MULTIVIEW];
    struct pvr_suballoc_bo *vs_view_bo[PVR_MAX_MULTIVIEW];

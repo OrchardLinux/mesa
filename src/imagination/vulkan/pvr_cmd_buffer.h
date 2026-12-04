@@ -199,6 +199,14 @@ struct pvr_sub_cmd_gfx {
    struct util_dynarray g9p_view_kicks;
    uint64_t g9p_view_stream[PVR_MAX_MULTIVIEW];
    struct util_dynarray g9p_view_bos;
+   /*
+    * G9P: a render of target groups (more colour words than a pixel holds): each
+    * draw's state words per group (struct g9p_group_ppp), and per group past the first
+    * a copy of the control stream naming them (pvr_arch_g9p_build_group_streams()), its
+    * buffers in g9p_view_bos
+    */
+   struct util_dynarray g9p_group_ppps;
+   uint64_t g9p_group_stream[4];
 
    /* Control stream builder object */
    struct pvr_csb control_stream;

@@ -705,6 +705,35 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
    u_foreach_bit (view_idx, sub_cmd->view_mask) {
       VkResult result;
 
+      /*
+       * G9P target groups (more colour words than a pixel holds): the render once per
+       * group, each with its own end of tile and background and its copy of the stream
+       */
+      if (sub_cmd->job.g9p.enabled && sub_cmd->job.g9p_groups > 1) {
+         const uint64_t oclqry = sub_cmd->job.g9p.oclqry_base;
+         const pvr_dev_addr_t stream = sub_cmd->job.ctrl_stream_addr;
+         const uint32_t eot_data = sub_cmd->job.view_state.view[view_idx].pds_pixel_event_data_offset;
+
+         for (unsigned g = 0; g < sub_cmd->job.g9p_groups; g++) {
+            if (g && !sub_cmd->g9p_group_stream[g])
+               break;
+            sub_cmd->job.g9p = sub_cmd->job.g9p_group[g];
+            sub_cmd->job.g9p.oclqry_base = oclqry;
+            sub_cmd->job.view_state.view[view_idx].pds_pixel_event_data_offset =
+               sub_cmd->job.g9p_group_eot_data[g];
+            if (g)
+               sub_cmd->job.ctrl_stream_addr.addr = sub_cmd->g9p_group_stream[g];
+            result = pvr_process_graphics_cmd_for_view(device, queue, cmd_buffer, sub_cmd, view_idx);
+            sub_cmd->job.ds.addr = ds_addr;
+            sub_cmd->job.ctrl_stream_addr = stream;
+            if (result != VK_SUCCESS)
+               return result;
+         }
+         sub_cmd->job.g9p = sub_cmd->job.g9p_group[0];
+         sub_cmd->job.g9p.oclqry_base = oclqry;
+         sub_cmd->job.view_state.view[view_idx].pds_pixel_event_data_offset = eot_data;
+         continue;
+      }
       result = pvr_process_graphics_cmd_for_view(device,
                                                  queue,
                                                  cmd_buffer,
