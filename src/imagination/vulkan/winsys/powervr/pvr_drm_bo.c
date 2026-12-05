@@ -150,13 +150,63 @@ static void pvr_drm_buffer_acquire(struct pvr_drm_winsys_bo *drm_bo)
    p_atomic_inc(&drm_bo->ref_count);
 }
 
+struct pvr_drm_import_vma {
+   struct list_head lru_link;
+   struct pvr_drm_winsys_bo *drm_bo;
+   struct pvr_winsys_vma *backing_vma;
+   uint64_t idle_since_ns;
+   uint32_t use_count;
+   bool in_lru;
+};
+
+static void
+pvr_drm_import_vma_destroy(struct pvr_drm_winsys *drm_ws,
+                           struct pvr_drm_import_vma *entry)
+{
+   assert(entry->use_count == 0);
+   assert(!entry->in_lru);
+
+   pvr_drm_winsys_vma_unmap(entry->backing_vma);
+   pvr_drm_winsys_heap_free(entry->backing_vma);
+   vk_free(drm_ws->base.alloc, entry);
+}
+
+/* Caller holds import_cache.lock. The backing VMA keeps its BO reference
+ * until the detached entry is destroyed.
+ */
+static void
+pvr_drm_import_cache_detach(struct pvr_drm_winsys *drm_ws,
+                            struct pvr_drm_import_vma *entry)
+{
+   assert(entry->use_count == 0 && entry->in_lru);
+   assert(entry->drm_bo->import_vma == entry);
+
+   list_del(&entry->lru_link);
+   entry->in_lru = false;
+   p_atomic_dec(&drm_ws->import_cache.lru_count);
+   drm_ws->import_cache.lru_bytes -= entry->backing_vma->mapped_size;
+   entry->drm_bo->import_vma = NULL;
+}
+
 static void pvr_drm_buffer_release(struct pvr_drm_winsys_bo *drm_bo)
 {
    struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(drm_bo->base.ws);
+   struct pvr_drm_import_vma *detached = NULL;
 
    u_rwlock_rdlock(&drm_ws->dmabuf_bo_lock);
 
+   /* Serialize releases of re-imported local BOs with cache eviction. */
+   const bool local_shared = !drm_bo->base.is_imported && drm_bo->base.is_shared;
+   if (local_shared)
+      simple_mtx_lock(&drm_ws->import_cache.lock);
+
    int refs = p_atomic_dec_return(&drm_bo->ref_count);
+
+   if (local_shared && drm_bo->import_vma && drm_bo->import_vma->in_lru &&
+       (refs == 1 || (refs == 2 && drm_bo->base.map))) {
+      detached = drm_bo->import_vma;
+      pvr_drm_import_cache_detach(drm_ws, detached);
+   }
 
    /* Every import of one dma-buf is this BO (pvr_drm_winsys_buffer_create_from_fd()), the memory it was exported
     * from too, and its CPU mapping, which holds a reference (pvr_drm_winsys_buffer_map()), is shared by all of
@@ -168,6 +218,9 @@ static void pvr_drm_buffer_release(struct pvr_drm_winsys_bo *drm_bo)
       drm_bo->base.map = NULL;
       refs = p_atomic_dec_return(&drm_bo->ref_count);
    }
+
+   if (local_shared)
+      simple_mtx_unlock(&drm_ws->import_cache.lock);
 
    if (refs == 0) {
       uint32_t handle = drm_bo->handle;
@@ -191,6 +244,9 @@ static void pvr_drm_buffer_release(struct pvr_drm_winsys_bo *drm_bo)
    }
 
    u_rwlock_rdunlock(&drm_ws->dmabuf_bo_lock);
+
+   if (detached)
+      pvr_drm_import_vma_destroy(drm_ws, detached);
 }
 
 static VkResult
@@ -723,27 +779,6 @@ void pvr_drm_winsys_vma_unmap(struct pvr_winsys_vma *vma)
 #define PVR_DRM_IMPORT_CACHE_MAX_LRU_ENTRIES 32U
 #define PVR_DRM_IMPORT_CACHE_MAX_LRU_BYTES (64ULL * 1024 * 1024)
 
-struct pvr_drm_import_vma {
-   struct list_head lru_link;
-   struct pvr_drm_winsys_bo *drm_bo;
-   struct pvr_winsys_vma *backing_vma;
-   uint64_t idle_since_ns;
-   uint32_t use_count;
-   bool in_lru;
-};
-
-static void
-pvr_drm_import_vma_destroy(struct pvr_drm_winsys *drm_ws,
-                           struct pvr_drm_import_vma *entry)
-{
-   assert(entry->use_count == 0);
-   assert(!entry->in_lru);
-
-   pvr_drm_winsys_vma_unmap(entry->backing_vma);
-   pvr_drm_winsys_heap_free(entry->backing_vma);
-   vk_free(drm_ws->base.alloc, entry);
-}
-
 void pvr_drm_import_cache_expire(struct pvr_drm_winsys *drm_ws)
 {
    const uint64_t idle_ns = drm_ws->import_cache.idle_ns;
@@ -768,13 +803,7 @@ void pvr_drm_import_cache_expire(struct pvr_drm_winsys *drm_ws)
          if (now - entry->idle_since_ns < idle_ns)
             break;
 
-         assert(entry->use_count == 0 && entry->in_lru);
-         assert(entry->drm_bo->import_vma == entry);
-         list_del(&entry->lru_link);
-         entry->in_lru = false;
-         p_atomic_dec(&drm_ws->import_cache.lru_count);
-         drm_ws->import_cache.lru_bytes -= entry->backing_vma->mapped_size;
-         entry->drm_bo->import_vma = NULL;
+         pvr_drm_import_cache_detach(drm_ws, entry);
          list_addtail(&entry->lru_link, &to_evict);
       }
    }
