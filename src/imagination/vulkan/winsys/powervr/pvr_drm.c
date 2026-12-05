@@ -110,6 +110,11 @@ VkResult pvr_drm_submit_jobs(struct pvr_drm_winsys *ws,
                              struct drm_pvr_ioctl_submit_jobs_args *args,
                              const char *job_type)
 {
+   /* Every job type submits here, so idle import mappings age out while the
+    * process draws, computes or copies.
+    */
+   pvr_drm_import_cache_expire(ws);
+
    /* PVR_DEBUG=pass_log: one line per submit ioctl, CLOCK_MONOTONIC before and after (pvr_pass_log.h) */
    if (pvr_pass_log_enabled()) {
       char jobs[17];
@@ -984,6 +989,11 @@ VkResult pvr_drm_winsys_create(const int render_fd,
                           512);
    simple_mtx_init(&drm_ws->tmp_syncobjs.lock, mtx_plain);
    drm_ws->import_cache.enabled = debug_get_bool_option("PVR_IMPORT_CACHE", true);
+   /* 2 s: a 32-surface video decode pool at 24 fps comes back to each
+    * surface every 1.33 s and must stay cached.
+    */
+   const int64_t idle_ms = debug_get_num_option("PVR_IMPORT_CACHE_IDLE_MS", 2000);
+   drm_ws->import_cache.idle_ns = CLAMP(idle_ms, 0, INT64_MAX / 1000000) * 1000000;
    simple_mtx_init(&drm_ws->import_cache.lock, mtx_plain);
    list_inithead(&drm_ws->import_cache.lru);
 
