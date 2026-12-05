@@ -24,6 +24,7 @@
 
 struct pvr_cmd_buffer;
 struct pvr_device;
+struct pvr_g5p_pipeline;
 struct pvr_renderpass_hwsetup_render;
 
 /* the most colour targets a G5P pipeline or pass has: Apple's 4-target pass, then 5..8 compact UNORM8
@@ -52,10 +53,9 @@ VkResult PVR_PER_ARCH(g5p_mrt_pass_check)(struct pvr_cmd_buffer *cmd_buffer,
                                           const struct pvr_renderpass_hwsetup_render *hw_render);
 
 /* A draw: one emitpix writes every target, so the program's target count
- * must be the pass's (the kernel can't see the fragment program).
- * pipeline_targets: the pipeline's colour target count (the backend key's
- * convention, 0 for one target, is accepted too). */
-VkResult PVR_PER_ARCH(g5p_mrt_draw_check)(struct pvr_cmd_buffer *cmd_buffer, unsigned pipeline_targets);
+ * must be the pass's (the kernel can't see the fragment program). A draw
+ * writing colour to the null target must use its two-word f16 layout. */
+VkResult PVR_PER_ARCH(g5p_mrt_draw_check)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g5p_pipeline *g);
 
 #   define pvr_arch_g5p_mrt_pipeline_check PVR_PER_ARCH(g5p_mrt_pipeline_check)
 #   define pvr_arch_g5p_mrt_pass_check PVR_PER_ARCH(g5p_mrt_pass_check)

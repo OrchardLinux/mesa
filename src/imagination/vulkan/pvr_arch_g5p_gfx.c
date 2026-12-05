@@ -968,6 +968,7 @@ g5p_pipeline_build(struct pvr_device *device, const VkGraphicsPipelineCreateInfo
       return G5P_REFUSE(device, "multisample fragment depth export is not qualified");
    g->fs_blend_mode = fs->blend_mode;
    g->fs_write_mask = key.write_mask;
+   g->fs_color_output = key.color_output;
    g->color_targets = key.color_targets;
    for (unsigned i = 0; i < fs->num_varyings; i++)
       g->fs_flat |= fs->vary[i].interp == PCO_G5P_INTERP_FLAT;
@@ -2613,7 +2614,7 @@ PVR_PER_ARCH(g5p_cmd_draw)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g
       return G5P_REFUSE(cmd_buffer, "a %u-sample pipeline in a %u-sample pass", g->samples,
                         info->hw_render->sample_count);
    /* one emitpix writes every target: the program's count is the pass's */
-   VkResult mrt = pvr_arch_g5p_mrt_draw_check(cmd_buffer, g->color_targets);
+   VkResult mrt = pvr_arch_g5p_mrt_draw_check(cmd_buffer, g);
    if (mrt != VK_SUCCESS)
       return mrt;
 

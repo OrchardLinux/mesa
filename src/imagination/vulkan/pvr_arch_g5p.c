@@ -1019,11 +1019,11 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
    const struct pvr_g5p_programs *p = &device->g5p->programs;
    const struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
    struct pvr_g5p_job *g = &job->g5p;
-   /* A render without colour attachments (a depth-only or stencil-only pass): its end of tile stores the
+   /* A render with no stored colour target (for example, a depth-only pass): its end of tile stores the
     * one-target form into the device's null target, a 16x16 R8 surface. The PBE cuts its writes to the
     * surface it is given (the edge tiles' pixels past an attachment are not written), so the store touches
     * those 256 bytes and nothing else; the render's extent is the framebuffer's. Its draws write no colour
-    * (their pipelines take write mask 0, pvr_arch_g5p_gfx.c): the no-colour ISP form, depth/stencil only.
+    * or use the two-word f16 layout. g5p_mrt_draw_check() refuses other colour outputs.
     * Apple's own depth-only pass is not captured (bench-gaps.md section 6.5); this takes only the forms the
     * one-target pass already runs. */
    const bool null_target = hw_render->eot_surface_count == 0;

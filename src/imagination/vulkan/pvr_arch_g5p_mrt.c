@@ -18,6 +18,7 @@
 #include "vk_log.h"
 
 #include "g5p_mrt_out.h"
+#include "pco_g5p_general.h"
 #include "pvr_cmd_buffer.h"
 #include "pvr_device.h"
 #include "pvr_g5p.h"
@@ -235,10 +236,10 @@ PVR_PER_ARCH(g5p_mrt_pass_check)(struct pvr_cmd_buffer *cmd_buffer,
 }
 
 VkResult
-PVR_PER_ARCH(g5p_mrt_draw_check)(struct pvr_cmd_buffer *cmd_buffer, unsigned pipeline_targets)
+PVR_PER_ARCH(g5p_mrt_draw_check)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g5p_pipeline *g)
 {
    const struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
-   const unsigned pn = MAX2(pipeline_targets, 1);
+   const unsigned pn = MAX2(g->color_targets, 1);
 
    if (!info->pass && !info->dr_info)
       return G5P_REFUSE(cmd_buffer, "a draw outside a render pass");
@@ -251,12 +252,16 @@ PVR_PER_ARCH(g5p_mrt_draw_check)(struct pvr_cmd_buffer *cmd_buffer, unsigned pip
    if ((rn > 1 || pn > 1) && pn != rn)
       return G5P_REFUSE(cmd_buffer, "the pipeline writes %u colour targets, the pass has %u", pn, rn);
 
+   /* Without an end-of-tile target the pass accepts colour writes only in the null target's two-word f16 layout. */
+   if (!hw_render->eot_surface_count && g->fs_write_mask && g->fs_color_output != PCO_G5P_COLOR_F16)
+      return G5P_REFUSE(cmd_buffer, "a draw writing a 32-bit or integer colour format into a render "
+                                    "with no stored colour target");
+
    /* The pipeline's outputs go to the render's end-of-tile targets, so each colour attachment of the
     * subpass has to be one (or resolve into one). An attachment that is not stored (store op DONT_CARE)
     * is not: the draw would write it through another attachment's end-of-tile setup, and with a 32-bit
     * channel format (R32, R32G32) the fragment job never finishes. The driver's own clear quads
-    * (vkCmdClearAttachments) are left alone: they write a constant and have not hung. So is a render
-    * with no end-of-tile target at all: the outputs go nowhere (occlusion queries draw like that). */
+    * (vkCmdClearAttachments) are left alone here: they write a constant and have not hung. */
    if (info->pass && !info->dr_info && !pvr_g5p_internal_pipeline && hw_render->eot_surface_count) {
       const struct pvr_render_subpass *sp = &info->pass->subpasses[info->subpass_idx];
 
