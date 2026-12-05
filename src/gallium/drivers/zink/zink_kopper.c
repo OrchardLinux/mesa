@@ -329,13 +329,16 @@ kopper_CreateSwapchain(struct zink_screen *screen, struct kopper_displaytarget *
     */
    if (screen->frames_in_flight > 1) {
       uint32_t want = MAX2(cswap->scci.minImageCount, screen->frames_in_flight + 2);
-      if (screen->is_g5p) {
-         /* A/B knob for the drawable count (CAMetalLayer defaults to 3).
-          * Keep the default rule until measurements decide the image count.
+      if (screen->is_apple_pvr) {
+         /* Apple PowerVR (A7 to A10): two images per window. GPU memory is
+          * pinned RAM on 1 to 2 GiB devices, and a full-screen 1536x2048
+          * image is 12 MiB. Measured on the iPad 5 (A9) in omarchy-a#266:
+          * the shell holds about 50 MB less GPU memory with two images, at
+          * the same frame rate (glmark2 457 vs 449 fps). The A7 has used
+          * two since it came up. PVR_G5P_SWAPCHAIN_IMAGES (2..8) overrides.
           */
-         /* The A7 (1 GB, GPU memory is pinned RAM): two images unless the knob says otherwise */
          int64_t images = debug_get_option_g5p_swapchain_images();
-         if (!images && screen->is_g3)
+         if (!images)
             images = 2;
          if (images >= 2 && images <= 8)
             want = MAX2(cswap->scci.minImageCount, (uint32_t)images);
