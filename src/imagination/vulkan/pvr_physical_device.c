@@ -1474,6 +1474,9 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       g5p_usc_g4p_cube_alu = debug_get_bool_option("PVR_A8_CUBE_ALU", true);
       /* and that cube sample with 2D samples, one shared sampler or one each (Apple's multi-image layout, iOS captures) */
       g5p_usc_g4p_cube_slots = g5p_usc_g4p_cube_alu && debug_get_bool_option("PVR_A8_CUBE_SLOTS", true);
+   } else if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g5p)) {
+      /* the A9: single-level power-of-two colour images twiddled (pvr_g5p_tex.h) */
+      pvr_g5p_image_a9_pot_twiddle = debug_get_bool_option("PVR_A9_POT_TWIDDLE", true);
    }
 
    /* G5P skips refused work by default: a refused program, pass, or draw is
