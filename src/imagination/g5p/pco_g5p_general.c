@@ -5587,17 +5587,20 @@ static void emit_vertex_qualified_texture(struct gctx *c, nir_tex_instr *t)
    if (packed >= 0)
       put(c, raw, xyz ? g5p_usc_half_immediate_xyz(raw, offset_half, packed, 1) :
                        g5p_usc_vertex_half_immediate(raw, offset_half, packed), "qualified vertex packed offset");
-   /* All SSA sources have been copied into the recipe's bank-1 scratch; release
-    * dying sources before allocating the 4-dword result run. */
-   if (c->vs_bank0) {
+   /* The last vertex retry (vs_evict): all SSA sources have been copied into the
+    * recipe's bank-1 scratch; release dying sources before allocating the 4-dword
+    * result run, and mark the recipe's registers as scratch so they are never lent
+    * (vtex_lend_run()). Earlier attempts keep their order (after the wait). */
+   const bool early_free = c->vs_bank0 && c->vs_evict;
+   if (early_free) {
       for (unsigned i = 0; i < t->num_srcs; i++)
          for (unsigned k = 0; k < t->src[i].src.ssa->num_components; k++) {
             struct ref r = resolve_value(c, t->src[i].src.ssa, k);
             free_dying(c, &r, 1);
          }
+      c->scratch |= scratch;
    }
    unsigned nresult = compare ? 1 : 4;
-   c->scratch |= scratch;
    unsigned dst = alloc_bank1_run(c, nresult, "qualified vertex texture result");
    struct g5p_tex_ext x = {
       .dst_half=H(c,dst), .image_qword=b->image/2,
@@ -5616,10 +5619,20 @@ static void emit_vertex_qualified_texture(struct gctx *c, nir_tex_instr *t)
    };
    put(c, raw, g5p_usc_sample_ext(raw,&x), "qualified vertex sample/read recipe");
    put(c, raw, g5p_usc_wait(raw,0), "wait");
+   if (!early_free)
+      c->scratch |= scratch;
    if (c->vs_bank0) {
       /* All TPU operands have been consumed and WDF has retired the read.
-       * Release the recipe tuple before parking its results. */
+       * Release the recipe tuple and (before the last retry) dying SSA
+       * sources before parking its results. Loop-extended last uses remain
+       * held by mark(). */
       free_scratch(c);
+      if (!early_free)
+         for (unsigned i = 0; i < t->num_srcs; i++)
+            for (unsigned k = 0; k < t->src[i].src.ssa->num_components; k++) {
+               struct ref r = resolve_value(c, t->src[i].src.ssa, k);
+               free_dying(c, &r, 1);
+            }
    }
    for (unsigned k=0;k<nresult;k++) {
       struct val *v=V(c,&t->def,k);
@@ -6778,7 +6791,7 @@ static void eager_outputs(struct gctx *c, int idx)
       if (c->vout[i].at == idx) {
          unsigned r = c->vs_bank0 ? vs_out_reg(c, c->vout[i].r) : reg_of(c, c->vout[i].r, "vertex output");
          put(c, raw, g5p_usc_vout(raw, H(c, r), c->vout[i].slot, vbank(c, r), false), "vertex output");
-         if (c->vs_bank0)
+         if (c->vs_bank0 && c->vs_evict)
             free_scratch(c);
       }
 }
