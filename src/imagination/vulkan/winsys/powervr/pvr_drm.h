@@ -62,6 +62,8 @@ struct pvr_drm_winsys {
     * upstream pvr_queue.c does not.
     */
    bool job_fence_errors;
+   uint64_t jobs_victim;
+   uint64_t jobs_guilty;
    int loss_reported;
    int lost; /* Atomic and terminal. */
    int unmap_loss_reported;

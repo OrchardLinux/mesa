@@ -265,6 +265,18 @@ static VkResult pvr_drm_check_job_fences(struct pvr_winsys *base,
       const int ret = ioctl(fd, SYNC_IOC_FILE_INFO, &info);
       close(fd);
       if (!ret && info.status < 0) {
+         if (info.status == -ECANCELED) {
+            if (p_atomic_inc_return(&ws->jobs_victim) == 1)
+               mesa_logw("G5P: job=%s discarded by a GPU restart (victim): no loss",
+                         job_type);
+            continue;
+         }
+         if (info.status == -ETIMEDOUT) {
+            p_atomic_inc(&ws->jobs_guilty);
+            mesa_logw("G5P: job=%s discarded by a GPU restart (caused it): no loss",
+                      job_type);
+            continue;
+         }
          pvr_drm_report_loss(ws, job_type, "fence status", info.status);
          return VK_ERROR_DEVICE_LOST;
       }
