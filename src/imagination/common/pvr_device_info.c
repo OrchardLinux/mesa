@@ -42,6 +42,7 @@
 #include "device_info/bxm-4-64.h"
 #include "device_info/bxs-4-64.h"
 #include "device_info/apple-a10.h"
+#include "device_info/apple-a10x.h"
 #include "device_info/apple-a9.h"
 #include "device_info/apple-a8.h"
 #include "device_info/apple-a8x.h"
@@ -95,6 +96,7 @@ int pvr_device_info_init(struct pvr_device_info *info, uint64_t bvnc)
       CASE_PACKED_BVNC_DEVICE_INFO(5, 9, 1, 46);
       CASE_PACKED_BVNC_DEVICE_INFO(7, 5, 8, 3);
       CASE_PACKED_BVNC_DEVICE_INFO(9, 15, 6, 2);
+      CASE_PACKED_BVNC_DEVICE_INFO(13, 7, 12, 2);
       CASE_PACKED_BVNC_DEVICE_INFO(13, 10, 6, 2);
       CASE_PACKED_BVNC_DEVICE_INFO(15, 5, 1, 64);
       CASE_PACKED_BVNC_DEVICE_INFO(22, 67, 54, 30);
