@@ -17,6 +17,7 @@
 #include "vk_object.h"
 #include "vk_graphics_state.h"
 
+#include "g9p_texture_binding.h"
 #include "pvr_common.h"
 #include "pvr_csb.h"
 #include "pvr_device_info.h"
@@ -123,6 +124,10 @@ struct pvr_pipeline {
 /* Apple G9P (has_apple_g9p): the shader and what its dispatches load */
 struct pvr_g9p_compute_state {
    struct pvr_suballoc_bo *shader_bo;
+   /* textures, their words in the common store from G9P_CS_TEX_BASE (sampler binding -1: none,
+    * G9P_FETCH_SAMPLER: texel fetches) */
+   unsigned num_textures;
+   struct g9p_texture_binding textures[G9P_MAX_TEXTURES];
    unsigned num_buffers;
    struct {
       unsigned set, binding;
@@ -133,19 +138,18 @@ struct pvr_g9p_compute_state {
    bool uses_workgroup_id;
    unsigned local_size[3]; PVR_G5P_COMPUTE_STATE_FIELDS
    unsigned shared_size;
-   /* combined image samplers, their words in the common store from G9P_CS_TEX_BASE */
-   unsigned num_textures;
-   struct {
-      unsigned set, binding, index;
-      int sampler_set, sampler_binding; /* a separate sampler, binding -1 if none */
-      unsigned sampler_index;
-   } textures[16]; /* G9P_MAX_TEXTURES */
+   /* G9P_SKIP=HASH[,HASH..] (diagnosis): its dispatches are dropped */
+   bool g9p_skip;
+   /* G9P_PIPELOG: the shader hash, named by "compute job timed out" */
+   uint32_t g9p_hash;
 };
 
 /* Apple G9P (has_apple_g9p): a graphics pipeline's programs (pvr_arch_g9p_gfx.c) */
 struct pvr_g9p_graphics_state {
    /* a number for debug output (G9P_DEBUG prints it before its shaders) */
    unsigned id;
+   /* G9P_SKIP=HASH[,HASH..] (diagnosis): its draws are dropped (G9P_PIPELOG hashes) */
+   bool g9p_skip;
    /*
     * With cube samples: the same pipeline sampling them as 2D arrays per face,
     * for draws whose sampler asks for no filtering across faces
@@ -189,6 +193,7 @@ struct pvr_g9p_graphics_state {
    bool uses_discard;
    bool uses_fbfetch;
    bool punch_fbfetch;
+   unsigned fs_output_words;
    /* the vertex shader's common-store slots: vertex buffers, push constants, buffers */
    unsigned num_buffers;
    struct {
@@ -214,6 +219,7 @@ struct pvr_g9p_graphics_state {
       unsigned set, binding, index;
       int sampler_set, sampler_binding; /* a separate sampler, binding -1 if none */
       unsigned sampler_index;
+      unsigned plane; /* a YCbCr image's plane: its state at g9p_plane_state_offset() */
    } textures[16]; /* G9P_MAX_TEXTURES */
    /* the vertex shader's, and the size of its common store in dwords */
    unsigned vs_num_textures, vs_common_dwords;
@@ -239,6 +245,7 @@ struct pvr_g9p_graphics_state {
       unsigned set, binding, index;
       int sampler_set, sampler_binding; /* a separate sampler, binding -1 if none */
       unsigned sampler_index;
+      unsigned plane;
    } vs_textures[16]; /* G9P_MAX_TEXTURES */
 };
 

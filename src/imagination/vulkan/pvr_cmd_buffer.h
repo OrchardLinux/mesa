@@ -153,6 +153,12 @@ struct pvr_dynamic_render_info {
    struct pvr_renderpass_hwsetup_render hw_render;
 };
 
+struct g9p_timestamp_write {
+   VkQueryPool query_pool;
+   uint32_t query;
+   bool at_begin;
+};
+
 struct pvr_sub_cmd_gfx {
    /* PVR_DEBUG=pass_log (pvr_pass_log.h): its draws, and its serial once recorded (0: none) */
    struct pvr_pass_log_stats pass_log;
@@ -195,10 +201,12 @@ struct pvr_sub_cmd_gfx {
 
    /* G9P: vertex bindings to copy when the job is submitted */
    struct util_dynarray g9p_realigns;
-   /* G9P: indirect draws to fill when the job is submitted (struct g9p_indirect) */
-   struct util_dynarray g9p_indirects;
    /* G9P: clears of targets the fragment program writes to memory (struct g9p_fill) */
    struct util_dynarray g9p_fills;
+   /* G9P: indirect draws' words to fill in when the job is submitted (struct g9p_indirect) */
+   struct util_dynarray g9p_indirects;
+   /* G9P: timestamp writes recorded inside a render pass (struct g9p_timestamp_write) */
+   struct util_dynarray g9p_timestamps;
    /*
     * G9P multiview: where each draw that reads the view index names its vertex kick
     * (struct g9p_view_kick), and per view a copy of the control stream with those words
@@ -294,6 +302,12 @@ struct pvr_sub_cmd_compute {
     * queue order (no compute shaders for them here)
     */
    struct pvr_query_info *g9p_query;
+   /* PIPELOG assigns the first dispatch's trace ordinal to its subcommand. */
+   uint32_t g9p_trace_id;
+   uint32_t g9p_trace_dispatch_count;
+   /* G9P_PIPELOG: distinct shader hashes dispatched, for a timed-out job */
+   uint32_t g9p_trace_hashes[16];
+   uint32_t g9p_trace_num_hashes;
    /* A kernel record was emitted since the last end of pass: the next one
     * starts with iOS's barrier task (pvr_arch_g5p_compute.c). */
    bool g5p_kernel_since_end;
@@ -740,6 +754,14 @@ struct pvr_cmd_buffer {
     * last reset (pvr_g5p_reuse.h) */
    uint64_t g5p_retire[PVR_MAX_QUEUES];
    struct linear_ctx *g5p_views;
+   /* G9P: the upload blocks of this recording (not on bo_list), per heap as
+    * g5p_upload[], and those kept from earlier recordings for the next ones:
+    * a reset command buffer reuses them instead of allocating (and mapping)
+    * new memory. Freed when the command buffer is destroyed.
+    */
+   struct list_head g9p_blocks[2];
+   struct list_head g9p_spare_blocks[2];
+   unsigned g9p_spare_count[2];
 
    struct list_head sub_cmds;
 

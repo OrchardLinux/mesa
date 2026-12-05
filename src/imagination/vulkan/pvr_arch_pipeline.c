@@ -3665,7 +3665,8 @@ pvr_rendering_info_setup(const VkGraphicsPipelineCreateInfo *const info,
 }
 
 static void
-pvr_create_renderpass_state(const VkGraphicsPipelineCreateInfo *const info,
+pvr_create_renderpass_state(const struct pvr_device *device,
+                            const VkGraphicsPipelineCreateInfo *const info,
                             struct vk_multiview_state *mv,
                             struct vk_render_pass_state *rp)
 {
@@ -3702,6 +3703,28 @@ pvr_create_renderpass_state(const VkGraphicsPipelineCreateInfo *const info,
    *mv = (struct vk_multiview_state){
       .view_mask = subpass->view_mask,
    };
+
+   /* G9P: the subpass's attachment formats, as VkPipelineRenderingCreateInfo
+    * gives them. The G9P compiler takes blending (blend_options()) and each
+    * target's output format from these: without them a VkRenderPass pipeline
+    * wrote its colour unblended, in the default format (Skia Ganesh's
+    * translucent draws over black). */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p)) {
+      rp->color_attachment_count = subpass->color_count;
+      for (uint32_t i = 0; i < subpass->color_count && i < MESA_VK_MAX_COLOR_ATTACHMENTS; i++) {
+         const uint32_t a = subpass->color_attachments[i];
+         rp->color_attachment_formats[i] =
+            a == VK_ATTACHMENT_UNUSED ? VK_FORMAT_UNDEFINED : pass->attachments[a].vk_format;
+      }
+      if (subpass->depth_stencil_attachment != VK_ATTACHMENT_UNUSED) {
+         const struct pvr_render_pass_attachment *ds =
+            &pass->attachments[subpass->depth_stencil_attachment];
+         if (ds->aspects & VK_IMAGE_ASPECT_DEPTH_BIT)
+            rp->depth_attachment_format = ds->vk_format;
+         if (ds->aspects & VK_IMAGE_ASPECT_STENCIL_BIT)
+            rp->stencil_attachment_format = ds->vk_format;
+      }
+   }
 }
 
 /* PVR_DEBUG=pass_log: the pipeline's program ids and sampler census, and its F line (pvr_pass_log.h) */
@@ -3765,7 +3788,7 @@ pvr_graphics_pipeline_init(struct pvr_device *device,
    struct vk_render_pass_state rp_state;
    VkResult result;
 
-   pvr_create_renderpass_state(pCreateInfo, &mv_state, &rp_state);
+   pvr_create_renderpass_state(device, pCreateInfo, &mv_state, &rp_state);
 
    pvr_pipeline_init(device,
                      PVR_PIPELINE_TYPE_GRAPHICS,

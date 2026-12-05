@@ -151,7 +151,14 @@ static inline struct g9p_cdm_record g9p_cdm_dma_task(uint32_t k0, uint32_t data,
  * 32) << 27 | threadgroup allocation (decoded + tested on our setup; iPadOS
  * writes 1 for 8 threads, which aliases groups here). Word 7: (threads - 1)
  * << 20 (decoded + tested).
+ *
+ * The allocation is bits 0-8 in 64-byte units (measured 2026-12-03, one
+ * 64-lane group, a 16000-byte array: field n gives exactly n * 64 bytes for
+ * n = 1..0xfa; 0x200, 0x400, 0x800 give none, 0x300 acts as 0x100). Loads
+ * and stores past it are dropped; a load leaves its destination as it was.
  */
+#define G9P_CDM_TG_ALLOC_UNIT	64u
+#define G9P_CDM_TG_ALLOC_MAX	0x1ffu
 static inline struct g9p_cdm_record g9p_cdm_kernel(uint32_t k0, uint32_t data, uint32_t code,
 						   uint32_t gx, uint32_t gy, uint32_t gz,
 						   uint32_t threads, uint32_t tg_alloc)

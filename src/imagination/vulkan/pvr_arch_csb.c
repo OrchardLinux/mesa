@@ -123,15 +123,19 @@ static bool pvr_csb_buffer_extend(struct pvr_csb *csb)
                  ROGUE_CDMCTRL_GUARD_SIZE_DEFAULT);
 
    /* G5P: a block retired by an earlier command buffer whose jobs have
-    * completed, zeroed (pvr_g5p_reuse.h); else a new one */
+    * completed, zeroed (pvr_g5p_reuse.h); else a new one. Segments are
+    * recycled through the device BO cache; pvr_csb_finish() gives them back.
+    */
+   STATIC_ASSERT(PVR_CMD_BUFFER_CSB_BO_SIZE == PVR_BO_CACHE_BO_SIZE);
+
    pvr_g5p_csb_block_alloc(csb->device, &pvr_bo);
    result = pvr_bo ? VK_SUCCESS
-                   : pvr_bo_alloc(csb->device,
-                                  csb->device->heaps.general_heap,
-                                  PVR_CMD_BUFFER_CSB_BO_SIZE,
-                                  cache_line_size,
-                                  PVR_BO_ALLOC_FLAG_CPU_MAPPED,
-                                  &pvr_bo);
+                   : pvr_bo_cache_alloc(csb->device,
+                                        csb->device->heaps.general_heap,
+                                        PVR_CMD_BUFFER_CSB_BO_SIZE,
+                                        cache_line_size,
+                                        PVR_BO_ALLOC_FLAG_CPU_MAPPED,
+                                        &pvr_bo);
    if (result != VK_SUCCESS) {
       vk_error(csb->device, result);
       csb->status = result;

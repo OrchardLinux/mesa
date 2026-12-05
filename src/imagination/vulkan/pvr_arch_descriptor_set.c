@@ -235,6 +235,14 @@ write_image_sampler(const struct pvr_descriptor_set *set,
          }
       }
    }
+   if (image_info->imageView != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
+
+      /* G9P: a YCbCr view's chroma state where its shaders read it (g9p_plane_state_offset()) */
+      if (image_view->g9p_has_plane1)
+         memcpy(image_sampler_desc.sampler.gather_words, image_view->g9p_plane1,
+                sizeof(image_view->g9p_plane1));
+   }
    PVR_G5P_HOOK(image_sampler, set, image_info, &image_sampler_desc)
    memcpy(desc_mapping, &image_sampler_desc, sizeof(image_sampler_desc));
    pvr_geom_note_image(set, binding, elem, image_info);
