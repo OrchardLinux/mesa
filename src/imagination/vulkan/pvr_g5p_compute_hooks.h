@@ -26,7 +26,9 @@
 #define PVR_G5P_HOOK_compute_dispatch() \
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g5p)) { \
       result = pvr_arch_g5p_cmd_dispatch(cmd_buffer, sub_cmd, indirect_addr.addr, indirect_offset, base_group, workgroup_size); \
-      if (result != VK_SUCCESS) pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result); \
+      if (result != VK_SUCCESS && \
+          !(result == VK_ERROR_FEATURE_NOT_PRESENT && cmd_buffer->device->pdevice->skip_refused_work)) \
+         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, pvr_refusal_to_api(result)); \
       goto end_cmd_dispatch; \
    }
 #define PVR_G5P_HOOK_compute_end_pass() \

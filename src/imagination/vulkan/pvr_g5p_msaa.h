@@ -65,10 +65,14 @@ void pvr_g5p_msaa_pbe_resolve(uint64_t q[3]);
  * fields). */
 void pvr_g5p_msaa_tex_state(uint64_t q[3], uint32_t key, uint64_t va, uint32_t width, uint32_t height, bool srgb);
 
-/* The end-of-tile program of a one-target 4x store: the one-target program
- * (g5p_mrt_eot_usc(out, 1)) with the emitpix's sample field 2 instead of 1
- * (captured 1c 05 -> 1c 09). The resolve keeps the one-sample program.
- * Returns its size (G5P_MRT_EOT_USC_MAX bytes at most). */
+/* The end-of-tile program of a 4x pass with `emits` (1..8) PBE entries:
+ * g5p_mrt_eot_usc_mode(out, emits, false) with each store entry's emitpix
+ * sample field set to 2 (1c 09) and each resolve entry kept at 1 (1c 05),
+ * selected by bit k of `store_mask`. Matches Apple's A9 builtin EOT compiler
+ * byte-for-byte for 1..4 colour targets with store, resolve, or
+ * StoreAndMultisampleResolve (up to 8 emits). Returns its size (at most
+ * G5P_MRT_EOT_USC_MAX bytes), or 0 on invalid inputs. */
+unsigned pvr_g5p_msaa_eot_usc_mask(uint8_t *out, unsigned emits, uint8_t store_mask);
 unsigned pvr_g5p_msaa_eot_usc(uint8_t *out);
 
 /* A fragment-side DOUTU src0 (the background program's and the fragment
@@ -104,12 +108,32 @@ void pvr_g5p_msaa_image_samples(struct pvr_physical_device *pdevice, const VkPhy
 struct pvr_cmd_buffer;
 struct pvr_renderpass_hwsetup_render;
 
+#define PVR_G5P_MSAA_MAX_TARGETS 4
+
+/* Logical-target decomposition of a 4x render pass's end-of-tile surfaces:
+ * each logical colour output t (0..outputs-1, matching mrt_idx) may have a
+ * 4x store surface, a PBE resolve surface, or both (StoreAndMultisampleResolve,
+ * in either eot_surfaces[] order). */
+struct pvr_g5p_msaa_plan {
+   unsigned outputs;
+   unsigned emits;
+   uint32_t color_att[PVR_G5P_MSAA_MAX_TARGETS];
+   int8_t store_idx[PVR_G5P_MSAA_MAX_TARGETS];
+   int8_t resolve_idx[PVR_G5P_MSAA_MAX_TARGETS];
+};
+
+bool PVR_PER_ARCH(g5p_msaa_build_plan)(const struct pvr_renderpass_hwsetup_render *hw_render,
+                                       struct pvr_g5p_msaa_plan *plan);
+unsigned PVR_PER_ARCH(g5p_colour_outputs)(const struct pvr_renderpass_hwsetup_render *hw_render);
+
 /* job_init: refuses, by name, a multisample render this lane does not
- * build (only 1 and 4 samples; at 4: one colour target, stored or resolved;
- * its LOAD is Apple's 4x loader, pvr_arch_g5p.c). VK_SUCCESS at one sample. */
+ * build (1 and 4 samples; at 4: 1..4 colour targets, each stored, PBE
+ * resolved, or stored and resolved in one end of tile). VK_SUCCESS at 1x. */
 VkResult PVR_PER_ARCH(g5p_msaa_admit)(struct pvr_cmd_buffer *cmd_buffer,
                                       const struct pvr_renderpass_hwsetup_render *hw_render);
 
+#   define pvr_arch_g5p_msaa_build_plan PVR_PER_ARCH(g5p_msaa_build_plan)
+#   define pvr_arch_g5p_colour_outputs PVR_PER_ARCH(g5p_colour_outputs)
 #   define pvr_arch_g5p_msaa_admit PVR_PER_ARCH(g5p_msaa_admit)
 
 #endif /* PVR_PER_ARCH */

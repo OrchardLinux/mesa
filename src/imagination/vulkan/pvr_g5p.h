@@ -161,11 +161,16 @@ struct pvr_g5p_programs {
    /* a render without colour attachments: the PBE target of its end of tile, a 16x16 R8 surface the PBE cuts
     * every pixel past to (pvr_arch_g5p.c g5p_job_init()) */
    struct pvr_suballoc_bo *null_rt;
-   /* 4x (pvr_g5p_msaa.c): the end of tile of a one-target multisample
-    * store (emitpix per sample), and the one-target clear's kick at sample
-    * rate (DOUTU src0[34:33] 2) */
-   struct pvr_suballoc_bo *eot_usc_ms;
-   struct pvr_pds_upload clear_kick_ms;
+   /* 4x (pvr_g5p_msaa.c): per-(emits, store_mask) end-of-tile USC programs
+    * (cached lazily under clear_lock), and sample-rate kicks of clear_usc[0..2]
+    * (1, 2, 4 targets; DOUTU src0[34:33] 2) */
+   struct {
+      uint8_t emits;
+      uint8_t store_mask;
+      struct pvr_suballoc_bo *usc;
+   } eot_ms[32];
+   unsigned eot_ms_count;
+   struct pvr_pds_upload clear_kick_ms[3];
    /* the background of a loaded colour attachment (loadOp LOAD): the
     * compiled load program (pvr_g5p_compile_load()), its kick, and the PDS
     * code of its uploads, one DOUTD each (data per render: the sources,
@@ -232,8 +237,9 @@ struct pvr_g5p_device {
    struct {
       VkFormat format;
       uint8_t write_mask;
+      uint8_t samples;
       VkPipeline pipeline;
-   } clear[8];
+   } clear[16];
    unsigned clear_count;
    /* vk_meta: image blits as fragment work (pvr_arch_g5p_meta.c) */
    struct vk_meta_device meta;
@@ -433,6 +439,7 @@ struct pvr_g5p_pipeline {
     * and colour write mask, for the ISP pass type (pvr_g5p_blend.h) */
    unsigned fs_blend_mode;
    uint8_t fs_write_mask;
+   uint8_t fs_color_output; /* pco_g5p_fs_key::color_output */
    /* the fragment program's colour targets (pco_g5p_fs_key::color_targets:
     * 0 for one, else 2 or 4), checked against the pass per draw
     * (pvr_g5p_mrt.h) */

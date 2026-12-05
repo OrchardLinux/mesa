@@ -281,6 +281,7 @@ struct gctx {
    /* common store */
    struct tex_bind tex[16];
    unsigned ntex, fetch_sampler_common;
+   bool fs_fetch_shared; /* compact FS uses shared fetch_sampler_common for txf */
    int vtx_lod_common; /* the A8 vertex sample's level 0.0 in the common store (PCO_G5P_UPLOAD_ZERO), -1 without */
    bool cube_gradient; /* fixed native bank0 r0..r8 operand tuple */
    struct { unsigned set, binding, element, lod, common; } tsize[4]; /* textureSize/QueryLevels */
@@ -2409,11 +2410,13 @@ static void plan_common(struct gctx *c)
    if (g5p_usc_g4p && !g5p_usc_g4p_a9_forms && compact && c->ntex && !(c->vs && g5p_usc_g4p_vtex))
       refuse(c, "the A8 samples one image slot (common dword 0); more than four textures or vertex textures are "
                 "not captured");
+   const bool fs_fetch = !c->vs && !g5p_usc_g4p && !c->key->txf_own_sampler;
+   const bool use_fetch = qualified || fs_fetch;
    unsigned sampler_count = 0;
    bool fetch_sampler = false;
    for (unsigned i = 0; i < c->ntex; i++) {
-      sampler_count += !qualified || c->tex[i].needs_sampler;
-      fetch_sampler |= qualified && c->tex[i].needs_fetch_sampler;
+      sampler_count += !use_fetch || c->tex[i].needs_sampler;
+      fetch_sampler |= use_fetch && c->tex[i].needs_fetch_sampler;
    }
    /* the samplerless read's sampler policy is the A9's one-qword word (pvr_g5p_fetch_sampler_word()); the A8's,
     * with vertex textures, four dwords of Rogue sampler words (point, non-normalized, clamped) */
@@ -2496,6 +2499,7 @@ static void plan_common(struct gctx *c)
    c->a8_one_sampler = c->a8_slots && (c->ntex == 1 || (one_sampler && !a8_each));
    c->a8_sampler_each = c->a8_slots && a8_each;
    c->fetch_sampler_common = sampler_base + sdw * sampler_count;
+   c->fs_fetch_shared = fs_fetch && compact && fetch_sampler;
    for (unsigned i = 0; c->a8_slots && i < c->ntex; i++) {
       struct tex_bind *t = &c->tex[i];
       t->image = slot_base + 4 * i;
@@ -2513,22 +2517,27 @@ static void plan_common(struct gctx *c)
    for (unsigned i = 0; !c->a8_slots && i < c->ntex; i++) {
       struct tex_bind *t = &c->tex[i];
       t->image = compact ? image_base + istride * i : align(next, 8);
-      t->sampler = compact ? ((!qualified || t->needs_sampler) ? sampler_cursor : c->fetch_sampler_common) : t->image + idw;
-      sampler_cursor += compact && (!qualified || t->needs_sampler) ? sdw : 0;
-      next = compact ? c->fetch_sampler_common + (g5p_usc_g4p ? sdw : 2) * (qualified && fetch_sampler)
+      t->sampler = compact ? ((!use_fetch || t->needs_sampler) ? sampler_cursor : c->fetch_sampler_common) : t->image + idw;
+      sampler_cursor += compact && (!use_fetch || t->needs_sampler) ? sdw : 0;
+      next = compact ? c->fetch_sampler_common + (g5p_usc_g4p ? sdw : 2) * (use_fetch && fetch_sampler)
                      : t->image + idw + sdw;
       if (t->image / 2 > (compact ? 120 : 28) || t->sampler / 2 > (compact ? 124 : 32))
          refuse(c, "texture descriptors beyond the bounded qualified selectors");
       add_upload(c, PCO_G5P_UPLOAD_IMAGE, t->set, t->binding, t->element, t->image_flags, idw, t->image);
-      if (!qualified || t->needs_sampler)
+      if (!use_fetch || t->needs_sampler)
          add_upload(c, PCO_G5P_UPLOAD_SAMPLER, t->sset, t->sbinding, t->selement,
                     32 | (t->fetch ? PCO_G5P_UPLOAD_SAMPLER_FETCH |
                                        t->fetch_level << PCO_G5P_UPLOAD_SAMPLER_FETCH_LEVEL_SHIFT |
                                        (t->fetch_read ? PCO_G5P_UPLOAD_SAMPLER_READ : 0) : 0),
                     sdw, t->sampler);
+      else if (!compact && fs_fetch)
+         add_upload(c, PCO_G5P_UPLOAD_FETCH_SAMPLER, 0, 0, 0, 0, 2, t->sampler);
    }
-   if (qualified && fetch_sampler)
+   if (compact && use_fetch && fetch_sampler) {
+      if (c->fetch_sampler_common / 2 > 124)
+         refuse(c, "texture descriptors beyond the bounded qualified selectors");
       add_upload(c, PCO_G5P_UPLOAD_FETCH_SAMPLER, 0, 0, 0, 0, g5p_usc_g4p ? sdw : 2, c->fetch_sampler_common);
+   }
    /* Pointer pairs of register-indexed UBO arrays: even dwords below 32 (the
     * addr.add_shift base field, 0x81 | 4 * dword). */
    for (unsigned i = 0; i < c->nuptr; i++) {
@@ -5259,7 +5268,9 @@ static void emit_tex_ext(struct gctx *c, nir_tex_instr *t)
    bool third = array || sd == GLSL_SAMPLER_DIM_3D || sd == GLSL_SAMPLER_DIM_CUBE;
    int packed = packed_offset_components(t, sd == GLSL_SAMPLER_DIM_3D ? 3 : 2);
    struct g5p_tex_ext x = {
-      .image_qword = b->image / 2, .sampler_qword = g5p_usc_g4p ? b->sampler : b->sampler / 2, .read = read,
+      .image_qword = b->image / 2,
+      .sampler_qword = g5p_usc_g4p ? b->sampler : (read && c->fs_fetch_shared ? c->fetch_sampler_common : b->sampler) / 2,
+      .read = read,
       .dim = sd == GLSL_SAMPLER_DIM_CUBE ? G5P_TEX_CUBE : sd == GLSL_SAMPLER_DIM_3D ? G5P_TEX_3D :
              array ? G5P_TEX_2D_ARRAY : G5P_TEX_2D,
       .mask = t->is_shadow ? 1 : 0xf, .compare = t->is_shadow, .offset = packed >= 0,

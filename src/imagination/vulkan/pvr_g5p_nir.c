@@ -1449,6 +1449,7 @@ g5p_compile_load_type(struct pco_g5p_program *out, unsigned raw)
     * output component 0 (B G R A = 0 0 R 0). */
    struct pco_g5p_fs_key key = PCO_G5P_FS_KEY_DEFAULT;
    key.last_read_groups = true;
+   key.txf_own_sampler = true; /* g5p_load_background() supplies the sampler, as before the fetch sampler */
    key.packed_uint_bits = (raw == 5 || raw == 9) ? 16 : (raw == 6 || raw == 8 || raw == 10 || raw == 11) ? 8 : raw == 7 ? 10 : 0;
    key.packed_sint = raw == 8 || raw == 9 || raw == 11;
    key.packed_scalar8 = raw == 10 || raw == 11;
@@ -1577,6 +1578,7 @@ pvr_g5p_compile_load_mrt(struct pco_g5p_program *out, unsigned targets, bool bgr
    nir_shader *nir = graphics_lower(g5p_nir_prepare(b.shader), targets, &sample_mask, false, NULL);
    struct pco_g5p_fs_key key = PCO_G5P_FS_KEY_DEFAULT;
    key.last_read_groups = true;
+   key.txf_own_sampler = true;
    key.color_targets = targets;
    key.color_output = bgra ? PCO_G5P_COLOR_PACKED_BGRA8 : PCO_G5P_COLOR_PACKED_RGBA8;
    bool ok = nir && pco_g5p_compile_general_link(nir, true, NULL, &key, NULL, out);
