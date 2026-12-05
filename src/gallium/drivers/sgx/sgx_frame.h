@@ -193,6 +193,11 @@ struct sgx_frame_state {
     * seen shaded -- for a pixel program that reads nothing of the tile's
     * colour.  Else translucent (bit 25, sgx2d's), shaded in order. */
    bool opaque;
+   /* lines, the VDM's (iOS 8.4.1's GL_LINES, corpus m01/m02:
+    * the index word's primitive 5 in bits 27:24 for 1, two vertices a
+    * line; ISP state B bit 15 and the width less one in bits 31:28): their
+    * width, 1 to 16 -- 0: triangles */
+   uint8_t line;
 };
 #define SGX_FLAT_LAST  3
 /* the TA's culling (state word 18, bits 1:0): the triangles clockwise or
@@ -251,7 +256,7 @@ sgx_frame_state_equal(const struct sgx_frame_state *x, const struct sgx_frame_st
           x->viewport == y->viewport && x->cull == y->cull &&
           x->stencil_on == y->stencil_on && x->stencil == y->stencil &&
           x->stencil_ref == y->stencil_ref && x->flat == y->flat && x->offset == y->offset &&
-          x->count == y->count && x->opaque == y->opaque &&
+          x->count == y->count && x->opaque == y->opaque && x->line == y->line &&
           (!x->viewport || (x->scale[0] == y->scale[0] && x->scale[1] == y->scale[1] &&
                             x->scale[2] == y->scale[2] && x->translate[0] == y->translate[0] &&
                             x->translate[1] == y->translate[1] &&

@@ -2357,6 +2357,11 @@ draw_state(struct sgx_frame *f, const struct sgx_frame_draw *d, const struct sgx
       full[1] &= ~(7u << 25);
    full[18] = (full[18] & ~3u) | d->st.cull;
    full[2] = (full[2] & ~(0x3ffu << 16)) | d->st.offset;
+   /* lines: ISP state B's bit 15 and their width less one in bits
+    * 31:28 (iOS's words: 01d08300 at width 1, 31d08300 at 4; triangles
+    * 01d00300) */
+   if (d->st.line)
+      full[1] = (full[1] & ~(0xfu << 28)) | 1u << 15 | (uint32_t)(d->st.line - 1) << 28;
    if (d->st.stencil_on) {
       full[3] = d->st.stencil;
       full[1] = (full[1] & ~0xffu) | d->st.stencil_ref;
@@ -2452,7 +2457,8 @@ sgx_frame_render(struct sgx_frame *f, const struct sgx_frame_target *t,
       unsigned nwords, rows;
 
       count = d->vs ? d->count : d->nverts;
-      if (!count || count % 3 || d->l.nvaryings > SGX_FRAME_MAX_VARYINGS ||
+      /* (whole primitives: three indices a triangle, two a line) */
+      if (!count || count % (d->st.line ? 2 : 3) || d->l.nvaryings > SGX_FRAME_MAX_VARYINGS ||
           (d->prog && d->l.nvaryings != d->prog->nvaryings) ||
           (d->vs && (!d->vs->code_va || d->vs->nvaryings != d->l.nvaryings)) ||
           (!d->indices && !d->idx_va && count > sgx_frame_list_max(f))) {
@@ -2512,7 +2518,8 @@ sgx_frame_render(struct sgx_frame *f, const struct sgx_frame_target *t,
          *v++ = vdm4(4, f->consts0); *v++ = 0x1000e102;
       }
       *v++ = vdm4(4, state_at + DRAW_PROG); *v++ = 0x12022206;
-      *v++ = 0x81c00000 | count; *v++ = idx_va;
+      /* (the primitive in bits 27:24: 1 triangles, 5 lines -- iOS's) */
+      *v++ = (d->st.line ? 0x85c00000 : 0x81c00000) | count; *v++ = idx_va;
       *v++ = 0x70000000; *v++ = 0x003fffff;
       if (d->vs) {
          rows = vs_fetch(f, d, vb, words, &nwords);

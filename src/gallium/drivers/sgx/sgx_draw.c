@@ -2128,6 +2128,13 @@ submit(struct sgx_context *ctx)
     * module offsets its vertices itself) */
    if (vs && isp_offset(ctx->rast) != ~0u)
       st.offset = isp_offset(ctx->rast);
+   /* lines: the VDM's, their width; no faces to cull, no polygon
+    * offset (GL's is for polygons) */
+   if (vs && ctx->gpu_vs_line) {
+      st.line = ctx->gpu_vs_line;
+      st.cull = SGX_CULL_NONE;
+      st.offset = 0;
+   }
    /* flat shading (M37): iOS's word (the first vertex's colours by the
     * triangles turned round: flat_first()) */
    if (fs && fs->prog.ncolours)
@@ -2620,9 +2627,18 @@ gpu_vs_can_draw(struct sgx_context *ctx, const struct pipe_draw_info *info)
 
    if (ctx->cpu_vs_only || !ctx->draw_fs || !r || !ctx->velems || !ctx->vs || !ctx->vs->nir)
       return false;
-   if (info->mode != MESA_PRIM_TRIANGLES && info->mode != MESA_PRIM_TRIANGLE_STRIP &&
-       info->mode != MESA_PRIM_TRIANGLE_FAN)
+   /* lines drawn as the VDM's lines, iOS's way (corpus m01-m03: GL_LINES
+    * two vertices a line, a strip or loop made a list of index pairs), with
+    * the vertex shader on the GPU -- not the draw module's triangles from
+    * the CPU's shader */
+   if (info->mode == MESA_PRIM_LINES || info->mode == MESA_PRIM_LINE_STRIP ||
+       info->mode == MESA_PRIM_LINE_LOOP) {
+      if (r->line_smooth || r->line_stipple_enable || flat_first(ctx))
+         return false;
+   } else if (info->mode != MESA_PRIM_TRIANGLES && info->mode != MESA_PRIM_TRIANGLE_STRIP &&
+              info->mode != MESA_PRIM_TRIANGLE_FAN) {
       return false;
+   }
    /* (instances, restarts and depth clamping: the draw module's, M43) */
    if (info->primitive_restart || info->instance_count != 1 || info->start_instance ||
        r->depth_clamp || !r->depth_clip_near || !r->depth_clip_far ||
@@ -2660,14 +2676,23 @@ gpu_vs_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
    const void *indices = NULL;
    struct sgx_vs *vs;
    unsigned nattrs = sh->vs_nattrs, stride = 0, ntri, lo = ~0u, hi = 0, vtx0;
+   bool line;
    int bias = info->index_size ? draw->index_bias : 0;
    bool direct, buffer_indices;
    struct sgx_bo *ibo = NULL;
 
    direct = true;
 
-   ntri = info->mode == MESA_PRIM_TRIANGLES ? draw->count / 3 :
-          draw->count >= 3 ? draw->count - 2 : 0;
+   line = info->mode == MESA_PRIM_LINES || info->mode == MESA_PRIM_LINE_STRIP ||
+          info->mode == MESA_PRIM_LINE_LOOP;
+   /* (ntri: the primitives -- lines' segments) */
+   if (line)
+      ntri = info->mode == MESA_PRIM_LINES ? draw->count / 2 :
+             draw->count < 2 ? 0 :
+             info->mode == MESA_PRIM_LINE_STRIP ? draw->count - 1 : draw->count;
+   else
+      ntri = info->mode == MESA_PRIM_TRIANGLES ? draw->count / 3 :
+             draw->count >= 3 ? draw->count - 2 : 0;
    if (!ntri)
       return true;
 
@@ -2759,10 +2784,10 @@ gpu_vs_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
     * or the first it reads (the CPU's stream) */
    vtx0 = direct ? (info->index_size ? 0 : draw->start) : lo;
 
-   /* the triangles */
-   v->count = 3 * ntri;
+   /* the triangles (lines: always indices, two a segment) */
+   v->count = (line ? 2 : 3) * ntri;
    v->max_index = hi - vtx0;
-   v->indexed = info->index_size || info->mode != MESA_PRIM_TRIANGLES ||
+   v->indexed = line || info->index_size || info->mode != MESA_PRIM_TRIANGLES ||
                 v->count > sgx_frame_list_max(screen->frame) || flat_first(ctx);
    if (buffer_indices) {
       if (!(ibo = sgx_buffer_bo(ctx, sgx_resource(info->index.resource), 2 * draw->start,
@@ -2778,7 +2803,22 @@ gpu_vs_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
          ctx->indices = p;
          ctx->maxindices = v->count;
       }
-      for (unsigned t = 0; t < ntri; t++) {
+      for (unsigned t = 0; line && t < ntri; t++) {
+         unsigned k[2], x = 0;
+
+         if (info->mode == MESA_PRIM_LINES)
+            k[0] = 2 * t, k[1] = 2 * t + 1;
+         else
+            k[0] = t, k[1] = t + 1 < draw->count ? t + 1 : 0;   /* (a loop's last back to 0) */
+         for (unsigned i = 0; i < 2; i++) {
+            if (indices)
+               index_at(indices, info->index_size, k[i], &x);
+            else
+               x = draw->start + k[i];
+            ctx->indices[2 * t + i] = x - vtx0;
+         }
+      }
+      for (unsigned t = 0; !line && t < ntri; t++) {
          unsigned k[3], x = 0;
 
          if (info->mode == MESA_PRIM_TRIANGLES) {
@@ -2964,8 +3004,10 @@ gpu_vs_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
    ctx->layout.colour = 0;
    ctx->layout.ncolours = ctx->draw_fs ? ctx->draw_fs->prog.ncolours : 0;
    ctx->gpu_vs = vs;
+   ctx->gpu_vs_line = line ? (uint8_t)CLAMP(lroundf(ctx->rast->line_width), 1, 16) : 0;
    submit(ctx);
    ctx->gpu_vs = NULL;
+   ctx->gpu_vs_line = 0;
    v->count = 0;
    return true;
 }
