@@ -122,6 +122,8 @@ typedef struct _pco_fs_data {
       bool sample_shading;
       bool sample_locations;
       bool alpha_to_coverage;
+      bool alpha_to_one;
+      bool sample_mask;
       bool olchk_skip;
    } uses;
 

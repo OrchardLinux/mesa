@@ -2828,9 +2828,21 @@ pvr_preprocess_shader_data(pco_data *data,
       pvr_init_fs_blend(data, state->cb);
       pvr_init_fs_tile_buffers(data);
 
-      data->fs.uses.alpha_to_coverage = false;
-      if (state->ms)
-         data->fs.uses.alpha_to_coverage = state->ms->alpha_to_coverage_enable;
+      data->fs.uses.alpha_to_coverage =
+         !state->ms ||
+         BITSET_TEST(state->dynamic,
+                     MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) ||
+         state->ms->alpha_to_coverage_enable;
+      data->fs.uses.alpha_to_one =
+         !state->ms ||
+         BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE) ||
+         state->ms->alpha_to_one_enable;
+      data->fs.uses.sample_mask =
+         !state->ms ||
+         BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
+         BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_MASK) ||
+         state->ms->rasterization_samples != VK_SAMPLE_COUNT_1_BIT ||
+         !(state->ms->sample_mask & 1);
 
       if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES) ||
           (state->cb && state->cb->color_write_enables !=
