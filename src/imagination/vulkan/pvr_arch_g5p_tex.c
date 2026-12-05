@@ -73,7 +73,7 @@ g5p_view_state(const struct pvr_image_view *iview, bool storage, uint64_t q[3])
 
    if (image->memlayout == PVR_MEMLAYOUT_LINEAR) {
       const struct pvr_mip_level *level = &plane->mip_levels[0];
-      const uint64_t va = image->dev_addr.addr + plane->offset + level->offset +
+      const uint64_t va = pvr_image_addr_peek(image).addr + plane->offset + level->offset +
                           iview->vk.base_array_layer * plane->layer_size;
 
       if (view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY &&
@@ -122,7 +122,7 @@ g5p_view_state(const struct pvr_image_view *iview, bool storage, uint64_t q[3])
          .key = key, .layout = PVR_G5P_TEX_LAYOUT_2D,
          .width = 2 * image->vk.extent.width, .height = 2 * image->vk.extent.height, .depth = 1,
          .level_count = 1, .srgb = f->srgb,
-         .va = image->dev_addr.addr + plane->offset + iview->vk.base_array_layer * plane->layer_size,
+         .va = pvr_image_addr_peek(image).addr + plane->offset + iview->vk.base_array_layer * plane->layer_size,
       };
       if (v.va % 64)
          return "a 4-sample view off a 64-byte base";
@@ -147,7 +147,7 @@ g5p_view_state(const struct pvr_image_view *iview, bool storage, uint64_t q[3])
       .level_count = iview->vk.level_count,
       .image_has_mips = image->vk.mip_levels > 1,
       .srgb = f->srgb,
-      .va = image->dev_addr.addr + plane->offset + iview->vk.base_array_layer * plane->layer_size,
+      .va = pvr_image_addr_peek(image).addr + plane->offset + iview->vk.base_array_layer * plane->layer_size,
    };
    const bool layered = image->vk.array_layers > 1 || image->vk.image_type == VK_IMAGE_TYPE_3D;
 

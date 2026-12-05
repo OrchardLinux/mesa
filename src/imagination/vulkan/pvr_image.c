@@ -41,6 +41,7 @@
 #include "pvr_tex_state.h"
 #include "util/macros.h"
 #include "util/u_math.h"
+#include "vk_enum_to_str.h"
 #include "vk_format.h"
 #include "vk_image.h"
 #include "vk_log.h"
@@ -462,8 +463,127 @@ void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)
    if (unlikely(device->bo_log))
       pvr_bo_log_unbind(device, image);
 
-   if (image->vma)
+   if (image->vma && image->lazy_device && !p_atomic_read(&image->lazy_backed)) {
+      /* PVR_MEM_LAZY_ZLS: only the address range was reserved */
+      p_atomic_add(&device->mem_cut.lazy_bound_bytes, -(int64_t)image->lazy_size);
+      device->ws->ops->heap_free(image->vma);
+   } else if (image->vma) {
+      if (image->lazy_device) {
+         p_atomic_add(&device->mem_cut.lazy_bound_bytes, -(int64_t)image->lazy_size);
+         p_atomic_add(&device->mem_cut.lazy_backed_bytes, -(int64_t)image->lazy_size);
+      }
       pvr_unbind_memory(device, image->vma);
+   }
+   image->vma = NULL;
+   image->lazy_device = NULL;
+}
+
+/* PVR_MEM_LAZY_ZLS. The kernel gives a BO its pages at its first VM_MAP (or
+ * CPU fault), not at CREATE_BO. A depth/stencil attachment that every render
+ * clears and discards (WebRender's 1024x512 picture-cache tile depth: 4 MiB
+ * each with the ZLS square pad) never needs memory: the ZLS neither loads
+ * nor stores it (ZLSCTL zloaden/zstoreen/sloaden/sstoreen 0). Its address
+ * range is reserved at bind so the address never changes; the VM_MAP waits
+ * for the first use that reads or writes the memory:
+ *  - a render whose ZLS loads or stores it (pvr_arch_render_job_submit());
+ *  - a descriptor of a view of it (pvr_arch_descriptor_set.c);
+ *  - an internal texture state of a view of it (pvr_setup_texture_state_words());
+ *  - every other reader of the address (pvr_image_addr()): transfers, clears,
+ *    copies, resolves and the CPU transfer path.
+ * Vulkan's VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT is the app-visible form of
+ * the same idea; this needs no app opt-in because nothing observable changes:
+ * the memory is the same BO, CPU maps see the same pages.
+ */
+static bool pvr_image_lazy_qualifies(const struct pvr_device *device,
+                                     const struct pvr_image *image,
+                                     const struct pvr_device_memory *mem,
+                                     bool swapchain)
+{
+   return device->mem_cut.lazy_zls && !swapchain &&
+          !mem->vk.import_handle_type && !mem->vk.export_handle_types &&
+          !image->vk.external_handle_types &&
+          image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
+          image->import_offset == 0 && image->plane_count == 1 &&
+          vk_format_is_depth_or_stencil(image->vk.format);
+}
+
+static VkResult pvr_image_bind_lazy(struct pvr_device *device,
+                                    struct pvr_image *image,
+                                    struct pvr_device_memory *mem,
+                                    VkDeviceSize offset)
+{
+   const uint64_t page = device->heaps.general_heap->page_size;
+   const VkDeviceSize size = image->total_size;
+   struct pvr_winsys_vma *vma;
+   VkResult result;
+
+   assert(offset % image->alignment == 0);
+   assert(offset < mem->bo->size);
+   result = device->ws->ops->heap_alloc(device->heaps.general_heap,
+                                        size + (offset & (page - 1)),
+                                        image->alignment,
+                                        &vma);
+   if (result != VK_SUCCESS)
+      return result;
+
+   image->vma = vma;
+   image->dev_addr_ = PVR_DEV_ADDR_OFFSET(vma->dev_addr, offset & (page - 1));
+   image->lazy_bo = mem->bo;
+   image->lazy_offset = offset;
+   image->lazy_size = size;
+   image->lazy_backed = 0;
+   image->lazy_device = device;
+   p_atomic_add(&device->mem_cut.lazy_bound_bytes, (int64_t)size);
+   return VK_SUCCESS;
+}
+
+VkResult pvr_image_ensure_backed(const struct pvr_image *cimage)
+{
+   struct pvr_image *image = (struct pvr_image *)cimage;
+   struct pvr_device *device = image->lazy_device;
+   VkResult result = VK_SUCCESS;
+
+   if (!device || p_atomic_read(&image->lazy_backed))
+      return VK_SUCCESS;
+
+   simple_mtx_lock(&device->mem_cut.lazy_lock);
+   if (!image->lazy_backed) {
+      pvr_dev_addr_t addr;
+
+      result = device->ws->ops->vma_map(image->vma,
+                                        image->lazy_bo,
+                                        image->lazy_offset,
+                                        image->lazy_size,
+                                        &addr);
+      if (result == VK_SUCCESS) {
+         assert(addr.addr == image->dev_addr_.addr);
+         /* the CPU transfers find the memory by device address */
+         simple_mtx_lock(&device->g9p_vmas.lock);
+         util_dynarray_append_typed(&device->g9p_vmas.vmas,
+                                    struct pvr_winsys_vma *,
+                                    image->vma);
+         simple_mtx_unlock(&device->g9p_vmas.lock);
+         p_atomic_add(&device->mem_cut.lazy_backed_bytes,
+                      (int64_t)image->lazy_size);
+         p_atomic_set(&image->lazy_backed, 1);
+      } else {
+         mesa_loge("pvr: mapping a lazily backed %ux%u %s image "
+                   "(%" PRIu64 " bytes) into the GPU failed (%d)",
+                   image->vk.extent.width, image->vk.extent.height,
+                   vk_Format_to_str(image->vk.format),
+                   (uint64_t)image->lazy_size, result);
+      }
+   }
+   simple_mtx_unlock(&device->mem_cut.lazy_lock);
+
+   return result;
+}
+
+void pvr_image_back_or_lose(const struct pvr_image *image)
+{
+   if (pvr_image_ensure_backed(image) != VK_SUCCESS)
+      vk_device_set_lost(&image->lazy_device->vk,
+                         "no GPU mapping for a lazily backed image");
 }
 
 /* clang-format off */
@@ -527,23 +647,29 @@ VkResult pvr_BindImageMemory2(VkDevice _device,
       }
 #endif
 
-      result = pvr_bind_memory(device,
-                               mem,
-                               offset,
-                               image->import_offset + image->total_size,
-                               image->alignment,
-                               &image->vma,
-                               &image->dev_addr);
-      if (result == VK_SUCCESS)
-         image->dev_addr =
-            PVR_DEV_ADDR_OFFSET(image->dev_addr, image->import_offset);
+      bool swapchain_bound = false;
+#if defined(PVR_USE_WSI_PLATFORM)
+      swapchain_bound = swapchain_info && swapchain_info->swapchain != VK_NULL_HANDLE;
+#endif
+      if (pvr_image_lazy_qualifies(device, image, mem, swapchain_bound)) {
+         result = pvr_image_bind_lazy(device, image, mem, offset);
+      } else {
+         result = pvr_bind_memory(device,
+                                  mem,
+                                  offset,
+                                  image->import_offset + image->total_size,
+                                  image->alignment,
+                                  &image->vma,
+                                  &image->dev_addr_);
+         if (result == VK_SUCCESS)
+            image->dev_addr_ =
+               PVR_DEV_ADDR_OFFSET(image->dev_addr_, image->import_offset);
+      }
       if (result != VK_SUCCESS) {
          while (i--) {
             VK_FROM_HANDLE(pvr_image, image, pBindInfos[i].image);
 
-            if (unlikely(device->bo_log))
-               pvr_bo_log_unbind(device, image);
-            pvr_unbind_memory(device, image->vma);
+            pvr_image_fini(device, image);
          }
 
          return result;

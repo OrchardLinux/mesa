@@ -96,7 +96,7 @@ PVR_PER_ARCH(g5p_ds_pass)(const struct pvr_render_job *job, bool g4p, struct pvr
       .format = job->ds.iview->vk.format,
       .va = job->ds.addr.addr,
       .texture_chain = sampled_chain,
-      .stencil_va = sampled_chain ? image->dev_addr.addr + pvr_single_plane_const(image)->offset + chain.stencil_base : 0,
+      .stencil_va = sampled_chain ? pvr_image_addr_peek(image).addr + pvr_single_plane_const(image)->offset + chain.stencil_base : 0,
       .width = job->ds.iview->vk.extent.width,
       .height = job->ds.iview->vk.extent.height,
       .samples = image->vk.samples,
@@ -231,11 +231,11 @@ PVR_PER_ARCH(g5p_ds_view_state)(const struct pvr_image_view *iview, uint64_t q[3
    if (iview->vk.view_type != VK_IMAGE_VIEW_TYPE_2D && iview->vk.view_type != VK_IMAGE_VIEW_TYPE_2D_ARRAY && (!sampled_chain || iview->vk.view_type != VK_IMAGE_VIEW_TYPE_CUBE))
       return "a depth/stencil view that is not 2D/array/cube";
    if (sampled_chain) {
-      va=image->dev_addr.addr+plane->offset+iview->vk.base_array_layer*chain.layer;
+      va=pvr_image_addr_peek(image).addr+plane->offset+iview->vk.base_array_layer*chain.layer;
       tf=image->vk.format == VK_FORMAT_D16_UNORM ? VK_FORMAT_R16_UNORM : VK_FORMAT_R32_SFLOAT;
    } else {
       const char *why = pvr_g5p_ds_texture_plane(image->vk.format, iview->vk.aspects,
-         image->vk.extent.width, image->vk.extent.height, image->dev_addr.addr+plane->offset, &va, &tf);
+         image->vk.extent.width, image->vk.extent.height, pvr_image_addr_peek(image).addr+plane->offset, &va, &tf);
       if (why) return why;
    }
    if (va % 64)

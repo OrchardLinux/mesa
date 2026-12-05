@@ -508,7 +508,7 @@ g3_image_texel(struct pvr_cmd_buffer *cmd, const struct pvr_image *image, VkImag
    const struct pvr_mip_level *l = &plane->mip_levels[level];
    *bpp = vk_format_get_blocksize(image->vk.format);
    *pitch = l->pitch;
-   *addr = image->dev_addr.addr + plane->offset + l->offset + (uint64_t)layer * plane->layer_size +
+   *addr = pvr_image_addr(image).addr + plane->offset + l->offset + (uint64_t)layer * plane->layer_size +
            (uint64_t)o.y * l->pitch + (uint64_t)o.x * *bpp;
    return VK_SUCCESS;
 }

@@ -228,12 +228,19 @@ static void summary_locked(struct pvr_bo_log *log, const char *why, bool tables)
       const uint64_t rt_created = dev->rt_dataset_created;
       const uint64_t rt_cap_evicted = dev->rt_dataset_cap_evicted;
       simple_mtx_unlock(&dev->rt_cache_mtx);
-      /* PVR_MEM_RT_TRIM: the idle render-target dataset cache and how many
-       * datasets were freed for age */
-      mesa_logi("pvr bo summary-memcut"
+      /* PVR_MEM_LAZY_ZLS: bound lazily and backed since; the difference is
+       * memory no GPU mapping ever touched. PVR_MEM_RT_TRIM: the idle
+       * render-target dataset cache and how many datasets were freed for age */
+      mesa_logi("pvr bo summary-memcut lazy_zls=%u lazy_bound_kib=%" PRIu64
+                " lazy_backed_kib=%" PRIu64 " lazy_saved_kib=%" PRIu64
                 " rt_trim=%u rt_trim_ms=%u rt_cache=%" PRIu64
                 " rt_cache_kib=%" PRIu64 " rt_trimmed=%" PRIu64
                 " rt_cache_max=%u rt_created=%" PRIu64 " rt_cap_evicted=%" PRIu64 "\n",
+                dev->mem_cut.lazy_zls,
+                p_atomic_read(&dev->mem_cut.lazy_bound_bytes) >> 10,
+                p_atomic_read(&dev->mem_cut.lazy_backed_bytes) >> 10,
+                (p_atomic_read(&dev->mem_cut.lazy_bound_bytes) -
+                 p_atomic_read(&dev->mem_cut.lazy_backed_bytes)) >> 10,
                 dev->mem_cut.rt_trim, dev->mem_cut.rt_trim_ms,
                 rt_count, rt_bytes >> 10, rt_trimmed,
                 dev->mem_cut.rt_cache_max ? dev->mem_cut.rt_cache_max : 64,
