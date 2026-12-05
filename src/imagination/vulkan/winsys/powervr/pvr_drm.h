@@ -129,8 +129,12 @@ struct pvr_drm_winsys {
       struct list_head lru;
       uint32_t lru_count;
       uint64_t lru_bytes;
+      uint64_t idle_ns;
+      uint64_t last_expire_ns;
    } import_cache;
 };
+
+void pvr_drm_import_cache_expire(struct pvr_drm_winsys *drm_ws);
 
 uint32_t pvr_drm_tmp_syncobj_get(struct pvr_drm_winsys *ws, int *err_out);
 void pvr_drm_tmp_syncobj_put(struct pvr_drm_winsys *ws, uint32_t syncobj);
