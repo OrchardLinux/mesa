@@ -103,7 +103,7 @@ struct pvr_device {
        * rt_trim_ms are freed (pvr_rt_dataset.c) */
       bool rt_trim;
       uint32_t rt_trim_ms;
-      /* PVR_RT_CACHE_MAX: released datasets the cache keeps (A9 default
+      /* PVR_RT_CACHE_MAX: released datasets the cache keeps (G5P default
        * 256; 0: the built-in 64, pvr_rt_dataset.c) */
       uint32_t rt_cache_max;
    } mem_cut;

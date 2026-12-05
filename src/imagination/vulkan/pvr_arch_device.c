@@ -864,24 +864,19 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    pvr_bo_log_device_init(device);
 
    /* Command uploads cycle through 64 KiB chunks and benefit from large
-    * blocks. On A9, persistent general/PDS allocations can strand those
-    * blocks for the device lifetime (37 KiB live in a 512 KiB PDS BO).
+    * blocks (512 KiB on G5P, below). Persistent general/PDS allocations
+    * keep the default blocks: in 512 KiB blocks they strand memory for the
+    * device lifetime (37 KiB live in a 512 KiB PDS BO on the A9).
     */
    const bool g5p = PVR_HAS_FEATURE(&pdevice->dev_info, apple_g5p);
-   const bool a9 = g5p && !PVR_HAS_FEATURE(&pdevice->dev_info, apple_g4p) &&
-                   !PVR_HAS_FEATURE(&pdevice->dev_info, apple_g3);
    pvr_bo_suballocator_init(&device->suballoc_general,
                             device->heaps.general_heap,
                             device,
-                            g5p && !a9
-                               ? 512 * 1024
-                               : PVR_SUBALLOCATOR_GENERAL_SIZE);
+                            PVR_SUBALLOCATOR_GENERAL_SIZE);
    pvr_bo_suballocator_init(&device->suballoc_pds,
                             device->heaps.pds_heap,
                             device,
-                            g5p && !a9
-                               ? 512 * 1024
-                               : PVR_SUBALLOCATOR_PDS_SIZE);
+                            PVR_SUBALLOCATOR_PDS_SIZE);
    pvr_bo_suballocator_init(&device->suballoc_transfer,
                             device->heaps.transfer_frag_heap,
                             device,
