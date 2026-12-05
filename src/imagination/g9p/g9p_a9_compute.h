@@ -371,11 +371,9 @@ bool g9p_a9_compile_compute(nir_shader *nir, struct g9p_shader *out, void *mem_c
       }
    }
    /* the fixed common-store places of texture words (g9p_a9_tex.h) */
-   bool sizes = false, lods = false;
-   for (unsigned i = 0; i < out->a9_num_uploads; i++) {
-      sizes |= out->a9_uploads[i].kind == G9P_A9_UP_SIZE;
+   bool lods = false;
+   for (unsigned i = 0; i < out->a9_num_uploads; i++)
       lods |= out->a9_uploads[i].kind == G9P_A9_UP_LOD;
-   }
    if (lods && out->num_buffers > 13) {
       if (!out->a9_refusal[0])
          snprintf(out->a9_refusal, sizeof(out->a9_refusal),
@@ -389,11 +387,15 @@ bool g9p_a9_compile_compute(nir_shader *nir, struct g9p_shader *out, void *mem_c
                out->num_buffers);
       return backend_failure(out, &(struct g9p_ctx){0});
    }
-   if (sizes && out->num_textures) {
-      if (!out->a9_refusal[0])
-         snprintf(out->a9_refusal, sizeof(out->a9_refusal),
-               "a texture size query together with a storage image (both at common 40-47)");
-      return backend_failure(out, &(struct g9p_ctx){0});
+   for (unsigned i = 0; i < out->a9_num_uploads && out->num_textures; i++) {
+      const struct g9p_a9_upload *u = &out->a9_uploads[i];
+      if (u->common < 40 + 8 * out->num_textures && u->common + u->dwords > 40) {
+         if (!out->a9_refusal[0])
+            snprintf(out->a9_refusal, sizeof(out->a9_refusal),
+                     "compute texture upload at common %u..%u overlaps storage image slots 40..%u",
+                     u->common, u->common + u->dwords - 1, 40 + 8 * out->num_textures - 1);
+         return backend_failure(out, &(struct g9p_ctx){0});
+      }
    }
    return true;
 }

@@ -24,7 +24,7 @@ struct g9p_a9_upload {
 /* Keep main's G9P numbering; only the A9 backend uses NIR-order breaks. */
 #define G9P_A9_EMPTY_BREAK_BEFORE(ctx, side) do { if (!(ctx)->out->a9 || !(side)) (ctx)->ip++; } while (0)
 #define G9P_A9_EMPTY_BREAK_AFTER(ctx, side) do { if ((ctx)->out->a9 && (side)) (ctx)->ip++; } while (0)
-#define G9P_A9_CTX_FIELDS unsigned a9_barriers_remaining;
+#define G9P_A9_CTX_FIELDS unsigned a9_barriers_remaining; uint8_t a9_storage_images, a9_sampled_images;
 #define G9P_A9_GENERATE_INIT a9_generate_init(ctx, impl)
 #define G9P_A9_SET_BODYLESS(ctx, n) do { \
    if ((ctx)->out->a9 && (ctx)->stage == MESA_SHADER_COMPUTE) \

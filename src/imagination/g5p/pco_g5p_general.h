@@ -143,6 +143,10 @@ struct pco_g5p_fs_key {
     * Apple's 4x form); several discards keep the one-sample test (Apple's several-discard 4x form is not
     * ported: such draws are refused at 4x) */
    bool ms4_kill;
+   /* The driver's own background programs (the colour LOAD programs): the driver supplies each texture's
+    * sampler (g5p_load_background()), so a samplerless texelFetch keeps a PCO_G5P_UPLOAD_SAMPLER slot per
+    * texture instead of the shared PCO_G5P_UPLOAD_FETCH_SAMPLER of application fragment programs. */
+   bool txf_own_sampler;
 };
 #define PCO_G5P_HAS_MASK_UPASS 1
 #define PCO_G5P_FS_KEY_DEFAULT ((struct pco_g5p_fs_key){.write_mask = 0xf})

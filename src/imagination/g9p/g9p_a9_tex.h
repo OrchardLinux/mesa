@@ -22,7 +22,6 @@
  */
 static const uint8_t a9_tex_image_dw[] = { 32, 48 };
 static const uint8_t a9_tex_sampler_dw[] = { 58, 60, 62 };
-static const uint8_t a9_tex_size_dw[] = { 40, 44 };
 
 static void
 a9_tex_refuse(struct g9p_ctx *ctx, const char *why)
@@ -36,10 +35,27 @@ a9_tex_upload(struct g9p_ctx *ctx, unsigned kind, unsigned set, unsigned binding
               unsigned combined, unsigned level)
 {
    struct g9p_shader *out = ctx->out;
+   uint8_t size_dw[4];
+   unsigned nsize = 0;
+   if (kind == G9P_A9_UP_SIZE) {
+      if (!ctx->a9_storage_images) {
+         size_dw[nsize++] = 40;
+         size_dw[nsize++] = 44;
+      } else {
+         if (!ctx->a9_sampled_images) {
+            size_dw[nsize++] = 32;
+            size_dw[nsize++] = 36;
+         }
+         if (ctx->a9_storage_images < 2 && ctx->a9_sampled_images < 2) {
+            size_dw[nsize++] = 48;
+            size_dw[nsize++] = 52;
+         }
+      }
+   }
    const uint8_t *slots = kind == G9P_A9_UP_IMAGE ? a9_tex_image_dw :
-                          kind == G9P_A9_UP_SIZE ? a9_tex_size_dw : a9_tex_sampler_dw;
+                          kind == G9P_A9_UP_SIZE ? size_dw : a9_tex_sampler_dw;
    const unsigned nslots = kind == G9P_A9_UP_IMAGE ? ARRAY_SIZE(a9_tex_image_dw) :
-                           kind == G9P_A9_UP_SIZE ? ARRAY_SIZE(a9_tex_size_dw) : ARRAY_SIZE(a9_tex_sampler_dw);
+                           kind == G9P_A9_UP_SIZE ? nsize : ARRAY_SIZE(a9_tex_sampler_dw);
    unsigned used = 0;
 
    for (unsigned i = 0; i < out->a9_num_uploads; i++) {
@@ -52,14 +68,15 @@ a9_tex_upload(struct g9p_ctx *ctx, unsigned kind, unsigned set, unsigned binding
          return u->common;
       used += same_class;
    }
-   if (kind == G9P_A9_UP_IMAGE && slots[used < nslots ? used : 0] == 48 && out->num_textures >= 2) {
+   if (kind == G9P_A9_UP_IMAGE && nslots && slots[used < nslots ? used : 0] == 48 && out->num_textures >= 2) {
       a9_tex_refuse(ctx, "a second sampled texture with two storage images (both at common 48)");
       return -1;
    }
-   if (used == nslots || out->a9_num_uploads == G9P_A9_MAX_UPLOADS || set > 255 || binding > 255 ||
+   if (used >= nslots || out->a9_num_uploads == G9P_A9_MAX_UPLOADS || set > 255 || binding > 255 ||
        element > 255 || level > 255) {
       a9_tex_refuse(ctx, kind == G9P_A9_UP_IMAGE ? "more than 2 sampled textures in a compute shader" :
-                         kind == G9P_A9_UP_SIZE ? "more than 2 texture size queries in a compute shader" :
+                         kind == G9P_A9_UP_SIZE ? (nslots ? "too many texture size queries in a compute shader"
+                                                          : "no free common-store slot for texture size query") :
                          "more than 3 samplers in a compute shader");
       return -1;
    }

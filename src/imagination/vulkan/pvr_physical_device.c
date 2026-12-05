@@ -1476,13 +1476,16 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       g5p_usc_g4p_cube_slots = g5p_usc_g4p_cube_alu && debug_get_bool_option("PVR_A8_CUBE_SLOTS", true);
    }
 
-   /* The A8 skips refused work by default: a refused program or pass loses its draws (named on stderr) instead of
-    * failing the command buffer, which Zink turns into a lost context for the whole application. PVR_A8_STRICT=1
-    * restores the failure. */
+   /* G5P skips refused work by default: a refused program, pass, or draw is
+    * named on stderr and skipped instead of failing the command buffer, which
+    * Zink and wgpu turn into a lost context or device. PVR_G5P_STRICT_DRAWS=1
+    * (or PVR_A8_STRICT=1 on A8) restores the failure unless driconf enables
+    * pvr_skip_refused_work. */
+   const bool strict = debug_get_bool_option("PVR_G5P_STRICT_DRAWS", false) ||
+                       (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g4p) &&
+                        debug_get_bool_option("PVR_A8_STRICT", false));
    pdevice->skip_refused_work = PVR_HAS_FEATURE(&pdevice->dev_info, apple_g5p) &&
-                                 (instance->drirc.misc.pvr_skip_refused_work ||
-                                  (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g4p) &&
-                                   !debug_get_bool_option("PVR_A8_STRICT", false)));
+                                (instance->drirc.misc.pvr_skip_refused_work || !strict);
 
    pdevice->sync_type = ws->syncobj_type;
    if (ws->job_sync_size) {

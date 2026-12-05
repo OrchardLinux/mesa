@@ -136,16 +136,29 @@ pvr_g5p_msaa_pbe_resolve(uint64_t q[3])
 }
 
 unsigned
+pvr_g5p_msaa_eot_usc_mask(uint8_t *out, unsigned emits, uint8_t store_mask)
+{
+   if (emits < 1 || emits > G5P_MRT_MAX)
+      return 0;
+   const unsigned n = g5p_mrt_eot_usc_mode(out, emits, false);
+   if (!n)
+      return 0;
+   /* emits 12-byte state loads, then emit k at 12 * emits + 8 * k */
+   for (unsigned k = 0; k < emits; k++) {
+      const unsigned emit = 12 * emits + 8 * k;
+      if (out[emit] != 0x1c)
+         return 0;
+      if (store_mask & (1u << k))
+         out[emit + 1] = (uint8_t)((out[emit + 1] & ~G5P_EMIT_SAMPLES_MASK) |
+                                   G5P_EMIT_SAMPLES_MS << G5P_EMIT_SAMPLES_SHIFT);
+   }
+   return n;
+}
+
+unsigned
 pvr_g5p_msaa_eot_usc(uint8_t *out)
 {
-   const unsigned n = g5p_mrt_eot_usc(out, 1);
-   /* the one-target program: one 12-byte state load, then the emitpix */
-   const unsigned emit = 12;
-
-   if (out[emit] != 0x1c)
-      return 0;
-   out[emit + 1] = (uint8_t)((out[emit + 1] & ~G5P_EMIT_SAMPLES_MASK) | G5P_EMIT_SAMPLES_MS << G5P_EMIT_SAMPLES_SHIFT);
-   return n;
+   return pvr_g5p_msaa_eot_usc_mask(out, 1, 1u);
 }
 
 uint64_t
