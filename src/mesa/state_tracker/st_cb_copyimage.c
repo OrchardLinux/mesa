@@ -22,6 +22,7 @@
  *
  */
 
+#include "main/errors.h"
 #include "state_tracker/st_context.h"
 #include "state_tracker/st_cb_bitmap.h"
 #include "state_tracker/st_cb_copyimage.h"
@@ -618,6 +619,8 @@ fallback_copy_image(struct st_context *st,
             st->ctx, dst_image, dst_z,
             min_x, min_y, max_x - min_x, max_y - min_y,
             GL_MAP_READ_BIT | GL_MAP_WRITE_BIT, &dst, &dst_stride);
+      if (!dst)
+         goto map_failed;
       src = dst;
       src_stride = dst_stride;
 
@@ -628,6 +631,22 @@ fallback_copy_image(struct st_context *st,
       dst += ((dst_y - min_y) / src_blk_h) * dst_stride;
       dst += ((dst_x - min_x) / dst_blk_w) * format_bytes;
    } else {
+      if (src_image) {
+         st_MapTextureImage(
+               st->ctx, src_image, src_z,
+               src_x, src_y, src_w, src_h,
+               GL_MAP_READ_BIT, &src, &src_stride);
+      } else {
+         src = pipe_texture_map(st->pipe, src_res, 0, src_z,
+                                 PIPE_MAP_READ,
+                                 src_x, src_y, src_w, src_h,
+                                 &src_transfer);
+         if (src)
+            src_stride = src_transfer->stride;
+      }
+      if (!src)
+         goto map_failed;
+
       if (dst_image) {
          st_MapTextureImage(
                st->ctx, dst_image, dst_z,
@@ -639,20 +658,15 @@ fallback_copy_image(struct st_context *st,
                                  PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE,
                                  dst_x, dst_y, dst_w, dst_h,
                                  &dst_transfer);
-         dst_stride = dst_transfer->stride;
+         if (dst)
+            dst_stride = dst_transfer->stride;
       }
-
-      if (src_image) {
-         st_MapTextureImage(
-               st->ctx, src_image, src_z,
-               src_x, src_y, src_w, src_h,
-               GL_MAP_READ_BIT, &src, &src_stride);
-      } else {
-         src = pipe_texture_map(st->pipe, src_res, 0, src_z,
-                                 PIPE_MAP_READ,
-                                 src_x, src_y, src_w, src_h,
-                                 &src_transfer);
-         src_stride = src_transfer->stride;
+      if (!dst) {
+         if (src_image)
+            st_UnmapTextureImage(st->ctx, src_image, src_z);
+         else
+            pipe_texture_unmap(st->pipe, src_transfer);
+         goto map_failed;
       }
    }
 
@@ -674,6 +688,10 @@ fallback_copy_image(struct st_context *st,
    } else {
       pipe_texture_unmap(st->pipe, src_transfer);
    }
+   return;
+
+map_failed:
+   _mesa_error(st->ctx, GL_OUT_OF_MEMORY, "glCopyImageSubData");
 }
 
 void
