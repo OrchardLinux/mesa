@@ -51,6 +51,7 @@
 #include "vk_util.h"
 
 bool pvr_g5p_image_a8_linear;
+bool pvr_g5p_image_a9_pot_twiddle;
 bool pvr_g5p_image_a8_tile_pad;
 
 /*
@@ -116,7 +117,15 @@ pvr_g5p_image_layout(struct pvr_image *image, unsigned stride_align)
                            * stays linear, as on the A9, instead of padding each side to a power of two (the A8
                            * renders, LOADs and samples linear colour images: shared buffers take that path) */
                           !(pvr_g5p_image_a8_linear && (!util_is_power_of_two_nonzero(image->vk.extent.width) ||
-                                                        !util_is_power_of_two_nonzero(image->vk.extent.height))));
+                                                        !util_is_power_of_two_nonzero(image->vk.extent.height)))) ||
+                         /* The A9 twiddles a single-level colour image whose sides are both powers of two, as
+                          * Metal does (Apple's 64x64 targets are twiddled) and as the A8 does above: the padded
+                          * size is the image's own, so it costs no memory. Other sizes stay linear, as Apple
+                          * keeps a one-level non-power-of-two texture, and so do images shared outside the
+                          * driver. */
+                         (pvr_g5p_image_a9_pot_twiddle && !image->vk.external_handle_types &&
+                          util_is_power_of_two_nonzero(image->vk.extent.width) &&
+                          util_is_power_of_two_nonzero(image->vk.extent.height));
 
    if (!twiddled) {
       const unsigned cpp = vk_format_get_blocksize(image->vk.format);
