@@ -3522,9 +3522,9 @@ static void vs_ffma(struct gctx *c, nir_alu_instr *a)
       unsigned br = reg_of(c, r[1], "uniform FMA");
       unsigned bg = dies(c, r[1]);
       dst = vs_dst(c, r, 3);
-      vs_bank1_only(c, "uniform FMA (shared A/C)", dst, br, -1, -1);
       put(c, raw, g5p_usc_fma_shared_ac(raw, H(c, dst), V(c, r[0].def, r[0].comp)->imm, H(c, br),
-                                        V(c, r[2].def, r[2].comp)->imm, 1, bg, 0x11, 0, 0, 0x70, 1, 1),
+                                        V(c, r[2].def, r[2].comp)->imm, vbank(c, dst), bg,
+                                        vhdr(c, 0x11, -1, br, -1), 0, 0, 0x70, 1, 1),
           "uniform FMA (shared A/C)");
       c->p->evidence |= PCO_G5P_EV_VS_SHARED;
    } else if (sa) {
@@ -3536,18 +3536,18 @@ static void vs_ffma(struct gctx *c, nir_alu_instr *a)
          refuse(c, "ffma: uniform x register + register addend that is read again "
                    "(no witnessed vertex control tuple)");
       dst = vs_dst(c, r, 3);
-      vs_bank1_only(c, "uniform FMA (shared A)", dst, br, cr, -1);
-      put(c, raw, g5p_usc_fma_shared_a(raw, H(c, dst), V(c, r[0].def, r[0].comp)->imm, H(c, br), H(c, cr), 1, db, 1,
-                                       db ? 0x19 : 0x59, db ? 0 : 4, 0, -1, 1), "uniform FMA (shared A)");
+      put(c, raw, g5p_usc_fma_shared_a(raw, H(c, dst), V(c, r[0].def, r[0].comp)->imm, H(c, br), H(c, cr),
+                                       vbank(c, dst), db, 1, vhdr(c, db ? 0x19 : 0x59, -1, br, cr),
+                                       db ? 0 : 4, 0, -1, 1), "uniform FMA (shared A)");
       c->p->evidence |= PCO_G5P_EV_VS_SHARED;
    } else if (sc) {
       /* fma.shared_a route58 (B*C + shared): {h19 x0 dc0 bg1 cg1} or {h59 x4 dc0 bg0 cg0} */
       unsigned br = reg_of(c, r[0], "uniform FMA"), cr = reg_of(c, r[1], "uniform FMA");
       bool last = dies(c, r[0]) && dies(c, r[1]);
       dst = vs_dst(c, r, 3);
-      vs_bank1_only(c, "uniform FMA (shared addend)", dst, br, cr, -1);
-      put(c, raw, g5p_usc_fma_shared_a(raw, H(c, dst), V(c, r[2].def, r[2].comp)->imm, H(c, br), H(c, cr), 1, last,
-                                       last, last ? 0x19 : 0x59, last ? 0 : 4, 0, 0x58, 1),
+      put(c, raw, g5p_usc_fma_shared_a(raw, H(c, dst), V(c, r[2].def, r[2].comp)->imm, H(c, br), H(c, cr),
+                                       vbank(c, dst), last, last, vhdr(c, last ? 0x19 : 0x59, -1, br, cr),
+                                       last ? 0 : 4, 0, 0x58, 1),
           "uniform FMA (shared addend)");
       c->p->evidence |= PCO_G5P_EV_VS_SHARED;
    } else {
