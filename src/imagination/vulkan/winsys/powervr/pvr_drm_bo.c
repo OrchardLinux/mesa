@@ -42,6 +42,7 @@
 #include "pvr_winsys_helper.h"
 #include "util/bitscan.h"
 #include "util/macros.h"
+#include "util/os_time.h"
 #include "vk_alloc.h"
 #include "vk_log.h"
 #include "util/log.h"
@@ -726,6 +727,7 @@ struct pvr_drm_import_vma {
    struct list_head lru_link;
    struct pvr_drm_winsys_bo *drm_bo;
    struct pvr_winsys_vma *backing_vma;
+   uint64_t idle_since_ns;
    uint32_t use_count;
    bool in_lru;
 };
@@ -740,6 +742,48 @@ pvr_drm_import_vma_destroy(struct pvr_drm_winsys *drm_ws,
    pvr_drm_winsys_vma_unmap(entry->backing_vma);
    pvr_drm_winsys_heap_free(entry->backing_vma);
    vk_free(drm_ws->base.alloc, entry);
+}
+
+void pvr_drm_import_cache_expire(struct pvr_drm_winsys *drm_ws)
+{
+   const uint64_t idle_ns = drm_ws->import_cache.idle_ns;
+   if (!idle_ns || !p_atomic_read_relaxed(&drm_ws->import_cache.lru_count))
+      return;
+
+   uint64_t last_ns = p_atomic_read_relaxed(&drm_ws->import_cache.last_expire_ns);
+   uint64_t now = os_time_get_nano();
+   if (now - last_ns < idle_ns / 4)
+      return;
+
+   struct list_head to_evict;
+   list_inithead(&to_evict);
+   simple_mtx_lock(&drm_ws->import_cache.lock);
+   now = os_time_get_nano();
+   last_ns = p_atomic_read_relaxed(&drm_ws->import_cache.last_expire_ns);
+   if (now - last_ns >= idle_ns / 4) {
+      p_atomic_set(&drm_ws->import_cache.last_expire_ns, now);
+      while (!list_is_empty(&drm_ws->import_cache.lru)) {
+         struct pvr_drm_import_vma *entry =
+            list_last_entry(&drm_ws->import_cache.lru, struct pvr_drm_import_vma, lru_link);
+         if (now - entry->idle_since_ns < idle_ns)
+            break;
+
+         assert(entry->use_count == 0 && entry->in_lru);
+         assert(entry->drm_bo->import_vma == entry);
+         list_del(&entry->lru_link);
+         entry->in_lru = false;
+         p_atomic_dec(&drm_ws->import_cache.lru_count);
+         drm_ws->import_cache.lru_bytes -= entry->backing_vma->mapped_size;
+         entry->drm_bo->import_vma = NULL;
+         list_addtail(&entry->lru_link, &to_evict);
+      }
+   }
+   simple_mtx_unlock(&drm_ws->import_cache.lock);
+
+   list_for_each_entry_safe (struct pvr_drm_import_vma, entry, &to_evict, lru_link) {
+      list_del(&entry->lru_link);
+      pvr_drm_import_vma_destroy(drm_ws, entry);
+   }
 }
 
 static void
@@ -761,9 +805,11 @@ pvr_drm_import_vma_put(struct pvr_drm_winsys *drm_ws,
          entry->drm_bo->import_vma = NULL;
          list_addtail(&entry->lru_link, &to_evict);
       } else {
+         if (drm_ws->import_cache.idle_ns)
+            entry->idle_since_ns = os_time_get_nano();
          list_add(&entry->lru_link, &drm_ws->import_cache.lru);
          entry->in_lru = true;
-         drm_ws->import_cache.lru_count++;
+         p_atomic_inc(&drm_ws->import_cache.lru_count);
          drm_ws->import_cache.lru_bytes += entry->backing_vma->mapped_size;
 
          while (drm_ws->import_cache.lru_count >
@@ -781,7 +827,7 @@ pvr_drm_import_vma_put(struct pvr_drm_winsys *drm_ws,
 
             list_del(&victim->lru_link);
             victim->in_lru = false;
-            drm_ws->import_cache.lru_count--;
+            p_atomic_dec(&drm_ws->import_cache.lru_count);
             drm_ws->import_cache.lru_bytes -= victim->backing_vma->mapped_size;
             victim->drm_bo->import_vma = NULL;
             list_addtail(&victim->lru_link, &to_evict);
@@ -795,6 +841,8 @@ pvr_drm_import_vma_put(struct pvr_drm_winsys *drm_ws,
       list_del(&victim->lru_link);
       pvr_drm_import_vma_destroy(drm_ws, victim);
    }
+
+   pvr_drm_import_cache_expire(drm_ws);
 }
 
 static bool
@@ -812,7 +860,7 @@ pvr_drm_import_cache_flush_lru(struct pvr_drm_winsys *drm_ws)
 
       list_del(&entry->lru_link);
       entry->in_lru = false;
-      drm_ws->import_cache.lru_count--;
+      p_atomic_dec(&drm_ws->import_cache.lru_count);
       drm_ws->import_cache.lru_bytes -= entry->backing_vma->mapped_size;
       entry->drm_bo->import_vma = NULL;
       list_addtail(&entry->lru_link, &to_evict);
@@ -896,6 +944,8 @@ VkResult pvr_drm_winsys_vma_map_imported(struct pvr_winsys_heap *heap,
    struct pvr_drm_winsys *const drm_ws = to_pvr_drm_winsys(bo->ws);
    const uint64_t page_size = heap->page_size;
 
+   pvr_drm_import_cache_expire(drm_ws);
+
    if (!drm_ws->import_cache.enabled || heap != &drm_ws->general_heap.base ||
        size == 0) {
       return pvr_drm_vma_alloc_and_map(heap, bo, offset, size, alignment,
@@ -934,7 +984,7 @@ VkResult pvr_drm_winsys_vma_map_imported(struct pvr_winsys_heap *heap,
             assert(entry->in_lru);
             list_del(&entry->lru_link);
             entry->in_lru = false;
-            drm_ws->import_cache.lru_count--;
+            p_atomic_dec(&drm_ws->import_cache.lru_count);
             drm_ws->import_cache.lru_bytes -= entry->backing_vma->mapped_size;
          }
          entry->use_count++;
@@ -1007,7 +1057,7 @@ VkResult pvr_drm_winsys_vma_map_imported(struct pvr_winsys_heap *heap,
             assert(entry->in_lru);
             list_del(&entry->lru_link);
             entry->in_lru = false;
-            drm_ws->import_cache.lru_count--;
+            p_atomic_dec(&drm_ws->import_cache.lru_count);
             drm_ws->import_cache.lru_bytes -= entry->backing_vma->mapped_size;
          }
          entry->use_count++;

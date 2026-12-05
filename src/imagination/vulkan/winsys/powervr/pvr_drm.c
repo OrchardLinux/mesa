@@ -984,6 +984,8 @@ VkResult pvr_drm_winsys_create(const int render_fd,
                           512);
    simple_mtx_init(&drm_ws->tmp_syncobjs.lock, mtx_plain);
    drm_ws->import_cache.enabled = debug_get_bool_option("PVR_IMPORT_CACHE", true);
+   const int64_t idle_ms = debug_get_num_option("PVR_IMPORT_CACHE_IDLE_MS", 1000);
+   drm_ws->import_cache.idle_ns = CLAMP(idle_ms, 0, INT64_MAX / 1000000) * 1000000;
    simple_mtx_init(&drm_ws->import_cache.lock, mtx_plain);
    list_inithead(&drm_ws->import_cache.lru);
 

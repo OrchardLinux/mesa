@@ -524,6 +524,8 @@ VkResult pvr_drm_winsys_render_submit(
       .jobs = DRM_PVR_OBJ_ARRAY(pr_state->fw_stream_len ? 2 : 1, jobs_args),
    };
 
+   pvr_drm_import_cache_expire(drm_ws);
+
    /* Geom syncs */
 
    if (submit_info->geometry.wait) {
