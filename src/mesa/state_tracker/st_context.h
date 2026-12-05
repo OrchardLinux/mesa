@@ -152,6 +152,7 @@ struct st_context
    bool has_astc_5x5_ldr;
    bool has_s3tc;
    bool transcode_s3tc;
+   bool drop_s3tc_source;
    bool has_rgtc;
    bool has_latc;
    bool has_bptc;

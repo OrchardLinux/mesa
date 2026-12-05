@@ -47,6 +47,7 @@ struct st_texture_image_transfer
    /* For compressed texture fallback. */
    GLubyte *temp_data; /**< Temporary compressed texture storage. */
    unsigned temp_stride; /**< Stride of the compressed texture storage. */
+   bool temp_owned; /**< temp_data belongs to this transfer. */
    struct pipe_box box; /**< Region of the transfer's resource to write. */
 
    /* For a resource with a byte-swapped format: the mapping of it, and the

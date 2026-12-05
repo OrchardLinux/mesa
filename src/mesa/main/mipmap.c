@@ -43,6 +43,8 @@
 #include "util/format_r11g11b10f.h"
 
 #include "state_tracker/st_cb_texture.h"
+#include "state_tracker/st_context.h"
+#include "state_tracker/st_texture.h"
 
 /**
  * Compute the expected number of mipmap levels in the texture given
@@ -1091,6 +1093,12 @@ _mesa_generate_mipmap(struct gl_context *ctx, GLenum target,
    int max_supported_level = _mesa_max_texture_levels(ctx, texObj->Target) - 1;
    int maxLevel = MIN2(max_texture_level, max_supported_level);
    assert(maxLevel >= 0);
+
+   if (!srcImage->compressed_data &&
+       st_compressed_format_fallback(st_context(ctx), srcImage->TexFormat)) {
+      _mesa_error(ctx, GL_OUT_OF_MEMORY, "mipmap generation");
+      return;
+   }
 
    _mesa_prepare_mipmap_levels(ctx, texObj, texObj->Attrib.BaseLevel, maxLevel);
 

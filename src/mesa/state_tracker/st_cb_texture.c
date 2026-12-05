@@ -485,8 +485,8 @@ st_FreeTextureImageBuffer(struct gl_context *ctx,
        pipe_reference(&stImage->compressed_data->reference, NULL)) {
       free(stImage->compressed_data->ptr);
       FREE(stImage->compressed_data);
-      stImage->compressed_data = NULL;
    }
+   stImage->compressed_data = NULL;
 
    /* if the texture image is being deallocated, the structure of the
     * texture is changing so we'll likely need a new sampler view.
@@ -547,6 +547,11 @@ compressed_tex_fallback_allocate(struct st_context *st,
       FREE(texImage->compressed_data);
    }
 
+   if (st->drop_s3tc_source && _mesa_is_format_s3tc(texImage->TexFormat)) {
+      texImage->compressed_data = NULL;
+      return;
+   }
+
    size_t data_size = _mesa_format_image_size(texImage->TexFormat,
                                                 texImage->Width2,
                                                 texImage->Height2,
@@ -581,11 +586,17 @@ st_MapTextureImage(struct gl_context *ctx,
        * and st/mesa transparently handles decompression on upload (Unmap),
        * so that drivers don't see the compressed formats.
        *
-       * We store the compressed data (it's needed for glGetCompressedTexImage
-       * and image copies in OES_copy_image).
+       * A read needs the original compressed blocks. A write can stage just
+       * its box when the source has been discarded.
        */
       unsigned z = slice + texImage->Face +
                    texImage->TexObject->Attrib.MinLayer;
+
+      if (!texImage->compressed_data && (mode & GL_MAP_READ_BIT)) {
+         *mapOut = NULL;
+         *rowStrideOut = 0;
+         return;
+      }
 
       /* Enlarge the transfer array if it's not large enough. */
       st_texture_image_insert_transfer(texImage, z, NULL);
@@ -593,22 +604,34 @@ st_MapTextureImage(struct gl_context *ctx,
       struct st_texture_image_transfer *itransfer = &texImage->transfer[z];
 
       assert(itransfer->box.depth == 0);
-      if (transfer_flags & PIPE_MAP_WRITE)
-         u_box_2d_zslice(x, y, z, w, h, &itransfer->box);
-
       unsigned blk_w, blk_h;
       _mesa_get_format_block_size(texImage->TexFormat, &blk_w, &blk_h);
 
-      unsigned y_blocks = DIV_ROUND_UP(texImage->Height2, blk_h);
-      unsigned stride = *rowStrideOut = itransfer->temp_stride =
-         _mesa_format_row_stride(texImage->TexFormat, texImage->Width2);
-      unsigned block_size = _mesa_get_format_bytes(texImage->TexFormat);
+      if (texImage->compressed_data) {
+         unsigned y_blocks = DIV_ROUND_UP(texImage->Height2, blk_h);
+         unsigned stride = _mesa_format_row_stride(texImage->TexFormat, texImage->Width2);
+         unsigned block_size = _mesa_get_format_bytes(texImage->TexFormat);
 
-      assert(texImage->compressed_data);
-      *mapOut = itransfer->temp_data =
-         texImage->compressed_data->ptr +
-         (z * y_blocks + (y / blk_h)) * stride +
-         (x / blk_w) * block_size;
+         itransfer->temp_data = texImage->compressed_data->ptr +
+            (z * y_blocks + y / blk_h) * stride + (x / blk_w) * block_size;
+         itransfer->temp_stride = stride;
+      } else {
+         unsigned stride = _mesa_format_row_stride(texImage->TexFormat, w);
+         itransfer->temp_data = malloc((size_t)stride * DIV_ROUND_UP(h, blk_h));
+         if (!itransfer->temp_data) {
+            *mapOut = NULL;
+            *rowStrideOut = 0;
+            return;
+         }
+         itransfer->temp_stride = stride;
+         itransfer->temp_owned = true;
+      }
+
+      if (transfer_flags & PIPE_MAP_WRITE)
+         u_box_2d_zslice(x, y, z, w, h, &itransfer->box);
+
+      *mapOut = itransfer->temp_data;
+      *rowStrideOut = itransfer->temp_stride;
    } else {
       struct pipe_transfer *transfer;
       *mapOut = st_texture_image_map(st, texImage, transfer_flags,
@@ -792,7 +815,7 @@ st_UnmapTextureImage(struct gl_context *ctx,
    if (st_compressed_format_fallback(st, texImage->TexFormat)) {
       /* Decompress the compressed image on upload if the driver doesn't
        * support the compressed format. */
-      unsigned z = slice + texImage->Face;
+      unsigned z = slice + texImage->Face + texImage->TexObject->Attrib.MinLayer;
       struct st_texture_image_transfer *itransfer = &texImage->transfer[z];
 
       if (itransfer->box.depth != 0) {
@@ -849,7 +872,7 @@ st_UnmapTextureImage(struct gl_context *ctx,
 
          if (!map) {
             _mesa_error(ctx, GL_OUT_OF_MEMORY, "compressed fallback map");
-            return;
+            goto finish_fallback_map;
          }
 
          assert(z == transfer->box.z);
@@ -971,10 +994,14 @@ st_UnmapTextureImage(struct gl_context *ctx,
             log_unmap_time_delta(&itransfer->box, texImage, "CPU",
                                  unmap_start_us);
          }
-
-         memset(&itransfer->box, 0, sizeof(struct pipe_box));
       }
 
+finish_fallback_map:
+      memset(&itransfer->box, 0, sizeof(itransfer->box));
+      if (itransfer->temp_owned) {
+         free(itransfer->temp_data);
+         itransfer->temp_owned = false;
+      }
       itransfer->temp_data = NULL;
       itransfer->temp_stride = 0;
    } else {
