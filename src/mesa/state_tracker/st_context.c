@@ -641,6 +641,7 @@ st_create_context_priv(struct gl_context *ctx, struct pipe_context *pipe,
       mesa_logi_once("S3TC textures are decompressed to RGBA8: "
                      "the driver lacks an ETC2 format to transcode to");
    }
+   st->drop_s3tc_source = st->transcode_s3tc && !options->transcode_s3tc_keep_source;
    st->has_rgtc = screen->is_format_supported(screen, PIPE_FORMAT_RGTC2_UNORM,
                                               PIPE_TEXTURE_2D, 0, 0,
                                               PIPE_BIND_SAMPLER_VIEW);

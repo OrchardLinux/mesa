@@ -316,6 +316,10 @@
    DRI_CONF_OPT_I(transcode_s3tc, def, 0, 2, \
                   "Transcode S3TC formats to ETC2 (0 = never, 1 = if S3TC is unsupported and ETC2 is supported, 2 = whenever ETC2 is supported, for testing)")
 
+#define DRI_CONF_TRANSCODE_S3TC_KEEP_SOURCE(def) \
+   DRI_CONF_OPT_B(transcode_s3tc_keep_source, def, \
+                  "Keep the S3TC data of a texture that is transcoded to ETC2 (needed to read the compressed image back)")
+
 #define DRI_CONF_ALLOW_COMPRESSED_FALLBACK(def) \
    DRI_CONF_OPT_B(allow_compressed_fallback, def, "Allow fallback to uncompressed formats for unsupported compressed formats")
 
