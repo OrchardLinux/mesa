@@ -347,11 +347,12 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
    /* Pad out the rest of the data words. */
    assert(count <= NIR_MAX_VEC_COMPONENTS);
 
+   unsigned data_comps = nir_round_up_components(count);
    nir_def *undef = nir_undef(b, 1, 32);
-   for (unsigned c = count; c < ARRAY_SIZE(comps); ++c)
+   for (unsigned c = count; c < data_comps; ++c)
       comps[c] = undef;
 
-   nir_def *smp_data = nir_vec(b, comps, ARRAY_SIZE(comps));
+   nir_def *smp_data = nir_vec(b, comps, data_comps);
 
    if (params->sample_coeffs) {
       assert(!params->sample_raw);
