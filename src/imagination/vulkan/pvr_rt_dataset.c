@@ -10,6 +10,7 @@
 #include "pvr_free_list.h"
 #include "pvr_g5p.h"
 #include "pvr_physical_device.h"
+#include "util/os_time.h"
 
 static void pvr_rt_rgn_headers_data_fini(struct pvr_rt_dataset *rt_dataset)
 {
@@ -103,6 +104,49 @@ void pvr_render_target_dataset_destroy(struct pvr_rt_dataset *rt_dataset)
  * headers, 128 KiB at 640x1136) besides the small BOs, so 8 MiB holds some 30 full-screen datasets. */
 #define PVR_RT_DATASET_CACHE_BYTES_A8 (8ull << 20)
 
+/* PVR_MEM_RT_TRIM. The cache keeps up to 64 released datasets (about 0.1
+ * MiB each, five BOs of at least one 16 KiB page) for the next batch of the
+ * same sizes. A size whose renders stopped (a page's transient targets, a
+ * finished resize) keeps its datasets pinned until 64 newer ones push them
+ * out, which a steady workload of a few sizes never does: Firefox's
+ * WebRender device held 67 datasets, 6.5 MiB, in the 12-03 Carbon capture.
+ * The cache is most recent first, so its tail is its oldest entries: free
+ * the ones that have waited longer than PVR_MEM_RT_TRIM_MS (2 s, about 120
+ * frames: every steadily rendered size is taken again long before). Called
+ * with rt_cache_mtx held; the datasets go to *evicted, destroyed unlocked.
+ */
+static void pvr_rt_dataset_cache_trim_locked(struct pvr_device *device,
+                                             struct list_head *evicted)
+{
+   if (!device->mem_cut.rt_trim || list_is_empty(&device->rt_dataset_cache))
+      return;
+
+   const int64_t cutoff =
+      os_time_get_nano() - (int64_t)device->mem_cut.rt_trim_ms * 1000000;
+
+   while (!list_is_empty(&device->rt_dataset_cache)) {
+      struct pvr_rt_dataset *oldest =
+         list_last_entry(&device->rt_dataset_cache,
+                         struct pvr_rt_dataset,
+                         cache_link);
+      if (oldest->released_ns > cutoff)
+         break;
+      list_del(&oldest->cache_link);
+      device->rt_dataset_cache_count--;
+      device->rt_dataset_cache_bytes -= oldest->cache_bytes;
+      device->rt_dataset_trimmed++;
+      list_addtail(&oldest->cache_link, evicted);
+   }
+}
+
+static void pvr_rt_dataset_destroy_list(struct list_head *evicted)
+{
+   list_for_each_entry_safe (struct pvr_rt_dataset, evict, evicted, cache_link) {
+      list_del(&evict->cache_link);
+      pvr_render_target_dataset_destroy(evict);
+   }
+}
+
 struct pvr_rt_dataset *
 pvr_render_target_dataset_cache_take(struct pvr_device *device,
                                      uint32_t width,
@@ -111,6 +155,9 @@ pvr_render_target_dataset_cache_take(struct pvr_device *device,
                                      uint32_t layers)
 {
    struct pvr_rt_dataset *found = NULL;
+   struct list_head evicted;
+
+   list_inithead(&evicted);
 
    simple_mtx_lock(&device->rt_cache_mtx);
    list_for_each_entry (struct pvr_rt_dataset,
@@ -126,7 +173,10 @@ pvr_render_target_dataset_cache_take(struct pvr_device *device,
          break;
       }
    }
+   pvr_rt_dataset_cache_trim_locked(device, &evicted);
    simple_mtx_unlock(&device->rt_cache_mtx);
+
+   pvr_rt_dataset_destroy_list(&evicted);
 
    return found;
 }
@@ -141,11 +191,17 @@ void pvr_render_target_dataset_release(struct pvr_rt_dataset *rt_dataset)
 
    list_inithead(&evicted);
 
+   rt_dataset->released_ns = os_time_get_nano();
+
    simple_mtx_lock(&device->rt_cache_mtx);
+   pvr_rt_dataset_cache_trim_locked(device, &evicted);
    list_add(&rt_dataset->cache_link, &device->rt_dataset_cache);
    device->rt_dataset_cache_count++;
    device->rt_dataset_cache_bytes += rt_dataset->cache_bytes;
-   while (device->rt_dataset_cache_count > PVR_RT_DATASET_CACHE_MAX ||
+   const uint32_t cache_max = device->mem_cut.rt_cache_max
+                                 ? device->mem_cut.rt_cache_max
+                                 : PVR_RT_DATASET_CACHE_MAX;
+   while (device->rt_dataset_cache_count > cache_max ||
           (device->rt_dataset_cache_count > 1 &&
            device->rt_dataset_cache_bytes > (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p)
                                                 ? PVR_RT_DATASET_CACHE_BYTES_A8
@@ -157,14 +213,12 @@ void pvr_render_target_dataset_release(struct pvr_rt_dataset *rt_dataset)
       list_del(&evict->cache_link);
       device->rt_dataset_cache_count--;
       device->rt_dataset_cache_bytes -= evict->cache_bytes;
+      device->rt_dataset_cap_evicted++;
       list_addtail(&evict->cache_link, &evicted);
    }
    simple_mtx_unlock(&device->rt_cache_mtx);
 
-   list_for_each_entry_safe (struct pvr_rt_dataset, evict, &evicted, cache_link) {
-      list_del(&evict->cache_link);
-      pvr_render_target_dataset_destroy(evict);
-   }
+   pvr_rt_dataset_destroy_list(&evicted);
 }
 
 void pvr_render_target_dataset_cache_finish(struct pvr_device *device)

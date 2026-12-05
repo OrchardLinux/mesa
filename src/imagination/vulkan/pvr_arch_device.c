@@ -863,18 +863,20 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
    pvr_bo_log_device_init(device);
 
+   /* Command uploads cycle through 64 KiB chunks and benefit from large
+    * blocks (512 KiB on G5P, below). Persistent general/PDS allocations
+    * keep the default blocks: in 512 KiB blocks they strand memory for the
+    * device lifetime (37 KiB live in a 512 KiB PDS BO on the A9).
+    */
+   const bool g5p = PVR_HAS_FEATURE(&pdevice->dev_info, apple_g5p);
    pvr_bo_suballocator_init(&device->suballoc_general,
                             device->heaps.general_heap,
                             device,
-                            PVR_HAS_FEATURE(&pdevice->dev_info, apple_g5p)
-                               ? 512 * 1024
-                               : PVR_SUBALLOCATOR_GENERAL_SIZE);
+                            PVR_SUBALLOCATOR_GENERAL_SIZE);
    pvr_bo_suballocator_init(&device->suballoc_pds,
                             device->heaps.pds_heap,
                             device,
-                            PVR_HAS_FEATURE(&pdevice->dev_info, apple_g5p)
-                               ? 512 * 1024
-                               : PVR_SUBALLOCATOR_PDS_SIZE);
+                            PVR_SUBALLOCATOR_PDS_SIZE);
    pvr_bo_suballocator_init(&device->suballoc_transfer,
                             device->heaps.transfer_frag_heap,
                             device,
@@ -892,11 +894,11 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    pvr_bo_suballocator_init(&device->suballoc_cmd_general,
                             device->heaps.general_heap,
                             device,
-                            device->suballoc_general.default_size);
+                            g5p ? 512 * 1024 : device->suballoc_general.default_size);
    pvr_bo_suballocator_init(&device->suballoc_cmd_pds,
                             device->heaps.pds_heap,
                             device,
-                            device->suballoc_pds.default_size);
+                            g5p ? 512 * 1024 : device->suballoc_pds.default_size);
    pvr_bo_suballocator_init(&device->suballoc_cmd_usc,
                             device->heaps.usc_heap,
                             device,

@@ -648,6 +648,21 @@ PVR_PER_ARCH(g5p_device_init)(struct pvr_device *device)
    simple_mtx_init(&device->g9p_vmas.lock, mtx_plain);
    util_dynarray_init(&device->g9p_vmas.vmas, NULL);
 
+   /* Memory cuts (pvr_device.h mem_cut), on every G5P-path chip: A7, A8,
+    * A8X and A9. They share this dataset cache, and the 1 GiB A7/A8
+    * devices gain the most.
+    */
+   device->mem_cut.rt_trim = debug_get_bool_option("PVR_MEM_RT_TRIM", true);
+   device->mem_cut.rt_trim_ms = (uint32_t)debug_get_num_option("PVR_MEM_RT_TRIM_MS", 2000);
+   /* Every render takes its own dataset until its command buffer is
+    * reset, so a client with frames in flight returns more than 64 at
+    * once and builds the evicted ones again (five BOs, six GPU maps and
+    * unmaps each). Keep 256 (0: the built-in 64); the byte limit (8 MiB
+    * on the A7/A8) still applies and PVR_MEM_RT_TRIM bounds what an idle
+    * size keeps. */
+   device->mem_cut.rt_cache_max =
+      (uint32_t)CLAMP(debug_get_num_option("PVR_RT_CACHE_MAX", 256), 0, 1024);
+
    /* vkCmdClearAttachments' clear quad: its pipelines are made at first use (pvr_arch_g5p_gfx.c) */
    simple_mtx_init(&device->g5p->clear_lock, mtx_plain);
 
