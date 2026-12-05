@@ -1727,7 +1727,9 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
     * loaded nor stored and keeps its memory, which is the LOAD result
     * (don't-care: undefined). A CLEAR must still reach empty tiles.
     */
-   bool keep = g->msaa_resolve || getenv("G5P_ALL_TILES");
+   /* A target stored into scratch (the small-level path above) is copied back over its whole render area, so a
+    * skipped tile would copy unwritten scratch into the level: every tile must load and store. */
+   bool keep = g->msaa_resolve || g->small_fix_count || getenv("G5P_ALL_TILES");
    for (unsigned i = 0; i < (null_target ? 0 : hw_render->color_init_count); i++)
       keep |= hw_render->color_init[i].op == VK_ATTACHMENT_LOAD_OP_CLEAR;
    for (unsigned i = 0; i < hw_render->eot_surface_count; i++)
