@@ -42,6 +42,7 @@
 #include "pvr_winsys_helper.h"
 #include "util/bitscan.h"
 #include "util/macros.h"
+#include "util/os_time.h"
 #include "vk_alloc.h"
 #include "vk_log.h"
 #include "util/log.h"
@@ -721,11 +722,13 @@ void pvr_drm_winsys_vma_unmap(struct pvr_winsys_vma *vma)
 
 #define PVR_DRM_IMPORT_CACHE_MAX_LRU_ENTRIES 32U
 #define PVR_DRM_IMPORT_CACHE_MAX_LRU_BYTES (64ULL * 1024 * 1024)
+#define PVR_DRM_IMPORT_CACHE_MAX_IDLE_NS (2 * 1000000000LL)
 
 struct pvr_drm_import_vma {
    struct list_head lru_link;
    struct pvr_drm_winsys_bo *drm_bo;
    struct pvr_winsys_vma *backing_vma;
+   int64_t idle_since;
    uint32_t use_count;
    bool in_lru;
 };
@@ -763,6 +766,7 @@ pvr_drm_import_vma_put(struct pvr_drm_winsys *drm_ws,
       } else {
          list_add(&entry->lru_link, &drm_ws->import_cache.lru);
          entry->in_lru = true;
+         entry->idle_since = os_time_get_nano();
          drm_ws->import_cache.lru_count++;
          drm_ws->import_cache.lru_bytes += entry->backing_vma->mapped_size;
 
@@ -798,14 +802,17 @@ pvr_drm_import_vma_put(struct pvr_drm_winsys *drm_ws,
 }
 
 static bool
-pvr_drm_import_cache_flush_lru(struct pvr_drm_winsys *drm_ws)
+pvr_drm_import_cache_evict(struct pvr_drm_winsys *drm_ws, int64_t idle_before)
 {
    struct list_head to_evict;
    list_inithead(&to_evict);
 
    simple_mtx_lock(&drm_ws->import_cache.lock);
-   list_for_each_entry_safe (struct pvr_drm_import_vma, entry,
-                             &drm_ws->import_cache.lru, lru_link) {
+   list_for_each_entry_safe_rev (struct pvr_drm_import_vma, entry,
+                                 &drm_ws->import_cache.lru, lru_link) {
+      if (entry->idle_since > idle_before)
+         break;
+
       assert(entry->use_count == 0);
       assert(entry->in_lru);
       assert(entry->drm_bo->import_vma == entry);
@@ -817,8 +824,6 @@ pvr_drm_import_cache_flush_lru(struct pvr_drm_winsys *drm_ws)
       entry->drm_bo->import_vma = NULL;
       list_addtail(&entry->lru_link, &to_evict);
    }
-   assert(drm_ws->import_cache.lru_count == 0);
-   assert(drm_ws->import_cache.lru_bytes == 0);
    simple_mtx_unlock(&drm_ws->import_cache.lock);
 
    bool evicted = !list_is_empty(&to_evict);
@@ -828,6 +833,21 @@ pvr_drm_import_cache_flush_lru(struct pvr_drm_winsys *drm_ws)
    }
 
    return evicted;
+}
+
+static bool
+pvr_drm_import_cache_flush_lru(struct pvr_drm_winsys *drm_ws)
+{
+   return pvr_drm_import_cache_evict(drm_ws, INT64_MAX);
+}
+
+void pvr_drm_import_cache_trim(struct pvr_drm_winsys *drm_ws)
+{
+   if (drm_ws->import_cache.lru_count) {
+      pvr_drm_import_cache_evict(drm_ws,
+                                 os_time_get_nano() -
+                                    PVR_DRM_IMPORT_CACHE_MAX_IDLE_NS);
+   }
 }
 
 void pvr_drm_import_cache_finish(struct pvr_drm_winsys *drm_ws)

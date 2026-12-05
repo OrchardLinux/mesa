@@ -111,6 +111,7 @@ VkResult pvr_drm_winsys_vma_map_imported(struct pvr_winsys_heap *heap,
                                          struct pvr_winsys_vma **vma_out,
                                          pvr_dev_addr_t *dev_addr_out);
 void pvr_drm_import_cache_finish(struct pvr_drm_winsys *drm_ws);
+void pvr_drm_import_cache_trim(struct pvr_drm_winsys *drm_ws);
 VkResult pvr_drm_winsys_vma_map_mirror(struct pvr_winsys_vma *vma, struct pvr_winsys_bo *bo);
 
 /*******************************************

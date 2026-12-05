@@ -110,6 +110,8 @@ VkResult pvr_drm_submit_jobs(struct pvr_drm_winsys *ws,
                              struct drm_pvr_ioctl_submit_jobs_args *args,
                              const char *job_type)
 {
+   pvr_drm_import_cache_trim(ws);
+
    /* PVR_DEBUG=pass_log: one line per submit ioctl, CLOCK_MONOTONIC before and after (pvr_pass_log.h) */
    if (pvr_pass_log_enabled()) {
       char jobs[17];
