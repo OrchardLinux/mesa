@@ -4675,6 +4675,11 @@ static void emit_dyn_ubo(struct gctx *c, nir_intrinsic_instr *in)
    if (pair + 2 > NUM_DWORDS)
       refuse(c, "register pressure: an address pair");
    c->max_dword = MAX2(c->max_dword, pair + 2);
+   /* The address add writes the pair and the load writes its data registers: both count as written, like
+    * emit_memory_ubo()'s. A vertex program above PCO_G5P_VS_TEMPS_FLOWN declares only its written registers as
+    * DOUTU temps (pvr_arch_g5p_gfx.c), so a column loaded past them was lost: Google Maps' tile-mask program
+    * loaded its model matrix's fourth column into r16..r19 with 16 temps declared and drew nothing. */
+   c->max_written = MAX2(c->max_written, pair + 2);
    put(c, raw, g5p_usc_address_add_shift(raw, 2 * pair, common, 2 * index, shift, kill, c->vs), "addr.add_shift");
    unsigned dst = 0;
    for (dst = 0; dst + loaded <= NUM_DWORDS; dst += loaded)
@@ -4684,8 +4689,7 @@ static void emit_dyn_ubo(struct gctx *c, nir_intrinsic_instr *in)
       refuse(c, "register pressure: load_ubo needs %u aligned dword(s)", loaded);
    c->busy |= BITFIELD64_RANGE(dst, loaded);
    c->max_dword = MAX2(c->max_dword, dst + loaded);
-   if (loaded != n) /* the new whole-element form; hardware-tested forms keep their bytes */
-      c->max_written = MAX2(c->max_written, dst + loaded);
+   c->max_written = MAX2(c->max_written, dst + loaded);
    if (c->vs)
       put(c, raw, g5p_usc_vertex_address_load(raw, 2 * dst, bytes, 2 * pair), "vertex address load");
    else
