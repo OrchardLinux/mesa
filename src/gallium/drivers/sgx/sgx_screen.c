@@ -457,10 +457,17 @@ sgx_screen_create(int fd, const struct pipe_screen_config *config, struct render
                                getenv("SGX_PIXELS_APART");
    pack = getenv("SGX_PACK");
    screen->frame = sgx_frame_create(&screen->dev, pack ? pack : "/usr/local/lib/sgx2d");
+   /* Without the template frame nothing would be drawn: refuse the device,
+    * so that the loader and the desktop fall back to drawing on the CPU. */
+   if (!screen->frame) {
+      mesa_logw("sgx: SGX543MP%u without its template frame; not using the GPU",
+                screen->dev.num_cores);
+      sgx_screen_destroy(&screen->base);
+      return NULL;
+   }
 
-   mesa_logi("sgx: SGX543MP%u rev %u.%u.%u, %s", screen->dev.num_cores,
+   mesa_logi("sgx: SGX543MP%u rev %u.%u.%u", screen->dev.num_cores,
              (screen->dev.core_rev >> 16) & 0xff, (screen->dev.core_rev >> 8) & 0xff,
-             screen->dev.core_rev & 0xff,
-             screen->frame ? "clears on the GPU" : "clears on the CPU");
+             screen->dev.core_rev & 0xff);
    return &screen->base;
 }

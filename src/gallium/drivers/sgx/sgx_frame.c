@@ -843,8 +843,7 @@ load_pack(struct sgx_frame *f, const char *dir)
 
    snprintf(path, sizeof(path), "%s/pack.txt", dir);
    if (!(fp = fopen(path, "r"))) {
-      mesa_logw("sgx: no template frame at %s (./cascadia a5 dev gpu installs it); "
-                "clears go through the CPU", path);
+      mesa_logw("sgx: no template frame at %s", path);
       return false;
    }
    f->pds = PDS_DEFAULT;
@@ -893,8 +892,8 @@ load_pack(struct sgx_frame *f, const char *dir)
             }
    }
    if (ok && poke_value != f->dev->code_base >> 6) {
-      mesa_logw("sgx: %s was built for code base 0x%x, the kernel's is 0x%x -- "
-                "./cascadia a5 dev gpu rebuilds it", dir, poke_value << 6, f->dev->code_base);
+      mesa_logw("sgx: %s was built for code base 0x%x, the kernel's is 0x%x",
+                dir, poke_value << 6, f->dev->code_base);
       ok = false;
    }
    fclose(fp);
@@ -940,9 +939,51 @@ new_bo(struct sgx_frame *f, uint32_t size, uint32_t flags)
    return bo;
 }
 
+/* The board's own copy of the event program, as the system installs the
+ * GPU firmware it extracts from the board's IPSW:
+ * /lib/firmware/apple/sgx543-<board>/gl-event.pds, <board> from the device
+ * tree's compatible ("apple,n42ap": n42). */
+static bool
+event_firmware(uint32_t ev[SGX_TMPL_EVENT_WORDS])
+{
+   char compat[512], dir[128];
+   bool ok = false;
+   size_t n = 0;
+   FILE *fp;
+
+   if (!(fp = fopen("/sys/firmware/devicetree/base/compatible", "rb")))
+      return false;
+   n = fread(compat, 1, sizeof(compat) - 1, fp);
+   fclose(fp);
+   compat[n] = '\0';
+   for (size_t i = 0; i < n && !ok; i += strlen(compat + i) + 1) {
+      const char *c = compat + i;
+      size_t len = strlen(c);
+      uint8_t *img;
+      size_t size;
+
+      if (strncmp(c, "apple,", 6) || len <= 6)
+         continue;
+      c += 6;
+      len -= 6;
+      if (len > 2 && !strcmp(c + len - 2, "ap"))
+         len -= 2;
+      snprintf(dir, sizeof(dir), "/lib/firmware/apple/sgx543-%.*s", (int)len, c);
+      if (!load_file(dir, "gl-event.pds", &img, &size))
+         continue;
+      if (size >= SGX_TMPL_EVENT_WORDS * 4) {
+         memcpy(ev, img, SGX_TMPL_EVENT_WORDS * 4);
+         ok = true;
+      }
+      free(img);
+   }
+   return ok;
+}
+
 /* The one piece from elsewhere: the GL driver's event program for the 3D
- * pass (pds.py's event_program(), from the IPSW), as the pack has it at the
- * start of its PDS block -- three programs and a word of it are ours. */
+ * pass (pds.py's event_program(), from the IPSW): the board's firmware
+ * file, or as a pack has it at the start of its PDS block -- three
+ * programs and a word of it are ours. */
 static bool
 event_template(const char *dir, uint32_t ev[SGX_TMPL_EVENT_WORDS])
 {
@@ -953,6 +994,8 @@ event_template(const char *dir, uint32_t ev[SGX_TMPL_EVENT_WORDS])
    size_t len;
    FILE *fp;
 
+   if (event_firmware(ev))
+      return true;
    snprintf(path, sizeof(path), "%s/pack.txt", dir);
    if (!(fp = fopen(path, "r")))
       return false;
@@ -1017,7 +1060,8 @@ build_frame(struct sgx_frame *f, const char *dir)
 
    f->built = true;
    if (!event_template(dir, ev)) {
-      mesa_logw("sgx: no 3D event program in %s (./cascadia a5 dev gpu installs it)", dir);
+      mesa_logw("sgx: no 3D event program: the GPU firmware extracted from this "
+                "board's IPSW (gl-event.pds) is not installed");
       return false;
    }
    if (!(prog = new_bo(f, 0x1000, APPLE_SGX_BO_USSE_CODE)) ||
