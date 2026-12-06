@@ -1393,6 +1393,23 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       supported_features.hostImageCopy = true;
       supported_properties.copySrcLayoutCount = ARRAY_SIZE(g9p_host_copy_layouts);
       supported_properties.pCopySrcLayouts = (VkImageLayout *)g9p_host_copy_layouts;
+
+      /*
+       * Per-pipeline buffer robustness: the compiler bounds every buffer access
+       * by default and skips the bounds where a pipeline disables them
+       * (pvr_arch_g9p.c, g9p_buffers_robust()). Zink disables them for every GL
+       * context that is not a robust one.
+       */
+      supported_extensions.EXT_pipeline_robustness = true;
+      supported_features.pipelineRobustness = true;
+      supported_properties.defaultRobustnessStorageBuffers =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS;
+      supported_properties.defaultRobustnessUniformBuffers =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS;
+      supported_properties.defaultRobustnessVertexInputs =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS;
+      supported_properties.defaultRobustnessImages =
+         VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS;
       supported_properties.copyDstLayoutCount = ARRAY_SIZE(g9p_host_copy_layouts);
       supported_properties.pCopyDstLayouts = (VkImageLayout *)g9p_host_copy_layouts;
       /* names the image layouts (pvr_image.c); change it when they change */
