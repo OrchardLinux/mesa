@@ -10,8 +10,8 @@
  * the y bit first over the power-of-two padded size, interleaving while both
  * dimensions have bits (the A10 notes' RENDER.md "Textures with our
  * encodings"). Copies convert formats through util_format when they differ
- * and scale with nearest or linear sampling; MSAA resolves and YUV are not
- * handled.
+ * and scale with nearest or linear sampling; YUV is not handled. MSAA colour
+ * resolves are drawn by the GPU where they can be (g9p_meta_resolve()).
  *
  * The same copies serve VK_EXT_host_image_copy: an upload goes straight from
  * the application's memory into the image, without a staging buffer and a
@@ -33,6 +33,7 @@
 #include "util/bitset.h"
 
 #include "util/format/u_format.h"
+#include "util/u_atomic.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "util/os_time.h"
@@ -177,6 +178,169 @@ row_offset(const struct surface *s, unsigned y)
    return (size_t)y * s->stride * s->bpp;
 }
 
+/*
+ * Block access to the GPU's memory. The CPU maps it write-combined, i.e.
+ * uncached: every load is a bus transaction of its own, so texel-sized loads
+ * scattered over a twiddled surface crawl (a 1024x1024 four-sample resolve
+ * took about 300 ms). The bytes a block of texels spans are copied out with
+ * one memcpy instead, which streams them in wide sequential loads, and the
+ * texels are gathered from that cached copy; writes go out the same way.
+ */
+#define G9P_BLOCK_BYTES 16384
+
+/*
+ * The side of the aligned squares of texels that a twiddled surface keeps
+ * contiguous (their x and y bits are the index's lowest ones while both
+ * dimensions have bits): a power of two no larger than either padded
+ * dimension, and at most G9P_BLOCK_BYTES of texel_bytes each.
+ */
+static unsigned
+twiddled_block_side(const struct surface *s, unsigned texel_bytes)
+{
+   unsigned side = MIN2(util_next_power_of_two(MAX2(s->width, 1)),
+                        util_next_power_of_two(MAX2(s->height, 1)));
+
+   while (side > 1 && (size_t)side * side * texel_bytes > G9P_BLOCK_BYTES)
+      side /= 2;
+   return side;
+}
+
+/* The offsets of the columns x0 + i * step, i < n */
+static void
+column_offsets(const struct surface *s, unsigned x0, unsigned step, unsigned n, size_t *out)
+{
+   for (unsigned i = 0; i < n; i++)
+      out[i] = column_offset(s, x0 + i * step);
+}
+
+/* The offsets of the rows y0 + i * step, i < n */
+static void
+row_offsets(const struct surface *s, unsigned y0, unsigned step, unsigned n, size_t *out)
+{
+   for (unsigned i = 0; i < n; i++)
+      out[i] = row_offset(s, y0 + i * step);
+}
+
+static inline void
+copy_texel(uint8_t *restrict to, const uint8_t *restrict from, unsigned bytes)
+{
+   switch (bytes) {
+   case 1:
+      *to = *from;
+      break;
+   case 2:
+      memcpy(to, from, 2);
+      break;
+   case 4:
+      memcpy(to, from, 4);
+      break;
+   case 8:
+      memcpy(to, from, 8);
+      break;
+   case 16:
+      memcpy(to, from, 16);
+      break;
+   default:
+      memcpy(to, from, bytes);
+      break;
+   }
+}
+
+/*
+ * The texels [x0, x1) x [y0, y1) of a mapping (rows[] and cols[] are the
+ * offsets of its rows and columns) into out, row after row, bpp bytes each:
+ * a linear surface a row at a time; a twiddled one through scratch
+ * (G9P_BLOCK_BYTES) when the bytes the block spans fit it, as a block within
+ * an aligned twiddled_block_side() square does, else a texel at a time.
+ */
+static void
+read_block(const struct surface *s, const size_t *rows, const size_t *cols, unsigned x0,
+           unsigned x1, unsigned y0, unsigned y1, unsigned bpp, uint8_t *scratch, uint8_t *out)
+{
+   const size_t lo = rows[y0] + cols[x0];
+   const size_t span = rows[y1 - 1] + cols[x1 - 1] + bpp - lo;
+   const size_t row_bytes = (size_t)(x1 - x0) * bpp;
+
+   if (!s->twiddled) {
+      for (unsigned y = y0; y < y1; y++, out += row_bytes)
+         memcpy(out, s->base + rows[y] + cols[x0], row_bytes);
+   } else if (span <= G9P_BLOCK_BYTES) {
+      memcpy(scratch, s->base + lo, span);
+      for (unsigned y = y0; y < y1; y++, out += row_bytes) {
+         const size_t row = rows[y] - lo;
+
+         for (unsigned x = x0; x < x1; x++)
+            copy_texel(out + (size_t)(x - x0) * bpp, scratch + (row + cols[x]), bpp);
+      }
+   } else {
+      for (unsigned y = y0; y < y1; y++, out += row_bytes)
+         for (unsigned x = x0; x < x1; x++)
+            copy_texel(out + (size_t)(x - x0) * bpp, s->base + rows[y] + cols[x], bpp);
+   }
+}
+
+/*
+ * read_block() the other way: in (row after row) into the texels
+ * [x0, x1) x [y0, y1) of a mapping, a linear surface a row at a time. A
+ * twiddled block that is all the bytes it spans is scattered in scratch and
+ * written in one piece; the other texels between a block's first and last
+ * must not be written, so a partial block goes a texel at a time.
+ */
+static void
+write_block(const struct surface *s, const size_t *rows, const size_t *cols, unsigned x0,
+            unsigned x1, unsigned y0, unsigned y1, unsigned bpp, uint8_t *scratch,
+            const uint8_t *in)
+{
+   const size_t lo = rows[y0] + cols[x0];
+   const size_t span = rows[y1 - 1] + cols[x1 - 1] + bpp - lo;
+   const size_t row_bytes = (size_t)(x1 - x0) * bpp;
+
+   if (!s->twiddled) {
+      for (unsigned y = y0; y < y1; y++, in += row_bytes)
+         memcpy(s->base + rows[y] + cols[x0], in, row_bytes);
+   } else if (span == row_bytes * (y1 - y0) && span <= G9P_BLOCK_BYTES) {
+      for (unsigned y = y0; y < y1; y++, in += row_bytes) {
+         const size_t row = rows[y] - lo;
+
+         for (unsigned x = x0; x < x1; x++)
+            copy_texel(scratch + (row + cols[x]), in + (size_t)(x - x0) * bpp, bpp);
+      }
+      memcpy(s->base + lo, scratch, span);
+   } else {
+      for (unsigned y = y0; y < y1; y++, in += row_bytes)
+         for (unsigned x = x0; x < x1; x++)
+            copy_texel(s->base + rows[y] + cols[x], in + (size_t)(x - x0) * bpp, bpp);
+   }
+}
+
+/* The end of the block of side texels (aligned in the surface) that holds start + i, relative to start, at most n */
+static unsigned
+block_end(unsigned start, unsigned i, unsigned side, unsigned n)
+{
+   return MIN2(n, (start + i) / side * side + side - start);
+}
+
+/*
+ * D32_SFLOAT_S8_UINT is two planes in one allocation, as the ZLS has it
+ * (g9p_ds_stencil_offset()): D32 first, S8 after it. A surface's view of one
+ * plane, unchanged for a surface that holds only that aspect.
+ */
+static struct surface
+ds_plane(const struct surface *s, bool depth)
+{
+   struct surface p = *s;
+
+   if (s->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
+      p.bpp = depth ? 4 : 1;
+      if (!depth && s->stencil_offset)
+         p.base += s->stencil_offset;
+      else if (!depth)
+         p.base += (size_t)(s->twiddled ? util_next_power_of_two(s->width) : s->stride) *
+                   (s->twiddled ? util_next_power_of_two(s->height) : s->height) * 4;
+   }
+   return p;
+}
+
 static void
 fill(const struct pvr_transfer_cmd *cmd, const struct surface *dst)
 {
@@ -184,6 +348,49 @@ fill(const struct pvr_transfer_cmd *cmd, const struct surface *dst)
                              { cmd->scissor.extent.width * dst->sx, cmd->scissor.extent.height * dst->sy } };
    const VkRect2D *r = &scaled;
    uint8_t packed[16] = { 0 };
+
+   /*
+    * Depth/stencil: the formats have no RGBA pack function (a NULL call, which
+    * crashed Chromium's GPU process on ANGLE's depth clears). The value is
+    * clear_color[0].f for depth and clear_color[1].ui for stencil; with
+    * DSMERGE only the aspect PICKD names is written. D32F_S8 is two planes
+    * (ds_plane()); packed formats keep the other aspect, the zs pack
+    * functions merge into the texel.
+    */
+   if (util_format_is_depth_or_stencil(dst->format)) {
+      const bool merge = cmd->flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE;
+      const bool do_depth = util_format_has_depth(util_format_description(dst->format)) &&
+                            (!merge || (cmd->flags & PVR_TRANSFER_CMD_FLAGS_PICKD));
+      const bool do_stencil = util_format_has_stencil(util_format_description(dst->format)) &&
+                              (!merge || !(cmd->flags & PVR_TRANSFER_CMD_FLAGS_PICKD));
+      const float z = CLAMP(cmd->clear_color[0].f, 0.0f, 1.0f);
+      const uint8_t s = cmd->clear_color[1].ui;
+
+      for (unsigned aspect = 0; aspect < 2; aspect++) {
+         const bool depth = aspect == 0;
+         struct surface p = *dst;
+
+         if (depth ? !do_depth : !do_stencil)
+            continue;
+         if (dst->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
+            p = ds_plane(dst, depth);
+            p.format = depth ? PIPE_FORMAT_Z32_FLOAT : PIPE_FORMAT_S8_UINT;
+         }
+         for (unsigned y = 0; y < r->extent.height; y++) {
+            uint8_t *row = p.base + row_offset(&p, r->offset.y + y);
+
+            for (unsigned x = 0; x < r->extent.width; x++) {
+               uint8_t *t = row + column_offset(&p, r->offset.x + x);
+
+               if (depth)
+                  util_format_pack_z_float(p.format, t, &z, 1);
+               else
+                  util_format_pack_s_8uint(p.format, t, &s, 1);
+            }
+         }
+      }
+      return;
+   }
 
    if (util_format_is_pure_integer(dst->format))
       util_format_pack_rgba(dst->format, packed, (const uint32_t[4]){ cmd->clear_color[0].ui,
@@ -212,26 +419,6 @@ fill(const struct pvr_transfer_cmd *cmd, const struct surface *dst)
    free(cols);
 }
 
-/*
- * D32_SFLOAT_S8_UINT is two planes in one allocation, as the ZLS has it
- * (g9p_ds_stencil_offset()): D32 first, S8 after it. A surface's view of one
- * plane, unchanged for a surface that holds only that aspect.
- */
-static struct surface
-ds_plane(const struct surface *s, bool depth)
-{
-   struct surface p = *s;
-
-   if (s->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
-      p.bpp = depth ? 4 : 1;
-      if (!depth && s->stencil_offset)
-         p.base += s->stencil_offset;
-      else if (!depth)
-         p.base += (size_t)(s->twiddled ? util_next_power_of_two(s->width) : s->stride) *
-                   (s->twiddled ? util_next_power_of_two(s->height) : s->height) * 4;
-   }
-   return p;
-}
 
 /* One aspect: the format pack functions have no depth/stencil conversions */
 static void copy_samples(const struct pvr_rect_mapping *m, const struct surface *src, const struct surface *dst);
@@ -259,6 +446,56 @@ copy_ds_aspect(const struct pvr_rect_mapping *m, const struct surface *src,
          memcpy(d + column_offset(&dp, m->dst_rect.offset.x + x),
                 s + column_offset(&sp, m->src_rect.offset.x + x), dp.bpp);
    }
+}
+
+/*
+ * copy() of a format into itself, unscaled and unflipped, from or to a
+ * twiddled surface: a block at a time, the blocks aligned to the source's
+ * contiguous squares when it is twiddled (reading the mapping is the slow
+ * part), else to the destination's. Chromium reads its frame back from a
+ * twiddled image every frame (vkCmdCopyImageToBuffer), a texel-sized
+ * uncached load per texel before. False when out of memory.
+ */
+static bool
+copy_blocks(const struct pvr_rect_mapping *m, const struct surface *src, const struct surface *dst)
+{
+   const unsigned w = m->dst_rect.extent.width, h = m->dst_rect.extent.height, bpp = dst->bpp;
+   const struct surface *t = src->twiddled ? src : dst;
+   const VkOffset2D origin = src->twiddled ? m->src_rect.offset : m->dst_rect.offset;
+   const unsigned side = twiddled_block_side(t, bpp);
+
+   if (!w || !h)
+      return true;
+
+   size_t *tables = malloc(sizeof(size_t) * 2 * (w + h));
+   /* the source span, the block, the destination's scatter */
+   uint8_t *bytes = malloc(3 * G9P_BLOCK_BYTES);
+
+   if (!tables || !bytes) {
+      free(bytes);
+      free(tables);
+      return false;
+   }
+
+   size_t *scols = tables, *dcols = tables + w, *srows = tables + 2 * w, *drows = srows + h;
+   uint8_t *block = bytes + G9P_BLOCK_BYTES, *wscratch = block + G9P_BLOCK_BYTES;
+
+   column_offsets(src, m->src_rect.offset.x, 1, w, scols);
+   row_offsets(src, m->src_rect.offset.y, 1, h, srows);
+   column_offsets(dst, m->dst_rect.offset.x, 1, w, dcols);
+   row_offsets(dst, m->dst_rect.offset.y, 1, h, drows);
+
+   for (unsigned y0 = 0, y1; y0 < h; y0 = y1) {
+      y1 = block_end(origin.y, y0, side, h);
+      for (unsigned x0 = 0, x1; x0 < w; x0 = x1) {
+         x1 = block_end(origin.x, x0, side, w);
+         read_block(src, srows, scols, x0, x1, y0, y1, bpp, bytes, block);
+         write_block(dst, drows, dcols, x0, x1, y0, y1, bpp, wscratch, block);
+      }
+   }
+   free(bytes);
+   free(tables);
+   return true;
 }
 
 static void
@@ -321,6 +558,10 @@ copy(const struct pvr_rect_mapping *m, const struct surface *src, const struct s
          }
       }
    }
+
+   if (same && sw == dw && sh == dh && !m->flip_x && !m->flip_y &&
+       (src->twiddled || dst->twiddled) && copy_blocks(m, src, dst))
+      return;
 
    /* each destination column's source and destination offsets */
    size_t *cols = malloc(2 * dw * sizeof(*cols));
@@ -561,6 +802,264 @@ ms_rect(const VkRect2D *r, const struct surface *s)
 }
 
 /*
+ * The average of four RGBA8/BGRA8 unorm samples (or RGBX8/BGRX8) as resolve() computes it, a
+ * byte at a time: resolve() unpacks with ubyte_to_float(), sums the samples in double, divides
+ * by 4 and packs with float_to_ubyte(). The integer (a + b + c + d + 2) >> 2 differs from that
+ * in the last bit for some channels (where the mean lands near a half), so the same operations
+ * are kept: q[] is the unpacked byte (from the format's own unpack), a double sum (exact for
+ * four floats, so in any order) / 4, and float_to_ubyte() inline. Its multiply-add
+ * (f * 255/256 + 32768) rounds differently fused or not, as the compiler chose for the format
+ * table (clang fuses it on aarch64), so unorm8_check() compares both with util_format on a set
+ * of samples once per format and uses the one that matches, or none.
+ */
+union g9p_fi {
+   float f;
+   uint32_t i;
+};
+
+static ALWAYS_INLINE uint8_t
+unorm8_pack(float f, bool fused)
+{
+   if (!(f > 0.0f))
+      return 0;
+   if (f >= 1.0f)
+      return 255;
+
+   union g9p_fi t;
+
+   if (fused) {
+      t.f = fmaf(f, 255.0f / 256.0f, 32768.0f);
+   } else {
+      const float scaled = f * (255.0f / 256.0f);
+
+      t.f = scaled + 32768.0f;
+   }
+   return (uint8_t)t.i;
+}
+
+/* A pixel's four samples (16 bytes, sample after sample) into one; X formats write 0 in byte 3 */
+static ALWAYS_INLINE void
+unorm8_resolve(const uint8_t *samples, uint8_t *out, const float *q, bool x, bool fused)
+{
+   for (unsigned c = 0; c < 4; c++) {
+      double sum = 0;
+
+      for (unsigned s = 0; s < 4; s++)
+         sum += q[samples[4 * s + c]];
+      out[c] = unorm8_pack((float)(sum / 4), fused);
+   }
+   if (x)
+      out[3] = 0;
+}
+
+enum unorm8_mode {
+   UNORM8_UNKNOWN,
+   UNORM8_FUSED,
+   UNORM8_SPLIT,
+   UNORM8_NONE,
+};
+
+/* unorm8_resolve() against resolve()'s arithmetic through util_format, on pseudo-random samples */
+static enum unorm8_mode
+unorm8_check(enum pipe_format format, const float *q, bool x)
+{
+   enum { N = 1024 };
+   uint8_t *samples = malloc(16 * N + 3 * 4 * N);
+   float *texels = malloc(sizeof(float) * 4 * 5 * N);
+   enum unorm8_mode mode = UNORM8_NONE;
+
+   if (samples && texels) {
+      uint8_t *want = samples + 16 * N, *fused = want + 4 * N, *split = fused + 4 * N;
+      float *sums = texels + 16 * N;
+      uint32_t r = 0x12345678;
+
+      for (unsigned i = 0; i < 16 * N; i++) {
+         r = r * 1664525u + 1013904223u;
+         samples[i] = r >> 24;
+      }
+      util_format_unpack_rgba(format, texels, samples, 4 * N);
+      for (unsigned p = 0; p < N; p++) {
+         for (unsigned c = 0; c < 4; c++) {
+            double sum = 0;
+
+            for (unsigned s = 0; s < 4; s++)
+               sum += texels[16 * p + 4 * s + c];
+            sums[4 * p + c] = sum / 4;
+         }
+         unorm8_resolve(samples + 16 * p, fused + 4 * p, q, x, true);
+         unorm8_resolve(samples + 16 * p, split + 4 * p, q, x, false);
+      }
+      util_format_pack_rgba(format, want, sums, N);
+      if (!memcmp(want, fused, 4 * N))
+         mode = UNORM8_FUSED;
+      else if (!memcmp(want, split, 4 * N))
+         mode = UNORM8_SPLIT;
+   }
+   free(texels);
+   free(samples);
+   return mode;
+}
+
+/*
+ * The mode of a resolve from format into dst_format, UNORM8_NONE unless they are the same
+ * 8-bit unorm RGBA/BGRA/RGBX/BGRX format whose float arithmetic unorm8_resolve() reproduces;
+ * q[] gets the unpacked bytes.
+ */
+static enum unorm8_mode
+unorm8_mode(enum pipe_format format, enum pipe_format dst_format, float *q, bool *x)
+{
+   static int modes[4];
+   unsigned i;
+
+   if (format != dst_format)
+      return UNORM8_NONE;
+   switch (format) {
+   case PIPE_FORMAT_R8G8B8A8_UNORM:
+      i = 0;
+      break;
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
+      i = 1;
+      break;
+   case PIPE_FORMAT_R8G8B8X8_UNORM:
+      i = 2;
+      break;
+   case PIPE_FORMAT_B8G8R8X8_UNORM:
+      i = 3;
+      break;
+   default:
+      return UNORM8_NONE;
+   }
+   *x = i >= 2;
+   for (unsigned b = 0; b < 256; b++) {
+      const uint8_t texel[4] = { b, b, b, b };
+      float rgba[4];
+
+      util_format_unpack_rgba(format, rgba, texel, 1);
+      q[b] = rgba[0];
+   }
+
+   int mode = p_atomic_read(&modes[i]);
+
+   if (mode == UNORM8_UNKNOWN) {
+      mode = unorm8_check(format, q, *x);
+      p_atomic_set(&modes[i], mode);
+   }
+   return mode;
+}
+
+/*
+ * resolve() of a twiddled four-sample surface, unscaled, a block at a time
+ * (other sample counts take resolve()'s loop).
+ * A pixel's samples are four consecutive texels there: x and y bit 0 are the
+ * index's lowest bits (y first), so sample s, at (2x + (s >> 1), 2y + (s & 1)),
+ * is the pixel's first texel + s. Blocks of pixels within the source's
+ * contiguous squares are copied out of the mapping in one piece; the samples
+ * of a row of pixels are unpacked, averaged and packed together, with
+ * resolve()'s arithmetic unchanged (the same functions, the same order of
+ * operations, a double sum), so the results are the same bits. False when the
+ * mapping is not one this handles.
+ */
+static bool
+resolve_blocks(const struct pvr_rect_mapping *m, const struct surface *src,
+               const struct surface *dst, bool first)
+{
+   const unsigned w = m->dst_rect.extent.width, h = m->dst_rect.extent.height;
+   const unsigned sbpp = src->bpp, dbpp = dst->bpp, pixel = 4 * sbpp;
+   const unsigned sx0 = m->src_rect.offset.x, sy0 = m->src_rect.offset.y;
+   const unsigned side = twiddled_block_side(src, sbpp), pside = side / 2;
+
+   if (!src->twiddled || src->samples != 4 || src->sx != 2 || src->sy != 2 ||
+       w != m->src_rect.extent.width || h != m->src_rect.extent.height ||
+       column_offset(src, 1) != 2 * sbpp || row_offset(src, 1) != sbpp || dbpp > pixel ||
+       side < 2)
+      return false;
+   if (!w || !h)
+      return true;
+
+   size_t *tables = malloc(sizeof(size_t) * 2 * (w + h));
+   /* source span, its rows' samples, the destination block, its scatter */
+   const size_t gather_bytes = (size_t)pside * pixel, out_bytes = (size_t)pside * pside * dbpp;
+   uint8_t *bytes = malloc(2 * G9P_BLOCK_BYTES + gather_bytes + out_bytes);
+   /* the samples' channels, the pixels' sums */
+   float *texels = malloc(sizeof(float) * 4 * 5 * pside);
+
+   if (!tables || !bytes || !texels) {
+      free(texels);
+      free(bytes);
+      free(tables);
+      return false;
+   }
+
+   size_t *scols = tables, *dcols = tables + w, *srows = tables + 2 * w, *drows = srows + h;
+   uint8_t *scratch = bytes, *wscratch = bytes + G9P_BLOCK_BYTES;
+   uint8_t *gather = wscratch + G9P_BLOCK_BYTES, *out = gather + gather_bytes;
+   float *sums = texels + 16 * pside;
+
+   float q[256];
+   bool xpad = false;
+   const enum unorm8_mode unorm8 =
+      first ? UNORM8_NONE : unorm8_mode(src->format, dst->format, q, &xpad);
+
+   column_offsets(src, 2 * sx0, 2, w, scols);
+   row_offsets(src, 2 * sy0, 2, h, srows);
+   column_offsets(dst, m->dst_rect.offset.x, 1, w, dcols);
+   row_offsets(dst, m->dst_rect.offset.y, 1, h, drows);
+
+   for (unsigned y0 = 0, y1; y0 < h; y0 = y1) {
+      y1 = block_end(sy0, y0, pside, h);
+      for (unsigned x0 = 0, x1; x0 < w; x0 = x1) {
+         x1 = block_end(sx0, x0, pside, w);
+
+         const unsigned n = x1 - x0;
+         const size_t lo = srows[y0] + scols[x0];
+         const size_t span = srows[y1 - 1] + scols[x1 - 1] + pixel - lo;
+         uint8_t *o = out;
+
+         assert(span <= G9P_BLOCK_BYTES);
+         memcpy(scratch, src->base + lo, span);
+         for (unsigned y = y0; y < y1; y++, o += (size_t)n * dbpp) {
+            const size_t row = srows[y] - lo;
+
+            if (first) {
+               /* sample 0 */
+               for (unsigned x = x0; x < x1; x++)
+                  copy_texel(o + (size_t)(x - x0) * dbpp, scratch + (row + scols[x]), dbpp);
+               continue;
+            }
+            if (unorm8 == UNORM8_FUSED) {
+               for (unsigned x = x0; x < x1; x++)
+                  unorm8_resolve(scratch + (row + scols[x]), o + (size_t)(x - x0) * 4, q, xpad, true);
+               continue;
+            }
+            if (unorm8 == UNORM8_SPLIT) {
+               for (unsigned x = x0; x < x1; x++)
+                  unorm8_resolve(scratch + (row + scols[x]), o + (size_t)(x - x0) * 4, q, xpad, false);
+               continue;
+            }
+            for (unsigned x = x0; x < x1; x++)
+               memcpy(gather + (size_t)(x - x0) * pixel, scratch + (row + scols[x]), pixel);
+            util_format_unpack_rgba(src->format, texels, gather, 4 * n);
+            for (unsigned x = 0; x < n; x++) {
+               for (unsigned c = 0; c < 4; c++) {
+                  double sum = 0;
+
+                  for (unsigned s = 0; s < 4; s++)
+                     sum += texels[16 * x + 4 * s + c];
+                  sums[4 * x + c] = sum / 4;
+               }
+            }
+            util_format_pack_rgba(dst->format, o, sums, n);
+         }
+         write_block(dst, drows, dcols, x0, x1, y0, y1, dbpp, wscratch, out);
+      }
+   }
+   free(texels);
+   free(bytes);
+   free(tables);
+   return true;
+}
+
+/*
  * Several samples into one: the average, or sample 0 for integers and depth/stencil. Nearest
  * for a scaled mapping, as a resolve has none in Vulkan.
  */
@@ -568,6 +1067,9 @@ static void
 resolve(const struct pvr_rect_mapping *m, const struct surface *src, const struct surface *dst)
 {
    const bool first = util_format_is_pure_integer(src->format) || util_format_is_depth_or_stencil(src->format);
+
+   if (resolve_blocks(m, src, dst, first))
+      return;
 
    for (unsigned y = 0; y < m->dst_rect.extent.height; y++) {
       const unsigned sy = m->src_rect.offset.y + y * m->src_rect.extent.height / m->dst_rect.extent.height;
@@ -1157,6 +1659,292 @@ PVR_PER_ARCH(g9p_meta_copy)(struct pvr_cmd_buffer *cmd_buffer, const VkCopyImage
    };
 
    return PVR_PER_ARCH(g9p_meta_blit)(cmd_buffer, &blit);
+}
+
+/*
+ * MSAA colour resolves drawn by the GPU. G9P has no PBE resolve: every resolve (a render
+ * pass's resolve attachments, vkCmdResolveImage) was a CPU transfer after the render,
+ * which waited for the GPU and read the four samples of every pixel through the uncached
+ * mapping. Chromium's WebGL canvases are 4x MSAA: a 1024x1024 canvas resolved on the CPU
+ * every frame held the field and blob demos at 3-6 fps with a core busy.
+ *
+ * Four samples are stored as a twiddled surface of twice the width and height, pixel
+ * (x, y)'s samples its 2x2 block at (2x, 2y): sample s at (2x + (s >> 1), 2y + (s & 1)),
+ * the index in Morton order with y in bit 0 (surface_init(), resolve(), g9p_compile.c's
+ * txf_ms lowering, iOS msaa4-store). A one-sample image of that size over the same memory
+ * (pvr_image_g9p_alias_samples()) is an ordinary texture, and a linear blit of its
+ * (2x0, 2y0, 2w, 2h) rectangle into the destination's (x0, y0, w, h) samples each
+ * destination pixel at the centre of its 2x2 block, (2x + 1, 2y + 1) in source texels:
+ * the bilinear tap weighs the four samples 1/4 each, their average, as resolve() takes.
+ * vk_meta's blit computes that centre as gl_FragCoord * 1/W + offset in normalized
+ * coordinates, a few 1e-4 texels off at most at 4096 texels, far under the sampler's
+ * sub-texel steps.
+ *
+ * sRGB: the views have the format of the resolve (the render pass's view format, as the
+ * CPU path swaps in), so the sampler decodes each sample to linear before it filters
+ * (the order Vulkan requires of sRGB filtering) and the render target encodes the
+ * average: the average in linear space, as resolve() does through util_format's unpack
+ * and pack. Integer formats stay on the CPU (sample 0 there: a nearest tap at a block
+ * centre lands on a texel edge, any of the four samples), as do depth/stencil, other
+ * sample counts, formats the sampler cannot filter, sizes over the 2D limit at twice the
+ * size, and what g9p_meta_blit() leaves on the CPU (destinations under 4x4, arrays).
+ * G9P_CPU_RESOLVE=1: every resolve on the CPU, as before. G9P_NO_GPU_BLIT: the same.
+ *
+ * The blit records a render into the command buffer after the one that stored the
+ * samples: fragment jobs run in order on G9P (CmdPipelineBarrier2() needs no barrier
+ * between them either), so the resolve reads what the render stored without a CPU wait.
+ */
+static bool
+g9p_cpu_resolve_forced(void)
+{
+   static int forced = -1;
+
+   if (forced < 0) {
+      const char *v = getenv("G9P_CPU_RESOLVE");
+
+      forced = v && *v && strcmp(v, "0") != 0;
+   }
+   return forced;
+}
+
+bool
+PVR_PER_ARCH(g9p_meta_resolve)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_image *src,
+                               VkFormat src_format, VkImageLayout src_layout,
+                               struct pvr_image *dst, VkFormat dst_format,
+                               VkImageLayout dst_layout, const VkImageResolve2 *region,
+                               bool check_only)
+{
+   struct pvr_device *device = cmd_buffer->device;
+   const uint32_t max_dim = device->pdevice->vk.properties.maxImageDimension2D;
+   const enum pipe_format pformat = vk_format_to_pipe_format(src_format);
+   const VkImageSubresourceLayers *ss = &region->srcSubresource, *ds = &region->dstSubresource;
+   VkFormatProperties3 props3 = { .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 };
+   VkFormatProperties2 props = { .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = &props3 };
+
+   if (!device->meta_ready || g9p_cpu_resolve_forced() || getenv("G9P_NO_GPU_BLIT"))
+      return false;
+   if (src->vk.image_type != VK_IMAGE_TYPE_2D || src->vk.samples != VK_SAMPLE_COUNT_4_BIT ||
+       src->vk.mip_levels != 1 || src->memlayout != PVR_MEMLAYOUT_TWIDDLED ||
+       src->plane_count != 1 || dst->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       src_format != dst_format || pformat == PIPE_FORMAT_NONE ||
+       util_format_is_pure_integer(pformat) || util_format_is_depth_or_stencil(pformat) ||
+       util_format_is_compressed(pformat) || util_format_is_yuv(pformat) ||
+       vk_format_get_plane_count(src_format) != 1 ||
+       vk_format_get_blocksize(src_format) != vk_format_get_blocksize(src->vk.format))
+      return false;
+   if (ss->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || ds->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+       ss->mipLevel != 0 || vk_image_subresource_layer_count(&src->vk, ss) != 1 ||
+       vk_image_subresource_layer_count(&dst->vk, ds) != 1 || region->extent.depth > 1 ||
+       region->srcOffset.z != 0 || region->dstOffset.z != 0)
+      return false;
+   /* g9p_meta_blit()'s smallest destination; the CPU does those in microseconds */
+   if (region->extent.width < 4 || region->extent.height < 4 ||
+       region->srcOffset.x < 0 || region->srcOffset.y < 0 ||
+       region->srcOffset.x + region->extent.width > src->vk.extent.width ||
+       region->srcOffset.y + region->extent.height > src->vk.extent.height)
+      return false;
+   if (2 * src->vk.extent.width > max_dim || 2 * src->vk.extent.height > max_dim)
+      return false;
+   /* one bilinear tap per pixel: the format must filter */
+   device->pdevice->vk.dispatch_table.GetPhysicalDeviceFormatProperties2(
+      vk_physical_device_to_handle(&device->pdevice->vk), src_format, &props);
+   if (!(props3.optimalTilingFeatures & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
+      return false;
+
+   /* the destination in the resolve's format (a render pass view's), as the CPU path */
+   const VkFormat dst_image_format = dst->vk.format;
+   bool ok;
+
+   if (vk_format_get_blocksize(dst_format) != vk_format_get_blocksize(dst_image_format))
+      return false;
+   /* (swapped only when they differ: another thread may be recording with the image) */
+   if (dst_format != dst_image_format)
+      dst->vk.format = dst_format;
+   ok = g9p_meta_image_ok(device, dst, dst_format, true);
+   if (dst_format != dst_image_format)
+      dst->vk.format = dst_image_format;
+   if (!ok || check_only)
+      return ok;
+
+   const VkImageCreateInfo alias_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = src_format,
+      .extent = { 2 * src->vk.extent.width, 2 * src->vk.extent.height, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   };
+   VkImage alias_handle;
+
+   /* destroyed with the command buffer's other meta objects, when it is reset or freed */
+   if (vk_meta_create_image(&cmd_buffer->vk, &device->meta, &alias_info, &alias_handle) != VK_SUCCESS)
+      return false;
+   if (!pvr_image_g9p_alias_samples(pvr_image_from_handle(alias_handle), src, ss->baseArrayLayer)) {
+      mesa_logw_once("G9P: MSAA resolve alias layout mismatch (%s %ux%u), CPU resolve",
+                     vk_Format_to_str(src_format), src->vk.extent.width, src->vk.extent.height);
+      return false;
+   }
+
+   const VkImageBlit2 blit_region = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+      .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .srcOffsets = { { 2 * region->srcOffset.x, 2 * region->srcOffset.y, 0 },
+                      { 2 * (region->srcOffset.x + (int32_t)region->extent.width),
+                        2 * (region->srcOffset.y + (int32_t)region->extent.height), 1 } },
+      .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, ds->mipLevel, ds->baseArrayLayer, 1 },
+      .dstOffsets = { { region->dstOffset.x, region->dstOffset.y, 0 },
+                      { region->dstOffset.x + (int32_t)region->extent.width,
+                        region->dstOffset.y + (int32_t)region->extent.height, 1 } },
+   };
+   const VkBlitImageInfo2 blit = {
+      .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
+      .srcImage = alias_handle,
+      .srcImageLayout = src_layout,
+      .dstImage = pvr_image_to_handle(dst),
+      .dstImageLayout = dst_layout,
+      .regionCount = 1,
+      .pRegions = &blit_region,
+      .filter = VK_FILTER_LINEAR,
+   };
+
+   if (dst_format != dst_image_format)
+      dst->vk.format = dst_format;
+   ok = PVR_PER_ARCH(g9p_meta_blit)(cmd_buffer, &blit);
+   if (dst_format != dst_image_format)
+      dst->vk.format = dst_image_format;
+   if (ok && getenv("G9P_RESOLVE_LOG"))
+      fprintf(stderr, "g9p: GPU resolve %s %ux%u at %d,%d -> %d,%d\n", vk_Format_to_str(src_format),
+              region->extent.width, region->extent.height, region->srcOffset.x, region->srcOffset.y,
+              region->dstOffset.x, region->dstOffset.y);
+   return ok;
+}
+
+/*
+ * Image to buffer copies drawn by the GPU, opt in with G9P_GPU_READBACK=1 (off by
+ * default until measured on the device). Chromium with --disable-vulkan-surface reads
+ * every composited frame back with vkCmdCopyImageToBuffer (Skia's readPixels) and the
+ * CPU path runs it at submit: vkQueueSubmit waits there for all the GPU work before it
+ * and then copies the whole frame from one write-combined mapping to another, before
+ * Skia's own memcpy reads it a second time. Here the copy is a render into a linear image
+ * over the buffer's memory (pvr_image_g9p_alias_buffer()): vk_meta's nearest 1:1 blit,
+ * recorded after the render that drew the source, as fragment jobs run in order (as
+ * g9p_meta_resolve()), and the submit does not wait.
+ *
+ * Only what is exact and needs no masking: 8-bit UNORM RGBA/BGRA (no sRGB round trip),
+ * colour, level 0 of a single-layer 2D image the GPU samples, packed rows whose pitch the
+ * PBE can take (the width a multiple of 16 texels: 64-byte units), the copy's rectangle
+ * the whole render target (so no texel outside the region is stored), at least 4x4, and a
+ * page-aligned destination (the PBE's base alignment is not known, page alignment is what
+ * Skia's buffers have). The rest stays on the CPU, region by region.
+ */
+static bool
+g9p_gpu_readback_enabled(void)
+{
+   static int enabled = -1;
+
+   if (enabled < 0) {
+      const char *v = getenv("G9P_GPU_READBACK");
+
+      enabled = v && *v && strcmp(v, "0") != 0;
+   }
+   return enabled;
+}
+
+bool
+PVR_PER_ARCH(g9p_meta_readback)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_image *src,
+                                VkImageLayout src_layout, struct pvr_buffer *dst,
+                                const VkBufferImageCopy2 *region)
+{
+   struct pvr_device *device = cmd_buffer->device;
+   const VkImageSubresourceLayers *ss = &region->imageSubresource;
+   const VkFormat format = src->vk.format;
+
+   if (!g9p_gpu_readback_enabled() || !device->meta_ready)
+      return false;
+   if (format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_B8G8R8A8_UNORM)
+      return false;
+   if (!g9p_meta_image_ok(device, src, format, false) || src->plane_count != 1)
+      return false;
+   if (ss->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || ss->mipLevel != 0 ||
+       ss->baseArrayLayer != 0 || vk_image_subresource_layer_count(&src->vk, ss) != 1 ||
+       region->imageOffset.z != 0 || region->imageExtent.depth != 1)
+      return false;
+
+   const uint32_t w = region->imageExtent.width, h = region->imageExtent.height;
+
+   if (w < 4 || h < 4 || w % 16 != 0 || region->imageOffset.x < 0 || region->imageOffset.y < 0 ||
+       region->imageOffset.x + w > src->vk.extent.width ||
+       region->imageOffset.y + h > src->vk.extent.height)
+      return false;
+   /* packed rows: the render target is exactly the region */
+   if ((region->bufferRowLength && region->bufferRowLength != w) ||
+       (region->bufferImageHeight && region->bufferImageHeight != h))
+      return false;
+   if (!dst->dev_addr.addr || region->bufferOffset >= dst->vk.size)
+      return false;
+
+   const pvr_dev_addr_t addr = PVR_DEV_ADDR_OFFSET(dst->dev_addr, region->bufferOffset);
+
+   if (addr.addr % 4096 != 0)
+      return false;
+
+   const VkImageCreateInfo alias_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = format,
+      .extent = { w, h, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_LINEAR,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   };
+   VkImage alias_handle;
+
+   /* destroyed with the command buffer's other meta objects, when it is reset or freed */
+   if (vk_meta_create_image(&cmd_buffer->vk, &device->meta, &alias_info, &alias_handle) != VK_SUCCESS)
+      return false;
+
+   struct pvr_image *alias = pvr_image_from_handle(alias_handle);
+
+   if (!pvr_image_g9p_alias_buffer(alias, addr, dst->vk.size - region->bufferOffset) ||
+       !g9p_meta_image_ok(device, alias, format, true))
+      return false;
+
+   const VkImageBlit2 blit_region = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+      .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .srcOffsets = { { region->imageOffset.x, region->imageOffset.y, 0 },
+                      { region->imageOffset.x + (int32_t)w, region->imageOffset.y + (int32_t)h, 1 } },
+      .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .dstOffsets = { { 0, 0, 0 }, { (int32_t)w, (int32_t)h, 1 } },
+   };
+   const VkBlitImageInfo2 blit = {
+      .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
+      .srcImage = pvr_image_to_handle(src),
+      .srcImageLayout = src_layout,
+      .dstImage = alias_handle,
+      .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .regionCount = 1,
+      .pRegions = &blit_region,
+      .filter = VK_FILTER_NEAREST,
+   };
+
+   if (!PVR_PER_ARCH(g9p_meta_blit)(cmd_buffer, &blit))
+      return false;
+   /* written by the GPU from now on, as a storage buffer's (vertex realignment waits) */
+   dst->g9p_gpu_written = true;
+   if (getenv("G9P_RESOLVE_LOG"))
+      fprintf(stderr, "g9p: GPU readback %s %ux%u at %d,%d -> +%" PRIu64 "\n", vk_Format_to_str(format),
+              w, h, region->imageOffset.x, region->imageOffset.y, (uint64_t)region->bufferOffset);
+   return true;
 }
 
 /*

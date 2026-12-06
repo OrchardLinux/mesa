@@ -95,9 +95,29 @@
 #define G5P_UPLOAD_BLOCK_SIZE (64u * 1024u)
 #define G5P_UPLOAD_MAX (4u * 1024u) /* larger uploads keep the device suballocator */
 
+/* G9P: larger blocks, kept across resets (pvr_cmd_buffer.h g9p_blocks) */
+#define G9P_UPLOAD_BLOCK_SIZE (256u * 1024u)
+#define G9P_UPLOAD_SPARE_MAX 32u /* blocks per heap a reset command buffer keeps (8 MiB) */
+
+static bool g9p_upload_blocks_on(const struct pvr_device *device)
+{
+   return PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p);
+}
+
+/* G9P_TIME: draw recording time per command buffer; read once, as the
+ * clock is read around every draw only with it */
+static bool g9p_timing(void)
+{
+   static int on = -1;
+
+   if (on < 0)
+      on = getenv("G9P_TIME") != NULL;
+   return on;
+}
+
 static bool g5p_upload_blocks_on(const struct pvr_device *device)
 {
-   return PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p);
+   return PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p) || g9p_upload_blocks_on(device);
 }
 
 /* A view into this command buffer's block for heap idx (0 general, 1 PDS).
@@ -125,10 +145,30 @@ static VkResult g5p_upload_alloc(struct pvr_cmd_buffer *cmd_buffer, unsigned idx
          idx ? pvr_cmd_suballocator(device, &device->suballoc_pds)
              : pvr_cmd_suballocator(device, &device->suballoc_general);
       struct pvr_suballoc_bo *block;
-      VkResult result = pvr_bo_suballoc(allocator, G5P_UPLOAD_BLOCK_SIZE, line, false, &block);
-      if (result != VK_SUCCESS)
-         return result;
-      list_add(&block->link, &cmd_buffer->bo_list);
+
+      if (g9p_upload_blocks_on(device)) {
+         /*
+          * A block of an earlier recording of this command buffer first: the
+          * GPU is done with it (the command buffer was reset). Each pvr_bo_suballoc()
+          * of a fresh block is a new BO (G9P_UPLOAD_BLOCK_SIZE is the
+          * allocator's whole cacheable size), mapped and faulted in.
+          */
+         if (!list_is_empty(&cmd_buffer->g9p_spare_blocks[idx])) {
+            block = list_first_entry(&cmd_buffer->g9p_spare_blocks[idx], struct pvr_suballoc_bo, link);
+            list_del(&block->link);
+            cmd_buffer->g9p_spare_count[idx]--;
+         } else {
+            VkResult result = pvr_bo_suballoc(allocator, G9P_UPLOAD_BLOCK_SIZE, line, false, &block);
+            if (result != VK_SUCCESS)
+               return result;
+         }
+         list_addtail(&block->link, &cmd_buffer->g9p_blocks[idx]);
+      } else {
+         VkResult result = pvr_bo_suballoc(allocator, G5P_UPLOAD_BLOCK_SIZE, line, false, &block);
+         if (result != VK_SUCCESS)
+            return result;
+         list_add(&block->link, &cmd_buffer->bo_list);
+      }
       cmd_buffer->g5p_upload[idx].block = block;
       cmd_buffer->g5p_upload[idx].used = 0;
       offset = 0;
@@ -222,15 +262,18 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
          util_dynarray_fini(&sub_cmd->gfx.g9p_realigns);
          util_dynarray_fini(&sub_cmd->gfx.g9p_indirects);
          util_dynarray_fini(&sub_cmd->gfx.g9p_fills);
+         util_dynarray_fini(&sub_cmd->gfx.g9p_timestamps);
          util_dynarray_fini(&sub_cmd->gfx.g9p_view_kicks);
          util_dynarray_fini(&sub_cmd->gfx.g9p_group_ppps);
          util_dynarray_foreach (&sub_cmd->gfx.g9p_view_bos, struct pvr_bo *, bo)
-            pvr_bo_free(cmd_buffer->device, *bo);
+            pvr_bo_cache_free(cmd_buffer->device, *bo);
          util_dynarray_fini(&sub_cmd->gfx.g9p_view_bos);
          util_dynarray_fini(&sub_cmd->gfx.unbound_deferred_clears);
          pvr_cmd_buffer_retire_csb(cmd_buffer, &sub_cmd->gfx.control_stream);
-         pvr_bo_free(cmd_buffer->device, sub_cmd->gfx.terminate_ctrl_stream);
-         pvr_bo_free(cmd_buffer->device, sub_cmd->gfx.multiview_ctrl_stream);
+         pvr_bo_cache_free(cmd_buffer->device,
+                           sub_cmd->gfx.terminate_ctrl_stream);
+         pvr_bo_cache_free(cmd_buffer->device,
+                           sub_cmd->gfx.multiview_ctrl_stream);
          pvr_bo_suballoc_free(sub_cmd->gfx.depth_bias_bo);
          pvr_bo_suballoc_free(sub_cmd->gfx.scissor_bo);
          if (sub_cmd->is_dynamic_render && !secondary_cont) {
@@ -305,6 +348,18 @@ static void pvr_cmd_buffer_free_resources(struct pvr_cmd_buffer *cmd_buffer)
    memset(cmd_buffer->g5p_retire, 0, sizeof(cmd_buffer->g5p_retire));
 
    memset(cmd_buffer->g5p_upload, 0, sizeof(cmd_buffer->g5p_upload));
+   /* G9P: this recording's blocks wait for the next one (up to G9P_UPLOAD_SPARE_MAX) */
+   for (unsigned idx = 0; idx < ARRAY_SIZE(cmd_buffer->g9p_blocks); idx++) {
+      list_for_each_entry_safe (struct pvr_suballoc_bo, block, &cmd_buffer->g9p_blocks[idx], link) {
+         list_del(&block->link);
+         if (cmd_buffer->g9p_spare_count[idx] < G9P_UPLOAD_SPARE_MAX) {
+            list_addtail(&block->link, &cmd_buffer->g9p_spare_blocks[idx]);
+            cmd_buffer->g9p_spare_count[idx]++;
+         } else {
+            pvr_bo_suballoc_free(block);
+         }
+      }
+   }
    if (cmd_buffer->g5p_views) {
       linear_free_context(cmd_buffer->g5p_views);
       cmd_buffer->g5p_views = NULL;
@@ -356,6 +411,13 @@ static void pvr_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
    pvr_cmd_buffer_utrace_fini(cmd_buffer);
 
    pvr_cmd_buffer_free_resources(cmd_buffer);
+   for (unsigned idx = 0; idx < ARRAY_SIZE(cmd_buffer->g9p_spare_blocks); idx++) {
+      list_for_each_entry_safe (struct pvr_suballoc_bo, block, &cmd_buffer->g9p_spare_blocks[idx], link) {
+         list_del(&block->link);
+         pvr_bo_suballoc_free(block);
+      }
+      cmd_buffer->g9p_spare_count[idx] = 0;
+   }
    vk_command_buffer_finish(&cmd_buffer->vk);
    vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer);
 }
@@ -400,6 +462,11 @@ static VkResult pvr_cmd_buffer_create(struct pvr_device *device,
    list_inithead(&cmd_buffer->deferred_clears);
    list_inithead(&cmd_buffer->sub_cmds);
    list_inithead(&cmd_buffer->bo_list);
+   for (unsigned idx = 0; idx < ARRAY_SIZE(cmd_buffer->g9p_blocks); idx++) {
+      list_inithead(&cmd_buffer->g9p_blocks[idx]);
+      list_inithead(&cmd_buffer->g9p_spare_blocks[idx]);
+      cmd_buffer->g9p_spare_count[idx] = 0;
+   }
 
    *pCommandBuffer = pvr_cmd_buffer_to_handle(cmd_buffer);
 
@@ -644,6 +711,42 @@ pvr_arch_cmd_buffer_upload_pds(struct pvr_cmd_buffer *const cmd_buffer,
 {
    struct pvr_device *const device = cmd_buffer->device;
    VkResult result;
+
+   /*
+    * G9P: a program with code too, laid out as pvr_gpu_upload_pds() does
+    * (code after the data at code_alignment, every other byte zero)
+    */
+   if (g9p_upload_blocks_on(device) && code && code_size_dwords && data && data_size_dwords &&
+       util_is_power_of_two_nonzero(data_alignment) && util_is_power_of_two_nonzero(code_alignment)) {
+      const uint32_t data_size = PVR_DW_TO_BYTES(data_size_dwords);
+      const uint32_t code_size = PVR_DW_TO_BYTES(code_size_dwords);
+      const uint32_t data_aligned = ALIGN_POT(data_size, data_alignment);
+      const uint32_t code_aligned = ALIGN_POT(code_size, code_alignment);
+      const uint32_t code_offset = ALIGN_POT(data_aligned, code_alignment);
+      const uint32_t align = MAX2((uint32_t)min_alignment, data_alignment);
+      const uint32_t line = pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
+      struct pvr_suballoc_bo *view;
+      /* the block's views start on an SLC line: code_alignment beyond it is not kept */
+      VkResult r = code_alignment <= line
+                      ? g5p_upload_alloc(cmd_buffer, 1, code_offset + code_aligned, align, &view)
+                      : VK_NOT_READY;
+      if (r == VK_SUCCESS) {
+         uint8_t *map = pvr_bo_suballoc_get_map_addr(view);
+         memcpy(map, data, data_size);
+         memset(map + data_size, 0, code_offset - data_size);
+         memcpy(map + code_offset, code, code_size);
+         memset(map + code_offset + code_size, 0, view->size - code_offset - code_size);
+         pds_upload_out->pvr_bo = view;
+         pds_upload_out->data_offset = view->dev_addr.addr - device->heaps.pds_heap->base_addr.addr;
+         pds_upload_out->data_size = data_aligned / 4;
+         pds_upload_out->code_offset =
+            view->dev_addr.addr + code_offset - device->heaps.pds_heap->base_addr.addr;
+         pds_upload_out->code_size = code_aligned / 4;
+         return VK_SUCCESS;
+      }
+      if (r != VK_NOT_READY)
+         return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, r);
+   }
 
    if (g5p_upload_blocks_on(device) && !code && data && data_size_dwords) {
       const uint32_t data_size = PVR_DW_TO_BYTES(data_size_dwords);
@@ -3577,6 +3680,7 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
       sub_cmd->gfx.g9p_realigns = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.g9p_indirects = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.g9p_fills = UTIL_DYNARRAY_INIT;
+      sub_cmd->gfx.g9p_timestamps = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.g9p_view_kicks = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.g9p_group_ppps = UTIL_DYNARRAY_INIT;
       memset(sub_cmd->gfx.g9p_group_stream, 0, sizeof(sub_cmd->gfx.g9p_group_stream));
@@ -4727,9 +4831,79 @@ pvr_resolve_image_copy_region_init(const struct pvr_image_view *const src_view,
 }
 /* clang-format on */
 
+/*
+ * G9P: resolve attachments drawn by the GPU (pvr_arch_g9p_transfer.c, g9p_meta_resolve()).
+ * vk_meta's blit begins a dynamic render of its own, which takes over the render pass
+ * state: pvr_resolve_unemitted_resolve_attachments() lists them, and the end of the render
+ * pass or dynamic render draws them once its own state is torn down (pvr_end_rendering_now(),
+ * CmdEndRenderPass2()). Between two renders of a pass (CmdNextSubpass2()) they stay on the
+ * CPU. The source view's format is the resolve's on both sides, as for the CPU path below.
+ */
+struct g9p_gpu_resolves {
+   uint32_t count;
+   struct {
+      struct pvr_image_view *src, *dst;
+      VkImageResolve2 region;
+   } r[8];
+};
+
+static VkResult
+g9p_cpu_resolve_attachment(struct pvr_cmd_buffer *cmd_buffer, struct pvr_image_view *src_view,
+                           struct pvr_image_view *dst_view, const VkImageCopy2 *region)
+{
+   const VkFormat src_format = src_view->vk.image->format;
+   const VkFormat dst_format = dst_view->vk.image->format;
+   VkResult result;
+
+   src_view->vk.image->format = src_view->vk.format;
+   dst_view->vk.image->format = dst_view->vk.format;
+   result = pvr_copy_or_resolve_color_image_region(cmd_buffer,
+                                                   vk_to_pvr_image(src_view->vk.image),
+                                                   vk_to_pvr_image(dst_view->vk.image),
+                                                   region);
+   src_view->vk.image->format = src_format;
+   dst_view->vk.image->format = dst_format;
+   if (result == VK_SUCCESS)
+      cmd_buffer->state.current_sub_cmd->transfer.serialize_with_frag = true;
+   return result;
+}
+
+static void
+g9p_run_gpu_resolves(struct pvr_cmd_buffer *cmd_buffer, const struct g9p_gpu_resolves *gpu)
+{
+   for (uint32_t i = 0; i < gpu->count; i++) {
+      struct pvr_image_view *src_view = gpu->r[i].src, *dst_view = gpu->r[i].dst;
+      const VkImageResolve2 *r = &gpu->r[i].region;
+
+      if (PVR_PER_ARCH(g9p_meta_resolve)(cmd_buffer,
+                                         container_of(src_view->vk.image, struct pvr_image, vk),
+                                         src_view->vk.format, VK_IMAGE_LAYOUT_GENERAL,
+                                         container_of(dst_view->vk.image, struct pvr_image, vk),
+                                         dst_view->vk.format, VK_IMAGE_LAYOUT_GENERAL, r, false))
+         continue;
+
+      /* not expected after the check (out of memory): on the CPU as before */
+      const VkImageCopy2 region = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+         .srcSubresource = r->srcSubresource,
+         .srcOffset = r->srcOffset,
+         .dstSubresource = r->dstSubresource,
+         .dstOffset = r->dstOffset,
+         .extent = r->extent,
+      };
+      VkResult result = g9p_cpu_resolve_attachment(cmd_buffer, src_view, dst_view, &region);
+
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd_buffer->vk, result);
+         return;
+      }
+   }
+}
+
 static VkResult
 pvr_resolve_unemitted_resolve_attachments(struct pvr_cmd_buffer *cmd_buffer,
-                                          struct pvr_render_pass_info *info)
+                                          struct pvr_render_pass_info *info,
+                                          struct g9p_gpu_resolves *gpu)
 {
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    const struct pvr_renderpass_hwsetup_render *hw_render =
@@ -4759,6 +4933,31 @@ pvr_resolve_unemitted_resolve_attachments(struct pvr_cmd_buffer *cmd_buffer,
       pvr_resolve_image_copy_region_init(src_view, dst_view, info, &region);
       region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
       region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+
+      if (gpu && gpu->count < ARRAY_SIZE(gpu->r) &&
+          PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
+         const VkImageResolve2 r = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_RESOLVE_2,
+            .srcSubresource = region.srcSubresource,
+            .srcOffset = region.srcOffset,
+            .dstSubresource = region.dstSubresource,
+            .dstOffset = region.dstOffset,
+            .extent = region.extent,
+         };
+
+         if (PVR_PER_ARCH(g9p_meta_resolve)(cmd_buffer,
+                                            container_of(src_view->vk.image, struct pvr_image, vk),
+                                            src_view->vk.format, VK_IMAGE_LAYOUT_GENERAL,
+                                            container_of(dst_view->vk.image, struct pvr_image, vk),
+                                            dst_view->vk.format, VK_IMAGE_LAYOUT_GENERAL, &r,
+                                            true)) {
+            gpu->r[gpu->count].src = src_view;
+            gpu->r[gpu->count].dst = dst_view;
+            gpu->r[gpu->count].region = r;
+            gpu->count++;
+            continue;
+         }
+      }
 
       /* TODO: if ERN_46863 is supported, Depth and stencil are sampled
        * separately from images with combined depth+stencil. Add logic here to
@@ -4905,7 +5104,8 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
    assert(cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY);
 
    /* G5P: the pass's EXTERNAL -> subpass dependencies, before it begins (pvr_render_pass::ext_begin) */
-   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g5p) && pass->ext_begin) {
+   if ((PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g5p) ||
+        PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) && pass->ext_begin) {
       const VkDependencyInfo ext = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1,
                                      .pMemoryBarriers = &pass->ext_begin_barrier };
       PVR_PER_ARCH(CmdPipelineBarrier2)(commandBuffer, &ext);
@@ -5052,7 +5252,7 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
    dr_info->color_attachment_count = pRenderingInfo->colorAttachmentCount;
 
    /*
-    * G9P: an end of tile stores at most four surfaces (G9P_MAX_TARGETS, the image state
+    * G9P: an end of tile stores at most four surfaces (G9P_MAX_HW_TARGETS, the image state
     * blocks its emits reach). Targets and resolves past that: the resolves by transfer,
     * after the render.
     */
@@ -5067,7 +5267,7 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
          if (a->imageView != VK_NULL_HANDLE)
             surfaces += 1 + (a->resolveMode && a->resolveImageView != VK_NULL_HANDLE);
       }
-      g9p_transfer_resolves = surfaces > G9P_MAX_TARGETS;
+      g9p_transfer_resolves = surfaces > G9P_MAX_HW_TARGETS;
    }
 
    if (dr_info->color_attachment_count) {
@@ -5780,7 +5980,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          const VkRenderingAttachmentInfo *a = pRenderingInfo->pDepthAttachment;
          VK_FROM_HANDLE(pvr_image_view, iv, a->imageView);
 
-         fprintf(stderr, " depth x%u load %d store %d resolve %d", iv->vk.image->samples,
+         fprintf(stderr, " depth fmt %d x%u load %d store %d resolve %d", iv->vk.format, iv->vk.image->samples,
                  a->loadOp, a->storeOp, a->resolveMode);
       }
       fprintf(stderr, "\n");
@@ -5950,7 +6150,10 @@ err_destroy_dynamic_render_info:
 
 static VkResult
 pvr_resolve_unemitted_resolve_attachments(struct pvr_cmd_buffer *cmd_buffer,
-                                          struct pvr_render_pass_info *info);
+                                          struct pvr_render_pass_info *info,
+                                          struct g9p_gpu_resolves *gpu);
+static void g9p_run_gpu_resolves(struct pvr_cmd_buffer *cmd_buffer,
+                                 const struct g9p_gpu_resolves *gpu);
 
 static void pvr_end_rendering_now(struct pvr_cmd_buffer *cmd_buffer);
 
@@ -6216,6 +6419,7 @@ void PVR_PER_ARCH(CmdEndRendering)(VkCommandBuffer commandBuffer)
 static void pvr_end_rendering_now(struct pvr_cmd_buffer *cmd_buffer)
 {
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct g9p_gpu_resolves gpu = { 0 };
    VkResult result;
 
    state->g9p_merge.continued = false;
@@ -6226,7 +6430,8 @@ static void pvr_end_rendering_now(struct pvr_cmd_buffer *cmd_buffer)
    }
 
    result = pvr_resolve_unemitted_resolve_attachments(cmd_buffer,
-                                                      &state->render_pass_info);
+                                                      &state->render_pass_info,
+                                                      &gpu);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd_buffer->vk, result);
       goto exit_teardown_render;
@@ -6236,6 +6441,9 @@ exit_teardown_render:
    state->render_pass_info.dynamic_render = false;
    pvr_cmd_buffer_clear_values_free(cmd_buffer);
    pvr_cmd_buffer_attachments_free(cmd_buffer);
+   /* G9P: the resolves drawn by the GPU, renders of their own (g9p_gpu_resolves) */
+   if (result == VK_SUCCESS && gpu.count)
+      g9p_run_gpu_resolves(cmd_buffer, &gpu);
 }
 
 static void pvr_cmd_buffer_state_from_dynamic_inheritance(
@@ -7817,6 +8025,21 @@ static void pvr_cmd_dispatch(
    VkResult result;
 
    PVR_TRACE_BEGIN_COMPUTE(cmd_buffer);
+
+   /*
+    * G9P: an indirect dispatch's group counts are read on the CPU when its job is
+    * submitted, so it starts a job of its own: what wrote them (Dawn's validation
+    * dispatch, a culling pass) has then finished
+    */
+   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p) &&
+       indirect_addr.addr && state->current_sub_cmd &&
+       state->current_sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE) {
+      result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
+      if (result != VK_SUCCESS) {
+         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+         return;
+      }
+   }
 
    pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_COMPUTE);
 
@@ -10467,10 +10690,11 @@ void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
       result = pvr_flush_push_descriptors(cmd_buffer, &state->gfx_desc_state);
       if (result == VK_SUCCESS)
       {
-         const int64_t g9p_t0 = os_time_get_nano();
+         const int64_t g9p_t0 = g9p_timing() ? os_time_get_nano() : 0;
 
          result = pvr_arch_g9p_cmd_draw(cmd_buffer, &draw);
-         cmd_buffer->g9p_draw_ns += os_time_get_nano() - g9p_t0;
+         if (g9p_t0)
+            cmd_buffer->g9p_draw_ns += os_time_get_nano() - g9p_t0;
          cmd_buffer->g9p_draw_count++;
       }
       if (result != VK_SUCCESS)
@@ -10568,10 +10792,11 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
       result = pvr_flush_push_descriptors(cmd_buffer, &state->gfx_desc_state);
       if (result == VK_SUCCESS)
       {
-         const int64_t g9p_t0 = os_time_get_nano();
+         const int64_t g9p_t0 = g9p_timing() ? os_time_get_nano() : 0;
 
          result = pvr_arch_g9p_cmd_draw(cmd_buffer, &draw);
-         cmd_buffer->g9p_draw_ns += os_time_get_nano() - g9p_t0;
+         if (g9p_t0)
+            cmd_buffer->g9p_draw_ns += os_time_get_nano() - g9p_t0;
          cmd_buffer->g9p_draw_count++;
       }
       if (result != VK_SUCCESS)
@@ -10993,8 +11218,11 @@ void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,
    if (result != VK_SUCCESS)
       return;
 
+   struct g9p_gpu_resolves gpu = { 0 };
+
    result = pvr_resolve_unemitted_resolve_attachments(cmd_buffer,
-                                                      &state->render_pass_info);
+                                                      &state->render_pass_info,
+                                                      &gpu);
    if (result != VK_SUCCESS)
       return;
 
@@ -11006,10 +11234,15 @@ void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,
 
    state->render_pass_info.attachments = attachments;
    state->render_pass_info.clear_values = clear_values;
+   /* G9P: the resolves drawn by the GPU, renders of their own, before the pass's
+    * dependencies below (g9p_gpu_resolves) */
+   if (gpu.count)
+      g9p_run_gpu_resolves(cmd_buffer, &gpu);
    /* G5P: the pass's subpass -> EXTERNAL dependencies, after it ended: a transfer or
     * draw after the pass that the pass declares it must precede (xapi-present V4, arr0:
     * a copy of the pass's colour read the memory before the render wrote it) */
-   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g5p) && ended_pass->ext_end) {
+   if ((PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g5p) ||
+        PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) && ended_pass->ext_end) {
       const VkDependencyInfo ext = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1,
                                      .pMemoryBarriers = &ended_pass->ext_end_barrier };
       PVR_PER_ARCH(CmdPipelineBarrier2)(commandBuffer, &ext);
@@ -11493,7 +11726,7 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
       if (result != VK_SUCCESS)
          return;
 
-      result = pvr_resolve_unemitted_resolve_attachments(cmd_buffer, rp_info);
+      result = pvr_resolve_unemitted_resolve_attachments(cmd_buffer, rp_info, NULL);
       if (result != VK_SUCCESS)
          return;
 
@@ -11745,6 +11978,17 @@ pvr_cmd_buffer_insert_mid_frag_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
 /* This is just enough to handle vkCmdPipelineBarrier().
  * TODO: Complete?
  */
+/* G9P_NATIVE_CS_BARRIER=1 (debug): compute-to-compute barriers as fence records in the job */
+static bool
+g9p_native_cs_barrier(void)
+{
+   static int v = -1;
+
+   if (v < 0)
+      v = getenv("G9P_NATIVE_CS_BARRIER") && atoi(getenv("G9P_NATIVE_CS_BARRIER"));
+   return v;
+}
+
 void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                        const VkDependencyInfo *pDependencyInfo)
 {
@@ -11916,16 +12160,36 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
           *     anything new.
           */
          PVR_G5P_HOOK(compute_barrier)
-         /*
-          * G9P: Rogue's data fence and fence kernel crash the A10's firmware
-          * (two dispatches with a barrier between them in one job): the job
-          * ends here, and the next dispatch starts one after it
-          */
-         if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
-            VkResult result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
-
+         if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p) &&
+             !g9p_native_cs_barrier()) {
+            /*
+             * G9P: the next dispatch in a job of its own. The native fence records below drain
+             * the earlier dispatches, but a later dispatch's loads can still return what an
+             * earlier one read before it stored (an object's state in a GPU culling pass,
+             * scratch/atomics lodrun: the counts drift); a new job reads memory afresh. Compute
+             * jobs run one at a time (pvr_process_compute_cmd()).
+             */
+            result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
             if (result != VK_SUCCESS)
                pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+            break;
+         }
+         if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
+            /* The IDFWDF program below is Rogue USC. The G9P native
+             * fence records drain prior dispatches without terminating
+             * the stream; the next dispatch remains in the same job.
+             * G9P_NATIVE_CS_BARRIER=1 (debug) only: see above.
+             */
+            struct pvr_sub_cmd_compute *sub = &current_sub_cmd->compute;
+            pvr_arch_g9p_end_pass(cmd_buffer, sub);
+            result = pvr_csb_get_status(&sub->control_stream);
+            if (result != VK_SUCCESS) {
+               pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+               return;
+            }
+            if (sub->g9p_trace_id && sub->g9p_trace_id <= 32)
+               fprintf(stderr, "g9p: compute dependency after batch %u dispatches %u native fence\n",
+                       sub->g9p_trace_id, sub->g9p_trace_dispatch_count);
             break;
          }
          /* Issue Data Fence, Wait for Data Fence (IDFWDF) makes the PDS wait
@@ -12099,7 +12363,36 @@ void PVR_PER_ARCH(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
                                       VkQueryPool queryPool,
                                       uint32_t query)
 {
-   UNREACHABLE("Timestamp queries are not supported.");
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+
+   if (!PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p))
+      UNREACHABLE("Timestamp queries are not supported.");
+
+   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   if (cmd_buffer->state.current_sub_cmd &&
+       cmd_buffer->state.current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
+      struct g9p_timestamp_write ts = {
+         .query_pool = queryPool,
+         .query = query,
+         .at_begin = (stage == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT),
+      };
+      util_dynarray_append_typed(&cmd_buffer->state.current_sub_cmd->gfx.g9p_timestamps,
+                                 struct g9p_timestamp_write, ts);
+      return;
+   }
+
+   pvr_arch_g9p_merge_flush(cmd_buffer);
+
+   struct pvr_query_info query_info = {
+      .type = PVR_QUERY_TYPE_WRITE_TIMESTAMP,
+      .write_timestamp = {
+         .query_pool = queryPool,
+         .query = query,
+      },
+   };
+
+   pvr_arch_add_query_program(cmd_buffer, &query_info);
 }
 
 VkResult PVR_PER_ARCH(EndCommandBuffer)(VkCommandBuffer commandBuffer)
@@ -12118,7 +12411,7 @@ VkResult PVR_PER_ARCH(EndCommandBuffer)(VkCommandBuffer commandBuffer)
    result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
    if (result != VK_SUCCESS)
       pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
-   if (cmd_buffer->g9p_draw_count && getenv("G9P_TIME"))
+   if (cmd_buffer->g9p_draw_count && g9p_timing())
       fprintf(stderr, "g9p: recorded %u draws in %" PRIu64 " us\n", cmd_buffer->g9p_draw_count,
               cmd_buffer->g9p_draw_ns / 1000);
    cmd_buffer->g9p_draw_ns = 0;

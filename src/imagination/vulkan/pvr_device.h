@@ -93,6 +93,8 @@ struct pvr_device {
    struct {
       simple_mtx_t lock;
       struct util_dynarray vmas; /* struct pvr_winsys_vma * */
+      /* set by g9p_device_init(): driver BOs (pvr_bo_alloc()) are added from then on */
+      bool ready;
    } g9p_vmas;
 
    /* G5P memory cuts, read once at device creation (pvr_arch_g5p.c). Each is
@@ -266,6 +268,16 @@ struct pvr_device {
 
    struct pvr_bo_store *bo_store;
    struct pvr_bo_log *bo_log;
+
+   /* Freed control stream BOs kept mapped for reuse (pvr_bo.c,
+    * pvr_bo_cache_alloc()).
+    */
+   struct {
+      simple_mtx_t mtx;
+      struct list_head bos; /* struct pvr_bo, through link */
+      uint32_t count;
+      bool enabled;
+   } bo_cache;
 
    struct pvr_bo *robustness_buffer;
 

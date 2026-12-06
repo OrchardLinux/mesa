@@ -1486,6 +1486,12 @@ void pvr_rogue_CmdCopyImageToBuffer2(
    for (uint32_t i = 0U; i < pCopyImageToBufferInfo->regionCount; i++) {
       const VkBufferImageCopy2 *region = &pCopyImageToBufferInfo->pRegions[i];
 
+      /* G9P: drawn by the GPU where it can and G9P_GPU_READBACK=1 (pvr_arch_g9p_transfer.c) */
+      if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p) &&
+          pvr_arch_g9p_meta_readback(cmd_buffer, src, pCopyImageToBufferInfo->srcImageLayout, dst,
+                                     region))
+         continue;
+
       const VkResult result = pvr_copy_image_to_buffer_region(cmd_buffer,
                                                               src,
                                                               dst->dev_addr,
@@ -2881,6 +2887,44 @@ void pvr_rogue_CmdResolveImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   /*
+    * G9P: drawn by the GPU where it can (pvr_arch_g9p_transfer.c, g9p_meta_resolve()), every
+    * region or none: a region on the CPU would write next to the GPU's without waiting for it
+    */
+   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
+      bool gpu = pResolveImageInfo->regionCount > 0;
+
+      for (uint32_t i = 0U; gpu && i < pResolveImageInfo->regionCount; i++)
+         gpu = pvr_arch_g9p_meta_resolve(cmd_buffer, src, src->vk.format,
+                                         pResolveImageInfo->srcImageLayout, dst,
+                                         dst->vk.format,
+                                         pResolveImageInfo->dstImageLayout,
+                                         &pResolveImageInfo->pRegions[i], true);
+      for (uint32_t i = 0U; gpu && i < pResolveImageInfo->regionCount; i++) {
+         if (!pvr_arch_g9p_meta_resolve(cmd_buffer, src, src->vk.format,
+                                        pResolveImageInfo->srcImageLayout, dst,
+                                        dst->vk.format,
+                                        pResolveImageInfo->dstImageLayout,
+                                        &pResolveImageInfo->pRegions[i], false)) {
+            /* not expected after the check (out of memory): this region on the CPU */
+            const VkImageCopy2 region = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+               .srcSubresource = pResolveImageInfo->pRegions[i].srcSubresource,
+               .srcOffset = pResolveImageInfo->pRegions[i].srcOffset,
+               .dstSubresource = pResolveImageInfo->pRegions[i].dstSubresource,
+               .dstOffset = pResolveImageInfo->pRegions[i].dstOffset,
+               .extent = pResolveImageInfo->pRegions[i].extent,
+            };
+
+            if (pvr_copy_or_resolve_color_image_region(cmd_buffer, src, dst, &region) !=
+                VK_SUCCESS)
+               return;
+         }
+      }
+      if (gpu)
+         return;
+   }
 
    for (uint32_t i = 0U; i < pResolveImageInfo->regionCount; i++) {
       VkImageCopy2 region = {

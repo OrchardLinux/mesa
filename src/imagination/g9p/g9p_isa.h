@@ -150,7 +150,10 @@ extern bool g5p_usc_g4p;
 static inline void
 g9p_prologue(struct g9p_code *c, unsigned count_half, bool common)
 {
-   G9P_EMIT(c, 0x1181, ((g5p_usc_g4p && common) ? 0x0181 : 0x8181) | 2 * count_half, 0x4100, 0xacb7);
+   const unsigned low = count_half & 63;
+   const unsigned group = count_half >> 6;
+   G9P_EMIT(c, 0x1181, ((g5p_usc_g4p && common) ? 0x0181 : 0x8181) | 2 * low,
+            0x4100 | group << 1, 0xacb7);
 }
 
 /*
@@ -451,9 +454,10 @@ g9p_addr(struct g9p_code *c, unsigned dst, unsigned base_dword, unsigned idx,
                G9P_IADD);
       return;
    }
-   G9P_EMIT(c, g9p_w0(c, 0x1189), g9p_dst(c, dst),
+   /* fragment shaders: W0 bit 13 is U(256) up and the 3-bit extension wraps, as in g9p_mov_uniform() */
+   G9P_EMIT(c, g9p_w0(c, 0x1189) | (c->fragment ? (base_dword >> 8) << 13 : 0), g9p_dst(c, dst),
             (kill ? 0x8000 : 0) | (1 | idx << 2) << 8 | 0x81 | 4 * (base_dword & 31),
-            0x4100 | (base_dword >> 5) << 1, 0x01a1, 0x0600 | shift << 13);
+            0x4100 | ((base_dword >> 5) & 7) << 1, 0x01a1, 0x0600 | shift << 13);
 }
 
 /*
@@ -482,6 +486,19 @@ g9p_mem_at(struct g9p_code *c, bool store, unsigned size, unsigned reg,
    }
    G9P_EMIT(c, size << 11 | (c->fragment ? 0x0010 : 0x0310),
             (1 | pair << 2) << 8 | (store ? 0x80 : 0) | reg << 1, 0x8800);
+}
+
+/*
+ * A fragment shader's load of @size bytes at address pair r[pair] into r[reg]: the A9's fragment
+ * storage-buffer load (g5p_usc_address_load(), class 0x10 with the bank bits, two words, the pair
+ * without the low bit and no 8800 word, as the fragment store g9p_compile.c emit_mem() uses). The
+ * three-word compute form read zeros in fragment code and 0x0010 hung (ISA.md "Fragment uniforms
+ * and loads"). Follow with g9p_wait().
+ */
+static inline void
+g9p_fs_load(struct g9p_code *c, unsigned size, unsigned reg, unsigned pair)
+{
+   G9P_EMIT(c, size << 11 | 0x0310, pair << 10 | reg << 1);
 }
 
 /* Float ops of the two-source form; bit 14 negates the second source */
@@ -691,9 +708,12 @@ g9p_loop_break(struct g9p_code *c, unsigned st, bool when_true)
 
 /*
  * Jumps: byte offset from the jump instruction, two words of 16 offset bits
- * each. Bit 8 of a word is its continuation flag, so offset bit 8 (16 + 8 in
- * the second word) sits in bit 0, which even offsets leave free (ISA.md
- * "Jump offsets": e.g. 968 -> 03c9, -72 -> ffb9 feff).
+ * each. Bit 8 of a word is its continuation flag, so offset bit 8 sits in
+ * bit 0 of the first word, which even offsets leave free (ISA.md "Jump
+ * offsets": e.g. 968 -> 03c9, -72 -> ffb9 feff). The second word has no free
+ * bit: its bit 0 is offset bit 16 (moving bit 24 there made jumps of 64 KB or
+ * more land 64 KB off and hang a 185 KB fragment shader), and bit 24 is not
+ * stored (offsets stay far below 16 MB). G9P_OLD_JUMP: the old second word.
  */
 #define G9P_JMP_ANY  0x0101 /* back to a loop body while any lane is active */
 #define G9P_JMP_NONE 0x0900 /* forward when no lane is active */
@@ -703,8 +723,11 @@ g9p_jump_patch(struct g9p_code *c, unsigned at, int offset)
 {
    uint32_t off = (uint32_t)offset;
 
+   if ((offset >= 32768 || offset < -32768) && getenv("G9P_JMPLOG"))
+      fprintf(stderr, "g9p: long jump at word %u: %d bytes\n", at, offset);
    *g9p_code_word(c, at + 1) = (off & 0xfefe) | 0x0100 | ((off >> 8) & 1);
-   *g9p_code_word(c, at + 2) = ((off >> 16) & 0xfefe) | ((off >> 24) & 1);
+   *g9p_code_word(c, at + 2) = getenv("G9P_OLD_JUMP") ? ((off >> 16) & 0xfefe) | ((off >> 24) & 1)
+                                                     : (off >> 16) & 0xfeff;
 }
 
 static inline unsigned

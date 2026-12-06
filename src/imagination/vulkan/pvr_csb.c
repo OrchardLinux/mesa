@@ -118,7 +118,7 @@ void pvr_csb_finish(struct pvr_csb *csb)
    } else {
       list_for_each_entry_safe (struct pvr_bo, pvr_bo, &csb->pvr_bo_list, link) {
          list_del(&pvr_bo->link);
-         pvr_bo_free(csb->device, pvr_bo);
+         pvr_bo_cache_free(csb->device, pvr_bo);
       }
    }
 
@@ -141,7 +141,7 @@ void pvr_csb_finish(struct pvr_csb *csb)
  * The state of \c csb after calling this function (iff it returns
  * \c VK_SUCCESS) is identical to that after calling #pvr_csb_finish().
  * Unlike #pvr_csb_finish(), however, the caller must free every entry in
- * \c bo_list_out itself.
+ * \c bo_list_out itself, with #pvr_bo_cache_free().
  */
 VkResult pvr_csb_bake(struct pvr_csb *const csb,
                       struct list_head *const bo_list_out)

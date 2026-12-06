@@ -882,7 +882,8 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
          pass->max_sample_count = attachment->sample_count;
    }
 
-   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p)) {
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p) ||
+       PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p)) {
       /* Dependencies on commands outside the pass, merged (pvr_render_pass::ext_*) */
       pass->ext_begin_barrier = (VkMemoryBarrier2){ .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
       pass->ext_end_barrier = (VkMemoryBarrier2){ .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };

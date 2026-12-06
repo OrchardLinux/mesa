@@ -233,6 +233,17 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
 
       pvr_arch_g9p_pack_image_view(iview, words);
       memcpy(iview->image_state[PVR_TEXTURE_STATE_SAMPLE].words, words, sizeof(words));
+      /*
+       * YCbCr: no YUV sampling in the TPU here, the shader samples each plane
+       * (nir_vk_lower_ycbcr_tex()); Rogue's plane words don't apply
+       */
+      if (ycbcr_iview) {
+         memset(iview->sampler_words, 0, sizeof(iview->sampler_words));
+         if (ycbcr_iview->n_planes > 1) {
+            pvr_arch_g9p_pack_image_view_plane(iview, 1, iview->g9p_plane1);
+            iview->g9p_has_plane1 = true;
+         }
+      }
    }
    PVR_G5P_HOOK(image_view, device, iview)
    /* Create an additional texture state for cube type if storage

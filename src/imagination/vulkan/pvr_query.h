@@ -70,6 +70,11 @@ struct pvr_query_info {
          VkDeviceSize stride;
          VkQueryResultFlags flags;
       } copy_query_results;
+
+      struct {
+         VkQueryPool query_pool;
+         uint32_t query;
+      } write_timestamp;
    };
 };
 
