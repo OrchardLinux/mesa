@@ -231,11 +231,16 @@ with_gallium_i915 = gallium_drivers.contains('i915')
 with_gallium_svga = gallium_drivers.contains('svga')
 with_gallium_virgl = gallium_drivers.contains('virgl')
 with_gallium_lima = gallium_drivers.contains('lima')
+with_gallium_sgx = gallium_drivers.contains('sgx')
 with_gallium_zink = gallium_drivers.contains('zink')
 with_gallium_d3d12 = gallium_drivers.contains('d3d12')
 with_gallium_asahi = gallium_drivers.contains('asahi')
 with_gallium_rocket = gallium_drivers.contains('rocket')
 with_gallium_ethosu = gallium_drivers.contains('ethosu')
+# The SGX543 is a GPU of Apple's 32-bit A5, A5X and A6 only.
+if with_gallium_sgx and host_machine.cpu_family() != 'arm'
+  error('The sgx Gallium driver is for 32-bit ARM (Apple A5, A5X and A6) only.')
+endif
 foreach gallium_driver : gallium_drivers
   pre_args += '-DHAVE_@0@'.format(gallium_driver.to_upper())
 endforeach

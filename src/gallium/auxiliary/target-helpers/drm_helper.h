@@ -417,6 +417,23 @@ DRM_DRIVER_DESCRIPTOR(lima, lima_driconf, ARRAY_SIZE(lima_driconf))
 DRM_DRIVER_DESCRIPTOR_STUB(lima)
 #endif
 
+#ifdef GALLIUM_SGX
+#include "sgx/drm/sgx_drm_public.h"
+
+static struct pipe_screen *
+pipe_apple_sgx_create_screen(int fd, const struct pipe_screen_config *config)
+{
+   struct pipe_screen *screen;
+
+   screen = sgx_drm_screen_create(fd, config);
+   return screen ? debug_screen_wrap(screen) : NULL;
+}
+DRM_DRIVER_DESCRIPTOR(apple_sgx, NULL, 0)
+
+#else
+DRM_DRIVER_DESCRIPTOR_STUB(apple_sgx)
+#endif
+
 #ifdef GALLIUM_ZINK
 #include "zink/zink_public.h"
 

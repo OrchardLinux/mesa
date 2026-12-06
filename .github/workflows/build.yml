@@ -89,3 +89,61 @@ jobs:
           ccache --evict-older-than "$(( $(date +%s) - started + 60 ))s" >/dev/null
           { echo 'Compiler cache:'; echo '```'; ccache --show-stats; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           ls -l "$work/pkg/usr/lib/libvulkan_powervr_mesa.so" "$work"/pkg/usr/lib/libgallium-*.so
+  armv7h:
+    # The 32-bit boards' driver: sgx, the SGX543 Gallium driver, and softpipe,
+    # without LLVM, cross-compiled for armv7 with the toolchain and libraries of
+    # Ubuntu's armhf port. Cross, not in an armv7h container: not every arm64
+    # runner can run 32-bit code. A compile check only; OrchardLinux/packages
+    # builds the package itself.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: mesa
+          persist-credentials: false
+      - name: Install the armhf toolchain and libraries
+        run: |
+          sudo dpkg --add-architecture armhf
+          # The archive mirrors carry amd64 only; armhf comes from the ports mirror.
+          sudo sed -i '/^Types:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
+          printf '%s\n' 'Types: deb' 'URIs: http://ports.ubuntu.com/ubuntu-ports' \
+            'Suites: noble noble-updates' 'Components: main universe' 'Architectures: armhf' \
+            'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' |
+            sudo tee /etc/apt/sources.list.d/armhf.sources >/dev/null
+          sudo apt-get update -q
+          # GCC 14: the NEON intrinsics the driver's copies use (vld1q_u8_x4) are newer than GCC 13.
+          sudo apt-get install -y -q --no-install-recommends gcc-14-arm-linux-gnueabihf g++-14-arm-linux-gnueabihf \
+            pkgconf ninja-build bison flex python3-mako python3-yaml python3-ply python3-packaging \
+            libdrm-dev:armhf libexpat1-dev:armhf zlib1g-dev:armhf
+          pip install --user 'meson>=1.4'
+      - name: Build sgx and softpipe
+        run: |
+          cat > armv7.cross <<'CROSS'
+          [binaries]
+          c = 'arm-linux-gnueabihf-gcc-14'
+          cpp = 'arm-linux-gnueabihf-g++-14'
+          ar = 'arm-linux-gnueabihf-ar'
+          strip = 'arm-linux-gnueabihf-strip'
+          pkg-config = 'pkg-config'
+
+          [properties]
+          pkg_config_libdir = ['/usr/lib/arm-linux-gnueabihf/pkgconfig', '/usr/share/pkgconfig']
+
+          [host_machine]
+          system = 'linux'
+          cpu_family = 'arm'
+          cpu = 'armv7'
+          endian = 'little'
+          CROSS
+          cd mesa
+          meson setup build --cross-file ../armv7.cross --buildtype=release -Db_ndebug=true -Dllvm=disabled \
+            -Dplatforms= -Dvulkan-drivers= -Dgallium-drivers=sgx,softpipe -Dopengl=true -Dgles1=disabled \
+            -Dgles2=enabled -Degl=enabled -Dgbm=enabled -Dglx=disabled -Dglvnd=disabled -Dgallium-va=disabled \
+            -Dgallium-rusticl=false -Dgallium-extra-hud=false -Dlmsensors=disabled -Dvalgrind=disabled \
+            -Dlibunwind=disabled -Dteflon=false -Dzstd=disabled -Dshader-cache=disabled \
+            -Dmicrosoft-clc=disabled -Dspirv-tools=disabled -Dvideo-codecs= -Dtools= -Dvulkan-layers= \
+            -Dbuild-tests=false
+          ninja -C build
+          ls -l build/src/gallium/targets/dri/libgallium-*.so
+          grep -q apple_sgx build/src/gallium/targets/dri/libgallium-*.so
