@@ -83,14 +83,15 @@ VkResult pvr_wsi_init(struct pvr_physical_device *pdevice)
    pdevice->wsi_device.supports_modifiers = true;
    pdevice->wsi_device.can_present_on_device = pvr_can_present_on_device;
 
-   /* The Apple A7/A8 iPads have 1 GiB for everything and full-screen
-    * 1536x2048 surfaces: Wayland's four images per swapchain (without the
-    * compositor's FIFO protocol) cost 48 MiB a surface. Two are enough while
-    * the present waits for the frame callback. PVR_WSI_WL_IMAGES (2..4)
-    * overrides it; 0 keeps the WSI's own count. */
+   /* The Apple PowerVR devices (A7 to A10) have 1 to 2 GiB for everything
+    * and full-screen 1536x2048 surfaces: Wayland's four images per swapchain
+    * (without the compositor's FIFO protocol) cost 48 MiB a surface. Two are
+    * enough while the present waits for the frame callback. PVR_WSI_WL_IMAGES
+    * (2..4) overrides it; 0 keeps the WSI's own count. */
+   const bool apple = PVR_HAS_FEATURE(&pdevice->dev_info, apple_g5p) ||
+                      PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p);
    const int64_t wl_images =
-      debug_get_num_option("PVR_WSI_WL_IMAGES",
-                           PVR_HAS_FEATURE(&pdevice->dev_info, apple_g5p) ? 2 : 0);
+      debug_get_num_option("PVR_WSI_WL_IMAGES", apple ? 2 : 0);
    if (wl_images >= 2 && wl_images <= 4)
       pdevice->wsi_device.wayland.override_min_image_count = (uint32_t)wl_images;
    pdevice->vk.wsi_device = &pdevice->wsi_device;

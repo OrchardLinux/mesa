@@ -1506,8 +1506,9 @@ struct zink_screen {
    unsigned frames_in_flight; /* pipe_caps.throttle_frames */
    bool precise_sync;
    bool is_g5p;
+   bool is_apple_pvr; /* Apple PowerVR, A7 to A10 (deviceName "PowerVR Apple ..."): two-image swapchains */
    bool is_g5p_a8; /* the A8 on the G5P driver: no texel fetch (its form is not captured) */
-   bool is_g3; /* the A7 (G3 driver): G5P plus two-image swapchains by default */
+   bool is_g3; /* the A7 (G3 driver): G5P */
 
    const char *vendor_name;
    const char *device_name;
