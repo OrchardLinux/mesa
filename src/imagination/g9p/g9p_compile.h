@@ -323,8 +323,9 @@ int g9p_buffer_slot(struct g9p_shader *out, unsigned set, unsigned binding);
  * @out->code is allocated on @mem_ctx. Returns false with a message on
  * stderr for anything the backend does not handle yet.
  */
-bool g9p_compile_compute(nir_shader *nir, struct g9p_shader *out, void *mem_ctx);
-bool g9p_compile_compute_bank0(nir_shader *nir, struct g9p_shader *out, void *mem_ctx, unsigned bank1);
+bool g9p_compile_compute(nir_shader *nir, struct g9p_shader *out, bool robust, void *mem_ctx);
+bool g9p_compile_compute_bank0(nir_shader *nir, struct g9p_shader *out, bool robust, void *mem_ctx,
+                               unsigned bank1);
 
 /* The varying slot after the vertex shader's own: gl_FragCoord's */
 unsigned g9p_frag_coord_slot(const nir_shader *vs);
@@ -341,7 +342,7 @@ bool g9p_lower_cubes_seamful(nir_shader *nir, bool mag_at_half);
  */
 bool g9p_compile_vertex(nir_shader *nir, const struct g9p_vertex_attrib *attribs,
                         int frag_coord_slot, bool point_coord, struct g9p_shader *out,
-                        bool point_size, void *mem_ctx);
+                        bool point_size, bool robust, void *mem_ctx);
 
 /*
  * Fragment shader: @blend, if not NULL, is done in the shader (Apple's way:

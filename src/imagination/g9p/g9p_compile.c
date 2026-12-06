@@ -5627,7 +5627,9 @@ spill_slot(const struct g9p_home_range *homed, unsigned num_homed, unsigned star
 
 /*
  * One function, globals as locals; buffers and push constants lowered,
- * bounded with @robust
+ * bounded with @robust: unless the pipeline disabled buffer robustness
+ * (VK_EXT_pipeline_robustness), whose bounds checks cost a vertex shader
+ * registers and time (Phong through Zink: 16 -> 20 registers, half the frame rate)
  */
 static void
 lower_front(nir_shader *nir, bool robust)
@@ -8843,18 +8845,19 @@ lower_task_barrier(nir_builder *b, nir_intrinsic_instr *intr, void *data)
  * out->a9_bank1_regs: the bank-1 count.
  */
 bool
-g9p_compile_compute_bank0(nir_shader *nir, struct g9p_shader *out, void *mem_ctx, unsigned bank1)
+g9p_compile_compute_bank0(nir_shader *nir, struct g9p_shader *out, bool robust, void *mem_ctx,
+                          unsigned bank1)
 {
    bool ok;
 
    g9p_bank1_cap = bank1;
-   ok = g9p_compile_compute(nir, out, mem_ctx);
+   ok = g9p_compile_compute(nir, out, robust, mem_ctx);
    g9p_bank1_cap = 0;
    return ok;
 }
 
 bool
-g9p_compile_compute(nir_shader *nir, struct g9p_shader *out, void *mem_ctx)
+g9p_compile_compute(nir_shader *nir, struct g9p_shader *out, bool robust, void *mem_ctx)
 {
    const nir_lower_compute_system_values_options csv = {
       .lower_cs_local_id_to_index = true,
@@ -8862,7 +8865,7 @@ g9p_compile_compute(nir_shader *nir, struct g9p_shader *out, void *mem_ctx)
    };
 
    memset(out, 0, sizeof(*out));
-   lower_front(nir, true);
+   lower_front(nir, robust);
    {
       bool failed = false;
 
@@ -9259,7 +9262,7 @@ static bool g9p_compile_vertex_attempts(nir_shader *nir, const struct g9p_vertex
 bool
 g9p_compile_vertex(nir_shader *nir, const struct g9p_vertex_attrib *attribs,
                    int frag_coord_slot, bool point_coord, struct g9p_shader *out,
-                   bool point_size, void *mem_ctx)
+                   bool point_size, bool robust, void *mem_ctx)
 {
    memset(out, 0, sizeof(*out));
    /*
@@ -9274,7 +9277,7 @@ g9p_compile_vertex(nir_shader *nir, const struct g9p_vertex_attrib *attribs,
    NIR_PASS(_, nir, nir_fixup_deref_modes);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_opt_dce);
-   lower_front(nir, true);
+   lower_front(nir, robust);
    if (frag_coord_slot >= 0)
       add_frag_coord_output(nir, frag_coord_slot, point_coord);
    lower_io(nir);

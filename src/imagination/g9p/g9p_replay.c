@@ -49,7 +49,7 @@ replay(const char *path)
       switch (args.stage) {
       case MESA_SHADER_VERTEX:
          ok = g9p_compile_vertex(nir, args.attribs, args.frag_coord_slot, args.point_coord, &out,
-                                 args.point_size, mem_ctx);
+                                 args.point_size, true, mem_ctx);
          break;
       case MESA_SHADER_FRAGMENT:
          ok = g9p_compile_fragment(nir, args.frag_coord_slot, args.has_blend ? &args.blend : NULL,
@@ -57,7 +57,7 @@ replay(const char *path)
                                    &out, mem_ctx);
          break;
       default:
-         ok = g9p_compile_compute(nir, &out, mem_ctx);
+         ok = g9p_compile_compute(nir, &out, true, mem_ctx);
          break;
       }
       printf("%s: %s", path, ok ? "ok" : "REFUSED");
