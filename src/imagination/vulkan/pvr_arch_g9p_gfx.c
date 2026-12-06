@@ -947,7 +947,7 @@ compile_stage(struct pvr_device *device, nir_shader *nir,
               const struct g9p_vertex_attrib *attribs, int frag_coord_slot, bool point_coord,
               const nir_lower_blend_options *blend, const struct g9p_coverage *coverage,
               const struct g9p_target *targets, bool zs_attachment, struct g9p_shader *out,
-              bool point_size, void *mem_ctx)
+              bool point_size, bool robust, void *mem_ctx)
 {
    bool ok, capture_ok = false;
    /* G9P_CAPTURE: the shader as the backend got it, kept for a refusal (g9p_replay) */
@@ -955,7 +955,7 @@ compile_stage(struct pvr_device *device, nir_shader *nir,
 
    if (stage->stage == VK_SHADER_STAGE_VERTEX_BIT)
       ok = g9p_compile_vertex(nir, attribs, frag_coord_slot, point_coord, out, point_size,
-                              mem_ctx);
+                              robust, mem_ctx);
    else
       ok = g9p_compile_fragment(nir, frag_coord_slot, blend, coverage, targets, zs_attachment, out,
                                 mem_ctx);
@@ -1256,6 +1256,7 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
                          "G9P: pipelines need a vertex and a fragment shader so far");
       goto out;
    }
+   const bool robust = PVR_PER_ARCH(g9p_buffers_robust)(device, create_info->pNext, vs_info->pNext);
 
    if (vk_state->vi) {
       u_foreach_bit (loc, vk_state->vi->attributes_valid) {
@@ -1398,14 +1399,14 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
       result = compile_stage(device, fs_nir, fs_info, NULL, slot, false,
                              blend_options(vk_state, &blend) ? &blend : NULL, coverage_ptr,
                              g9p_group_of(targets, state, 0, group_targets),
-                             zs_attachment, &fs, false, mem_ctx);
+                             zs_attachment, &fs, false, robust, mem_ctx);
       for (unsigned g = 1; result == VK_SUCCESS && g < state->num_groups; g++) {
          struct g9p_shader *gs = rzalloc(mem_ctx, struct g9p_shader);
 
          result = compile_stage(device, nir_shader_clone(mem_ctx, fs_all), fs_info, NULL, slot, false,
                                 blend_options(vk_state, &blend) ? &blend : NULL, coverage_ptr,
                                 g9p_group_of(targets, state, g, group_targets),
-                                zs_attachment, gs, false, mem_ctx);
+                                zs_attachment, gs, false, robust, mem_ctx);
          if (result != VK_SUCCESS) {
             state->num_groups = 1;
             result = VK_SUCCESS;
@@ -1435,16 +1436,16 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
          memset(&fs, 0, sizeof(fs));
          result = compile_stage(device, fs_all, fs_info, NULL, slot, false,
                                 blend_options(vk_state, &blend) ? &blend : NULL, coverage_ptr, targets,
-                                zs_attachment, &fs, false, mem_ctx);
+                                zs_attachment, &fs, false, robust, mem_ctx);
       }
       if (result == VK_SUCCESS)
          result = compile_stage(device, vs_nir, vs_info, attribs,
                                 fs.uses_frag_coord ? (int)slot : -1, fs.uses_point_coord, NULL, NULL, NULL, false, &vs,
-                                point_size, mem_ctx);
+                                point_size, robust, mem_ctx);
       for (unsigned v = 1; result == VK_SUCCESS && vs_views[1] && v < PVR_MAX_MULTIVIEW; v++) {
          result = compile_stage(device, vs_views[v], vs_info, attribs,
                                 fs.uses_frag_coord ? (int)slot : -1, fs.uses_point_coord, NULL, NULL, NULL,
-                                false, &vs_view[v], point_size, mem_ctx);
+                                false, &vs_view[v], point_size, robust, mem_ctx);
          if (result == VK_SUCCESS)
             vs.num_regs = MAX2(vs.num_regs, vs_view[v].num_regs);
       }
