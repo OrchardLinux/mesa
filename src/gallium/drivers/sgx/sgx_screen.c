@@ -99,8 +99,15 @@ sgx_screen_destroy(struct pipe_screen *pscreen)
 static const char *
 sgx_get_name(struct pipe_screen *pscreen)
 {
-   /* the A5's MP2, the A6's MP3 (the kernel counts the cores) */
-   return sgx_screen(pscreen)->dev.num_cores == 3 ? "PowerVR SGX543MP3" : "PowerVR SGX543MP2";
+   /* the A5's MP2, the A6's MP3, the A5X's MP4 (the kernel counts the cores) */
+   switch (sgx_screen(pscreen)->dev.num_cores) {
+   case 3:
+      return "PowerVR SGX543MP3";
+   case 4:
+      return "PowerVR SGX543MP4";
+   default:
+      return "PowerVR SGX543MP2";
+   }
 }
 
 static const char *

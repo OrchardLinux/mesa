@@ -216,8 +216,10 @@ query_fold(struct sgx_query *q, unsigned i)
    const uint32_t *w = (const uint32_t *)bo->map;
 
    sgx_bo_wait(bo, -1);
-   /* a third core's count stays 0 on the A5's two (the buffer is zeroed) */
-   q->samples += w[0] + w[SGX_VIS_CORE_STRIDE / 4] + w[2 * SGX_VIS_CORE_STRIDE / 4];
+   /* every core's count; those of cores a GPU has not got stay 0 (the
+    * buffer is zeroed) */
+   for (unsigned c = 0; c < SGX_VIS_MAX_CORES; c++)
+      q->samples += w[c * SGX_VIS_CORE_STRIDE / 4];
    sgx_bo_destroy(bo);
 }
 

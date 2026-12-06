@@ -349,7 +349,8 @@ uint32_t sgx_frame_zls_size(unsigned w, unsigned h, enum sgx_zls_format format);
  * state says so (an occlusion query's), or NULL -- a word for each core,
  * SGX_VIS_CORE_STRIDE apart, the buffer zeroed beforehand */
 #define SGX_VIS_CORE_STRIDE 0x640
-#define SGX_VIS_SIZE (2 * SGX_VIS_CORE_STRIDE + 4)   /* up to three cores (the A6's) */
+#define SGX_VIS_MAX_CORES 4   /* the A5X's SGX543MP4 */
+#define SGX_VIS_SIZE ((SGX_VIS_MAX_CORES - 1) * SGX_VIS_CORE_STRIDE + 4)
 int sgx_frame_render(struct sgx_frame *f, const struct sgx_frame_target *t,
                      const struct sgx_frame_draw *draws, unsigned n, const uint32_t *handles,
                      unsigned nhandles, float depth_clear, const struct sgx_frame_zls *zls,

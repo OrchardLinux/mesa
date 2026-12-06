@@ -1718,12 +1718,13 @@ kick(struct sgx_frame *f, const struct sgx_frame_target *t, float depth,
          hs[n++] = zls->bo->handle;
    }
    /* the visibility buffer (M37): what iOS's GL hands the kext as payload
-    * words 42 and 43 (m29), the 3D block's first two words -- core 0's
-    * count at the buffer, core 1's SGX_VIS_CORE_STRIDE further */
+    * words 42 and 43 (m29), the 3D block's first words, one a core --
+    * core 0's count at the buffer, each next core's SGX_VIS_CORE_STRIDE
+    * further (the A6 has a third, the A5X a fourth) */
    if (vis) {
       uint32_t *b = (uint32_t *)(blk - 0x80);
 
-      for (unsigned c = 0; c < MIN2(f->dev->num_cores, 3); c++)
+      for (unsigned c = 0; c < MIN2(f->dev->num_cores, SGX_VIS_MAX_CORES); c++)
          b[c] = vis->va + c * SGX_VIS_CORE_STRIDE;
       hs[n++] = vis->handle;
    }
