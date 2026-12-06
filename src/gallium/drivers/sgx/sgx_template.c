@@ -12,6 +12,7 @@
  * addresses and compares it with the pack.
  */
 #include "sgx_template.h"
+#include "sgx_rt.h"
 
 #include <string.h>
 
@@ -302,8 +303,12 @@ sgx_tmpl_ta_cmd(const struct sgx_tmpl *t, uint32_t vdm, uint32_t pb, uint32_t *c
  * hands the kernel (w12..w17 the 3D pass's PDS program, w23, w24, w36 GL's;
  * w30..w34, w39, w42, w43 zero), and its constants */
 void
-sgx_tmpl_block3d(const struct sgx_tmpl *t, uint32_t *b)
+sgx_tmpl_block3d(const struct sgx_tmpl *t, uint32_t *blk)
 {
+   /* the A6's kext (0x80ad2798) moves the words from 0x8c on (sgx_rt.h):
+    * written here at the A5's offsets, then moved */
+   uint32_t b[SGX_TMPL_BLOCK_SIZE / 4];
+
    memset(b, 0, SGX_TMPL_BLOCK_SIZE);
    b[0x10 / 4] = TA_BASE;
    b[0x18 / 4] = 0x80;
@@ -327,4 +332,12 @@ sgx_tmpl_block3d(const struct sgx_tmpl *t, uint32_t *b)
    b[0x100 / 4] = 5;                 /* w15 */
    b[0x104 / 4] = 0x4000;            /* w17 */
    b[0x144 / 4] = 0x1800000;
+
+   memset(blk, 0, SGX_RT_BLOCK_SIZE(t->rc2));
+   for (unsigned i = 0; i < SGX_TMPL_BLOCK_SIZE / 4; i++)
+      blk[sgx_rt_blk_off(t->rc2, 4 * i) / 4] = b[i];
+   /* the A6 GL driver's w37, new, for register 0x4cc beside w36's 0x4c8:
+    * GL's 0x88 like w36 (flight sgx2d1, 2026-11-29: sgx2d draws with it) */
+   if (t->rc2)
+      blk[0x8c / 4] = 0x88;
 }

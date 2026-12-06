@@ -7,6 +7,7 @@
  * M12-M14) -- clears do, through the template frame.
  */
 #include "sgx_screen.h"
+#include "sgx_compiler.h"
 
 #include <stdlib.h>
 
@@ -98,7 +99,8 @@ sgx_screen_destroy(struct pipe_screen *pscreen)
 static const char *
 sgx_get_name(struct pipe_screen *pscreen)
 {
-   return "PowerVR SGX543MP2";
+   /* the A5's MP2, the A6's MP3 (the kernel counts the cores) */
+   return sgx_screen(pscreen)->dev.num_cores == 3 ? "PowerVR SGX543MP3" : "PowerVR SGX543MP2";
 }
 
 static const char *
@@ -450,6 +452,9 @@ sgx_screen_create(int fd, const struct pipe_screen_config *config, struct render
    slab_create_parent(&screen->transfer_pool, sizeof(struct sgx_transfer), 16);
 
    simple_mtx_init(&screen->frame_lock, mtx_plain);
+   /* the A6's uniform branches in pixel programs (sgx_compiler.h) */
+   sgx_compiler_pixels_apart = (screen->dev.rc2 && !getenv("SGX_PIXELS_TOGETHER")) ||
+                               getenv("SGX_PIXELS_APART");
    pack = getenv("SGX_PACK");
    screen->frame = sgx_frame_create(&screen->dev, pack ? pack : "/usr/local/lib/sgx2d");
 

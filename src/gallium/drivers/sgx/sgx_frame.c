@@ -513,7 +513,7 @@ struct sgx_frame {
    bool built;
    uint32_t pack_pb;                              /* built, with the pack's parameter buffer */
    uint32_t cmd_tmpl[SGX_TMPL_CMD_SIZE / 4];      /* the TA command, render target aside */
-   uint32_t blk_tmpl[SGX_TMPL_BLOCK_SIZE / 4];    /* the 3D block's GL words */
+   uint32_t blk_tmpl[SGX_TMPL_BLOCK_MAX / 4];     /* the 3D block's GL words */
    uint8_t *tmpl;
    int toff[T_NUM], tsize[T_NUM];
    uint64_t code_base_expected;
@@ -1048,6 +1048,7 @@ build_frame(struct sgx_frame *f, const char *dir)
    t.fb_stride = dev->fb_stride ? dev->fb_stride / 4 : t.fb_w;
    t.w = t.fb_w;
    t.h = t.fb_h;
+   t.rc2 = dev->rc2;
 
    pds = (uint32_t *)(gl->map + BUILT_PDS);
    state = (uint32_t *)(gl->map + BUILT_STATE);
@@ -1488,7 +1489,7 @@ rt_set(struct sgx_frame *f, unsigned w, unsigned h)
    sgx_fence_reference(&s->fence, NULL);
    sgx_bo_destroy(s->bo);
    s->bo = NULL;
-   if (!blk || !sgx_rt_layout(&s->rt, w, h, MAX2(f->dev->num_cores, 1)))
+   if (!blk || !sgx_rt_layout_rc2(&s->rt, w, h, MAX2(f->dev->num_cores, 1), f->dev->rc2))
       return NULL;
    for (unsigned i = 0; i < SGX_RT_NBUF; i++)
       size += align(s->rt.size[i], 4096);
@@ -1519,7 +1520,8 @@ rt_set(struct sgx_frame *f, unsigned w, unsigned h)
    sgx_rt_fill(&s->rt, s->va, (uint32_t *)(s->bo->map + (s->va[SGX_RT_DETAILS] - va)),
                (uint32_t *)(s->bo->map + (s->va[SGX_RT_STATE] - va)));
    memset(s->bo->map + (s->blk_va - va), 0, BLOCK_SIZE);
-   memcpy(s->bo->map + (s->blk_va - va), blk, f->built ? SGX_TMPL_BLOCK_SIZE : BLOCK_SIZE);
+   memcpy(s->bo->map + (s->blk_va - va), blk,
+          f->built ? SGX_RT_BLOCK_SIZE(f->dev->rc2) : BLOCK_SIZE);
    sgx_rt_block3d(&s->rt, s->va, (uint32_t *)(s->bo->map + (s->blk_va - va)));
    s->used = ++f->rt_clock;
    f->rt_last = s;
@@ -1628,14 +1630,15 @@ kick(struct sgx_frame *f, const struct sgx_frame_target *t, float depth,
        * PDS programs the render's (M27); the TA command's background
        * program and stream too */
       if (o) {
-         uint8_t *b = arena_alloc(f, SGX_TMPL_BLOCK_SIZE, 64, &blk_va);
+         const unsigned bs = SGX_RT_BLOCK_SIZE(f->dev->rc2);
+         uint8_t *b = arena_alloc(f, bs, 64, &blk_va);
 
          if (!b)
             return -ENOMEM;
-         memcpy(b, blk, SGX_TMPL_BLOCK_SIZE);
+         memcpy(b, blk, bs);
          blk = b;
-         ((uint32_t *)blk)[0x98 / 4] = o->pds;
-         ((uint32_t *)blk)[0xfc / 4] = o->pds;
+         ((uint32_t *)blk)[sgx_rt_blk_off(f->dev->rc2, 0x98) / 4] = o->pds;
+         ((uint32_t *)blk)[sgx_rt_blk_off(f->dev->rc2, 0xfc) / 4] = o->pds;
       }
       sgx_rt_ta_cmd(&s->rt, s->va, blk_va, cmd);
       if (o) {
@@ -1676,8 +1679,8 @@ kick(struct sgx_frame *f, const struct sgx_frame_target *t, float depth,
    if (vis) {
       uint32_t *b = (uint32_t *)(blk - 0x80);
 
-      b[0] = vis->va;
-      b[1] = vis->va + SGX_VIS_CORE_STRIDE;
+      for (unsigned c = 0; c < MIN2(f->dev->num_cores, 3); c++)
+         b[c] = vis->va + c * SGX_VIS_CORE_STRIDE;
       hs[n++] = vis->handle;
    }
    /* the stream: the render's own (M27), or the frame's */

@@ -60,6 +60,15 @@ npot(uint32_t v)
 bool
 sgx_rt_layout(struct sgx_rt *rt, unsigned w, unsigned h, unsigned ncores)
 {
+   return sgx_rt_layout_rc2(rt, w, h, ncores, false);
+}
+
+/* The A6's kext (0x80ad426c init, 0x80ad3890 sizes, 0x80ad3da0 fill,
+ * 0x80ad2798 submit) makes the same layout but where noted: checked word
+ * by word against its own code under unicorn for 64 sizes. */
+bool
+sgx_rt_layout_rc2(struct sgx_rt *rt, unsigned w, unsigned h, unsigned ncores, bool rc2)
+{
    uint32_t size = 0, p;
 
    if (!w || !h || w > SGX_RT_MAX_SIZE || h > SGX_RT_MAX_SIZE || !ncores ||
@@ -69,6 +78,7 @@ sgx_rt_layout(struct sgx_rt *rt, unsigned w, unsigned h, unsigned ncores)
    rt->w = w;
    rt->h = h;
    rt->ncores = ncores;
+   rt->rc2 = rc2;
    rt->tiles_x = (w + 31) >> 5;
    rt->tiles_y = (h + 31) >> 5;
    rt->big = w > 2048 || h > 2048;
@@ -100,7 +110,7 @@ sgx_rt_layout(struct sgx_rt *rt, unsigned w, unsigned h, unsigned ncores)
    rt->size[SGX_RT_REGIONS0] = rt->size[SGX_RT_REGIONS1] = rt->region_size * ncores;
    rt->size[SGX_RT_TAILS] = rt->tail_size * ncores;
 
-   size = FIRST;
+   size = rc2 ? FIRST - 0x20 : FIRST;
    for (unsigned k = 0; k < 2; k++) {
       rt->first[k] = size;
       size = align(size + rt->mt_across * rt->mt_down * ncores * 4, 32);
@@ -111,6 +121,11 @@ sgx_rt_layout(struct sgx_rt *rt, unsigned w, unsigned h, unsigned ncores)
    rt->state_tile = 0x80;
    rt->state_regions = (rt->state_tile + 0xbf) & 0x380;
    rt->size[SGX_RT_STATE] = rt->state_regions + ncores * rt->regions * 64 + 0x100;
+   if (rc2) {
+      /* the A6's state buffer: the full-screen object, no stream */
+      rt->state_regions = 0;
+      rt->size[SGX_RT_STATE] = 0x180;
+   }
    return true;
 }
 
@@ -127,6 +142,8 @@ sgx_rt_fill(const struct sgx_rt *rt, const uint32_t va[SGX_RT_NBUF], uint32_t *d
             uint32_t *state)
 {
    uint32_t xmax = rt->tiles_x - 1, ymax = rt->tiles_y - 1, mt_w = rt->mt_w, mt_h = rt->mt_h;
+   /* the A6's entries start 8 bytes sooner (the A5's offsets below) */
+   const unsigned sh = rt->rc2 ? 8 : 0;
    uint32_t *s, *t, *r;
 
    memset(details, 0, rt->size[SGX_RT_DETAILS]);
@@ -135,9 +152,9 @@ sgx_rt_fill(const struct sgx_rt *rt, const uint32_t va[SGX_RT_NBUF], uint32_t *d
    /* the render details, each copy; copy 0's tail pointers run into copy
     * 1's first words, as the kext has them */
    details[0x08 / 4] = mt_w * rt->mt_across;
-   details[0x1c / 4] = 2;
+   details[(0x1c - sh) / 4] = 2;
    for (unsigned k = 0; k < 2; k++) {
-      uint32_t *e = details + k * COPY / 4;
+      uint32_t *e = details + k * COPY / 4 - sh / 4;
 
       e[0x2c / 4] = mt_h * mt_w >> 4;
       e[0x30 / 4] = mt_h * mt_w * 12;
@@ -151,7 +168,7 @@ sgx_rt_fill(const struct sgx_rt *rt, const uint32_t va[SGX_RT_NBUF], uint32_t *d
          e[0x84 / 4 + c] = va[SGX_RT_TAILS] + c * rt->tail_size;
       }
       e[0x94 / 4] = rt->tail_size;
-      e[0x98 / 4] = va[SGX_RT_DETAILS] + k * COPY + 0x9c;
+      e[0x98 / 4] = va[SGX_RT_DETAILS] + k * COPY + 0x9c - sh;
       e[0x9c / 4] = 0x10;
    }
 
@@ -159,7 +176,7 @@ sgx_rt_fill(const struct sgx_rt *rt, const uint32_t va[SGX_RT_NBUF], uint32_t *d
     * 0 set: the macrotile is on the screen); the pipes' arrays and where
     * the last one ends; the last macrotile on the screen */
    for (unsigned k = 0; k < 2; k++) {
-      uint32_t *e = details + k * COPY / 4, *first = details + rt->first[k] / 4, last = 0;
+      uint32_t *e = details + k * COPY / 4 - sh / 4, *first = details + rt->first[k] / 4, last = 0;
 
       for (uint32_t i = 0; i < rt->mt_across; i++) {
          uint32_t x = min(i * mt_w + mt_w - 1, xmax), xm = x % mt_w;
@@ -182,8 +199,10 @@ sgx_rt_fill(const struct sgx_rt *rt, const uint32_t va[SGX_RT_NBUF], uint32_t *d
          if (first[n] & 1)
             e[0x28 / 4] = n;
    }
-   details[0x18 / 4] = rt->regions;
-   details[0x14 / 4] = va[SGX_RT_STATE] + rt->state_regions;
+   if (!rt->rc2) {
+      details[0x18 / 4] = rt->regions;
+      details[0x14 / 4] = va[SGX_RT_STATE] + rt->state_regions;
+   }
 
    /* the state buffer: the full-screen object ((0, 0), (w, 0), (0, h) at
     * depth 1, at half scale on big targets) */
@@ -201,6 +220,10 @@ sgx_rt_fill(const struct sgx_rt *rt, const uint32_t va[SGX_RT_NBUF], uint32_t *d
    s[0x44 / 4] = ONE;
    s[0x48 / 4] = ((rt->big ? rt->h << 3 : rt->h << 4) + 0x4000u) | 0x40000000;
    s[0x4c / 4] = ONE;
+
+   /* the A6's has nothing more */
+   if (rt->rc2)
+      return;
 
    /* a tile's object */
    t = state + rt->state_tile / 4;
@@ -235,8 +258,8 @@ sgx_rt_block3d(const struct sgx_rt *rt, const uint32_t va[SGX_RT_NBUF], uint32_t
    /* the state buffer from the TA's base, in 16 bytes; bits 29:24 are the
     * GL driver's */
    blk[0x88 / 4] = (blk[0x88 / 4] & 0x3f000000) | (va[SGX_RT_STATE] - SGX_RT_TA_BASE) >> 4;
-   blk[0x10c / 4] = va[SGX_RT_DETAILS];
-   blk[0x110 / 4] = va[SGX_RT_DETAILS] + 0x20;
+   blk[sgx_rt_blk_off(rt->rc2, 0x10c) / 4] = va[SGX_RT_DETAILS];
+   blk[sgx_rt_blk_off(rt->rc2, 0x110) / 4] = va[SGX_RT_DETAILS] + SGX_RT_DETAILS_ENTRY(rt->rc2);
 }
 
 void
@@ -256,9 +279,10 @@ sgx_rt_payload(const struct sgx_rt *rt, const uint32_t va[SGX_RT_NBUF], uint32_t
    w[27] = va[SGX_RT_REGIONS0];
    w[28] = rt->region_size;
    w[29] = rt->region_size * rt->ncores;
-   w[51] = blk_va;
-   w[52] = va[SGX_RT_DETAILS];
-   w[53] = va[SGX_RT_DETAILS] + 0x20;
+   /* the A6's payload has two more words before these */
+   w[rt->rc2 ? 53 : 51] = blk_va;
+   w[rt->rc2 ? 54 : 52] = va[SGX_RT_DETAILS];
+   w[rt->rc2 ? 55 : 53] = va[SGX_RT_DETAILS] + SGX_RT_DETAILS_ENTRY(rt->rc2);
 }
 
 /* as 0x80bfca20 builds it (tools/sgx/rgen.py's ta_cmd()) */
@@ -266,12 +290,13 @@ void
 sgx_rt_ta_cmd(const struct sgx_rt *rt, const uint32_t va[SGX_RT_NBUF], uint32_t blk_va,
               uint32_t *cmd)
 {
-   uint32_t w[54];
+   uint32_t w[56];
+   const unsigned b = rt->rc2 ? 53 : 51;
 
    sgx_rt_payload(rt, va, blk_va, w);
-   cmd[0x50 / 4] = w[51];
-   cmd[0x54 / 4] = w[52];
-   cmd[0x58 / 4] = w[53];
+   cmd[0x50 / 4] = w[b];
+   cmd[0x54 / 4] = w[b + 1];
+   cmd[0x58 / 4] = w[b + 2];
    for (unsigned i = 0; i < 4; i++)
       cmd[0xc0 / 4 + i] = w[4 + i];
    for (unsigned c = 0; c < rt->ncores; c++) {

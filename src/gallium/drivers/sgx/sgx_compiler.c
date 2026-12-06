@@ -1297,6 +1297,8 @@ comparison(struct comp *c, nir_alu_instr *alu, struct scratch *s)
    emit(c, w);
 }
 
+bool sgx_compiler_pixels_apart;
+
 static void
 select_(struct comp *c, nir_alu_instr *alu, struct scratch *s)
 {
@@ -6676,6 +6678,13 @@ translate(struct comp *c, nir_shader *s)
 
          c->divergent |= nif && nir_src_is_divergent(&nif->condition);
       }
+      /* the A6's rev 2.1.3: a loop whose branches go alike for all pixels,
+       * run the pixels-together way (PHAS mode 0, BR's all_inst), left its
+       * body out (glfs loop_uniform and array_loop: 0 where the loop
+       * should add, flight mesa1); each pixel on its own (mode 1) is
+       * right there, as the divergent loops showed */
+      if (sgx_compiler_pixels_apart)
+         c->divergent = true;
    }
    if (c->fs)
       lower_fetch_coords(c, s, impl);

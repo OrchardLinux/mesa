@@ -216,7 +216,8 @@ query_fold(struct sgx_query *q, unsigned i)
    const uint32_t *w = (const uint32_t *)bo->map;
 
    sgx_bo_wait(bo, -1);
-   q->samples += w[0] + w[SGX_VIS_CORE_STRIDE / 4];
+   /* a third core's count stays 0 on the A5's two (the buffer is zeroed) */
+   q->samples += w[0] + w[SGX_VIS_CORE_STRIDE / 4] + w[2 * SGX_VIS_CORE_STRIDE / 4];
    sgx_bo_destroy(bo);
 }
 

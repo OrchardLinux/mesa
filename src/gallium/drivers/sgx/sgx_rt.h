@@ -33,6 +33,7 @@ enum sgx_rt_buf {
 
 struct sgx_rt {
    uint32_t w, h, ncores;
+   bool rc2;                         /* the A6's kext (SGXDriver543RC2, S5L8950X) */
    uint32_t tiles_x, tiles_y;        /* 32 x 32 pixels */
    bool big;                         /* a side over 2048 */
    uint32_t mt_w, mt_h;              /* a macrotile's tiles, multiples of 4 */
@@ -47,6 +48,22 @@ struct sgx_rt {
 
 /* the layout for a W x H target, one sample, NCORES pixel pipes */
 bool sgx_rt_layout(struct sgx_rt *rt, unsigned w, unsigned h, unsigned ncores);
+/* ... as the A6's kext lays it out (RC2): the render details' header 8
+ * bytes shorter (entries at +0x18 and +0x9c), no per-region state stream,
+ * the 3D block's words from 0x8c on 4 later and from 0xfc on 8 later,
+ * iOS's payload 57 words (docs/a6/n42-gpu-sgx.md in linux-a9) */
+bool sgx_rt_layout_rc2(struct sgx_rt *rt, unsigned w, unsigned h, unsigned ncores, bool rc2);
+
+/* the 3D register block: where the A5's word at OFF is on this layout,
+ * and its size */
+static inline unsigned
+sgx_rt_blk_off(bool rc2, unsigned off)
+{
+   return !rc2 || off < 0x8c ? off : off < 0xfc ? off + 4 : off + 8;
+}
+#define SGX_RT_BLOCK_SIZE(rc2) ((rc2) ? 0x168u : 0x160u)
+/* the render details' entry 0 (entry 1 is 0x84 bytes on) */
+#define SGX_RT_DETAILS_ENTRY(rc2) ((rc2) ? 0x18u : 0x20u)
 
 /* what the CPU writes: the render details and the state buffer, whole
  * (SGX_RT_DETAILS and SGX_RT_STATE bytes), for the buffers at VA; the
