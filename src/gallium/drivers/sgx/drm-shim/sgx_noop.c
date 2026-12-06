@@ -18,8 +18,6 @@
 #include "drm-uapi/apple_sgx_drm.h"
 #include "util/u_math.h"
 
-bool drm_shim_driver_prefers_first_render_node = true;
-
 /* below the BIF's tiled window, as the kernel picks them since 2026-10-04 */
 static uint32_t next_va = 0xe0000000, next_code = 0x9b000000;
 
@@ -97,18 +95,12 @@ static ioctl_fn_t driver_ioctls[] = {
 void
 drm_shim_driver_init(void)
 {
-   shim_device.bus_type = DRM_BUS_PLATFORM;
-   shim_device.driver_name = "apple_sgx";
    shim_device.driver_ioctls = driver_ioctls;
    shim_device.driver_ioctl_count = ARRAY_SIZE(driver_ioctls);
    shim_device.version_major = 0;
    shim_device.version_minor = 1;
    shim_device.version_patchlevel = 0;
 
-   drm_shim_override_file("DRIVER=apple-sgx\n"
-                          "OF_FULLNAME=/arm-io/gpu@5100000\n"
-                          "OF_COMPATIBLE_0=apple,s5l8940x-sgx\n"
-                          "OF_COMPATIBLE_N=1\n",
-                          "/sys/dev/char/%d:%d/device/uevent", DRM_MAJOR,
-                          render_node_minor);
+   /* (Mesa 27: the platform device's uevent and its subsystem link) */
+   drm_shim_platform_device_setup("apple_sgx", "/arm-io/gpu@5100000", "apple,s5l8940x-sgx");
 }

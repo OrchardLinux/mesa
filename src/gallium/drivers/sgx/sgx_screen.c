@@ -28,8 +28,6 @@ static const struct nir_shader_compiler_options sgx_nir_options = {
     * built from what it has -- the high half of a product from 16-bit
     * ones (nir_lower_alu), the bit fields from shifts and masks */
    .lower_mul_high = true,
-   .lower_uadd_carry = true,
-   .lower_usub_borrow = true,
    .lower_bitfield_extract = true,
    .lower_bitfield_insert = true,
    .lower_bitfield_reverse = true,
@@ -70,7 +68,9 @@ static const struct nir_shader_compiler_options sgx_nir_options = {
    .lower_fsign = true,
    .lower_sincos = true,
    .lower_flrp32 = true,
-   .lower_ffma32 = true,
+   /* no ffma_weak kept: products and sums apart (float_mul_add32 0, what
+    * lower_ffma32 was before Mesa 27) */
+   .float_mul_add32 = 0,
    .lower_insert_byte = true,
    .lower_insert_word = true,
    .lower_extract_byte = true,
@@ -435,8 +435,11 @@ sgx_screen_create(int fd, const struct pipe_screen_config *config, struct render
       static struct nir_shader_compiler_options vs_options;
 
       vs_options = sgx_nir_options;
-      vs_options.lower_ffma32 = false;
-      vs_options.fuse_ffma32 = true;
+      /* (fuse_ffma32 before Mesa 27; since then fmad, as i915, etnaviv and
+       * lima have it, which nir_to_tgsi takes for the draw module's MAD --
+       * the compiler's own copy turns it into ffma: fmad_to_ffma) */
+      vs_options.float_mul_add32 = nir_float_muladd_support_has_fmad |
+                                   nir_float_muladd_support_fuse;
       screen->base.nir_options[MESA_SHADER_VERTEX] = &vs_options;
    }
    sgx_resource_screen_init(screen);

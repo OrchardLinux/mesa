@@ -2400,7 +2400,7 @@ feeds_only(nir_def *def, nir_tex_instr *const *tex, unsigned n, unsigned depth)
 
       if (nir_src_is_if(src))
          return false;
-      p = nir_src_parent_instr(src);
+      p = nir_src_use_instr(src);
       if (p->type == nir_instr_type_alu) {
          if (!feeds_only(&nir_instr_as_alu(p)->def, tex, n, depth + 1))
             return false;
@@ -2568,7 +2568,7 @@ plan_inputs(struct comp *c, nir_function_impl *impl)
              (slot = input_slot(in = nir_instr_as_intrinsic(instr))) < 0)
             continue;
          nir_foreach_use_including_if(src, &in->def)
-            read[slot] |= nir_src_is_if(src) || !is_fetch(c, nir_src_parent_instr(src));
+            read[slot] |= nir_src_is_if(src) || !is_fetch(c, nir_src_use_instr(src));
       }
    }
    for (unsigned k = 0; k < c->nfetch; k++)
@@ -2718,7 +2718,7 @@ scan(struct comp *c, nir_function_impl *impl)
                                 c->sampler_sa + 4 * c->nsamplers;
 }
 
-static int
+static unsigned
 type_size_vec4(const struct glsl_type *type, bool bindless)
 {
    return glsl_count_attribute_slots(type, false);
@@ -4371,7 +4371,7 @@ plan_vs_outputs(struct comp *c, nir_function_impl *impl)
                /* (its one use the store's, or a vec only the store reads) */
                {
                   nir_src *use = list_first_entry(&sc.def->uses, nir_src, use_link);
-                  nir_instr *u = nir_src_is_if(use) ? NULL : nir_src_parent_instr(use);
+                  nir_instr *u = nir_src_is_if(use) ? NULL : nir_src_use_instr(use);
 
                   if (u != instr && !(u && u->type == nir_instr_type_alu &&
                                       (nir_op_is_vec(nir_instr_as_alu(u)->op) ||
@@ -4615,6 +4615,18 @@ lower_fsqrt(nir_builder *b, nir_alu_instr *alu, void *data)
       return false;
    b->cursor = nir_before_instr(&alu->instr);
    nir_def_replace(&alu->def, nir_frcp(b, nir_frsq(b, nir_ssa_for_alu_src(b, alu, 0))));
+   return true;
+}
+
+/* (Mesa 27) the vertex shaders' fused products and sums are fmad: what the
+ * code below calls ffma, FMAD (fma_), vec2 ones kept by scalar_filter --
+ * after each late algebraic pass (nir_opt_algebraic would split an fmad) */
+static bool
+fmad_to_ffma(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_fmad)
+      return false;
+   alu->op = nir_op_ffma;
    return true;
 }
 
@@ -6620,13 +6632,15 @@ translate(struct comp *c, nir_shader *s)
    NIR_PASS(_, s, nir_opt_constant_folding);
    NIR_PASS(_, s, nir_lower_bool_to_int32);
    NIR_PASS(_, s, nir_opt_algebraic_late);
+   NIR_PASS(_, s, nir_shader_alu_pass, fmad_to_ffma, nir_metadata_all, NULL);
    NIR_PASS(_, s, nir_lower_alu_to_scalar, scalar_filter(s), NULL);
    NIR_PASS(_, s, nir_opt_copy_prop);
    /* (M46) a vertex shader's products and sums fused (the dot products'
     * too, which the scalar lowering just made): FMAD (fma_), its options'
-    * fuse_ffma32 */
-   if (c->vs && s->options->fuse_ffma32) {
+    * float_mul_add32 fuse bit */
+   if (c->vs && (s->options->float_mul_add32 & nir_float_muladd_support_fuse)) {
       NIR_PASS(_, s, nir_opt_algebraic_late);
+      NIR_PASS(_, s, nir_shader_alu_pass, fmad_to_ffma, nir_metadata_all, NULL);
       NIR_PASS(_, s, nir_opt_copy_prop);
       NIR_PASS(_, s, nir_opt_dce);
    }
@@ -6655,7 +6669,7 @@ translate(struct comp *c, nir_shader *s)
    if (!c->vs && exec_list_length(&impl->body) != 1) {
       /* what a loop does not change, out of it -- then whether any if
        * (a loop's breaks among them) differs between pixels (M33) */
-      NIR_PASS(_, s, nir_opt_licm);
+      NIR_PASS(_, s, nir_opt_licm, NULL);
       nir_divergence_analysis(s);
       nir_foreach_block(block, impl) {
          nir_if *nif = nir_block_get_following_if(block);
