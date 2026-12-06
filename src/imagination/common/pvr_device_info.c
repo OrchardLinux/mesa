@@ -52,11 +52,15 @@
 
 static const struct pvr_device_info *device_infos[] = {
    /* clang-format off */
+   &pvr_device_info_1_70_4_3,
+   &pvr_device_info_3_10_4_5,
    &pvr_device_info_4_40_2_51,
    &pvr_device_info_4_45_2_58,
    &pvr_device_info_4_46_6_62,
    &pvr_device_info_5_9_1_46,
+   &pvr_device_info_7_5_8_3,
    &pvr_device_info_9_15_6_2,
+   &pvr_device_info_13_7_12_2,
    &pvr_device_info_13_10_6_2,
    &pvr_device_info_15_5_1_64,
    &pvr_device_info_22_67_54_30,
