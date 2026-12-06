@@ -697,7 +697,7 @@ debug_copies(void)
    static int on = -1;
 
    if (on < 0)
-      on = getenv("SGX_DEBUG") && strstr(getenv("SGX_DEBUG"), "copies");
+      on = sgx_debug("copies");
    return on;
 }
 
@@ -705,16 +705,13 @@ debug_copies(void)
  * dimensional, a target the frame can render into -- and a source the GPU
  * wrote (a render's target, PPSSPP's framebuffers): the CPU would wait
  * for the GPU to read it, and the GPU's copy is a render that waits for
- * nothing.  SGX_GPU_COPY=0: every copy the CPU's, as before. */
+ * nothing. */
 static bool
 gpu_copy(struct sgx_context *ctx, struct pipe_resource *dst, struct pipe_resource *src)
 {
    struct sgx_screen *screen = sgx_screen(ctx->base.screen);
-   static int on = -1;
 
-   if (on < 0)
-      on = debug_get_bool_option("SGX_GPU_COPY", true);
-   if (!on || !ctx->blitter || !screen->frame || !dst || !src ||
+   if (!ctx->blitter || !screen->frame || !dst || !src ||
        dst->target == PIPE_BUFFER || src->target == PIPE_BUFFER ||
        (dst->target != PIPE_TEXTURE_2D && dst->target != PIPE_TEXTURE_RECT) ||
        (src->target != PIPE_TEXTURE_2D && src->target != PIPE_TEXTURE_RECT) ||
@@ -927,22 +924,18 @@ sgx_create_shader_state(struct pipe_context *pctx, const struct pipe_shader_stat
                    sh->nir->info.name ? sh->nir->info.name : "?");
          nir_print_shader(sh->nir, stderr);
       }
-      /* SGX_NOCOMPILE=1: M13a's way only */
-      if (!debug_get_bool_option("SGX_NOCOMPILE", false)) {
-         sh->compiled = sgx_compile_fs(sh->nir, NULL, why, sizeof(why));
-         if (!sh->compiled)
-            mesa_logw("sgx: a fragment shader not compiled (%s): its colour is worked "
-                      "out per vertex", why);
-         else if (ctx->debug_draw || debug_get_bool_option("SGX_DEBUG_SHADER", false)) {
-            mesa_logi("sgx: a fragment shader compiled: %u instructions, %u temps, "
-                      "%u inputs, %u sa words, %u textures", sh->compiled->prog.ncode,
-                      sh->compiled->prog.ntemps, sh->compiled->prog.ninputs,
-                      sh->compiled->prog.nsa, sh->compiled->nsamplers);
-            /* SGX_DEBUG_SHADER=1: the code, for tools/iosgpu/usse-dis.py words */
-            for (unsigned i = 0; debug_get_bool_option("SGX_DEBUG_SHADER", false) &&
-                                 i < sh->compiled->prog.ncode; i++)
-               mesa_logi("sgx:   %016llx", (unsigned long long)sh->compiled->prog.code[i]);
-         }
+      sh->compiled = sgx_compile_fs(sh->nir, NULL, why, sizeof(why));
+      if (!sh->compiled)
+         mesa_logw("sgx: a fragment shader not compiled (%s): its colour is worked "
+                   "out per vertex", why);
+      else if (ctx->debug_draw || sgx_debug("shader")) {
+         mesa_logi("sgx: a fragment shader compiled: %u instructions, %u temps, "
+                   "%u inputs, %u sa words, %u textures", sh->compiled->prog.ncode,
+                   sh->compiled->prog.ntemps, sh->compiled->prog.ninputs,
+                   sh->compiled->prog.nsa, sh->compiled->nsamplers);
+         /* SGX_DEBUG=shader: the code, for tools/iosgpu/usse-dis.py words */
+         for (unsigned i = 0; sgx_debug("shader") && i < sh->compiled->prog.ncode; i++)
+            mesa_logi("sgx:   %016llx", (unsigned long long)sh->compiled->prog.code[i]);
       }
    }
    return sh;
@@ -1257,11 +1250,11 @@ sgx_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    p->blit = sgx_blit;
    p->flush_resource = sgx_flush_resource;
    p->draw_vbo = sgx_draw_vbo;
-   ctx->debug_draw = debug_get_bool_option("SGX_DEBUG_DRAW", false);
-   ctx->debug_fps = getenv("SGX_DEBUG") && strstr(getenv("SGX_DEBUG"), "fps");
-   ctx->debug_flushes = getenv("SGX_DEBUG") && strstr(getenv("SGX_DEBUG"), "flushes");
-   ctx->debug_sync = getenv("SGX_DEBUG") && strstr(getenv("SGX_DEBUG"), "sync");
-   ctx->debug_each = getenv("SGX_DEBUG") && strstr(getenv("SGX_DEBUG"), "each");
+   ctx->debug_draw = sgx_debug("draw");
+   ctx->debug_fps = sgx_debug("fps");
+   ctx->debug_flushes = sgx_debug("flushes");
+   ctx->debug_sync = sgx_debug("sync");
+   ctx->debug_each = sgx_debug("each");
    p->texture_barrier = sgx_texture_barrier;
    p->memory_barrier = sgx_memory_barrier;
    p->get_device_reset_status = sgx_get_device_reset_status;

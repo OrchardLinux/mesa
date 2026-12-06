@@ -50,6 +50,7 @@
 #include "util/u_math.h"
 #include "util/u_memory.h"
 
+#include "sgx_device.h"
 #include "sgx_usse.h"
 
 /* 32-bit temporaries the compiler hands out; values made by the ALU take
@@ -424,17 +425,10 @@ alu_operand(nir_alu_instr *alu, unsigned i)
 }
 
 /* (M46) a float constant V32NMAD's src1 swizzle makes -- 0, 1, 2, 0.5,
- * either sign (the sign src1's negation): no LIMM for it.
- * SGX_NO_KSWZ=1: as before */
+ * either sign (the sign src1's negation): no LIMM for it */
 static bool
 k_code(uint32_t u, unsigned *code, bool *neg)
 {
-   static int off = -1;
-
-   if (off < 0)
-      off = getenv("SGX_NO_KSWZ") != NULL;
-   if (off)
-      return false;
    *neg = u >> 31;
    switch (u & 0x7fffffffu) {
    case 0x00000000: *code = USSE_K_0; return true;
@@ -957,11 +951,6 @@ dot_product(struct comp *c, nir_alu_instr *alu, struct scratch *s)
       }
    }
    c->ireg[k].last = here(c);
-   /* (SGX_IREG_NOREUSE=1, a test: each dot product its own load) */
-   if (getenv("SGX_IREG_NOREUSE")) {
-      c->ireg[k].last++;
-      ireg_close(c, k);
-   }
    {
       struct usse_reg d = define(c, &alu->def);
 
@@ -980,8 +969,7 @@ static void fsat_ops(struct comp *c, struct operand o, nir_def *def, struct usse
  * an even one (or the output registers they are bound for), an instruction
  * a pair, where each operand's half is a pair of registers in order or one
  * value for both lanes (a uniform's, an attribute's, a vector made so, a
- * scalar); else a lane at a time, as the scalar code.  SGX_NO_VS_VEC2=1: a
- * lane at a time always */
+ * scalar); else a lane at a time, as the scalar code */
 static bool
 is_vec_op(nir_op op)
 {
@@ -1163,7 +1151,6 @@ vec_dest(struct comp *c, nir_def *def, unsigned n, struct usse_reg *d, int *base
 static void
 vector_alu(struct comp *c, nir_alu_instr *alu, struct scratch *s)
 {
-   static int off = -1;
    unsigned n = alu->def.num_components, id = alu->def.index * 4;
    unsigned nin = nir_op_infos[alu->op].num_inputs;
    int base;
@@ -1173,8 +1160,6 @@ vector_alu(struct comp *c, nir_alu_instr *alu, struct scratch *s)
    struct operand o[3][4];
    struct usse_reg d[4];
 
-   if (off < 0)
-      off = getenv("SGX_NO_VS_VEC2") != NULL;
    for (unsigned i = 0; i < nin; i++)
       for (unsigned l = 0; l < n; l++)
          o[i][l] = resolve(nir_get_scalar(alu->src[i].src.ssa, alu->src[i].swizzle[l]));
@@ -1182,7 +1167,7 @@ vector_alu(struct comp *c, nir_alu_instr *alu, struct scratch *s)
    for (unsigned l = 0; l < n; l += 2) {
       bool done = false;
 
-      if (!off && l + 1 < n && d[l].bank == d[l + 1].bank && !(d[l].num & 1) &&
+      if (l + 1 < n && d[l].bank == d[l + 1].bank && !(d[l].num & 1) &&
           d[l + 1].num == d[l].num + 1) {
          if (alu->op == nir_op_ffma)
             done = fma2(c, d[l], &o[0][l], &o[1][l], &o[2][l], s);
@@ -1217,27 +1202,17 @@ vector_alu(struct comp *c, nir_alu_instr *alu, struct scratch *s)
 static void
 ireg_nosched(struct comp *c)
 {
-   static int tight = -1;
    unsigned *span;
 
-   if (tight < 0)
-      tight = getenv("SGX_IREG_TIGHT") != NULL;
    ireg_barrier(c);
-   /* SGX_VS_NOSCHED_ALL=1 (a test): every instruction's */
-   if (getenv("SGX_VS_NOSCHED_ALL")) {
-      for (unsigned i = 1; i < here(c); i++)
-         usse_nosched(util_dynarray_element(&c->code, uint64_t, i));
-      return;
-   }
    /* the instruction before the write and the last reader too: with the
     * flag from the write to the one before the last read, a vertex
     * program's dot products still read another task's vector now and then
     * (glvsmath's ppsspp: 8 runs of 12 wrong, PPSSPP's three lights each
-    * reading the normal) -- 0 of 12 with either (M47).  SGX_IREG_TIGHT=1:
-    * from the write to the one before the last read */
+    * reading the normal) -- 0 of 12 with either (M47) */
    for (span = util_dynarray_begin(&c->ispans); span < (unsigned *)util_dynarray_end(&c->ispans);
         span += 2)
-      for (unsigned i = span[0] - (!tight && span[0] > 1); i < span[1] + !tight; i++)
+      for (unsigned i = span[0] - (span[0] > 1); i < span[1] + 1; i++)
          if (!usse_nosched(util_dynarray_element(&c->code, uint64_t, i)) &&
              i >= span[0] && i < span[1])
             fail(c, "an instruction with no nosched flag known among the internal "
@@ -1627,11 +1602,10 @@ pair_compare(struct comp *c, nir_alu_instr *alu, struct operand a, struct operan
 /* (M47) a float comparison as a boolean in one instruction: VTSTMSK's mask
  * (~0 or 0) for each lane of a pair -- both written, so the result's
  * register a pair of its own, the other half given back; 0 the hardware's
- * c0 (either lane).  SGX_NO_TSTMSK=1: VTST and two LIMMs as before */
+ * c0 (either lane) */
 static bool
 compare_mask(struct comp *c, nir_alu_instr *alu, struct scratch *s)
 {
-   static int off = -1;
    static const enum usse_cmp swapped[] = { USSE_CMP_GT, USSE_CMP_GE, USSE_CMP_EQ, USSE_CMP_NE,
                                             USSE_CMP_LE, USSE_CMP_LT };
    struct operand a = alu_operand(alu, 0), b = alu_operand(alu, 1), t;
@@ -1640,8 +1614,6 @@ compare_mask(struct comp *c, nir_alu_instr *alu, struct scratch *s)
    unsigned id = alu->def.index * 4, l;
    int base;
 
-   if (off < 0)
-      off = getenv("SGX_NO_TSTMSK") != NULL;
    switch (alu->op) {
    case nir_op_flt32: cmp = USSE_CMP_LT; break;
    case nir_op_fge32: cmp = USSE_CMP_GE; break;
@@ -1649,8 +1621,6 @@ compare_mask(struct comp *c, nir_alu_instr *alu, struct scratch *s)
    case nir_op_fneu32: cmp = USSE_CMP_NE; break;
    default: return false;
    }
-   if (off)
-      return false;
    /* (0 as src2, the constant's register c0; src1 negated, src2 not) */
    if (a.is_const && !(a.u & 0x7fffffffu) && !(b.is_const && !(b.u & 0x7fffffffu))) {
       t = a;
@@ -2193,21 +2163,6 @@ sample:
                   usse_reg(USSE_SA, c->sampler_sa + 4 * c->slot_of_unit[tex->texture_index]),
                   mode, lodreg));
       emit(c, USSE_WDF0);
-   } else if (getenv("SGX_TEX_F32")) {
-      emit(c, smp(USSE_SMP_F32, USSE_SMP_COORD_F32, treg(c, d),
-                         coords,
-                         usse_reg(USSE_SA, c->sampler_sa + 4 * c->slot_of_unit[tex->texture_index]),
-                         mode, lodreg));
-      emit(c, USSE_WDF0);
-      /* the sampler hands an 8-bit channel back as its integer value
-       * (0..255, checked with gltex): to 0..1 (the copy it reads is always
-       * RGBA8) */
-      struct usse_reg k = constant(c, s, 1.0f / 255.0f);
-
-      for (unsigned i = 0; i < 4; i++)
-         if (i < tex->def.num_components && c->last_use[id + i] >= 0)
-            emit(c, usse_fop(USSE_NMAD_MUL, treg(c, d + i),
-                             treg(c, d + i), k));
    } else {
       /* the texel as it is, four bytes in one register (the copy it reads
        * is always RGBA8), then two VPCKs to F32 0..1 -- not four F32s
@@ -2314,7 +2269,7 @@ fetch_slot(const struct comp *c, nir_tex_instr *tex, unsigned *shift)
          *shift = nir_intrinsic_component(in) + x.comp;
       if (at < 0 || !colour_or_generic(at) || *shift > 2 ||
           nir_intrinsic_component(in) + x.comp != *shift + i || (i && at != slot) ||
-          (*shift && (fixed_index(c, tex) >= 0 || getenv("SGX_NO_SHIFT"))))
+          (*shift && fixed_index(c, tex) >= 0))
          return -1;
       slot = at;
    }
@@ -2425,8 +2380,6 @@ lower_fetch_coords(struct comp *c, nir_shader *s, nir_function_impl *impl)
    unsigned ncand = 0, nplain = 0;
    bool progress = false;
 
-   if (getenv("SGX_NOFETCH") || getenv("SGX_NO_PROJ_FETCH"))
-      return;
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          nir_tex_instr *tex;
@@ -2533,7 +2486,7 @@ is_fetch(const struct comp *c, const nir_instr *instr)
 }
 
 /* Before anything is emitted, a fragment shader's lookups the PDS makes
- * (M35; SGX_NOFETCH=1 none), the varyings only they read, and the inputs
+ * (M35), the varyings only they read, and the inputs
  * (the varyings iterated into the registers) in their order -- the
  * texels go after them */
 static void
@@ -2541,23 +2494,21 @@ plan_inputs(struct comp *c, nir_function_impl *impl)
 {
    bool read[VARYING_SLOT_MAX] = { false };
 
-   if (!getenv("SGX_NOFETCH")) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            int slot;
-            unsigned shift = 0;
-            int fix;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         int slot;
+         unsigned shift = 0;
+         int fix;
 
-            if (instr->type != nir_instr_type_tex || c->nfetch == SGX_FRAME_MAX_FETCH ||
-                (slot = fetch_slot(c, nir_instr_as_tex(instr), &shift)) < 0 || c->flat[slot] ||
-                ((c->fs->blend.tex_depth | c->fs->blend.tex_f16) >>
-                 nir_instr_as_tex(instr)->texture_index & 1))
-               continue;
-            fix = fixed_index(c, nir_instr_as_tex(instr));
-            c->fetch_fix[c->nfetch] = fix < 0 ? SGX_FIX_SHIFT(shift) : c->fixed_fix[fix];
-            c->fetch_slot[c->nfetch] = slot;
-            c->fetch[c->nfetch++] = nir_instr_as_tex(instr);
-         }
+         if (instr->type != nir_instr_type_tex || c->nfetch == SGX_FRAME_MAX_FETCH ||
+             (slot = fetch_slot(c, nir_instr_as_tex(instr), &shift)) < 0 || c->flat[slot] ||
+             ((c->fs->blend.tex_depth | c->fs->blend.tex_f16) >>
+              nir_instr_as_tex(instr)->texture_index & 1))
+            continue;
+         fix = fixed_index(c, nir_instr_as_tex(instr));
+         c->fetch_fix[c->nfetch] = fix < 0 ? SGX_FIX_SHIFT(shift) : c->fixed_fix[fix];
+         c->fetch_slot[c->nfetch] = slot;
+         c->fetch[c->nfetch++] = nir_instr_as_tex(instr);
       }
    }
    /* the varyings something besides the lookups reads */
@@ -3096,18 +3047,9 @@ intrinsic(struct comp *c, nir_intrinsic_instr *in)
       }
       d = block(c, 4, 2);
       {
-         /* SGX_DEBUG_FBFETCH=word: unpack a constant instead of o0 (a test
-          * of the channel selects) */
-         const char *dbg = getenv("SGX_DEBUG_FBFETCH");
          struct usse_reg src = usse_reg(USSE_OUTPUT, 0);
-         unsigned k = 0;
 
-         if (dbg) {
-            k = take(c);
-            src = treg(c, k);
-            emit(c, usse_limm(src, strtoul(dbg, NULL, 0)));
-         }
-         if (c->fs->blend.rt_kind != SGX_RT_UNORM8 && !dbg) {
+         if (c->fs->blend.rt_kind != SGX_RT_UNORM8) {
             tile_read(c, d);
          } else {
             emit(c, usse_unpack_unorm8(treg(c, d), src, 0));
@@ -3119,8 +3061,6 @@ intrinsic(struct comp *c, nir_intrinsic_instr *in)
             if (!c->owned[id + i])
                give_back(c, d + i);
          }
-         if (dbg)
-            give_back(c, k);
       }
       return;
    }
@@ -3683,7 +3623,7 @@ reads_dst_alpha(unsigned f, bool alpha)
  * blending's then has ONE there.  When the rest reads the source's alpha
  * as it was, a constant alpha factor of the source's (the tile's alpha
  * factor ZERO) multiplies the result's alpha after.  False: what that
- * cannot do (a factor reading what was multiplied), and SGX_SOP2_CONST=0. */
+ * cannot do (a factor reading what was multiplied). */
 static bool
 sop2_plan(struct comp *c, const struct sgx_blend_key *k)
 {
@@ -3699,7 +3639,7 @@ sop2_plan(struct comp *c, const struct sgx_blend_key *k)
    c->sop2_pre_src = c->sop2_pre_dst = c->sop2_post = false;
    if (!cs && !cd && !as && !ad)
       return sop2_blend(k, &c->sop2_factors, &c->sop2_swap);
-   if (!k->enable || (getenv("SGX_SOP2_CONST") && !atoi(getenv("SGX_SOP2_CONST"))))
+   if (!k->enable)
       return false;
    if (cs)
       m.rgb_src = PIPE_BLENDFACTOR_ONE;
@@ -3771,7 +3711,7 @@ emit_sop2(struct comp *c, struct usse_reg packed, struct usse_reg t1, struct uss
 }
 
 /* (M47) the scalar lowering's filter for a vertex shader: its dot products
- * left whole (VDP), SGX_NO_VS_VEC=1 not */
+ * left whole (VDP) */
 static bool is_vec_op(nir_op op);
 
 static bool
@@ -3788,11 +3728,7 @@ vec_filter(const nir_instr *instr, const void *data)
 static nir_instr_filter_cb
 scalar_filter(const nir_shader *s)
 {
-   static int off = -1;
-
-   if (off < 0)
-      off = getenv("SGX_NO_VS_VEC") != NULL;
-   return s->info.stage == MESA_SHADER_VERTEX && !off ? vec_filter : NULL;
+   return s->info.stage == MESA_SHADER_VERTEX ? vec_filter : NULL;
 }
 
 static void
@@ -3800,9 +3736,9 @@ optimize(nir_shader *s)
 {
    /* ifs of up to 32 instructions a side flattened (selects); bigger ones
     * branch -- an unrolled loop with a break flattened whole needed 65
-    * registers a pixel (M20).  SGX_FLATTEN_LIMIT=n to try others. */
+    * registers a pixel (M20) */
    const nir_opt_peephole_select_options flatten = {
-      .limit = getenv("SGX_FLATTEN_LIMIT") ? atoi(getenv("SGX_FLATTEN_LIMIT")) : 32,
+      .limit = 32,
       .indirect_load_ok = true, .expensive_alu_ok = true,
       .discard_ok = true,        /* if (c) discard: terminate_if(c) */
    };
@@ -4057,7 +3993,7 @@ sgx_fs_texclamp(const nir_shader *fs, struct sgx_texclamp *tc)
    nir_function_impl *impl = nir_shader_get_entrypoint((nir_shader *)fs);
    unsigned found = 0, on_unit[8] = { 0 };
 
-   if (!impl || getenv("SGX_NO_TEXCLAMP_FREE"))
+   if (!impl)
       return false;
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
@@ -4194,14 +4130,14 @@ blend_keeps_dst_for_zero(const struct sgx_blend_key *k)
  * has no discard left, so the SOP2 may blend it, and the tile is not read
  * back for the pixels discarded (twice a layer's cost, glverts -k).  Only
  * the plain shape: one block, the discards before the one colour store,
- * nothing else stored (SGX_KEEP_DISCARD=1: none). */
+ * nothing else stored. */
 static bool
 discard_shape_ok(const nir_shader *s)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint((nir_shader *)s);
    bool stored = false;
 
-   if (getenv("SGX_KEEP_DISCARD") || exec_list_length(&impl->body) != 1 ||
+   if (exec_list_length(&impl->body) != 1 ||
        (s->info.outputs_written & ~(BITFIELD64_BIT(FRAG_RESULT_COLOR) |
                                     BITFIELD64_BIT(FRAG_RESULT_DATA0))))
       return false;
@@ -4315,14 +4251,13 @@ lower_blend(nir_shader *s, const struct sgx_blend_key *k)
  * block, of a value an fadd, fmul, fmin, fmax, ffma or fsat makes (V32NMAD
  * and FMAD, which write either lane of an output) and nothing else reads --
  * not the position's, nor a varying the vertex side does more to (M39).
- * define() puts it there; the store has nothing to move.
- * SGX_VS_OUT_MOVES=1: as before */
+ * define() puts it there; the store has nothing to move. */
 static void
 plan_vs_outputs(struct comp *c, nir_function_impl *impl)
 {
    unsigned *stores;
 
-   if (getenv("SGX_VS_OUT_MOVES") || exec_list_length(&impl->body) != 1 ||
+   if (exec_list_length(&impl->body) != 1 ||
        !(c->vs_out = calloc(c->nvalues, sizeof(*c->vs_out))) ||
        !(stores = calloc(c->nvalues, sizeof(*stores))))
       return;
@@ -4415,8 +4350,7 @@ groupable(nir_scalar sc)
 static void
 plan_groups(struct comp *c, nir_function_impl *impl)
 {
-   if (!c->vec || getenv("SGX_NO_VGROUPS") ||
-       !(c->group_of = malloc(c->nvalues * sizeof(*c->group_of))))
+   if (!c->vec || !(c->group_of = malloc(c->nvalues * sizeof(*c->group_of))))
       return;
    for (unsigned i = 0; i < c->nvalues; i++)
       c->group_of[i] = -1;
@@ -4469,18 +4403,14 @@ plan_groups(struct comp *c, nir_function_impl *impl)
 /* the position's x and y as a x + b w, a and b the draw's (the TA's clip
  * rectangle, sgx_draw.c: a_x, a_y, b_x, b_y from an even sa word) -- (M47)
  * both at once: t = w (b_x, b_y), then (x, y) (a_x, a_y) + t (VMAD2) where x
- * and y are a register pair; else a lane at a time (M46: x a + t, an FMAD;
- * SGX_VS_OUT_MOVES=1 a product and a sum) */
+ * and y are a register pair; else a lane at a time (M46: x a + t, an FMAD) */
 static void
 position_xy(struct comp *c, const struct operand *ov, struct scratch *s)
 {
-   static int moves = -1;
    struct usse_reg t, w, a = usse_reg(USSE_SA, c->vs->clip_sa);
    unsigned l;
    int b;
 
-   if (moves < 0)
-      moves = getenv("SGX_VS_OUT_MOVES") != NULL;
    w = get(c, ov[3], TAKES_ALL, s);
    l = w.bank == USSE_INTERNAL ? w.num & 3 : w.bank == USSE_SPECIAL ? 0 : w.num & 1;
    if ((b = block_try(c, 2, 2)) < 0) {
@@ -4505,7 +4435,7 @@ position_xy(struct comp *c, const struct operand *ov, struct scratch *s)
    t = treg(c, b);
    emit(c, usse_fop_ex(USSE_NMAD_MUL, t, 3, w, USSE_SW(l, l, l, l),
                        usse_reg(USSE_SA, c->vs->clip_sa + 2), USSE_SW2_XYZW));
-   if (!moves && pair_ok(c, ov, false, false) && !ov[0].is_const && !same_operand(&ov[0], &ov[1]) &&
+   if (pair_ok(c, ov, false, false) && !ov[0].is_const && !same_operand(&ov[0], &ov[1]) &&
        (op_reg(c, &ov[0]).bank == USSE_TEMP || op_reg(c, &ov[0]).bank == USSE_PA)) {
       emit(c, usse_fmad_ex(usse_reg(USSE_OUTPUT, 0), 3, op_reg(c, &ov[0]), 4, a, 4, t, 4));
       scratch_give_back(c, s);
@@ -4514,7 +4444,7 @@ position_xy(struct comp *c, const struct operand *ov, struct scratch *s)
    for (unsigned i = 0; i < 2; i++) {
       struct usse_reg ai = usse_reg(USSE_SA, c->vs->clip_sa + i), ti = treg(c, b + i), u;
 
-      if (!moves && !ov[i].neg) {
+      if (!ov[i].neg) {
          emit(c, usse_fmad(usse_reg(USSE_OUTPUT, i), get(c, ov[i], TAKES_ABS | TAKES_LANE_Y, s),
                            ai, ti));
          continue;
@@ -5113,14 +5043,12 @@ f16_pool(struct comp *c, const uint16_t h[4])
 
 /* (M46) a pair of the constant pool that the draw works out from the sa
  * words before it (sgx_fs_derived): its first word, or -1 when the pool is
- * full.  SGX_NO_DERIVED=1: none, the program works them out. */
+ * full */
 static int
 f16_derived(struct comp *c, unsigned kind, unsigned a, bool neg_a, unsigned b, bool neg_b)
 {
    unsigned k = c->nkconst;
 
-   if (getenv("SGX_NO_DERIVED"))
-      return -1;
    for (unsigned i = 0; i < c->nderived; i++) {
       const struct sgx_fs_derived *d = &c->derived[i];
 
@@ -5478,8 +5406,8 @@ f16_into(struct f16g *g, const nir_scalar *s, const uint8_t *csel, unsigned mask
           * operand's lane -- God of War's (p * t).rgb * fix with (p * t).a:
           * p * t once for the four lanes, then times fix.xyz1 (src1's
           * constant), where each operand taken lane by lane needed two
-          * moves.  SGX_F16_NO_PROMOTE=1: as before */
-         if ((key == nir_op_fmul || key == nir_op_fadd) && !getenv("SGX_F16_NO_PROMOTE")) {
+          * moves */
+         if (key == nir_op_fmul || key == nir_op_fadd) {
             for (unsigned pi = 0; pi < 2 && !promoted; pi++) {
                nir_scalar pa_[4], pb_[4];
                unsigned xs = 0, ys = 0;
@@ -6146,7 +6074,7 @@ f16_colour(struct comp *c, nir_function_impl *impl)
    bool has_kill = false;
    struct f16o col;
 
-   if (getenv("SGX_NO_F16") || c->vs || c->kills || c->ncolours || c->logicop >= 0 ||
+   if (c->vs || c->kills || c->ncolours || c->logicop >= 0 ||
        c->fs->blend.rt_kind != SGX_RT_UNORM8 || c->fs->blend.rt_srgb ||
        c->fs->blend.rt_intensity || c->ubuf || exec_list_length(&impl->body) != 1)
       return false;
@@ -6165,11 +6093,9 @@ f16_colour(struct comp *c, nir_function_impl *impl)
                return false;
             }
          } else if (instr->type == nir_instr_type_tex) {
-            /* (M46) or a lookup at coordinates the program works out
-             * (SGX_NO_F16_SMP=1: not in F16) */
+            /* (M46) or a lookup at coordinates the program works out */
             if (!is_fetch(c, instr) &&
-                (getenv("SGX_NO_F16_SMP") || nlookups == ARRAY_SIZE(lookups) ||
-                 !f16_lookup_ok(c, nir_instr_as_tex(instr))))
+                (nlookups == ARRAY_SIZE(lookups) || !f16_lookup_ok(c, nir_instr_as_tex(instr))))
                return false;
             if (!is_fetch(c, instr))
                lookups[nlookups++] = nir_instr_as_tex(instr);
@@ -6188,8 +6114,7 @@ f16_colour(struct comp *c, nir_function_impl *impl)
     * those only: the colour's leaves refuse them (f16_leaf()).  (M50) A
     * lookup at coordinates worked out from a texel (PPSSPP's alpha test's
     * table, at the colour's alpha) is chained: made after the others, its
-    * coordinates in F32 from the colour's tree (SGX_NO_F16_CHAIN=1: not in
-    * F16) */
+    * coordinates in F32 from the colour's tree */
    c->in_f32 = 0;
    for (unsigned k = 0; k < nlookups; k++) {
       int ci = nir_tex_instr_src_index(lookups[k], nir_tex_src_coord);
@@ -6197,10 +6122,6 @@ f16_colour(struct comp *c, nir_function_impl *impl)
 
       for (unsigned i = 0; i < 2 && !chained[k]; i++)
          if (!f16_coord_inputs(c, nir_get_scalar(lookups[k]->src[ci].src.ssa, i), 0)) {
-            if (getenv("SGX_NO_F16_CHAIN")) {
-               c->in_f32 = 0;
-               return false;
-            }
             c->in_f32 = before;
             chained[k] = true;
          }
@@ -6256,8 +6177,6 @@ f16_colour(struct comp *c, nir_function_impl *impl)
          m = f16_tree_inputs(c, nir_scalar_chase_alu_src(s[i], 2), 0);
       g.colour_inputs |= m == ~0u ? 0 : m;
    }
-   if (has_kill && getenv("SGX_NO_F16_KILL"))
-      return false;
 
    /* the code: the inputs in pa, two registers each (four an F32 one), the
     * texels after them, two each; the pool's pairs after the program's
@@ -6318,20 +6237,8 @@ f16_colour(struct comp *c, nir_function_impl *impl)
       emit(c, USSE_WDF0);
       /* (0..1: the texture's state word 3 bit 31, as the PDS's F16 lookups
        * have it (smp_norm, the draw's) -- without it the sampler hands an
-       * 8-bit channel back as its integer value, as for F32 (texture()).
-       * SGX_F16_SMP_SCALE=1: times F16's 1/255 instead, which takes 255 to
-       * 1.0 exactly) */
-      if (!getenv("SGX_F16_SMP_SCALE")) {
-         c->smp_norm |= 1u << c->slot_of_unit[tex->texture_index];
-      } else {
-         uint16_t h = _mesa_float_to_half(1.0f / 255.0f);
-         const uint16_t k255[4] = { h, h, h, h };
-         int w = f16_pool(c, k255);
-
-         if (w < 0)
-            goto fail;
-         emit(c, usse_hop(USSE_NMAD_MUL, f16_reg(&g, tp), f16_reg(&g, tp), usse_reg(USSE_SA, w)));
-      }
+       * 8-bit channel back as its integer value, as for F32 (texture())) */
+      c->smp_norm |= 1u << c->slot_of_unit[tex->texture_index];
       for (unsigned i = 0; i < 4; i++) {
          if (g.nmade == F16_MAX_MADE)
             goto fail;
@@ -6428,15 +6335,13 @@ fs_sa_end(const struct comp *c)
 /* (M46) the constants a fragment program's ALU operations read, into sa
  * after its other words (SGX_FS_MAX_KCONST at most, while sa has room): a
  * LIMM before each use took a third of PPSSPP's programs (God of War's
- * `2.0`, a saturate's 0 and 1).  SGX_NO_KPOOL=1: none. */
+ * `2.0`, a saturate's 0 and 1) */
 static void
 plan_constants(struct comp *c, nir_function_impl *impl)
 {
    unsigned end = align(fs_sa_end(c), 2);
 
    c->nkconst = 0;
-   if (getenv("SGX_NO_KPOOL"))
-      return;
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          nir_alu_instr *alu;
@@ -6545,7 +6450,7 @@ int_of_varying(nir_scalar s, int *slot, unsigned *comp)
  * rectangle lookup at the varying times the texture's scale, which
  * lower_fetch_coords() gives the PDS (M39): the copy's program 95
  * instructions -> 2.  Internal shaders only (gallium's TGSI ones, marked
- * so by sgx_create_shader_state); SGX_COPY_TXF=1: as they are. */
+ * so by sgx_create_shader_state). */
 static bool
 txf_as_lookup(nir_builder *b, nir_instr *instr, void *data)
 {
@@ -6605,7 +6510,7 @@ translate(struct comp *c, nir_shader *s)
    bool progress;
 
    optimize(s);
-   if (c->fs && s->info.internal && !getenv("SGX_COPY_TXF")) {
+   if (c->fs && s->info.internal) {
       bool done = false;
 
       NIR_PASS(done, s, nir_shader_instructions_pass, txf_as_lookup, nir_metadata_control_flow,
@@ -6615,8 +6520,7 @@ translate(struct comp *c, nir_shader *s)
    }
    NIR_PASS(_, s, nir_shader_intrinsics_pass, fold_uniform_offset, nir_metadata_control_flow,
             NULL);
-   if (!getenv("SGX_KEEP_SQRT"))
-      NIR_PASS(_, s, nir_shader_alu_pass, lower_sqrt_tests, nir_metadata_control_flow, NULL);
+   NIR_PASS(_, s, nir_shader_alu_pass, lower_sqrt_tests, nir_metadata_control_flow, NULL);
    /* (M44) the integers the hardware's: divisions exact (nir_lower_idiv,
     * the high halves of its products from 16-bit ones: nir_lower_alu),
     * booleans 0 and ~0 */
@@ -6648,10 +6552,9 @@ translate(struct comp *c, nir_shader *s)
    }
    /* (M46) saturates the target's pack does anyway */
    if (c->fs && c->fs->blend.rt_kind == SGX_RT_UNORM8 && !c->fs->blend.rt_srgb &&
-       !c->fs->blend.rt_intensity && !getenv("SGX_KEEP_SAT"))
+       !c->fs->blend.rt_intensity)
       drop_output_sat(nir_shader_get_entrypoint(s));
-   if (!getenv("SGX_KEEP_SQRT"))
-      NIR_PASS(_, s, nir_shader_alu_pass, lower_fsqrt, nir_metadata_control_flow, NULL);
+   NIR_PASS(_, s, nir_shader_alu_pass, lower_fsqrt, nir_metadata_control_flow, NULL);
    NIR_PASS(_, s, nir_opt_cse);
    NIR_PASS(_, s, nir_opt_dce);
    if (c->vs)
@@ -6709,8 +6612,8 @@ translate(struct comp *c, nir_shader *s)
    c->nir = s;
    c->range = _mesa_pointer_hash_table_create(NULL);
 
-   /* SGX_DEBUG_NIR=1: the shader as the compiler takes it */
-   if (getenv("SGX_DEBUG_NIR"))
+   /* SGX_DEBUG=nir: the shader as the compiler takes it */
+   if (sgx_debug("nir"))
       nir_print_shader(s, stderr);
    if (c->fs)
       plan_inputs(c, impl);
@@ -6786,7 +6689,7 @@ translate(struct comp *c, nir_shader *s)
    util_dynarray_init(&c->ispans, NULL);
    plan_groups(c, impl);
    /* (comparisons of two lanes in one: a program of one block) */
-   if (exec_list_length(&impl->body) == 1 && !getenv("SGX_NO_CMP_PAIRS"))
+   if (exec_list_length(&impl->body) == 1)
       c->premade = calloc(impl->ssa_alloc, sizeof(*c->premade));
    index = 0;
    c->nloops = 0;
@@ -6838,13 +6741,11 @@ compile_fs(const nir_shader *fs, const struct sgx_blend_key *blend, char *why,
    discard_zero = blending && fs->info.fs.uses_discard && blend_keeps_dst_for_zero(blend) &&
                   discard_shape_ok(fs);
    if (blending && (!fs->info.fs.uses_discard || discard_zero) && !blend->logicop &&
-       blend->rt_kind == SGX_RT_UNORM8 && !blend->rt_srgb && !blend->rt_intensity &&
-       !getenv("SGX_NO_SOP2")) {
+       blend->rt_kind == SGX_RT_UNORM8 && !blend->rt_srgb && !blend->rt_intensity) {
       struct sgx_blend_key folded;
 
-      /* (M46: the colour mask too, SGX_SOP2_MASK=0 not) */
-      if ((blend->colormask == 0xf || (!getenv("SGX_SOP2_MASK") || atoi(getenv("SGX_SOP2_MASK")))) &&
-          fold_colormask(blend, &folded) && sop2_plan(&c, &folded)) {
+      /* (M46: the colour mask too) */
+      if (fold_colormask(blend, &folded) && sop2_plan(&c, &folded)) {
          c.sop2 = true;
          c.fs->sop2 = true;
          blending = false;
@@ -7005,34 +6906,6 @@ compile_fs(const nir_shader *fs, const struct sgx_blend_key *blend, char *why,
       for (unsigned i = 0; i < out_at; i++)
          c.fs->prog.code[i] &= ~(1ull << 55);
    c.fs->prog.ntemps = c.top;
-   /* SGX_LDR_PROBE=word,...: the program those words, WDF0, then r0 into
-    * o0 as it is (finding VLDST, M32) */
-   if (getenv("SGX_LDR_PROBE")) {
-      const char *e = getenv("SGX_LDR_PROBE");
-      unsigned n = 0;
-
-      c.fs->prog.code = REALLOC(c.fs->prog.code, 0, 32 * sizeof(uint64_t));
-      c.fs->prog.code[n++] = USSE_PHAS;
-      while (*e && n < 28) {
-         char *end;
-
-         c.fs->prog.code[n++] = strtoull(e, &end, 16);
-         e = *end == ',' ? end + 1 : end;
-      }
-      c.fs->prog.code[n++] = USSE_WDF0;
-      c.fs->prog.code[n++] = usse_fmov(usse_reg(USSE_OUTPUT, 0),
-                                       usse_reg(USSE_TEMP, getenv("SGX_LDR_OUT") ?
-                                                           atoi(getenv("SGX_LDR_OUT")) : 0)) | USSE_END;
-      c.fs->prog.ncode = n;
-      c.fs->prog.ntemps = MAX2(c.fs->prog.ntemps, 8);
-      mesa_logi("sgx: SGX_LDR_PROBE: %u words, samplers' state at sa%u", n, c.sampler_sa);
-      /* (M44) SGX_LDR_PROBE_BRANCHES=1: run them as a program whose pixels
-       * each go their own way (PHAS mode 1, M20) */
-      if (getenv("SGX_LDR_PROBE_BRANCHES")) {
-         c.fs->prog.code[0] = USSE_PHAS_BRANCHES;
-         c.branches = c.divergent = true;
-      }
-   }
    c.fs->prog.branches = c.branches && c.divergent;
    c.fs->prog.ninputs = c.ninputs + c.ncolours;
    c.fs->prog.ncolours = c.ncolours;
@@ -7167,7 +7040,7 @@ compile_vs(const nir_shader *vs, const unsigned *varying_slot, unsigned nvarying
    s = nir_shader_clone(NULL, vs);
    NIR_PASS(_, s, nir_lower_io, nir_var_shader_in | nir_var_shader_out | nir_var_uniform,
             type_size_vec4, 0);
-   if (getenv("SGX_DEBUG_VS_NIR"))
+   if (sgx_debug("vsnir"))
       nir_print_shader(s, stderr);
    if (!translate(&c, s))
       goto out;
@@ -7182,45 +7055,6 @@ compile_vs(const nir_shader *vs, const unsigned *varying_slot, unsigned nvarying
    if (c.nuniforms > 128) {
       fail(&c, "uniforms past word 128");
       goto out;
-   }
-   /* SGX_VS_PAD=N (M46, a measurement): N moves more a vertex, into a
-    * temporary of their own -- what a vertex program's instruction costs */
-   {
-      static int pad = -1;
-
-      if (pad < 0)
-         pad = getenv("SGX_VS_PAD") ? atoi(getenv("SGX_VS_PAD")) : 0;
-      /* (M47) SGX_VS_PAD_KIND: the instruction -- mov (VMOV, one lane),
-       * movns (with nosched), mad (V32NMAD, one lane), mad2 (VMAD2, two),
-       * add4 (V32NMAD into i0, four), vdp (dp4 of i0), vmad (mad4 into
-       * i0) -- the last three with nosched */
-      if (pad > 0) {
-         const char *k = getenv("SGX_VS_PAD_KIND") ? getenv("SGX_VS_PAD_KIND") : "mov";
-         unsigned t = block(&c, 4, 2);
-         struct usse_reg r = treg(&c, t);
-
-         for (int i = 0; i < pad && !c.failed; i++) {
-            uint64_t w;
-
-            if (!strcmp(k, "mad"))
-               w = usse_fop(USSE_NMAD_ADD, r, r, r);
-            else if (!strcmp(k, "mad2"))
-               w = usse_fmad_ex(r, 3, r, 4, r, 4, r, 4);
-            else if (!strcmp(k, "add4"))
-               w = usse_fop_ex(USSE_NMAD_ADD, usse_ireg(0, 0), 0xf, r, USSE_SW(0, 1, 2, 3),
-                               USSE_ZERO, USSE_SW2_X);
-            else if (!strcmp(k, "vdp"))
-               w = usse_vdp(r, 1, true, r, USSE_SW(0, 1, 2, 3), 0, USSE_SW2_XYZW);
-            else if (!strcmp(k, "vmad"))
-               w = usse_vmad(usse_ireg(0, 0), 0xf, 0, USSE_SW2_XYZW, r, USSE_SW2_XYZW, 0,
-                             USSE_SW2_XYZW, false);
-            else
-               w = usse_fmov(r, r);
-            if (strcmp(k, "mov") && strcmp(k, "mad") && strcmp(k, "mad2"))
-               usse_nosched(&w);
-            emit(&c, w);
-         }
-      }
    }
    out_at = util_dynarray_num_elements(&c.code, uint64_t);
    vertex_output(&c);

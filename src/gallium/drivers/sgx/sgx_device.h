@@ -10,6 +10,8 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "util/list.h"
 #include "util/simple_mtx.h"
@@ -113,8 +115,18 @@ bool sgx_fence_wait(struct sgx_fence *f, uint64_t timeout_ns);
 int sgx_fence_export(struct sgx_fence *f);
 struct sgx_fence *sgx_fence_import(struct sgx_device *dev, int fd);
 extern int64_t sgx_fence_waited;
-/* SGX_TRACE=1: a line with the time since the last mark */
+/* SGX_DEBUG=trace: a line with the time since the last mark */
 void sgx_trace_mark(const char *what);
+/* SGX_DEBUG, a list of what to log (frame, state, cmd, copies, fps,
+ * flushes, sync, each, trace, waits, shader, nir, vsnir, draw, texclamp):
+ * whether it names WHAT */
+static inline bool
+sgx_debug(const char *what)
+{
+   const char *e = getenv("SGX_DEBUG");
+
+   return e && strstr(e, what);
+}
 /* (M46) memcpy for big copies -- a buffer's bytes into its GPU copy, a
  * draw's vertices into the render's memory: musl's ARM memcpy has no
  * preloads (taken out for older cores), and where the L2 does not

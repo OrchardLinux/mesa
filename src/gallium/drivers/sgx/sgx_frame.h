@@ -27,28 +27,6 @@ struct sgx_resource;
 
 struct sgx_frame;
 
-/* SGX_FRAME=a,b,...: pieces of the frame swapped for the pack's, or moved,
- * to find on the device which one is wrong (docs/research/p105-mesa.md,
- * M12; mesa/frame-bisect runs them all) */
-enum {
-   SGX_FRAME_FB = 1 << 0,     /* "fb": the pack's end of tile and background (the screen) */
-   SGX_FRAME_BLEND = 1 << 1,  /* "blend": the pack's pixel program, texel x colour blended */
-   SGX_FRAME_SCREEN = 1 << 2, /* "screen": ours, aimed at the framebuffer, not the target */
-   SGX_FRAME_CODEBO = 1 << 3, /* "codebo": our programs in a buffer of their own */
-   SGX_FRAME_SOP2 = 1 << 4,   /* "sop2": replace by SOP2 (cmod1, amod1), not MOV */
-   SGX_FRAME_ALIGN = 1 << 5,  /* "align": render targets at 1 MiB-aligned addresses */
-   SGX_FRAME_PACKPIX = 1 << 6, /* "packpixel": draws through the pack's pixel side too
-                                  (and its vertex side, which that needs) */
-   SGX_FRAME_PACKVTX = 1 << 7, /* "packvertex": draws through the pack's vertex side */
-   SGX_FRAME_PACKRT = 1 << 8,  /* "packrt": the pack's render target data (its size only) */
-   SGX_FRAME_PACK = 1 << 9,    /* "pack": the pack's buffers, at its addresses, as before
-                                  M17 (one process at a time); fb, blend, packpixel and
-                                  packrt need it */
-   SGX_FRAME_BUILT = 1 << 10,  /* "built": the frame built on a kernel before UAPI 3 too,
-                                  with the pack's parameter buffer */
-};
-unsigned sgx_frame_options(void);
-
 /* Loads the pack in packdir into buffers at the GPU addresses it was built
  * for; NULL (and a message) if there is none or the addresses are taken. */
 struct sgx_frame *sgx_frame_create(struct sgx_device *dev, const char *packdir);

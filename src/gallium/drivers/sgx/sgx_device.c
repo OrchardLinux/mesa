@@ -89,21 +89,6 @@ sgx_device_fini(struct sgx_device *dev)
    simple_mtx_destroy(&dev->bo_lock);
 }
 
-/* SGX_NOCC=1: every buffer mapped for the GPU without the cache-consistent
- * bit -- the CPU writes them write-combined, past any cache, and a GPU read
- * that goes through one could see an older line (mesa/frame-bisect tries
- * it) */
-static uint32_t
-extra_bo_flags(void)
-{
-   static int flags = -1;
-
-   if (flags < 0)
-      flags = getenv("SGX_NOCC") && atoi(getenv("SGX_NOCC")) ?
-              APPLE_SGX_BO_NOT_CACHE_CONSISTENT : 0;
-   return flags;
-}
-
 /* The BIF's first tiled window (the kernel's apple_sgx.h): what the GPU
  * writes from here up the CPU reads back scrambled, in 256-byte x 16-line
  * tiles.  Kernels before 2026-10-04 gave out addresses from its top down
@@ -140,7 +125,7 @@ struct sgx_bo *
 sgx_bo_create(struct sgx_device *dev, uint32_t size, uint32_t flags, uint32_t va)
 {
    struct drm_apple_sgx_gem_create c = {
-      .size = size, .flags = flags | extra_bo_flags(), .va = va,
+      .size = size, .flags = flags, .va = va,
    };
    struct sgx_bo *bo;
 
@@ -442,9 +427,9 @@ sgx_fence_wait(struct sgx_fence *f, uint64_t timeout_ns)
                                DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
 
    sgx_fence_waited += os_time_get_nano() - t0;
-   /* SGX_TRACE_WAITS: who waited a millisecond or more */
+   /* SGX_DEBUG=waits: who waited a millisecond or more */
    if (trace < 0)
-      trace = getenv("SGX_TRACE_WAITS") != NULL;
+      trace = sgx_debug("waits");
    if (trace && os_time_get_nano() - t0 > 1000000) {
       Dl_info di;
       void *ra = __builtin_return_address(0);
@@ -456,27 +441,12 @@ sgx_fence_wait(struct sgx_fence *f, uint64_t timeout_ns)
    return done;
 }
 
-/* SGX_CC: SGXMKIF_CC_* for every kick, on top of the MMU invalidation the
- * kernel adds after mapping changes -- 8 (INVAL_DATA) has the microkernel
- * drop the GPU's data caches, which know addresses, not buffers
- * (mesa/frame-bisect tries it) */
-static uint32_t
-submit_cache_control(void)
-{
-   static int cc = -1;
-
-   if (cc < 0)
-      cc = getenv("SGX_CC") ? strtoul(getenv("SGX_CC"), NULL, 0) & 0xff : 0;
-   return cc;
-}
-
 int
 sgx_submit(struct sgx_device *dev, const uint32_t *cmd, uint32_t pb_va,
            uint32_t details_handle, uint32_t details_offset,
            const uint32_t *handles, unsigned count, struct sgx_fence *done)
 {
    struct drm_apple_sgx_submit s = {
-      .cache_control = submit_cache_control(),
       .cmd = (uintptr_t)cmd,
       .cmd_size = cmd[0],
       .pb_va = pb_va,
@@ -536,7 +506,7 @@ sgx_trace_mark(const char *what)
    int64_t now;
 
    if (on < 0)
-      on = getenv("SGX_TRACE") && atoi(getenv("SGX_TRACE"));
+      on = sgx_debug("trace");
    if (!on)
       return;
    now = os_time_get_nano();

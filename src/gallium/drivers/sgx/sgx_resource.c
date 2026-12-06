@@ -31,21 +31,6 @@
 #include "sgx_frame.h"
 #include "sgx_screen.h"
 
-/* SGX_FRAME=align: a render target at a 1 MiB-aligned address of our own
- * choosing (0xc0000000 up), to tell whether the pixel back end or the
- * background object want more than a page's alignment */
-static struct sgx_bo *
-aligned_bo(struct sgx_device *dev, uint32_t size)
-{
-   for (uint32_t va = 0xc0000000u; va + size <= 0xe0000000u; va += 1u << 20) {
-      struct sgx_bo *bo = sgx_bo_create(dev, size, APPLE_SGX_BO_FIXED_VA, va);
-
-      if (bo || errno != EEXIST)
-         return bo;
-   }
-   return NULL;
-}
-
 static struct pipe_resource *
 sgx_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *templ)
 {
@@ -88,9 +73,6 @@ sgx_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *tem
       return &res->base;
    }
    size = align(MAX2(size, 1), 4096);
-   if ((templ->bind & PIPE_BIND_RENDER_TARGET) && templ->target != PIPE_BUFFER &&
-       (sgx_frame_options() & SGX_FRAME_ALIGN))
-      res->bo = aligned_bo(&screen->dev, size);
    /* (M45) a texture or a target of this process's alone from the cache,
     * as buffers' GPU copies are (M26): glamor makes one for every pixmap,
     * and a new buffer is the kernel's pages cleared and cleaned out of the
@@ -298,19 +280,12 @@ unpack_row(enum pipe_format format, const uint8_t *line, unsigned w, uint32_t *r
  * down: ABGR is R in the low byte).  Their texels are twiddled as they are,
  * 1, 2 or 4 bytes; the sampler hands each back as the four bytes an RGBA8
  * texel's are, in the same order (iOS's program for 565 and 4444 is `or o0,
- * pa0`).  0: not one of them -- made RGBA8 by util_format.  SGX_TEX_NATIVE=0:
- * none. */
+ * pa0`).  0: not one of them -- made RGBA8 by util_format. */
 static unsigned
 native_format(const struct pipe_resource *p, uint32_t *fmt, uint32_t *swizzle)
 {
-   static int on = -1;
-
-   if (on < 0)
-      on = !getenv("SGX_TEX_NATIVE") || atoi(getenv("SGX_TEX_NATIVE"));
    *fmt = 0x0c;
    *swizzle = 0;
-   if (!on)
-      return 0;
    switch (util_format_linear(p->format)) {
    case PIPE_FORMAT_R8G8B8A8_UNORM: *fmt = 0x0c; *swizzle = 0; return 4;  /* ABGR */
    case PIPE_FORMAT_B8G8R8A8_UNORM: *fmt = 0x0c; *swizzle = 1; return 4;  /* ARGB */
@@ -588,17 +563,12 @@ copy_texture(struct sgx_context *ctx, struct sgx_resource *res, unsigned first)
    memcpy((uint8_t *)res->tw->map + lo, out + lo, hi - lo);
    if (out != res->tw_cpu)
       FREE(out);
-   /* SGX_TEX_PROBE=1: a cube map's copy holds each texel's own index
-    * instead (finding the layout: glmip --probe) */
-   if (faces > 1 && b == 4 && getenv("SGX_TEX_PROBE"))
-      for (uint32_t i = 0; i < size / 4; i++)
-         ((uint32_t *)res->tw->map)[i] = 0xff000000u | i;
    /* SGX_DEBUG=copies: each copy made, what of it and why */
    {
       static int on = -1;
 
       if (on < 0)
-         on = getenv("SGX_DEBUG") && strstr(getenv("SGX_DEBUG"), "copies");
+         on = sgx_debug("copies");
       if (on)
          mesa_logi("sgx: copy %p %s %ux%u l%u: %s, %s buffer, %u bytes (%u writes, seq +%u%s%s)",
                    (void *)res, util_format_short_name(p->format), w, h, levels,
@@ -642,13 +612,9 @@ bool
 sgx_resource_linear(const struct sgx_resource *res, const struct pipe_sampler_state *ss)
 {
    const struct pipe_resource *p = &res->base;
-   static int force = -1;
    uint32_t fmt, swizzle;
 
-   if (force < 0)
-      force = getenv("SGX_LINEAR_TEX") ? atoi(getenv("SGX_LINEAR_TEX")) : 2;
-   /* SGX_LINEAR_TEX=0: never, 1: whenever it can */
-   if (force == 0 || !native_format(p, &fmt, &swizzle) || p->last_level ||
+   if (!native_format(p, &fmt, &swizzle) || p->last_level ||
        p->array_size > 1 || (res->stride[0] & 15) || res->stride[0] < 32 ||
        ((res->offset[0] + res->bo->va) & 15) ||
        (p->target != PIPE_TEXTURE_2D && p->target != PIPE_TEXTURE_RECT))
@@ -660,7 +626,7 @@ sgx_resource_linear(const struct sgx_resource *res, const struct pipe_sampler_st
     * repeat and mirror went wrong linear), and no copy is made (glamor's
     * masks, a new texture of the window's size at every step of a window
     * dragged, were copied once each) */
-   return force == 1 || res->external || res->gpu_written ||
+   return res->external || res->gpu_written ||
           (ss && ss->min_img_filter == PIPE_TEX_FILTER_NEAREST &&
            ss->mag_img_filter == PIPE_TEX_FILTER_NEAREST &&
            wrap_bits(ss->wrap_s) == 2 && wrap_bits(ss->wrap_t) == 2);
@@ -763,20 +729,6 @@ sgx_resource_texture(struct sgx_context *ctx, struct sgx_resource *res,
       words[2] = res->tw->va;
       words[3] = swizzle << 28;
       res->sampled = res->tw;
-   }
-   /* SGX_TEX_WORDn=mask: bits of word n flipped, to find what they do */
-   {
-      static int64_t flip[4] = { -1, -1, -1, -1 };
-
-      for (unsigned i = 0; i < 4; i++) {
-         char name[16];
-
-         if (flip[i] < 0) {
-            snprintf(name, sizeof(name), "SGX_TEX_WORD%u", i);
-            flip[i] = getenv(name) ? strtoul(getenv(name), NULL, 0) : 0;
-         }
-         words[i] ^= (uint32_t)flip[i];
-      }
    }
    return true;
 }
@@ -1059,7 +1011,7 @@ sgx_buffer_fresh_range(struct sgx_resource *res, uint32_t lo, uint32_t hi)
  * constants: the CPU reads those for every draw), mapped by one thread at a
  * time (not glthread's maps nor persistent ones: a draw takes what those
  * wrote from the CPU copy as it goes), 4 KiB or more of it.  The GPU copy's
- * map, or NULL: the CPU copy then, as before.  SGX_DIRECT_MAP=0: never. */
+ * map, or NULL: the CPU copy then, as before. */
 static uint8_t *
 buffer_map_direct(struct sgx_context *ctx, struct sgx_resource *res, unsigned usage,
                   const struct pipe_box *box)
@@ -1067,12 +1019,9 @@ buffer_map_direct(struct sgx_context *ctx, struct sgx_resource *res, unsigned us
    struct sgx_screen *screen = sgx_screen(ctx->base.screen);
    const unsigned want = PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE;
    uint32_t lo = box->x, hi = box->x + box->width;
-   static int on = -1;
    struct sgx_bo *bo;
 
-   if (on < 0)
-      on = !getenv("SGX_DIRECT_MAP") || atoi(getenv("SGX_DIRECT_MAP"));
-   if (!on || (usage & want) != want ||
+   if ((usage & want) != want ||
        (usage & (PIPE_MAP_READ | PIPE_MAP_THREAD_SAFE | PIPE_MAP_PERSISTENT)) || !res->data ||
        (res->base.bind & PIPE_BIND_CONSTANT_BUFFER) || hi > res->base.width0 || hi - lo < 4096)
       return NULL;
@@ -1380,18 +1329,15 @@ sgx_generate_mipmap(struct pipe_context *pctx, struct pipe_resource *prsc,
  * VDM reads PPSSPP's where they are; a draw whose indices the CPU reads
  * makes the copy the CPU's again first); not constant buffers (the CPU
  * reads those for every draw), a buffer mapped while drawn from, or one
- * without a GPU copy yet.  SGX_DIRECT_SUBDATA=0: Mesa's default always. */
+ * without a GPU copy yet. */
 static void
 sgx_buffer_subdata(struct pipe_context *pctx, struct pipe_resource *prsc, unsigned usage,
                    unsigned offset, unsigned size, const void *data)
 {
    struct sgx_context *ctx = sgx_context(pctx);
    struct sgx_resource *res = sgx_resource(prsc);
-   static int on = -1;
 
-   if (on < 0)
-      on = !getenv("SGX_DIRECT_SUBDATA") || atoi(getenv("SGX_DIRECT_SUBDATA"));
-   if (on && size >= 64 && res->bo && res->data && offset + size <= prsc->width0 &&
+   if (size >= 64 && res->bo && res->data && offset + size <= prsc->width0 &&
        !(prsc->bind & PIPE_BIND_CONSTANT_BUFFER)) {
       simple_mtx_lock(&res->dirty_lock);
       if (p_atomic_read(&res->live_maps) == 0 && !sgx_batch_reads(ctx, res->bo) &&

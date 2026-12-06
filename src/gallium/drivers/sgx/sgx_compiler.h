@@ -232,8 +232,7 @@ void sgx_vs_destroy(struct sgx_vs *vs);
 /* fs is not changed; blend NULL for none.  NULL, and why in why[], when
  * it cannot be compiled (yet). */
 /* every pixel program that branches runs its pixels each on its own (PHAS
- * mode 1), never together: the A6's (sgx_screen.c; SGX_PIXELS_TOGETHER=1
- * on it, SGX_PIXELS_APART=1 on the A5, for a test) */
+ * mode 1), never together: the A6's (sgx_screen.c) */
 extern bool sgx_compiler_pixels_apart;
 
 struct sgx_fs *sgx_compile_fs(const struct nir_shader *fs, const struct sgx_blend_key *blend,

@@ -272,8 +272,8 @@ fix_varyings(struct sgx_context *ctx, const struct sgx_fs *fs, unsigned n, float
 }
 
 /* one vertex, as the frame's vertex side takes it: x y over the target, z
- * 0, w 1, then the varyings -- the colour, and with SGX_DRAW_LAYOUT the
- * fillers around it */
+ * 0, w 1, then the varyings -- the colour, and the fillers around it the
+ * layout has */
 static void
 emit_vertex(struct sgx_render *sr, const float *in, float *out)
 {
@@ -544,36 +544,6 @@ emit_varying(struct sgx_context *ctx, struct vertex_info *vinfo, unsigned slot)
                 "vertex shader does not write", slot, name, index);
 }
 
-/* What goes to the GPU: the position and the colour, as a varying.
- * SGX_DRAW_LAYOUT=N[,K][,f32] (a test of the frame's vertex side) makes
- * that N varyings, the colour the K-th (the last by default), F32 or
- * not, the rest fillers. */
-static struct sgx_frame_layout
-draw_layout(void)
-{
-   static struct sgx_frame_layout l;
-   static bool parsed;
-
-   if (!parsed) {
-      const char *env = getenv("SGX_DRAW_LAYOUT");
-      char *e;
-
-      l.nvaryings = 1;
-      if (env && *env) {
-         l.nvaryings = CLAMP(strtoul(env, &e, 0), 1, SGX_FRAME_MAX_VARYINGS);
-         l.colour = l.nvaryings - 1;
-         if (*e == ',' && e[1] >= '0' && e[1] <= '9')
-            l.colour = MIN2(strtoul(e + 1, &e, 0), l.nvaryings - 1);
-         if (strstr(env, "f32"))
-            l.f32 = 1u << l.colour;
-         mesa_logi("sgx: SGX_DRAW_LAYOUT: %u varyings, the colour the %u-th%s",
-                   l.nvaryings, l.colour, l.f32 ? ", F32" : "");
-      }
-      parsed = true;
-   }
-   return l;
-}
-
 /* The vertex layout for the bound shaders: the position, then the varyings
  * the fragment colour reads (as the vertex shader's outputs are named) */
 static void
@@ -614,7 +584,8 @@ update_vertex_info(struct sgx_context *ctx)
    }
    draw_compute_vertex_size(vinfo);
 
-   ctx->layout = draw_layout();
+   /* what goes to the GPU: the position and the colour, as a varying */
+   ctx->layout = (struct sgx_frame_layout){ .nvaryings = 1 };
 }
 
 bool
@@ -810,19 +781,8 @@ fs_for_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
     * PDS's, at the varying */
    if (sh->has_texclamp) {
       int64_t t0 = os_time_get_nano();
-      static const char *off_file = (const char *)-1;
-      static int64_t off_at;
-      static bool off;
 
-      /* SGX_TEXCLAMP_OFF_FILE=path: every clamp kept while that file is
-       * there (looked for once a second) -- the two compared in one run */
-      if (off_file == (const char *)-1)
-         off_file = getenv("SGX_TEXCLAMP_OFF_FILE");
-      if (off_file && t0 - off_at > 1000000000ll) {
-         off_at = t0;
-         off = access(off_file, F_OK) == 0;
-      }
-      if (!(off_file && off) && texclamp_does_nothing(ctx, info, draws, num_draws)) {
+      if (texclamp_does_nothing(ctx, info, draws, num_draws)) {
          key.texclamp_free = 1u << sh->texclamp.unit;
          ctx->stat_clamp_free++;
       } else {
@@ -843,7 +803,7 @@ fs_for_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
                      "not compiled (%s): drawn without it", why);
       return sh->compiled;
    }
-   if (debug_get_bool_option("SGX_DEBUG_SHADER", false)) {
+   if (sgx_debug("shader")) {
       mesa_logi("sgx: a fragment shader's variant (blend %u %u/%u/%u %u/%u/%u, mask %x): "
                 "%u instructions, %u temps", key.enable, key.rgb_func, key.rgb_src, key.rgb_dst,
                 key.alpha_func, key.alpha_src, key.alpha_dst, key.colormask, fs->prog.ncode,
@@ -1057,9 +1017,9 @@ texclamp_says(bool free, const char *why, float a, float b)
 {
    static int debug = -1;
 
-   /* SGX_DEBUG_TEXCLAMP=1: each draw's answer, and why */
+   /* SGX_DEBUG=texclamp: each draw's answer, and why */
    if (debug < 0)
-      debug = debug_get_bool_option("SGX_DEBUG_TEXCLAMP", false);
+      debug = sgx_debug("texclamp");
    if (debug)
       mesa_logi("sgx: texclamp: %s (%s %g %g)", free ? "left out" : "kept", why, a, b);
    return free;
@@ -1229,7 +1189,7 @@ no_merge(unsigned what)
    return false;
 }
 
-/* SGX_TRACE=1: a thread waits for each render and says how long it took
+/* SGX_DEBUG=trace: a thread waits for each render and says how long it took
  * from its kick, and how long since the last one ended (debugging speed) */
 #include <pthread.h>
 static struct { struct sgx_fence *f; int64_t kick; } trace_q[64];
@@ -1272,7 +1232,7 @@ trace_kick(struct sgx_fence *fence)
    static pthread_t thread;
 
    if (on < 0) {
-      on = getenv("SGX_TRACE") && atoi(getenv("SGX_TRACE"));
+      on = sgx_debug("trace");
       if (on)
          pthread_create(&thread, NULL, trace_thread, NULL);
    }
@@ -1356,8 +1316,8 @@ sgx_batch_flush_at(struct sgx_context *ctx, const char *file, int line)
    /* the depth buffer's tiles in memory (M24): stored at the render's end
     * when a draw (or a clear's quad) writes depth, loaded at its start when
     * there is something there, no clear came first and a draw reads or
-    * writes depth.  SGX_ZLS=0: never (depth lives in the tiles only) */
-   if (zt && b->zs->width0 && debug_get_bool_option("SGX_ZLS", true)) {
+    * writes depth */
+   if (zt && b->zs->width0) {
       unsigned zw = u_minify(b->zs->width0, b->zs_level), zh = u_minify(b->zs->height0, b->zs_level);
       bool store, load;
 
@@ -1559,19 +1519,6 @@ clip_to(struct sgx_context *ctx, bool vs, struct sgx_frame_state *st, float ab[4
       hi[0] = MIN2(hi[0], ctx->scissor.maxx);
       lo[1] = MAX2(lo[1], ctx->scissor.miny);
       hi[1] = MIN2(hi[1], ctx->scissor.maxy);
-   }
-   /* SGX_CLIP_TINY=1 (M46, a measurement): every draw clipped to 8 x 8
-    * pixels -- its vertices all shaded and clipped as before, next to no
-    * pixels: what a render's vertex side and fixed cost are */
-   {
-      static int tiny = -1;
-
-      if (tiny < 0)
-         tiny = debug_get_bool_option("SGX_CLIP_TINY", false);
-      if (tiny) {
-         hi[0] = MIN2(hi[0], lo[0] + 8);
-         hi[1] = MIN2(hi[1], lo[1] + 8);
-      }
    }
    if (!(lo[0] < hi[0] && lo[1] < hi[1]))
       return false;
@@ -2068,17 +2015,13 @@ ubo_words(struct sgx_context *ctx, unsigned stage, uint16_t mask, const uint8_t 
  * that reads nothing of what the tile holds -- not blended, every channel
  * written, no logic op, no discard (M19's keeps the tile's colour), no
  * framebuffer fetch.  The ISP then removes what is hidden and shades each
- * pixel once, where a translucent draw is shaded wherever it covers.
- * SGX_OPAQUE=0: every draw translucent, as before. */
+ * pixel once, where a translucent draw is shaded wherever it covers. */
 static bool
 opaque_draw(const struct sgx_context *ctx, const struct sgx_fs *fs)
 {
-   static int on = -1;
    const struct sgx_shader *sh = ctx->fs;
 
-   if (on < 0)
-      on = debug_get_bool_option("SGX_OPAQUE", true);
-   if (!on || !fs || !sh || !sh->nir)
+   if (!fs || !sh || !sh->nir)
       return false;
    if (fs->blend.enable || fs->blend.colormask != 0xf || fs->blend.logicop ||
        fs->blend.rt_srgb || fs->blend.rt_intensity)
@@ -2091,8 +2034,6 @@ submit(struct sgx_context *ctx)
 {
    struct sgx_screen *screen = sgx_screen(ctx->base.screen);
    struct sgx_batch *b = &ctx->batch;
-   struct pipe_surface *surf = &ctx->fb.cbufs[0];
-   struct sgx_resource *rt = surf->texture ? sgx_resource(surf->texture) : NULL;
    struct sgx_fs *fs = ctx->draw_fs;
    /* (sa's 128 words, then those of the uniforms in memory, M32) */
    uint32_t sa[128 + SGX_UBUF_MAX];
@@ -2199,32 +2140,6 @@ submit(struct sgx_context *ctx)
    }
    if (batch_elsewhere(b, &target))
       sgx_batch_flush(ctx);
-
-   /* SGX_FRAME=packvertex, packpixel: the pack's sides, a render a draw,
-    * M13a's colour (debugging only) */
-   if (!vs && (sgx_frame_options() & (SGX_FRAME_PACKVTX | SGX_FRAME_PACKPIX)) && rt &&
-       !surf->level && !surf->first_layer) {
-      sgx_batch_flush(ctx);
-      max = sgx_frame_max_vertices(screen->frame, &ctx->layout);
-      for (done = 0; done < ctx->nverts; done += max) {
-         unsigned n = MIN2(ctx->nverts - done, max);
-         struct sgx_fence *fence = sgx_fence_create(&screen->dev, false);
-
-         if (!fence)
-            break;
-         simple_mtx_lock(&screen->frame_lock);
-         if (!sgx_frame_draw(screen->frame, rt, &ctx->layout, ctx->verts + done * vf, n,
-                             NULL, NULL, NULL, 0, &st, fence)) {
-            sgx_fence_reference(&ctx->last, fence);
-            rt->seq++;
-            rt->gpu_written = true;
-         }
-         simple_mtx_unlock(&screen->frame_lock);
-         sgx_fence_reference(&fence, NULL);
-      }
-      ctx->nverts = 0;
-      return;
-   }
 
    /* the draw module's vertices through the clip rectangle's x' = a x + b w */
    if (!vs)
@@ -2639,7 +2554,7 @@ vs_for_draw(struct sgx_context *ctx, const struct sgx_fs *fs, const uint8_t *att
       sh->vs_failed = true;
       return NULL;
    }
-   if (debug_get_bool_option("SGX_DEBUG_SHADER", false)) {
+   if (sgx_debug("shader")) {
       mesa_logi("sgx: a vertex shader: %u instructions, %u temps, %u attributes, %u "
                 "uniform words", vs->ncode, vs->ntemps, vs->nattrs, vs->nuniforms);
       for (unsigned i = 0; i < vs->ncode; i++)
@@ -2667,11 +2582,10 @@ index_at(const void *indices, unsigned size, unsigned i, unsigned *out)
 
 /* GL's polygon offset as the ISP's (state word 2, M37): whole factors and
  * units, -16..15 each (units GL's, the ISP's unit its r -- iOS's); 0 none,
- * ~0u one it does not do.  Not unless SGX_ISP_OFFSET=1: the ISP does not
- * clamp the depth it offsets to 0..1 (gloffset --clamp, every bit of the
- * state words near flipped), and dEQP's result_depth_clamp and
- * factor_1_slope cases want it -- the draw module's offset it is, its
- * vertices' depth clamped. */
+ * ~0u one it does not do -- any: the ISP does not clamp the depth it
+ * offsets to 0..1 (gloffset --clamp, every bit of the state words near
+ * flipped), and dEQP's result_depth_clamp and factor_1_slope cases want
+ * it -- the draw module's offset it is, its vertices' depth clamped. */
 static uint32_t
 isp_offset(const struct pipe_rasterizer_state *r)
 {
@@ -2679,10 +2593,7 @@ isp_offset(const struct pipe_rasterizer_state *r)
 
    if (!r || !r->offset_tri || (u == 0.0f && f == 0.0f))
       return 0;
-   if (SGX_OFFSET_SCALE != 16.0f || u != rintf(u) || f != rintf(f) || u < -16 || u > 15 || f < -16 || f > 15 ||
-       r->offset_clamp != 0.0f)
-      return ~0u;
-   return ((uint32_t)(int)f & 0x1f) << 21 | ((uint32_t)(int)u & 0x1f) << 16;
+   return ~0u;
 }
 
 /* What the GPU's vertex side does not do yet: then the draw module's way */
@@ -2690,11 +2601,8 @@ static bool
 gpu_vs_can_draw(struct sgx_context *ctx, const struct pipe_draw_info *info)
 {
    const struct pipe_rasterizer_state *r = ctx->rast;
-   static int off = -1;
 
-   if (off < 0)
-      off = debug_get_bool_option("SGX_CPU_VS", false);
-   if (off || !ctx->draw_fs || !r || !ctx->velems || !ctx->vs || !ctx->vs->nir)
+   if (!ctx->draw_fs || !r || !ctx->velems || !ctx->vs || !ctx->vs->nir)
       return false;
    if (info->mode != MESA_PRIM_TRIANGLES && info->mode != MESA_PRIM_TRIANGLE_STRIP &&
        info->mode != MESA_PRIM_TRIANGLE_FAN)
@@ -2737,14 +2645,10 @@ gpu_vs_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
    struct sgx_vs *vs;
    unsigned nattrs = sh->vs_nattrs, stride = 0, ntri, lo = ~0u, hi = 0, vtx0;
    int bias = info->index_size ? draw->index_bias : 0;
-   static int repack = -1;
    bool direct, buffer_indices;
    struct sgx_bo *ibo = NULL;
 
-   /* SGX_REPACK=1: every draw's vertices made one stream by the CPU */
-   if (repack < 0)
-      repack = debug_get_bool_option("SGX_REPACK", false);
-   direct = !repack;
+   direct = true;
 
    ntri = info->mode == MESA_PRIM_TRIANGLES ? draw->count / 3 :
           draw->count >= 3 ? draw->count - 2 : 0;
@@ -2790,18 +2694,11 @@ gpu_vs_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
     * where it is: the VDM reads them in the buffer's GPU copy as they are
     * -- no scan for their range (16 bits cannot pass 0xffff), no copy into
     * the render; at any even address (glbuffer's "indexed 26": an odd
-    * first index, as PPSSPP's 2-byte aligned uploads have them).
-    * SGX_INDEX_COPY=1: copied as before. */
+    * first index, as PPSSPP's 2-byte aligned uploads have them). */
    v->idx_va = 0;
-   {
-      static int copy = -1;
-
-      if (copy < 0)
-         copy = getenv("SGX_INDEX_COPY") && atoi(getenv("SGX_INDEX_COPY"));
-      buffer_indices = !copy && direct && info->index_size == 2 && !info->has_user_indices &&
-                       info->index.resource && info->mode == MESA_PRIM_TRIANGLES &&
-                       !flat_first(ctx) && draw->count >= 3;
-   }
+   buffer_indices = direct && info->index_size == 2 && !info->has_user_indices &&
+                    info->index.resource && info->mode == MESA_PRIM_TRIANGLES &&
+                    !flat_first(ctx) && draw->count >= 3;
    /* the vertices the draw reads */
    if (buffer_indices) {
       lo = 0;
@@ -3057,178 +2954,6 @@ gpu_vs_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
    return true;
 }
 
-/* SGX_DEBUG=each: on -- or, with SGX_EACH_FILE=path, while that file is
- * there (looked for once a second): a game taken to the scene at its own
- * speed first */
-static bool
-each_on(struct sgx_context *ctx)
-{
-   static const char *path;
-   static int checked = -1;
-   static int64_t at;
-   static bool on;
-   int64_t now;
-
-   if (!ctx->debug_each)
-      return false;
-   if (checked < 0) {
-      path = getenv("SGX_EACH_FILE");
-      checked = 1;
-   }
-   if (!path)
-      return true;
-   now = os_time_get_nano();
-   if (now - at > 1000000000ll) {
-      at = now;
-      on = access(path, F_OK) == 0;
-   }
-   return on;
-}
-
-/* (M46) whether the bound fragment shader's name (sgx_create_shader_state's:
- * GLSL41...) is one of LIST's, NAME[,NAME...] */
-static bool
-fs_named(const struct sgx_context *ctx, const char *list)
-{
-   const char *n, *p = list;
-   size_t len;
-
-   if (!list || !ctx->fs || !ctx->fs->nir || !ctx->fs->nir->info.name)
-      return false;
-   n = ctx->fs->nir->info.name;
-   len = strlen(n);
-   while ((p = strstr(p, n))) {
-      if ((p == list || p[-1] == ',') && (p[len] == ',' || !p[len]))
-         return true;
-      p += len;
-   }
-   return false;
-}
-
-/* SGX_DEBUG=each with SGX_EACH_VERTS=N (M46): a triangle list of N indices
- * or vertices, its first attribute (PPSSPP's position) read back -- the
- * triangles' extent, their areas summed (against the extent's: how many
- * times they cover it) and the first few -- what a costly draw draws */
-static void
-each_verts(struct sgx_context *ctx, const struct pipe_draw_info *info,
-           const struct pipe_draw_start_count_bias *draw)
-{
-   static int want = -1;
-   const struct sgx_vertex_elements *ve = ctx->velems;
-   const struct pipe_vertex_element *e;
-   const struct pipe_vertex_buffer *vb;
-   const uint8_t *base, *idx = NULL;
-   float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f, area = 0, small = 0;
-   unsigned ntri = 0;
-   size_t size;
-
-   static const char *want_fs = (const char *)-1;
-
-   if (want < 0)
-      want = getenv("SGX_EACH_VERTS") ? atoi(getenv("SGX_EACH_VERTS")) : 0;
-   if (want_fs == (const char *)-1)
-      want_fs = getenv("SGX_EACH_VERTS_FS");
-   /* (or SGX_EACH_VERTS_FS=NAME[,NAME...]: every draw with those fragment
-    * shaders, its attributes' extents and the shader's uniforms too) */
-   if (want_fs ? !fs_named(ctx, want_fs) : !want || draw->count != (unsigned)want)
-      return;
-   if (info->mode != MESA_PRIM_TRIANGLES || !ve || !ve->count)
-      return;
-   e = &ve->e[0];
-   if (!(ctx->vb_mask & 1u << e->vertex_buffer_index))
-      return;
-   vb = &ctx->vb[e->vertex_buffer_index];
-   if (vb->is_user_buffer)
-      base = vb->buffer.user;
-   else if (!(base = map_buffer(vb->buffer.resource, &size)))
-      return;
-   base += vb->buffer_offset + e->src_offset;
-   if (info->index_size) {
-      if (info->has_user_indices)
-         idx = info->index.user;
-      else if (!(idx = map_buffer(info->index.resource, &size)))
-         return;
-      idx += draw->start * info->index_size;
-   }
-   for (unsigned t = 0; t + 2 < draw->count; t += 3, ntri++) {
-      float p[3][4];
-      float a;
-
-      for (unsigned k = 0; k < 3; k++) {
-         unsigned x = t + k;
-
-         if (idx)
-            x = info->index_size == 2 ? ((const uint16_t *)idx)[x] :
-                info->index_size == 1 ? idx[x] : ((const uint32_t *)idx)[x];
-         x += info->index_size ? draw->index_bias : draw->start;
-         util_format_unpack_rgba(e->src_format, p[k], base + x * e->src_stride, 1);
-         x0 = MIN2(x0, p[k][0]);
-         x1 = MAX2(x1, p[k][0]);
-         y0 = MIN2(y0, p[k][1]);
-         y1 = MAX2(y1, p[k][1]);
-      }
-      a = fabsf((p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) -
-                (p[2][0] - p[0][0]) * (p[1][1] - p[0][1])) / 2;
-      area += a;
-      small += a < 1.0f;
-      if (ntri < 6)
-         mesa_logi("sgx: each: verts: triangle %u: (%.2f %.2f %.3f %.2f) (%.2f %.2f %.3f %.2f) "
-                   "(%.2f %.2f %.3f %.2f)", ntri, p[0][0], p[0][1], p[0][2], p[0][3], p[1][0],
-                   p[1][1], p[1][2], p[1][3], p[2][0], p[2][1], p[2][2], p[2][3]);
-   }
-   mesa_logi("sgx: each: verts: %u triangles (%s, stride %u), x %.2f..%.2f, y %.2f..%.2f, "
-             "their areas %.1f (%.2f times the extent's), %.0f under one unit",
-             ntri, util_format_short_name(e->src_format), e->src_stride, x0, x1, y0, y1, area,
-             (x1 - x0) * (y1 - y0) > 0 ? area / ((x1 - x0) * (y1 - y0)) : 0.0f, small);
-   /* every attribute's extent over the draw's vertices, and the fragment
-    * shader's uniforms (whether PPSSPP's TClampST clamp does anything) */
-   for (unsigned a = 0; a < ve->count && a < 8; a++) {
-      const struct pipe_vertex_element *ea = &ve->e[a];
-      const struct pipe_vertex_buffer *vba;
-      const uint8_t *ba;
-      float lo[4] = { 1e30f, 1e30f, 1e30f, 1e30f }, hi[4] = { -1e30f, -1e30f, -1e30f, -1e30f };
-
-      if (!(ctx->vb_mask & 1u << ea->vertex_buffer_index))
-         continue;
-      vba = &ctx->vb[ea->vertex_buffer_index];
-      if (vba->is_user_buffer)
-         ba = vba->buffer.user;
-      else if (!(ba = map_buffer(vba->buffer.resource, &size)))
-         continue;
-      ba += vba->buffer_offset + ea->src_offset;
-      for (unsigned t = 0; t < draw->count; t++) {
-         unsigned x = t;
-         float q[4];
-
-         if (idx)
-            x = info->index_size == 2 ? ((const uint16_t *)idx)[x] :
-                info->index_size == 1 ? idx[x] : ((const uint32_t *)idx)[x];
-         x += info->index_size ? draw->index_bias : draw->start;
-         util_format_unpack_rgba(ea->src_format, q, ba + x * ea->src_stride, 1);
-         for (unsigned k = 0; k < 4; k++) {
-            lo[k] = MIN2(lo[k], q[k]);
-            hi[k] = MAX2(hi[k], q[k]);
-         }
-      }
-      mesa_logi("sgx: each: verts: attribute %u (%s): %.5f..%.5f %.5f..%.5f %.5f..%.5f "
-                "%.5f..%.5f", a, util_format_short_name(ea->src_format), lo[0], hi[0], lo[1],
-                hi[1], lo[2], hi[2], lo[3], hi[3]);
-   }
-   if (ctx->fs_constants) {
-      char buf[800] = "";
-      unsigned n = MIN2(40, ctx->fs_constants_size / 4), at = 0;
-
-      for (unsigned i = 0; i < n && at < sizeof(buf) - 16; i++)
-         at += snprintf(buf + at, sizeof(buf) - at, " %.6f", ctx->fs_constants[i]);
-      mesa_logi("sgx: each: verts: uniforms%s", buf);
-      if (ctx->fs && ctx->fs->nir) {
-         nir_foreach_uniform_variable(var, ctx->fs->nir)
-            mesa_logi("sgx: each: verts: uniform %s at %u", var->name,
-                      var->data.driver_location);
-      }
-   }
-}
-
 /* SGX_DEBUG=each (M46): the draw just gathered, a render of its own -- what
  * it was (its fragment shader as sgx_create_shader_state named it, its
  * pixel program), and with sync the render's time on the GPU after it */
@@ -3241,10 +2966,8 @@ each_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
    unsigned n = 0;
    char eq[160] = "";
 
-   for (unsigned i = 0; i < num_draws; i++) {
+   for (unsigned i = 0; i < num_draws; i++)
       n += draws[i].count;
-      each_verts(ctx, info, &draws[i]);
-   }
    /* (the equation, F32's or SOP2's) */
    if (rt && rt->blend_enable)
       snprintf(eq, sizeof(eq), " [%s %s %s | a %s %s %s]",
@@ -3295,35 +3018,6 @@ sgx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    /* (M43) under a render condition that says no: nothing */
    if (!sgx_render_condition_ok(ctx))
       return;
-   /* (M46) SGX_SKIP_FS=NAME[,NAME...]: draws with those fragment shaders
-    * (sgx_create_shader_state's names, GLSL41...) left out -- what they cost
-    * in a render of many draws, which a render a draw cannot say (each one
-    * pays a render's own cost).  SGX_SKIP_FILE=path: the names in that file
-    * (read again once a second; none while it is not there) */
-   {
-      static const char *skip = (const char *)-1, *path;
-      static char names[256];
-      static int64_t at;
-
-      if (skip == (const char *)-1) {
-         skip = getenv("SGX_SKIP_FS");
-         path = getenv("SGX_SKIP_FILE");
-      }
-      if (path && os_time_get_nano() - at > 1000000000ll) {
-         FILE *f = fopen(path, "r");
-         size_t n = f ? fread(names, 1, sizeof(names) - 1, f) : 0;
-
-         at = os_time_get_nano();
-         if (f)
-            fclose(f);
-         while (n && (names[n - 1] == '\n' || names[n - 1] == ' '))
-            n--;
-         names[n] = 0;
-         skip = n ? names : NULL;
-      }
-      if (fs_named(ctx, skip))
-         return;
-   }
    ctx->stat_draws += num_draws;
    if (ctx->blitter && ctx->blitter->running)
       ctx->batch.blit = true;
@@ -3367,7 +3061,7 @@ sgx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
          if (!gpu_vs_draw(ctx, info, &draws[i]))
             break;
       if (i == num_draws) {
-         if (each_on(ctx))
+         if (ctx->debug_each)
             each_draw(ctx, info, draws, num_draws, true);
          return;
       }
@@ -3440,6 +3134,6 @@ sgx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       draw_set_indexes(draw, NULL, 0, 0);
 
    submit(ctx);
-   if (each_on(ctx))
+   if (ctx->debug_each)
       each_draw(ctx, info, draws, num_draws, false);
 }

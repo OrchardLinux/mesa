@@ -32,10 +32,7 @@
  * render goes to (rt_set()), and the words that hold the size are written
  * for each render: the TA command's, the state's tile bounds and viewport,
  * the stream end's tiles.  The pack's own set, for the screen's size, is
- * left unused (SGX_FRAME=packrt takes it).
- *
- * SGX_FRAME swaps pieces for the pack's, or moves them, to find on the
- * device which one is wrong when a clear is (sgx_frame.h).
+ * left unused.
  */
 #include "sgx_frame.h"
 
@@ -133,9 +130,9 @@ struct retired {
 
 /* A DOUTU (and a PHAS) names a program by its index from the code base:
  * 20 bits of 8-byte instructions, 8 MiB.  Kernels before 2026-10-04 made
- * the code zone 16 MiB and gave out its top first, out of reach; with
- * SGX_FRAME=codebo the buffer goes at an address of our own choosing, just
- * above the pack's. */
+ * the code zone 16 MiB and gave out its top first, out of reach; a buffer
+ * of our programs' own goes at an address of our own choosing, just above
+ * the pack's (code_bo). */
 #define CODE_REACH      (8u << 20)
 
 /* the GL window's 3D PDS block, where frame.py puts it */
@@ -210,18 +207,6 @@ pds_iterate(unsigned d, unsigned size)
 #define FETCH_SIZE_RAW       0x02u
 #define PDS_FLAGS_FETCH      8u
 
-/* SGX_ITER_XOR=mask: bits flipped in every iterate's control word (finding
- * what the rest of them do) */
-static uint32_t
-iter_xor(void)
-{
-   static int64_t x = -1;
-
-   if (x < 0)
-      x = getenv("SGX_ITER_XOR") ? strtoul(getenv("SGX_ITER_XOR"), NULL, 0) : 0;
-   return x;
-}
-
 /* Input i's iterate (M37): a varying's four F32 into four registers, or
  * one of the TA's colours (iter_src < ncolours: TSP varying 10, 11) into
  * one, its bytes as o0's (iOS's es1 e00: control 0x0fc0a00f, DOUT size
@@ -244,7 +229,7 @@ iterate_control(const struct sgx_pixel_program *p, unsigned i)
       w = (w & ~(1u << 26)) | (10 + v) << 12;
    else
       w |= (v - p->ncolours) << 12;
-   return w ^ iter_xor();
+   return w;
 }
 
 static void layout_words(uint32_t *full, const struct sgx_frame_layout *l);
@@ -312,17 +297,10 @@ pds_doutu_vertex(unsigned row)
  * it: 0x03800202 for one vec4 attribute (logs/ios/depth), 0x05800403 for
  * two (tmpl/vcolor), 0x07800604 for three (mod, the pack's) -- read as the
  * attributes (bits 26:25), the primary attributes the vertex program gets
- * (11:7) and the fetch's data rows (6:0).  M13b; SGX_FETCH=word
- * overrides it. */
+ * (11:7) and the fetch's data rows (6:0).  M13b. */
 static uint32_t
 vdm_fetch_word(unsigned nvaryings)
 {
-   static int64_t forced = -2;
-
-   if (forced == -2)
-      forced = getenv("SGX_FETCH") ? (int64_t)strtoul(getenv("SGX_FETCH"), NULL, 0) : -1;
-   if (forced >= 0)
-      return forced;
    return (1 + nvaryings) << 25 | 0x01800000u | (4 + 4 * nvaryings) << 7 | (nvaryings + 2);
 }
 
@@ -331,16 +309,11 @@ vdm_fetch_word(unsigned nvaryings)
  * position and nvaryings vec4s) fit in 128 words of the output buffer, 16
  * at most.  iOS has 15 for two vec4s, 9 for three, 2 for nine (the
  * corpus's v07, v04, v05); with more the vertices' outputs overlap, and
- * in some tiles whole triangles take other vertices' varyings (M30).
- * SGX_FETCH_TAG=n overrides it. */
+ * in some tiles whole triangles take other vertices' varyings (M30). */
 static unsigned
 vdm_fetch_tag(unsigned nvaryings)
 {
-   static int forced = -2;
-
-   if (forced == -2)
-      forced = getenv("SGX_FETCH_TAG") ? (int)strtoul(getenv("SGX_FETCH_TAG"), NULL, 0) : -1;
-   return forced >= 0 ? forced : MIN2(16, 128 / (4 + 4 * nvaryings)) - 1;
+   return MIN2(16, 128 / (4 + 4 * nvaryings)) - 1;
 }
 static const uint64_t usse_dummy_load[3] = {
    0x488b0281a00c0000ull, 0xe9a30084a0000000ull, 0xf920000000000000ull,
@@ -383,8 +356,7 @@ struct sgx_eot {
  * program's colour as RGBA bytes whatever the target, and the PBE takes
  * the target's channels from it (R, then G); the background object loads
  * the target's texels back into the same places, alpha 1 where the target
- * has none.  SGX_PBE_<FMT>, SGX_BG_<FMT> (format << 8 | swizzle): to try
- * others. */
+ * has none. */
 static struct {
    enum pipe_format format;
    const char *name;
@@ -431,32 +403,9 @@ static struct {
    { PIPE_FORMAT_R11G11B10_FLOAT, "R11G11B10F", 0x23010000, 4, 0x1a, 0, SGX_RT_F16X4 },
 };
 
-/* the table as SGX_PBE_<FMT> and SGX_BG_<FMT> change it, once (M45: the
- * names were made and looked up at every draw, sgx_frame_rt_kind()) */
-static void
-rt_fmts_env(void)
-{
-   for (unsigned i = 0; i < ARRAY_SIZE(rt_fmts); i++) {
-      char name[32];
-      const char *e;
-
-      snprintf(name, sizeof(name), "SGX_PBE_%s", rt_fmts[i].name);
-      if ((e = getenv(name)))
-         rt_fmts[i].pbe = strtoul(e, NULL, 0);
-      snprintf(name, sizeof(name), "SGX_BG_%s", rt_fmts[i].name);
-      if ((e = getenv(name))) {
-         rt_fmts[i].bg_fmt = strtoul(e, NULL, 0) >> 8 & 0x1f;
-         rt_fmts[i].bg_swizzle = strtoul(e, NULL, 0) & 7;
-      }
-   }
-}
-
 static bool
 rt_format(enum pipe_format format, struct sgx_eot *to)
 {
-   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
-
-   util_call_once(&once, rt_fmts_env);
    for (unsigned i = 0; i < ARRAY_SIZE(rt_fmts); i++) {
       if (rt_fmts[i].format != format)
          continue;
@@ -509,7 +458,7 @@ struct sgx_frame {
 
    /* M17: the frame built here (sgx_template.c), in buffers where the
     * kernel puts them, rendered with the kernel's parameter buffer -- or the
-    * pack's, at its addresses (SGX_FRAME=pack, kernels before UAPI 3) */
+    * pack's, at its addresses (kernels before UAPI 3) */
    bool built;
    uint32_t pack_pb;                              /* built, with the pack's parameter buffer */
    uint32_t cmd_tmpl[SGX_TMPL_CMD_SIZE / 4];      /* the TA command, render target aside */
@@ -519,7 +468,7 @@ struct sgx_frame {
    uint64_t code_base_expected;
 
    /* ours: the replace program at code_va, end-of-tile programs after it */
-   struct sgx_bo *code;         /* their own buffer: SGX_FRAME=codebo only */
+   struct sgx_bo *code;         /* their own buffer, if not in the pack's code page */
    uint32_t code_va;
    uint8_t *code_map;
    unsigned nhandles;           /* the pack's buffers (and ours); then the target */
@@ -548,49 +497,14 @@ struct sgx_frame {
    bool vma_ready;
    bool debug;                  /* SGX_DEBUG=frame: say what each render is */
    bool debug_state;            /* SGX_DEBUG=state: each draw's state words */
-   unsigned opts;               /* SGX_FRAME */
 };
-
-unsigned
-sgx_frame_options(void)
-{
-   static const struct { const char *name; unsigned bit; } names[] = {
-      { "fb", SGX_FRAME_FB }, { "blend", SGX_FRAME_BLEND },
-      { "screen", SGX_FRAME_SCREEN }, { "codebo", SGX_FRAME_CODEBO },
-      { "sop2", SGX_FRAME_SOP2 }, { "align", SGX_FRAME_ALIGN },
-      { "packpixel", SGX_FRAME_PACKPIX }, { "packvertex", SGX_FRAME_PACKVTX },
-      { "packrt", SGX_FRAME_PACKRT }, { "pack", SGX_FRAME_PACK }, { "built", SGX_FRAME_BUILT },
-   };
-   static int opts = -1;
-   const char *env = getenv("SGX_FRAME");
-   unsigned o = 0;
-
-   if (opts >= 0)
-      return opts;
-   while (env && *env) {
-      size_t n = strcspn(env, ",");
-      unsigned i;
-
-      for (i = 0; i < ARRAY_SIZE(names); i++)
-         if (n == strlen(names[i].name) && !strncmp(env, names[i].name, n)) {
-            o |= names[i].bit;
-            break;
-         }
-      if (n && i == ARRAY_SIZE(names))
-         mesa_logw("sgx: SGX_FRAME: no such switch \"%.*s\"", (int)n, env);
-      env += n + (env[n] == ',');
-   }
-   opts = o;
-   return o;
-}
 
 /* M27: a gathered render's own copies of the frame's words a render sets
  * -- the 3D pass's PDS block (the end of tile's DOUTU at +8, the
  * background's descriptor at +0x130) and the stream's end (the tiles at
  * +0x10) -- so it need not wait for the last render; the TA command, the
  * 3D block (a copy too) and the stream's tail point at them.
- * With the built frame only, and not for SGX_FRAME=fb, packrt (the
- * pack's). */
+ * With the built frame only. */
 struct own {
    uint32_t pds, term;
 };
@@ -808,7 +722,7 @@ load_images(struct sgx_frame *f)
 
    /* a built frame has nothing a render changes but the parameter buffer,
     * and that is the kernel's (which writes it again after a restart) --
-    * or the pack's, SGX_FRAME=built on an older kernel */
+    * or the pack's, on an older kernel */
    if (f->built && !f->pack_pb)
       return true;
 
@@ -1017,7 +931,7 @@ event_template(const char *dir, uint32_t ev[SGX_TMPL_EVENT_WORDS])
    return ok;
 }
 
-/* SGX_FRAME=built on a kernel without a parameter buffer of its own: the
+/* The built frame on a kernel without a parameter buffer of its own: the
  * pack's, at its address (the first of pack.txt's kick words) */
 static bool
 pack_pb(struct sgx_frame *f, const char *dir)
@@ -1104,8 +1018,7 @@ build_frame(struct sgx_frame *f, const char *dir)
    f->ntail = 5;
    sgx_tmpl_ta_cmd(&t, vdm->va, 0, f->cmd_tmpl);
    f->cmd_tmpl[0x28 / 4] = sgx_device_param(dev, APPLE_SGX_PARAM_PB_VA);
-   /* SGX_PACK_PB=1: the pack's on any kernel (to tell the kernel's apart) */
-   if ((dev->uapi < 3 || getenv("SGX_PACK_PB")) && !pack_pb(f, dir))
+   if (dev->uapi < 3 && !pack_pb(f, dir))
       return false;
    sgx_tmpl_block3d(&t, f->blk_tmpl);
 
@@ -1238,7 +1151,7 @@ put_ours(struct sgx_frame *f)
 {
    const uint64_t replace[3] = {
       USSE_PHAS, USSE_SOP2M_MOD,
-      f->opts & SGX_FRAME_SOP2 ? USSE_SOP2_REPLACE : USSE_MOV_O0_PA0,
+      USSE_MOV_O0_PA0,
    };
    const uint64_t iterated[2] = { USSE_PHAS, USSE_PCK_O0_PA0 };
    const uint64_t iterated_f32[2] = { USSE_PHAS, USSE_PCK_O0_PA0_F32 };
@@ -1271,8 +1184,7 @@ put_ours(struct sgx_frame *f)
    f->neot = 0;
    memset(white, 0xff, sizeof(white));
    memcpy(blk, f->tmpl + f->toff[T_TEX], f->tsize[T_TEX]);
-   if (!(f->opts & SGX_FRAME_BLEND))
-      blk[0] = doutu(f, f->code_va);
+   blk[0] = doutu(f, f->code_va);
    blk[5] = 0x0c000000 | 2 << 16 | 2;
    blk[6] = f->heap;
    f->texblock = f->ext;
@@ -1311,15 +1223,11 @@ sgx_frame_create(struct sgx_device *dev, const char *dir)
    if (!f)
       return NULL;
    f->dev = dev;
-   f->debug = getenv("SGX_DEBUG") && strstr(getenv("SGX_DEBUG"), "frame");
-   f->debug_state = getenv("SGX_DEBUG") && strstr(getenv("SGX_DEBUG"), "state");
-   f->opts = sgx_frame_options();
+   f->debug = sgx_debug("frame");
+   f->debug_state = sgx_debug("state");
    /* the frame built here, unless the kernel is too old for it (no
-    * parameter buffer of its own, UAPI 3) or the pack's pieces are asked
-    * for */
-   pack = (dev->uapi < 3 && !(f->opts & SGX_FRAME_BUILT)) ||
-          (f->opts & (SGX_FRAME_PACK | SGX_FRAME_FB | SGX_FRAME_BLEND | SGX_FRAME_PACKPIX |
-                      SGX_FRAME_PACKRT));
+    * parameter buffer of its own, UAPI 3) */
+   pack = dev->uapi < 3;
    if (!(f->dir = strdup(dir)) || !(pack ? load_pack(f, dir) : build_frame(f, dir)))
       goto fail;
    f->timeouts = sgx_device_param(dev, APPLE_SGX_PARAM_RENDERS_TIMED_OUT);
@@ -1341,7 +1249,7 @@ sgx_frame_create(struct sgx_device *dev, const char *dir)
     * buffer of their own */
    page = dev->code_base + PAGE_OFFSET;
    at = f->built ? NULL : cpu_at(f, page, PAGE_FREE, NULL);
-   if (!(f->opts & SGX_FRAME_CODEBO) && at) {
+   if (at) {
       for (unsigned i = 0; i < PAGE_FREE && at; i++)
          if (at[i])
             at = NULL;
@@ -1349,7 +1257,7 @@ sgx_frame_create(struct sgx_device *dev, const char *dir)
          mesa_logw("sgx: the pack's code page has something below its first "
                    "program; ours go in a buffer of their own");
    }
-   if (!(f->opts & SGX_FRAME_CODEBO) && at) {
+   if (at) {
       f->code_va = page;
       f->code_map = at;
       f->max_eot = (PAGE_FREE - PROGS_SIZE) / EOT_SLOT;
@@ -1482,7 +1390,7 @@ sgx_frame_can_render(struct sgx_frame *f, const struct sgx_frame_target *t)
       return false;
    to = target_eot(t);
    return to.w <= SGX_RT_MAX_SIZE && to.h <= SGX_RT_MAX_SIZE &&
-          ((to.w == f->w && to.h == f->h) || (f->term && !(f->opts & SGX_FRAME_PACKRT))) &&
+          ((to.w == f->w && to.h == f->h) || f->term) &&
           !(to.va & 63) && !(to.stride & 15);
 }
 
@@ -1606,18 +1514,16 @@ sgx_frame_zls_size(unsigned w, unsigned h, enum sgx_zls_format format)
  * the top byte, 2 16-bit, 3 F32 and stencil in 5 bytes (M43); bits 10:4
  * the rows of tiles in twos less 1 (tile x, y at (x + y * 2 * (v + 1)) *
  * 4 KiB, 5 KiB in format 3); 12 and 18 needed.  Tiles a render draws
- * nothing in are neither loaded nor stored.  SGX_ZLS_CTL=value: another
- * (the extent put in).  (vitasdk's GXM depth/stencil formats read as
- * these bits: S8D24 0x01266000, D16 0x02444000, DF32M 0x00044000 and
- * DF32M_S8 0x00066000, the last with a stencil surface of its own.  Format
- * 0 with the stencil bits and a stencil buffer at the 3D block's +0x78,
- * +0x7c -- registers 0x48c, 0x490, iOS's payload word 32, 0 there --
- * neither stored nor loaded the stencil, as an offset from the ZLS base
- * or an address.) */
+ * nothing in are neither loaded nor stored.  (vitasdk's GXM depth/stencil
+ * formats read as these bits: S8D24 0x01266000, D16 0x02444000, DF32M
+ * 0x00044000 and DF32M_S8 0x00066000, the last with a stencil surface of
+ * its own.  Format 0 with the stencil bits and a stencil buffer at the 3D
+ * block's +0x78, +0x7c -- registers 0x48c, 0x490, iOS's payload word 32, 0
+ * there -- neither stored nor loaded the stencil, as an offset from the
+ * ZLS base or an address.) */
 static uint32_t
 zls_ctl(const struct sgx_frame_zls *zls)
 {
-   const char *e = getenv("SGX_ZLS_CTL");
    uint32_t ctl = 0x00151000;
 
    ctl |= (uint32_t)zls->format << 24 | (uint32_t)zls->format << 21;
@@ -1625,15 +1531,12 @@ zls_ctl(const struct sgx_frame_zls *zls)
       ctl |= 0xc | (zls->stencil ? 0x20000 : 0);
    if (zls->load)
       ctl |= 0x4002 | (zls->stencil ? 0x2000 : 0);
-   if (e)
-      ctl = strtoul(e, NULL, 0);
    return (ctl & ~(0x7fu << 4)) | (DIV_ROUND_UP(zls->w, 64) - 1) << 4;
 }
 
-/* The render: the pack's TA command with the target's render target data
- * (or the pack's own, SGX_FRAME=packrt), its parameter buffer, and the
- * buffers -- the frame's, the target, the render target data, what the
- * draws read besides */
+/* The render: the pack's TA command with the target's render target data,
+ * its parameter buffer, and the buffers -- the frame's, the target, the
+ * render target data, what the draws read besides */
 static int
 kick(struct sgx_frame *f, const struct sgx_frame_target *t, float depth,
      const struct sgx_frame_zls *zls, struct sgx_bo *vis, const uint32_t *handles,
@@ -1644,8 +1547,8 @@ kick(struct sgx_frame *f, const struct sgx_frame_target *t, float depth,
    uint32_t cmd[APPLE_SGX_TA_CMD_MAX / 4];
    const uint32_t *pack = f->built ? f->cmd_tmpl :
                           (const uint32_t *)cpu_at(f, f->kick[2], APPLE_SGX_TA_CMD_MIN, NULL);
-   unsigned n = f->nhandles, det_bo;
-   uint32_t det_handle, det_offset;
+   unsigned n = f->nhandles;
+   uint32_t det_handle, det_offset, blk_va;
    struct rt_set *s = NULL;
    uint8_t *blk;
    int ret;
@@ -1657,42 +1560,32 @@ kick(struct sgx_frame *f, const struct sgx_frame_target *t, float depth,
    memcpy(cmd, pack, pack[0]);
    memcpy(hs, f->handles, n * sizeof(uint32_t));
    hs[n++] = t->res->bo->handle;
-   if (f->opts & SGX_FRAME_PACKRT) {
-      if (!cpu_at(f, f->kick[1], 0xa8, &det_bo))
-         return -EFAULT;
-      det_handle = f->bo[det_bo]->handle;
-      det_offset = f->kick[1] - f->bo[det_bo]->va;
-      blk = cpu_at(f, cmd[0x50 / 4] + 0x80, 4, NULL);
-   } else {
-      uint32_t blk_va;
+   if (!(s = rt_set(f, to.w, to.h)))
+      return -ENOMEM;
+   blk_va = s->blk_va;
+   blk = s->bo->map + (s->blk_va - s->bo->va);
+   /* a gathered render's own copy of the 3D block, its event and pixel PDS
+    * programs the render's (M27); the TA command's background program and
+    * stream too */
+   if (o) {
+      const unsigned bs = SGX_RT_BLOCK_SIZE(f->dev->rc2);
+      uint8_t *b = arena_alloc(f, bs, 64, &blk_va);
 
-      if (!(s = rt_set(f, to.w, to.h)))
+      if (!b)
          return -ENOMEM;
-      blk_va = s->blk_va;
-      blk = s->bo->map + (s->blk_va - s->bo->va);
-      /* a gathered render's own copy of the 3D block, its event and pixel
-       * PDS programs the render's (M27); the TA command's background
-       * program and stream too */
-      if (o) {
-         const unsigned bs = SGX_RT_BLOCK_SIZE(f->dev->rc2);
-         uint8_t *b = arena_alloc(f, bs, 64, &blk_va);
-
-         if (!b)
-            return -ENOMEM;
-         memcpy(b, blk, bs);
-         blk = b;
-         ((uint32_t *)blk)[sgx_rt_blk_off(f->dev->rc2, 0x98) / 4] = o->pds;
-         ((uint32_t *)blk)[sgx_rt_blk_off(f->dev->rc2, 0xfc) / 4] = o->pds;
-      }
-      sgx_rt_ta_cmd(&s->rt, s->va, blk_va, cmd);
-      if (o) {
-         cmd[0x08 / 4] = (o->pds + 0x100 - 0x80000000u) >> 4;
-         cmd[0x10 / 4] = p27(o->pds + 0x120);
-      }
-      det_handle = hs[n++] = s->bo->handle;
-      det_offset = s->va[SGX_RT_DETAILS] - s->bo->va;
-      blk += 0x80;
+      memcpy(b, blk, bs);
+      blk = b;
+      ((uint32_t *)blk)[sgx_rt_blk_off(f->dev->rc2, 0x98) / 4] = o->pds;
+      ((uint32_t *)blk)[sgx_rt_blk_off(f->dev->rc2, 0xfc) / 4] = o->pds;
    }
+   sgx_rt_ta_cmd(&s->rt, s->va, blk_va, cmd);
+   if (o) {
+      cmd[0x08 / 4] = (o->pds + 0x100 - 0x80000000u) >> 4;
+      cmd[0x10 / 4] = p27(o->pds + 0x120);
+   }
+   det_handle = hs[n++] = s->bo->handle;
+   det_offset = s->va[SGX_RT_DETAILS] - s->bo->va;
+   blk += 0x80;
    /* the depth the tiles start at: register 0x4b8, the 3D block's +0x80
     * (1.0 as the kext sets it, M4) */
    if (!blk)
@@ -1731,51 +1624,7 @@ kick(struct sgx_frame *f, const struct sgx_frame_target *t, float depth,
    /* the stream: the render's own (M27), or the frame's */
    if (vdm)
       cmd[0xd4 / 4] = vdm;
-   /* SGX_CMD=off:xor[,...]: the TA command's words flipped (finding them) */
-   {
-      static uint32_t xo[APPLE_SGX_TA_CMD_MAX / 4];
-      static int parsed;
-
-      if (!parsed) {
-         const char *e = getenv("SGX_CMD");
-
-         parsed = 1;
-         while (e && *e) {
-            char *t;
-            unsigned o = strtoul(e, &t, 0);
-
-            if (*t != ':' || o >= APPLE_SGX_TA_CMD_MAX)
-               break;
-            xo[o / 4] ^= strtoul(t + 1, &t, 0);
-            e = *t == ',' ? t + 1 : t;
-         }
-      }
-      for (unsigned i = 0; i < cmd[0] / 4; i++)
-         cmd[i] ^= xo[i];
-   }
-   /* SGX_BLK=off:xor[,...]: the 3D block's words flipped (finding them) */
-   {
-      static uint32_t xo[0x160 / 4];
-      static int parsed;
-
-      if (!parsed) {
-         const char *e = getenv("SGX_BLK");
-
-         parsed = 1;
-         while (e && *e) {
-            char *t;
-            unsigned o = strtoul(e, &t, 0);
-
-            if (*t != ':' || o >= 0x160)
-               break;
-            xo[o / 4] ^= strtoul(t + 1, &t, 0);
-            e = *t == ',' ? t + 1 : t;
-         }
-      }
-      for (unsigned i = 0; i < 0x160 / 4; i++)
-         ((uint32_t *)(blk - 0x80))[i] ^= xo[i];
-   }
-   if (getenv("SGX_DEBUG") && strstr(getenv("SGX_DEBUG"), "cmd")) {
+   if (sgx_debug("cmd")) {
       for (unsigned i = 0; i < cmd[0] / 4; i++)
          fprintf(stderr, "%s%03x:%08x", i % 8 ? " " : "\nsgx: cmd ", 4 * i, cmd[i]);
       for (unsigned i = 0; i < 0x160 / 4; i++)
@@ -1876,7 +1725,6 @@ max_vertices(struct sgx_frame *f, unsigned stride)
 unsigned
 sgx_frame_max_vertices(struct sgx_frame *f, const struct sgx_frame_layout *l)
 {
-   /* the pack's vertices (SGX_FRAME=packvertex) are never larger */
    return max_vertices(f, sgx_frame_vertex_floats(l) * sizeof(float));
 }
 
@@ -2110,47 +1958,24 @@ sgx_frame_draw(struct sgx_frame *f, struct sgx_resource *rt, const struct sgx_fr
                const uint32_t *sa, const uint32_t *handles, unsigned nhandles,
                const struct sgx_frame_state *st, struct sgx_fence *done)
 {
-   unsigned vf = sgx_frame_vertex_floats(l);
-   float *pack;
-   int ret;
-
    if (l->nvaryings > SGX_FRAME_MAX_VARYINGS ||
        (prog ? l->nvaryings != prog->nvaryings : l->colour >= l->nvaryings))
       return -EINVAL;
    if (prog)
       return render(f, rt, l, verts, nverts, true, prog, sa, handles, nhandles, st, done);
-   if (!(f->opts & (SGX_FRAME_PACKVTX | SGX_FRAME_PACKPIX)))
-      return render(f, rt, l, verts, nverts, true, NULL, NULL, NULL, 0, st, done);
-
-   /* through the pack's vertex side: r g b a (the colour) u v x y */
-   if (!(pack = malloc(nverts * PACK_VTX_FLOATS * sizeof(float))))
-      return -ENOMEM;
-   for (unsigned i = 0; i < nverts; i++) {
-      const float *in = verts + i * vf;
-      float *out = pack + i * PACK_VTX_FLOATS;
-
-      memcpy(out, in + 4 + 4 * l->colour, 4 * sizeof(float));
-      out[4] = out[5] = 0;
-      out[6] = in[0];
-      out[7] = in[1];
-   }
-   ret = render(f, rt, NULL, pack, nverts, !(f->opts & SGX_FRAME_PACKPIX), NULL, NULL, NULL,
-                0, st, done);
-   free(pack);
-   return ret;
+   return render(f, rt, l, verts, nverts, true, NULL, NULL, NULL, 0, st, done);
 }
 
 static bool
 own_copies(const struct sgx_frame *f)
 {
-   return f->built && f->term && !(f->opts & (SGX_FRAME_FB | SGX_FRAME_PACKRT));
+   return f->built && f->term;
 }
 
 /* What every render starts with: the pack again after a hang, and the end
- * of tile and background aimed at the target (or, with SGX_FRAME=screen,
- * the framebuffer) -- into the render's own copies (o), or into the
- * frame's words once the last render is done (the frame's buffers are its
- * until then). */
+ * of tile and background aimed at the target -- into the render's own
+ * copies (o), or into the frame's words once the last render is done (the
+ * frame's buffers are its until then). */
 static int
 begin_render(struct sgx_frame *f, const struct sgx_frame_target *t, struct sgx_eot *out_to,
              uint32_t *out_eot, uint32_t bg[4], struct own *o)
@@ -2180,14 +2005,7 @@ begin_render(struct sgx_frame *f, const struct sgx_frame_target *t, struct sgx_e
       drop_rt_sets(f);
    }
 
-   /* where tiles go, and what they start as: the render target (or, with
-    * SGX_FRAME=screen, the framebuffer) */
-   if (f->opts & SGX_FRAME_SCREEN) {
-      /* where the pack's own end of tile writes, if the kernel does not say */
-      to.va = f->dev->fb_va ? f->dev->fb_va : 0x90000000u;
-      to.stride = f->dev->fb_stride ? f->dev->fb_stride : f->w * 4;
-      rt_format(PIPE_FORMAT_B8G8R8A8_UNORM, &to);
-   }
+   /* where tiles go, and what they start as: the render target */
    eot = eot_program(f, &to);
    bg[0] = (to.stride / 4 / 4 - 2) << 16 | 0x0e90;
    bg[1] = 0xc0000000 | to.bg_fmt << 24 | (to.w - 1) << 12 | (to.h - 1);
@@ -2228,8 +2046,7 @@ begin_render(struct sgx_frame *f, const struct sgx_frame_target *t, struct sgx_e
       /* the tiles the stream's end covers: the target's */
       if (f->term && !put(f, f->term, &tiles, 4))
          return -EFAULT;
-      if (!(f->opts & SGX_FRAME_FB) &&
-          (!put(f, f->pds + 8, &d0, 4) || !put(f, f->pds + 0x130, bg, 4 * sizeof(uint32_t))))
+      if (!put(f, f->pds + 8, &d0, 4) || !put(f, f->pds + 0x130, bg, 4 * sizeof(uint32_t)))
          return -EFAULT;
    }
 
@@ -2350,14 +2167,10 @@ render(struct sgx_frame *f, struct sgx_resource *rt, const struct sgx_frame_layo
                    f->vertex_prog[l->nvaryings], full[16], full[19], full[20], fetch_word);
       else
          mesa_logi("sgx:   vertex side: the pack's");
-      mesa_logi("sgx:   SGX_FRAME=%s; our programs at 0x%08x (%s)",
-                getenv("SGX_FRAME") ? getenv("SGX_FRAME") : "", f->code_va,
+      mesa_logi("sgx:   our programs at 0x%08x (%s)", f->code_va,
                 f->code ? "a buffer of their own" : "the pack's code page");
-      if (f->opts & SGX_FRAME_FB)
-         mesa_logi("sgx:   the pack's end of tile and background: to the screen");
-      else
-         mesa_logi("sgx:   end of tile at 0x%08x (DOUTU 0x%08x) to 0x%08x, background "
-                   "%08x %08x %08x %08x", eot, doutu(f, eot), to.va, bg[0], bg[1], bg[2], bg[3]);
+      mesa_logi("sgx:   end of tile at 0x%08x (DOUTU 0x%08x) to 0x%08x, background "
+                "%08x %08x %08x %08x", eot, doutu(f, eot), to.va, bg[0], bg[1], bg[2], bg[3]);
       if (pix)
          mesa_logi("sgx:   pixel program: compiled, %u instructions at 0x%08x, %u temps, "
                    "%u inputs, %u sa words; its PDS at 0x%08x (%u rows), state words 4 "
@@ -2370,10 +2183,8 @@ render(struct sgx_frame *f, struct sgx_resource *rt, const struct sgx_frame_layo
                    colour, f32 ? "F32" : "F16", iter_pds_at(f, colour, f32), full[6],
                    f->code_va + (f32 ? ITER_PROG_F32 : ITER_PROG));
       else
-         mesa_logi("sgx:   pixel program: %s (texture block 0x%08x word 0 = 0x%08x)",
-                   f->opts & SGX_FRAME_BLEND ? "the pack's" :
-                   f->opts & SGX_FRAME_SOP2 ? "replace by SOP2" : "replace by MOV",
-                   f->texblock, *(uint32_t *)cpu_at(f, f->texblock, 4, NULL));
+         mesa_logi("sgx:   pixel program: replace by MOV (texture block 0x%08x word 0 = "
+                   "0x%08x)", f->texblock, *(uint32_t *)cpu_at(f, f->texblock, 4, NULL));
       mesa_logi("sgx:   state 0x%08x, its program 0x%08x, vertex fetch 0x%08x, vertices 0x%08x",
                 d0, p0, fb, vb);
       for (i = 0; i < (unsigned)(v - vdm); i += 5)
@@ -2416,32 +2227,6 @@ layout_words(uint32_t *full, const struct sgx_frame_layout *l)
    for (unsigned i = 0; i < ng; i++)
       full[19] |= 7u << 3 * i;
    full[20] = (~l->f32 >> l->ncolours) & ((1u << ng) - 1);
-}
-
-/* SGX_STATE=word:mask[,word:mask...] flips bits of every draw's state
- * words, to find what they do */
-static void
-state_xor(uint32_t *full)
-{
-   static uint32_t mask[21];
-   static int parsed;
-
-   if (!parsed) {
-      const char *s = getenv("SGX_STATE");
-
-      parsed = 1;
-      while (s && *s) {
-         char *e;
-         unsigned w = strtoul(s, &e, 0);
-
-         if (*e != ':' || w >= 21)
-            break;
-         mask[w] ^= strtoul(e + 1, &e, 0);
-         s = *e == ',' ? e + 1 : e;
-      }
-   }
-   for (unsigned i = 0; i < 21; i++)
-      full[i] ^= mask[i];
 }
 
 /* n words of secondary attributes into the render's memory, the nmem
@@ -2580,7 +2365,6 @@ draw_state(struct sgx_frame *f, const struct sgx_frame_draw *d, const struct sgx
    layout_words(full, l);
    /* flat shading (M37): the provoking vertex (iOS's es1 e01: 3) */
    full[18] = (full[18] & ~(3u << 17)) | (uint32_t)d->st.flat << 17;
-   state_xor(full);
    if (f->debug_state) {
       fprintf(stderr, "sgx: state");
       for (unsigned i = 0; i < 21; i++)

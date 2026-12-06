@@ -359,9 +359,8 @@ sgx_init_screen_caps(struct pipe_screen *pscreen)
     * its triangles cut at the depth range's ends (render_triangle).
     * Programs that turn it on wherever it exists (PPSSPP: God of War 2%
     * of its speed with it, 64% without) went many times slower than their
-    * own way without it, the one they take on OpenGL ES 2.0.
-    * SGX_DEPTH_CLAMP=1 offers it again. */
-   caps->depth_clip_disable = debug_get_bool_option("SGX_DEPTH_CLAMP", false);
+    * own way without it, the one they take on OpenGL ES 2.0. */
+   caps->depth_clip_disable = false;
    /* (M43) EXT_framebuffer_sRGB: a surface's format says whether the
     * program encodes (sgx_blend_key's rt_srgb) */
    caps->dest_surface_srgb_control = true;
@@ -418,7 +417,6 @@ struct pipe_screen *
 sgx_screen_create(int fd, const struct pipe_screen_config *config, struct renderonly *ro)
 {
    struct sgx_screen *screen = CALLOC_STRUCT(sgx_screen);
-   const char *pack;
 
    if (!screen)
       return NULL;
@@ -439,8 +437,8 @@ sgx_screen_create(int fd, const struct pipe_screen_config *config, struct render
       screen->base.nir_options[i] = &sgx_nir_options;
    /* (M46) vertex shaders: products and sums fused, FMAD's (sgx_compiler.c
     * fma_) -- PPSSPP's transforms and lighting are dot products and sums
-    * of products; SGX_NO_VS_FMA=1: as the fragment shaders' */
-   if (!getenv("SGX_NO_VS_FMA")) {
+    * of products */
+   {
       static struct nir_shader_compiler_options vs_options;
 
       vs_options = sgx_nir_options;
@@ -460,10 +458,8 @@ sgx_screen_create(int fd, const struct pipe_screen_config *config, struct render
 
    simple_mtx_init(&screen->frame_lock, mtx_plain);
    /* the A6's uniform branches in pixel programs (sgx_compiler.h) */
-   sgx_compiler_pixels_apart = (screen->dev.rc2 && !getenv("SGX_PIXELS_TOGETHER")) ||
-                               getenv("SGX_PIXELS_APART");
-   pack = getenv("SGX_PACK");
-   screen->frame = sgx_frame_create(&screen->dev, pack ? pack : "/usr/local/lib/sgx2d");
+   sgx_compiler_pixels_apart = screen->dev.rc2;
+   screen->frame = sgx_frame_create(&screen->dev, "/usr/local/lib/sgx2d");
    /* Without the template frame nothing would be drawn: refuse the device,
     * so that the loader and the desktop fall back to drawing on the CPU. */
    if (!screen->frame) {
