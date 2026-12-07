@@ -124,6 +124,10 @@ VkResult PVR_PER_ARCH(g9p_compute_pipeline_compile)(
    const VkComputePipelineCreateInfo *create_info,
    struct pvr_compute_pipeline *pipeline);
 
+/* Whether a pipeline's shaders bound their buffer accesses (VK_EXT_pipeline_robustness) */
+bool PVR_PER_ARCH(g9p_buffers_robust)(const struct pvr_device *device, const void *pipeline_pnext,
+                                      const void *stage_pnext);
+
 VkResult PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
                                         struct pvr_sub_cmd_compute *sub_cmd,
                                         const uint32_t group_count[static 3],

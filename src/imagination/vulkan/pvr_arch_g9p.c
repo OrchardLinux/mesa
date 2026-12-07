@@ -191,6 +191,31 @@ g9p_barrier_counters(struct pvr_device *device)
    return addr;
 }
 
+/*
+ * The A10 bounds every buffer access a shader makes unless the pipeline asks
+ * otherwise: robust buffer access is the device default (the properties report it),
+ * and only VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED for both storage and
+ * uniform buffers turns the bounds off. Zink asks for that for every GL context
+ * that is not a robust one.
+ */
+bool
+PVR_PER_ARCH(g9p_buffers_robust)(const struct pvr_device *device, const void *pipeline_pnext,
+                                 const void *stage_pnext)
+{
+   const struct vk_pipeline_robustness_state robust_default = {
+      .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS,
+      .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS,
+      .vertex_inputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS,
+      .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS,
+   };
+   struct vk_pipeline_robustness_state rs;
+
+   (void)device;
+   vk_pipeline_robustness_state_fill(&robust_default, &rs, pipeline_pnext, stage_pnext);
+   return rs.storage_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED ||
+          rs.uniform_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED;
+}
+
 VkResult
 PVR_PER_ARCH(g9p_compute_pipeline_compile)(
    struct pvr_device *device,
@@ -202,6 +227,8 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
    struct g9p_shader shader;
    nir_shader *nir;
    VkResult result;
+   const bool robust = PVR_PER_ARCH(g9p_buffers_robust)(device, create_info->pNext,
+                                                        create_info->stage.pNext);
 
    result = vk_pipeline_shader_stage_to_nir(&device->vk,
                                             pipeline->base.pipeline_flags,
@@ -221,9 +248,9 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
    /* the disk cache (pvr_g9p_cache.c) */
    struct disk_cache *dcache = device->pdevice->vk.disk_cache;
    cache_key key;
-   const bool keyed = !capture && g9p_cache_key(dcache, nir, NULL, key);
+   const bool keyed = !capture && g9p_cache_key(dcache, nir, NULL, robust, key);
    const int cached = keyed ? g9p_cache_get(dcache, key, &shader, mem_ctx) : 0;
-   const bool compiled = cached ? cached > 0 : g9p_compile_compute(nir, &shader, mem_ctx);
+   const bool compiled = cached ? cached > 0 : g9p_compile_compute(nir, &shader, robust, mem_ctx);
 
    if (keyed && !cached) {
       if (compiled)
@@ -262,7 +289,7 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
                              tasks <= 8 ? 24 : 16;
       struct g9p_shader capped;
 
-      if (g9p_compile_compute_bank0(again, &capped, mem_ctx, bank1) &&
+      if (g9p_compile_compute_bank0(again, &capped, robust, mem_ctx, bank1) &&
           DIV_ROUND_UP(threads, 32) <= g9p_compute_max_tasks(capped.a9_bank1_regs)) {
          shader = capped;
          state->bank1_regs = capped.a9_bank1_regs;

@@ -2,9 +2,10 @@
  * Copyright © 2026
  * SPDX-License-Identifier: MIT
  *
- * G9P backend results in Mesa's disk cache. The backend's output depends on its NIR input and
- * the pipeline state g9p_capture_args carries (g9p_replay reproduces it byte for byte from just
- * those), and on the G9P_* variables the compiler reads, so those are the key. The cache
+ * G9P backend results in Mesa's disk cache. The backend's output depends on its NIR input, the
+ * pipeline state g9p_capture_args carries (g9p_replay reproduces it byte for byte from just
+ * those), the pipeline's buffer robustness and the G9P_* variables the compiler reads, so those
+ * are the key. The cache
  * directory is per device UUID and driver build (pvr_physical_device_setup_pipeline_cache()).
  *
  * Big WebGPU kernels take seconds in the backend (comet-night-7: ~35 s of compiles at start);
@@ -57,7 +58,7 @@ g9p_cache_strcmp(const void *a, const void *b)
 
 static inline bool
 g9p_cache_key(struct disk_cache *cache, const nir_shader *nir,
-              const struct g9p_capture_args *args, cache_key key)
+              const struct g9p_capture_args *args, bool robust, cache_key key)
 {
    const char *env[64];
    unsigned num_env = 0;
@@ -77,6 +78,11 @@ g9p_cache_key(struct disk_cache *cache, const nir_shader *nir,
    blob_write_uint32(&blob, num_env);
    for (unsigned i = 0; i < num_env; i++)
       blob_write_string(&blob, env[i]);
+   /*
+    * Whether the backend bounded the shader's buffer accesses (g9p_buffers_robust()): a shader
+    * compiled without the bounds for one pipeline must never be served to a robust one
+    */
+   blob_write_uint32(&blob, robust);
    blob_write_uint32(&blob, args ? 1 : 0);
    if (args)
       blob_write_bytes(&blob, args, sizeof(*args));
