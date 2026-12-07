@@ -666,6 +666,15 @@ struct __DRIimageList {
    uint32_t image_mask;
    struct dri_image *back;
    struct dri_image *front;
+   /**
+    * Pre-rotation of the returned images (0..3 = 0/90/180/270 degrees
+    * clockwise, VkSurfaceTransformFlagBitsKHR order; see
+    * pipe_frontend_drawable::rotation). The images are physical-shaped
+    * (width and height swapped for 90/270) and GL renders into them rotated.
+    * Zeroed by the frontend before getBuffers; a loader that does not
+    * pre-rotate leaves it at 0.
+    */
+   uint32_t rotation;
 };
 
 typedef struct {
