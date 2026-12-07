@@ -50,6 +50,7 @@
 
 #include "virtio/virtio-gpu/drm_hw.h"
 #include "drm-uapi/virtgpu_drm.h"
+#include "drm-uapi/pvr_drm.h"
 
 #define DRM_RENDER_NODE_DEV_NAME_FORMAT "%s/renderD%d"
 #define DRM_RENDER_NODE_MAX_NODES 63
@@ -151,10 +152,23 @@ pipe_loader_drm_probe_fd_nodup(struct pipe_loader_device **dev, int fd, bool zin
       ddev->base.driver_name = strdup("radeonsi");
    }
 
-   /* powervr has no Gallium driver and relies on Zink */
+   /* powervr: Apple A11 (G10P, BVNC 14.10.6.2) uses Gallium asahi; other
+    * PowerVR GPUs have no Gallium driver and rely on Zink.
+    */
    if (strcmp(ddev->base.driver_name, "powervr") == 0) {
+      struct drm_pvr_dev_query_gpu_info gpu_info = {0};
+      struct drm_pvr_ioctl_dev_query_args query = {
+         .type = DRM_PVR_DEV_QUERY_GPU_INFO_GET,
+         .size = sizeof(gpu_info),
+         .pointer = (uintptr_t)&gpu_info,
+      };
+      bool is_g10p =
+         drmIoctl(fd, DRM_IOCTL_PVR_DEV_QUERY, &query) == 0 &&
+         gpu_info.gpu_id ==
+            ((14ull << 48) | (10ull << 32) | (6ull << 16) | 2ull);
+
       FREE(ddev->base.driver_name);
-      ddev->base.driver_name = strdup("zink");
+      ddev->base.driver_name = strdup(is_g10p ? "asahi" : "zink");
    }
 
    if (strcmp(ddev->base.driver_name, "virtio_gpu") == 0) {

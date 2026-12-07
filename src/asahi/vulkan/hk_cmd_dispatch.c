@@ -84,6 +84,11 @@ hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
       if (AGX_G11 && !info->texture_state_count)
          cfg.sampler_state_register_count = 0;
    }
+   if (AGX_G11) {
+      agx_g11_clear_counts(&launch.opaque[0], info->texture_state_count,
+                           info->texture_state_count &&
+                              info->sampler_state_count);
+   }
 
    hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, local_size);
 }

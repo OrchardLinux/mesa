@@ -245,9 +245,14 @@ agx_cdm_launch(GLOBAL uint32_t *out, enum agx_chip chip, struct agx_grid grid,
 
    agx_push_packed(out, launch, CDM_LAUNCH_WORD_0);
 
+#if AGX_G11
+   /* G10P/G11 carry agx_g11_regs(nr_gprs) in bits 5:2 of CDM Launch Word 1. */
+   *(out++) = usc;
+#else
    agx_push(out, CDM_LAUNCH_WORD_1, cfg) {
       cfg.pipeline = usc;
    }
+#endif
 
    if (chip == AGX_CHIP_G14X) {
       agx_push(out, CDM_UNK_G14X, cfg)
@@ -589,6 +594,7 @@ agx_vdm_call(GLOBAL uint32_t *out, uint64_t target)
 struct agx_shader {
    struct agx_cdm_launch_word_0_packed launch;
    struct agx_workgroup workgroup;
+   uint32_t g11_regs;
 
    struct {
       uint32_t size;

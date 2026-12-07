@@ -1015,7 +1015,7 @@ agx_builder_insert(agx_cursor *cursor, agx_instr *I)
 }
 
 bool agx_instr_accepts_uniform(enum agx_opcode op, unsigned src_index,
-                               unsigned value, enum agx_size size);
+                               unsigned value, enum agx_size size, bool g10p);
 
 /* Routines defined for AIR */
 void agx_print_index(agx_index index, bool is_float, FILE *fp);
@@ -1044,6 +1044,8 @@ void agx_opt_register_cache(agx_context *ctx);
 void agx_opt_break_if(agx_context *ctx);
 void agx_opt_jmp_none(agx_context *ctx);
 void agx_pack_binary(agx_context *ctx, struct util_dynarray *emission);
+bool agx_pack_instr_g10p(struct util_dynarray *emission, const agx_instr *I,
+                         mesa_shader_stage stage);
 
 #ifndef NDEBUG
 void agx_validate(agx_context *ctx, const char *after_str);

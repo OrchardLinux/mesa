@@ -3336,7 +3336,7 @@ agx_launch_precomp(struct agx_batch *batch, struct agx_grid grid,
    uint64_t uploaded_data =
       agx_pool_upload_aligned(&batch->pool, args, arg_size, 4);
 
-   uint32_t usc = agx_usc_addr(dev, t.gpu);
+   uint32_t usc = agx_usc_addr(dev, t.gpu) | (AGX_G11 ? cs->b.g11_regs : 0);
    agx_usc_words_precomp(t.cpu, &cs->b, uploaded_data, arg_size);
 
    agx_batch_add_bo(batch, cs->bo);
@@ -3783,8 +3783,12 @@ agx_g11_encode_ppp(struct agx_batch *batch, uint8_t **out,
       /* ponytail: varying count as the binding count, unverified with
        * varyings (ProgramVaryingTable iteration counts)
        */
+      struct agx_device *dev = agx_device(ctx->base.screen);
+      uint32_t fs_hdr = (dev->params.gpu_generation == 10)
+                           ? (BITFIELD_BIT(6) | BITFIELD_BIT(7))
+                           : (BITFIELD_BIT(7) | BITFIELD_BIT(8));
       uint32_t words[] = {
-         BITFIELD_BIT(7) | BITFIELD_BIT(8),
+         fs_hdr,
          counts | (tib_writes ? BITFIELD_MASK(17) << 15 : 0),
          agx_build_pipeline(batch, ctx->fs, ctx->linked.fs,
                             MESA_SHADER_FRAGMENT, 0, 0) |
@@ -5521,9 +5525,11 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
          util_framebuffer_get_num_layers(&batch->key) > 1);
 
       unsigned copied = 0;
-      u_foreach_bit(rt, reads) {
-         if (tib.g11_tib[rt])
-            copied |= BITFIELD_BIT(rt);
+      if (agx_device(ctx->base.screen)->params.gpu_generation != 10) {
+         u_foreach_bit(rt, reads) {
+            if (tib.g11_tib[rt])
+               copied |= BITFIELD_BIT(rt);
+         }
       }
 
       if (copied && !batch->g11_tib) {
@@ -6015,16 +6021,18 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
 
    uint32_t usc = agx_build_pipeline(batch, cs, linked, MESA_SHADER_COMPUTE,
                                      variable_shared_mem, subgroups_per_core);
+   if (AGX_G11)
+      usc |= agx_g11_regs(linked ? linked->nr_gprs : cs->b.info.nr_gprs);
 
    if (cs)
       agx_batch_add_bo(batch, cs->bo);
 
+   unsigned nr_tex = cs ? agx_nr_tex_descriptors(batch, cs) : 0;
    struct agx_cdm_launch_word_0_packed launch;
    agx_pack(&launch, CDM_LAUNCH_WORD_0, cfg) {
       cfg.uniform_register_count = cs->b.info.push_count;
       cfg.preshader_register_count = cs->b.info.nr_preamble_gprs;
-      cfg.texture_state_register_count =
-         cs ? agx_nr_tex_descriptors(batch, cs) : 0;
+      cfg.texture_state_register_count = nr_tex;
       cfg.sampler_state_register_count =
          translate_sampler_state_count(ctx, stage);
 
@@ -6032,6 +6040,10 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
       if (AGX_G11 && (!cfg.texture_state_register_count ||
                       !cs->b.info.sampler_state_count))
          cfg.sampler_state_register_count = 0;
+   }
+   if (AGX_G11) {
+      agx_g11_clear_counts(&launch.opaque[0], nr_tex,
+                           nr_tex && cs->b.info.sampler_state_count);
    }
 
    agx_launch_internal(batch, grid, wg, launch, stage, usc);

@@ -8,6 +8,7 @@
 #include "util/u_debug.h"
 #include "agx_compile.h"
 #include "agx_device.h"
+#include "agx_helpers.h"
 #include "agx_nir.h"
 #include "agx_nir_texture.h"
 #include "agx_tilebuffer.h"
@@ -113,6 +114,7 @@ agx_build_background_shader(struct agx_bg_eot_cache *cache,
    b.shader->info.fs.untyped_color_outputs = true;
 
    struct agx_shader_key compiler_key = {
+      .dev = agx_gather_device_key(cache->dev),
       .fs.ignore_tib_dependencies = true,
       .reserved_preamble = key->reserved_preamble,
    };
@@ -177,6 +179,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
    }
 
    struct agx_shader_key compiler_key = {
+      .dev = agx_gather_device_key(cache->dev),
       .reserved_preamble = key->reserved_preamble,
    };
 
@@ -268,6 +271,10 @@ agx_get_precompiled_locked(struct agx_bg_eot_cache *cache, unsigned program)
          AGX_G11 ? AGX_SAMPLER_STATES_0 : AGX_SAMPLER_STATES_4_COMPACT;
       cfg.uniform_register_count = info->push_count;
       cfg.preshader_register_count = info->nr_preamble_gprs;
+   }
+   if (AGX_G11) {
+      agx_g11_clear_counts(&p->b.launch.opaque[0], false, false);
+      p->b.g11_regs = agx_g11_regs(info->nr_gprs);
    }
 
    /* Bake USC */

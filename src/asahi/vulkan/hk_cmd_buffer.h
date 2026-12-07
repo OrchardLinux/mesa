@@ -757,6 +757,28 @@ hk_cmd_buffer_end_graphics_cs(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       cs->uploaded_zbias =
          hk_pool_upload(cmd, cs->depth_bias.data, cs->depth_bias.size, 64);
 
+      /* G10P requires an explicit PPP terminate block before VDM terminate */
+      if (hk_cmd_buffer_device(cmd)->dev.params.gpu_generation == 10) {
+         unsigned tw = cs->tib.tile_size >= 32 * 16 ? 32 : 16;
+         unsigned th = cs->tib.tile_size <= 32 * 16 ? 16 : 32;
+         unsigned tx = DIV_ROUND_UP(MAX2(cs->cr.width, 1u), tw);
+         unsigned ty = DIV_ROUND_UP(MAX2(cs->cr.height, 1u), th);
+         uint32_t term_words[3] = {
+            0x02000000u,
+            ((tx - 1) << 18) | (ty - 1),
+            0,
+         };
+         struct agx_ptr T = hk_pool_alloc(cmd, sizeof(term_words), 64);
+         if (T.cpu) {
+            hk_ensure_cs_has_space(cmd, cs,
+                                   AGX_PPP_STATE_LENGTH +
+                                      AGX_VDM_STREAM_TERMINATE_LENGTH);
+            uint8_t *out = cs->current;
+            agx_g11_ppp_emit(&out, T, term_words, ARRAY_SIZE(term_words));
+            cs->current = out;
+         }
+      }
+
       /* TODO: maybe free scissor/depth_bias now? */
       cs->current = agx_vdm_terminate(cs->current);
    }
@@ -907,6 +929,8 @@ hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    uint32_t usc = hk_upload_usc_words(cmd, s, s->only_linked);
+   if (AGX_G11)
+      usc |= agx_g11_regs(s->only_linked->b.nr_gprs);
 
    hk_reserve_scratch(cmd, cs, s);
 

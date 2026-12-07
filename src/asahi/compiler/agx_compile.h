@@ -279,6 +279,9 @@ struct agx_device_key {
     * kernel, but that's functionally a hardware feature.
     */
    bool soft_fault;
+
+   /* Target Apple G10P (A11 / T8015) USC instruction encoding. */
+   bool g10p;
 };
 
 struct agx_shader_key {

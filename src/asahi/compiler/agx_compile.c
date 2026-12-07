@@ -3824,7 +3824,14 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    bool selftest = false;
 #endif
 
-   if (dump_shaders || selftest) {
+   if (dump_shaders && ctx->key->dev.g10p) {
+      const uint8_t *b = (const uint8_t *)binary->data + offset;
+      size_t sz = binary->size - offset;
+      fprintf(stdout, "G10P BIN (%zu B):", sz);
+      for (size_t i = 0; i < sz; ++i)
+         fprintf(stdout, " %02x", b[i]);
+      fprintf(stdout, "\n");
+   } else if (dump_shaders || selftest) {
       FILE *fp = selftest ? fopen("/dev/null", "w") : stdout;
       bool errors =
          agx2_disassemble(binary->data + offset, binary->size - offset, fp);
@@ -4070,12 +4077,14 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
             nir_metadata_control_flow, NULL);
 
    info->push_count = key->reserved_preamble;
+   /* G10P does not support G13's USC_PRESHADER (0x38) control word for user shaders. */
+   bool allow_preamble = !key->secondary && (!key->dev.g10p || nir->info.internal);
    agx_optimize_nir(
-      nir, key->dev.soft_fault, key->secondary ? NULL : &info->push_count,
-      (key->secondary || !key->promote_textures) ? NULL
-                                                 : &info->texture_state_count,
-      (key->secondary || !key->promote_textures) ? NULL
-                                                 : &info->sampler_state_count);
+      nir, key->dev.soft_fault, allow_preamble ? &info->push_count : NULL,
+      (!allow_preamble || !key->promote_textures) ? NULL
+                                                  : &info->texture_state_count,
+      (!allow_preamble || !key->promote_textures) ? NULL
+                                                  : &info->sampler_state_count);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       info->varyings.fs.nr_cf = key->fs.cf_base;

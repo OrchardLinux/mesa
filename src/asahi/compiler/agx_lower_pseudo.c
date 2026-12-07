@@ -25,7 +25,9 @@ while_for_break_if(agx_builder *b, agx_instr *I)
 static agx_instr *
 cmpsel_for_break_if(agx_builder *b, agx_instr *I)
 {
-   agx_index r0l = agx_register(0, AGX_SIZE_16);
+   enum agx_size r0_sz =
+      b->shader->key->dev.g10p ? AGX_SIZE_32 : AGX_SIZE_16;
+   agx_index r0l = agx_register(0, r0_sz);
 
    /* If the condition is true, set r0l to nest to break */
    agx_index t = agx_immediate(I->nest);
@@ -105,12 +107,21 @@ lower(agx_builder *b, agx_instr *I)
       return agx_icmp_quad_ballot_to(b, I->dest[0], I->src[0], agx_zero(),
                                      AGX_ICOND_UEQ, true /* invert */);
 
-   /* Writes to the nesting counter lowered to the real register */
+   /* Writes to the nesting counter lowered to the real register. On G10P,
+    * if_icmp/pop_exec use the full 32-bit r0 as the exec counter, so zero
+    * both halves instead of leaving r0h uninitialized.
+    */
    case AGX_OPCODE_BEGIN_CF:
-      return agx_mov_imm_to(b, agx_register(0, AGX_SIZE_16), 0);
+      return agx_mov_imm_to(
+         b,
+         agx_register(0, b->shader->key->dev.g10p ? AGX_SIZE_32 : AGX_SIZE_16),
+         0);
 
    case AGX_OPCODE_BREAK:
-      agx_mov_imm_to(b, agx_register(0, AGX_SIZE_16), I->nest);
+      agx_mov_imm_to(
+         b,
+         agx_register(0, b->shader->key->dev.g10p ? AGX_SIZE_32 : AGX_SIZE_16),
+         I->nest);
       return agx_pop_exec(b, 0);
 
    case AGX_OPCODE_BREAK_IF_ICMP:

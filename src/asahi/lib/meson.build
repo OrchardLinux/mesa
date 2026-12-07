@@ -7,6 +7,7 @@ libasahi_lib_files = files(
   'agx_bo.c',
   'agx_border.c',
   'agx_device.c',
+  'agx_device_pvr.c',
   'agx_device_virtio.c',
   'agx_linker.c',
   'agx_bg_eot.c',

@@ -14,13 +14,45 @@
  */
 bool
 agx_instr_accepts_uniform(enum agx_opcode op, unsigned src_index,
-                          unsigned value, enum agx_size size)
+                          unsigned value, enum agx_size size, bool g10p)
 {
    /* Some instructions only seem able to access uniforms in the low half */
    bool high = value >= 256;
 
    /* ALU cannot access 64-bit uniforms */
    bool is_64 = size == AGX_SIZE_64;
+
+   if (g10p) {
+      /* On G10P, lower all ALU uniform sources to AGX_OPCODE_MOV (which packs
+       * as the dedicated 4-byte 0x42/0x02 uniform move). Keep uniform bases
+       * for memory/texture instructions and pseudo-ops.
+       */
+      switch (op) {
+      case AGX_OPCODE_MOV:
+         return !is_64;
+      case AGX_OPCODE_IMAGE_LOAD:
+      case AGX_OPCODE_TEXTURE_LOAD:
+      case AGX_OPCODE_TEXTURE_SAMPLE:
+         assert(!(src_index == 2 && high) && "texture heap always low");
+         return !high && src_index == 2;
+      case AGX_OPCODE_TEX_STATE_STORE:
+      case AGX_OPCODE_SAMPLER_STATE_STORE:
+         assert(!high && "texture heap always low");
+         return !high && src_index == 0;
+      case AGX_OPCODE_DEVICE_LOAD:
+         return src_index == 0 && !high;
+      case AGX_OPCODE_DEVICE_STORE:
+      case AGX_OPCODE_ATOMIC:
+         return src_index == 1 && !high;
+      case AGX_OPCODE_IMAGE_WRITE:
+         return src_index == 3;
+      case AGX_OPCODE_EXPORT:
+      case AGX_OPCODE_PHI:
+         return true;
+      default:
+         return false;
+      }
+   }
 
    switch (op) {
    case AGX_OPCODE_IMAGE_LOAD:
@@ -83,7 +115,7 @@ agx_lower_uniform_sources(agx_context *ctx)
       agx_foreach_src(I, s) {
          if (I->src[s].type == AGX_INDEX_UNIFORM &&
              !agx_instr_accepts_uniform(I->op, s, I->src[s].value,
-                                        I->src[s].size)) {
+                                        I->src[s].size, ctx->key->dev.g10p)) {
 
             agx_index idx = I->src[s];
             idx.abs = idx.neg = false;

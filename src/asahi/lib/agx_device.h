@@ -100,6 +100,8 @@ struct agx_device {
    char name[64];
    struct drm_asahi_params_global params;
    bool is_virtio;
+   bool is_pvr;
+   struct agx_pvr_device *pvr;
    agx_device_ops_t ops;
 
    /* vdrm device */

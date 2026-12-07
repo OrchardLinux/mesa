@@ -24,7 +24,7 @@
 #include "util/macros.h"
 #include <sys/mman.h>
 
-const char *targets[] = {"g13g", "g13x"};
+const char *targets[] = {"g13g", "g13x", "g10p"};
 
 #define foreach_target(target)                                                 \
    for (const char **target = &targets[0];                                     \
@@ -339,6 +339,7 @@ main(int argc, char **argv)
             struct agx_shader_part compiled;
             bool is_helper = !strcmp(libfunc->name, "libagx_helper");
             struct agx_shader_key key = {
+               .dev.g10p = !strcmp(*target, "g10p"),
                .promote_constants = !is_helper,
 
                /* Most of the internal programs don't use textures at all, but

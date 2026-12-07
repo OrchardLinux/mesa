@@ -692,7 +692,9 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     * Layered renders record every layer's stream up front and keep it, and
     * so do renders that clear part of the image with draws.
     */
-   render->g11_tib = render->g11_layers != 0 || incomplete_render_area;
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   render->g11_tib = (dev->dev.params.gpu_generation != 10) &&
+                     (render->g11_layers != 0 || incomplete_render_area);
    if (!render->g11_tib)
       agx_tilebuffer_drop_g11_tib(&render->tilebuffer);
 
@@ -2876,8 +2878,12 @@ hk_g11_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if (agx_g11_tib_size_B(&render->tilebuffer))
          counts |= BITFIELD_MASK(17) << 15;
 
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      uint32_t fs_hdr = (dev->dev.params.gpu_generation == 10)
+                           ? (BITFIELD_BIT(6) | BITFIELD_BIT(7))
+                           : (BITFIELD_BIT(7) | BITFIELD_BIT(8));
       uint32_t words[] = {
-         BITFIELD_BIT(7) | BITFIELD_BIT(8),
+         fs_hdr,
          counts,
          hk_upload_usc_words(cmd, fs, linked_fs) |
             agx_g11_regs(linked_fs->b.nr_gprs),
@@ -3992,6 +3998,9 @@ static void hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id,
 static bool
 hk_g11_tib_on(struct hk_cmd_buffer *cmd)
 {
+   if (hk_cmd_buffer_device(cmd)->dev.params.gpu_generation == 10)
+      return false;
+
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    VkRenderingAttachmentInfo atts[HK_MAX_RTS] = {0};
    struct agx_tilebuffer_layout tib = agx_build_tilebuffer_layout(

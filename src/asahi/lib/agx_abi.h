@@ -53,9 +53,10 @@
 
 /* This address is in our reservation, and can be
  * addressed with only small integers in the low/high. That lets us do some
- * robustness optimization even without soft fault.
+ * robustness optimization even without soft fault. Placed at 32 GiB so it
+ * also lies inside powervr's Apple HEAP_GENERAL (0x08_0000_0000..0x28_0000_0000).
  */
-#define AGX_ZERO_PAGE_ADDRESS (((uint64_t)1) << 32)
+#define AGX_ZERO_PAGE_ADDRESS (((uint64_t)8) << 32)
 #define AGX_ZERO_PAGE_SIZE    (16384)
 
 #define AGX_SCRATCH_PAGE_ADDRESS (AGX_ZERO_PAGE_ADDRESS + AGX_ZERO_PAGE_SIZE)

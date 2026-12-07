@@ -905,13 +905,9 @@ hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
        *
        * TODO: We probably could with some refactor.
        */
-      /* G11 has it in the shader word, which depends on the render */
+      /* G11 has it in the shader word, emitted below after uniforms/textures */
       struct agx_tilebuffer_layout *tib = &cmd->state.gfx.render.tilebuffer;
-      if (AGX_G11) {
-         agx_usc_shader_g11_frag(
-            &b, agx_usc_addr(&dev->dev, linked->b.bo->va->addr),
-            linked->b.nr_gprs, agx_g11_tib_size_B(tib), tib->tile_size);
-      } else {
+      if (!AGX_G11) {
          agx_usc_push_packed(&b, SHARED, &tib->usc);
       }
       root_unif = AGX_ABI_FUNI_ROOT;
@@ -928,6 +924,13 @@ hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                                        : VK_PIPELINE_BIND_POINT_GRAPHICS),
       sw_stage == MESA_SHADER_FRAGMENT &&
          agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer));
+
+   if (sw_stage == MESA_SHADER_FRAGMENT) {
+      struct agx_tilebuffer_layout *tib = &cmd->state.gfx.render.tilebuffer;
+      agx_usc_shader_g11_frag(
+         &b, agx_usc_addr(&dev->dev, linked->b.bo->va->addr),
+         linked->b.nr_gprs, agx_g11_tib_size_B(tib), tib->tile_size);
+   }
 #endif
 
    agx_usc_push_blob(&b, linked->usc.data, linked->usc.size);
@@ -955,8 +958,11 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
 
    agx_usc_words_precomp(t.cpu, &prog->b, uploaded_data, data_size);
 
-   hk_dispatch_with_usc_launch(dev, cs, prog->b.launch,
-                               agx_usc_addr(&dev->dev, t.gpu), grid,
+   uint32_t usc = agx_usc_addr(&dev->dev, t.gpu);
+   if (AGX_G11)
+      usc |= prog->b.g11_regs;
+
+   hk_dispatch_with_usc_launch(dev, cs, prog->b.launch, usc, grid,
                                prog->b.workgroup);
 }
 
