@@ -118,6 +118,9 @@ zink_bo_deinit(struct zink_screen *screen);
 void
 zink_bo_release_unused(struct zink_screen *screen);
 
+/* how long a freed buffer stays in the BO cache before it may be released */
+#define ZINK_BO_CACHE_USECS 500000
+
 void
 zink_bo_trim(struct zink_screen *screen);
 

@@ -51,7 +51,9 @@
 #include "util/u_qsort.h"
 #include "util/xmlconfig.h"
 
+#include "util/timespec.h"
 #include "util/u_cpu_detect.h"
+#include "util/u_thread.h"
 
 #include "vl/vl_video_buffer.h"
 
@@ -1651,10 +1653,87 @@ zink_set_damage_region(struct pipe_screen *pscreen, struct pipe_resource *pres, 
                      damage.height != res->base.b.height0;
 }
 
+/* A flush can leave freed buffers in the cache until the next allocation or
+ * trim. Give them one cache timeout to expire after the last trim interval.
+ */
+static int
+zink_idle_trim_thread(void *data)
+{
+   struct zink_screen *screen = data;
+
+   mtx_lock(&screen->trim_lock);
+   while (!screen->trim_quit) {
+      if (!screen->trim_deadline) {
+         u_cnd_monotonic_wait(&screen->trim_cond, &screen->trim_lock);
+         continue;
+      }
+      if (os_time_get() < screen->trim_deadline) {
+         struct timespec abs;
+         timespec_from_usec(&abs, screen->trim_deadline);
+         u_cnd_monotonic_timedwait(&screen->trim_cond, &screen->trim_lock, &abs);
+         continue;
+      }
+      screen->trim_deadline = 0;
+      mtx_unlock(&screen->trim_lock);
+      p_atomic_set(&screen->last_trim, os_time_get());
+      zink_bo_trim(screen);
+      mtx_lock(&screen->trim_lock);
+   }
+   mtx_unlock(&screen->trim_lock);
+   return 0;
+}
+
+static void
+zink_screen_start_idle_trim(struct zink_screen *screen)
+{
+   if (mtx_init(&screen->trim_lock, mtx_plain) != thrd_success)
+      return;
+   if (u_cnd_monotonic_init(&screen->trim_cond) != thrd_success) {
+      mtx_destroy(&screen->trim_lock);
+      return;
+   }
+   screen->trim_thread_started =
+      u_thread_create(&screen->trim_thread, zink_idle_trim_thread, screen) == thrd_success;
+   if (!screen->trim_thread_started) {
+      u_cnd_monotonic_destroy(&screen->trim_cond);
+      mtx_destroy(&screen->trim_lock);
+   }
+}
+
+void
+zink_screen_schedule_idle_trim(struct zink_screen *screen)
+{
+   const int64_t idle_interval = screen->trim_interval ? screen->trim_interval : 1000 * 1000;
+
+   mtx_lock(&screen->trim_lock);
+   /* A pending deadline only moves later. The worker will recheck it. */
+   if (!screen->trim_deadline)
+      u_cnd_monotonic_signal(&screen->trim_cond);
+   screen->trim_deadline = os_time_get() + idle_interval + ZINK_BO_CACHE_USECS;
+   mtx_unlock(&screen->trim_lock);
+}
+
+static void
+zink_screen_stop_idle_trim(struct zink_screen *screen)
+{
+   if (!screen->trim_thread_started)
+      return;
+   mtx_lock(&screen->trim_lock);
+   screen->trim_quit = true;
+   u_cnd_monotonic_signal(&screen->trim_cond);
+   mtx_unlock(&screen->trim_lock);
+   thrd_join(screen->trim_thread, NULL);
+   u_cnd_monotonic_destroy(&screen->trim_cond);
+   mtx_destroy(&screen->trim_lock);
+   screen->trim_thread_started = false;
+}
+
 static void
 zink_destroy_screen(struct pipe_screen *pscreen)
 {
    struct zink_screen *screen = zink_screen(pscreen);
+
+   zink_screen_stop_idle_trim(screen);
 
    if (!screen->device_lost && screen->queue) {
       // Multiple screens can share a queue, so we need to lock queue_lock even
@@ -4297,6 +4376,9 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    simple_mtx_lock(screen->queue_lock);
    screen->frame_marker_emitted = zink_screen_debug_marker_begin(screen, "frame");
    simple_mtx_unlock(screen->queue_lock);
+
+   if (debug_get_bool_option("ZINK_IDLE_TRIM", false))
+      zink_screen_start_idle_trim(screen);
 
    return screen;
 

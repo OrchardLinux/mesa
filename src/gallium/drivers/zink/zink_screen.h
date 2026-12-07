@@ -79,6 +79,9 @@ zink_screen_check_last_finished(struct zink_screen *screen, uint32_t batch_id)
 bool
 zink_screen_init_semaphore(struct zink_screen *screen);
 
+void
+zink_screen_schedule_idle_trim(struct zink_screen *screen);
+
 static inline bool
 zink_screen_handle_vkresult(struct zink_screen *screen, VkResult ret)
 {

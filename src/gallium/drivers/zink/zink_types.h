@@ -1626,6 +1626,11 @@ struct zink_screen {
    uint64_t clamp_staging_mem; // a batch holding this much dead upload staging is flushed; 0 = never
    int64_t trim_interval; // usecs between zink_bo_trim() calls at the end of a frame; 0 = never
    int64_t last_trim;
+   thrd_t trim_thread;
+   mtx_t trim_lock;
+   struct u_cnd_monotonic trim_cond;
+   int64_t trim_deadline; /* monotonic usecs, or zero when disarmed */
+   bool trim_thread_started, trim_quit;
    uint64_t total_mem;
    uint64_t mapped_vram;
 

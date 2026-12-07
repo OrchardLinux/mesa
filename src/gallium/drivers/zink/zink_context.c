@@ -4856,6 +4856,8 @@ zink_flush(struct pipe_context *pctx,
          zink_bo_trim(screen);
       }
    }
+   if (screen->trim_thread_started)
+      zink_screen_schedule_idle_trim(screen);
 
    if (pfence) {
       struct zink_tc_fence *mfence;
