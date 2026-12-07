@@ -5014,6 +5014,12 @@ struct f16g {
    /* p0 holds the comparison p0_c (the last VTST's) */
    bool p0_ok;
    nir_scalar p0_c;
+   /* what reads each lookup's texel (its def, the roots of the
+    * values that read it): a texel only finished roots read is dead, its
+    * pair room for shared values (f16_room()) */
+   nir_def *texdef[12];
+   uint16_t texroots[12];
+   unsigned ntex;
    uint16_t order[256];
    unsigned nnodes, norder;
    bool nodes_full;
@@ -7210,8 +7216,13 @@ f16_root(struct f16g *g, nir_scalar s, uint16_t bit, unsigned depth, unsigned *b
    unsigned k;
 
    s = nir_scalar_chase_movs(s);
-   if (!nir_scalar_is_alu(s))
+   if (!nir_scalar_is_alu(s)) {
+      /* (a lookup's texel: read by this root) */
+      for (unsigned t = 0; t < g->ntex; t++)
+         if (g->texdef[t] == s.def)
+            g->texroots[t] |= bit;
       return;
+   }
    if (depth > 200 || !*budget) {
       g->roots_ok = false;
       return;
@@ -7237,6 +7248,10 @@ f16_dead(struct f16g *g, nir_def *def, unsigned comp, unsigned done)
 {
    if (!g->roots_ok)
       return false;
+   /* a texel: dead once every root that reads it is done */
+   for (unsigned t = 0; t < g->ntex; t++)
+      if (g->texdef[t] == def)
+         return g->texroots[t] && !(g->texroots[t] & ~done);
    for (unsigned k = 0; k < g->nnodes; k++)
       if (g->nodes[k].def == def && g->nodes[k].comp == comp)
          return g->nodes[k].roots && !(g->nodes[k].roots & ~done);
@@ -7530,7 +7545,12 @@ f16_colour_try(struct comp *c, nir_function_impl *impl, bool no_mad, bool split,
       {
          unsigned budget = 1u << 16;
 
-         g.roots_ok = nlookups <= 15;
+         g.ntex = 0;
+         for (unsigned k = 0; k < nlookups && k < ARRAY_SIZE(g.texdef); k++) {
+            g.texdef[g.ntex] = &lookups[k]->def;
+            g.texroots[g.ntex++] = 0;
+         }
+         g.roots_ok = nlookups <= 15 && nlookups <= ARRAY_SIZE(g.texdef);
          for (unsigned i = 0; i < 4 && g.roots_ok; i++)
             f16_root(&g, nir_get_scalar(out->src[0].ssa, i), F16_ROOT_COLOUR, 0, &budget);
          if (has_kill)
