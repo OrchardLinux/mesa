@@ -182,6 +182,7 @@ struct comp {
    bool sop2_pre_src, sop2_pre_dst, sop2_post;
    struct usse_sop2 sop2_src_f, sop2_dst_f, sop2_post_f;
    bool f16;                            /* the whole program F16's (M38: f16_colour) */
+   bool f16_v2;                         /* f16_colour()'s second way trying */
    /* (M46) an F16 program's lookups at coordinates it works out: their
     * varyings iterated as F32 (input i: bit i), each input's first primary
     * attribute then, the PDS's texels' first, and where the instructions
@@ -4993,6 +4994,21 @@ struct f16g {
    unsigned spare_lanes;
    bool no_mad;                         /* f16_mad() not taken */
    unsigned nmad;                       /* the VMAD2s it made */
+   /* (v2) the second way, for programs the first refuses: the
+    * values used more than once made once, at the points where nothing is
+    * half made (f16_share()), and kept below floor -- a pop never goes
+    * under it.  nodes: the program's ALU values reached from the colour and
+    * the chained lookups' coordinates, uses counted, order a post-order
+    * (what a value reads before it) */
+   bool v2;
+   unsigned floor;
+   struct {
+      nir_def *def;
+      uint8_t comp, uses;
+   } nodes[128];
+   uint8_t order[128];
+   unsigned nnodes, norder;
+   bool nodes_full;
 };
 
 /* src2's swizzles, Vita3K's table (usse-dis.py's VEC4_STD) but its last,
@@ -5026,6 +5042,8 @@ f16_temp(struct f16g *g)
 static void
 f16_pop(struct f16g *g, unsigned level)
 {
+   if (g->v2)
+      level = MAX2(level, g->floor);
    if (g->ntemp <= level)
       return;
    g->ntemp = level;
@@ -5325,10 +5343,47 @@ f16_nmad(nir_op op)
 }
 
 static bool
-f16_alu_ok(nir_op op)
+f16_alu_ok(nir_op op, bool v2)
 {
    return op == nir_op_fmul || op == nir_op_fadd || op == nir_op_fsub || op == nir_op_fmin ||
-          op == nir_op_fmax || op == nir_op_ffma || op == nir_op_fsat || op == nir_op_fneg;
+          op == nir_op_fmax || op == nir_op_ffma || op == nir_op_fsat || op == nir_op_fneg ||
+          /* (v2) VCOMP's on F16, and a select on a comparison
+           * (iOS's refract, corpus r01) */
+          (v2 && (op == nir_op_frsq || op == nir_op_frcp || op == nir_op_flog2 ||
+                  op == nir_op_fexp2 || op == nir_op_fsqrt || op == nir_op_bcsel ||
+                  op == nir_op_b32csel));
+}
+
+/* c a comparison of two floats the F16 tree can make: its operands
+ * and the comparison (a CMP b) */
+static bool
+f16_cmp_of(nir_scalar c, nir_scalar *a, nir_scalar *b, enum usse_cmp *cmp)
+{
+   c = nir_scalar_chase_movs(c);
+   if (!nir_scalar_is_alu(c))
+      return false;
+   switch (nir_scalar_alu_op(c)) {
+   case nir_op_flt: case nir_op_flt32:   *cmp = USSE_CMP_LT; break;
+   case nir_op_fge: case nir_op_fge32:   *cmp = USSE_CMP_GE; break;
+   case nir_op_feq: case nir_op_feq32:   *cmp = USSE_CMP_EQ; break;
+   case nir_op_fneu: case nir_op_fneu32: *cmp = USSE_CMP_NE; break;
+   default:
+      return false;
+   }
+   *a = nir_scalar_chase_alu_src(c, 0);
+   *b = nir_scalar_chase_alu_src(c, 1);
+   return true;
+}
+
+static enum usse_comp_op
+f16_comp_op(nir_op op)
+{
+   switch (op) {
+   case nir_op_frcp:  return USSE_COMP_RCP;
+   case nir_op_flog2: return USSE_COMP_LOG2;
+   case nir_op_fexp2: return USSE_COMP_EXP2;
+   default:           return USSE_COMP_RSQ;   /* frsq; fsqrt its rcp after */
+   }
 }
 
 /* what works a lane out, for grouping lanes: an operation, or -1 for a
@@ -5468,7 +5523,7 @@ f16_into(struct f16g *g, const nir_scalar *s, const uint8_t *csel, unsigned mask
    for (unsigned i = 0; i < 4; i++)
       if ((mask & 1u << i) && !(csel && csel[i] != F16_NO_SEL)) {
          l[i] = f16_leaf(g, s[i]);
-         if (l[i].kind == F16K_NONE || (l[i].kind == F16K_ALU && !f16_alu_ok(l[i].op)))
+         if (l[i].kind == F16K_NONE || (l[i].kind == F16K_ALU && !f16_alu_ok(l[i].op, g->v2)))
             return false;
       }
 
@@ -5640,6 +5695,115 @@ f16_into(struct f16g *g, const nir_scalar *s, const uint8_t *csel, unsigned mask
             if (!f16_operand(g, d, NULL, group, &od) ||
                 !f16_emit(g, USSE_NMAD_ADD, pair, group, ot, od))
                return false;
+         }
+      } else if (key == nir_op_frsq || key == nir_op_frcp || key == nir_op_flog2 ||
+                 key == nir_op_fexp2 || key == nir_op_fsqrt) {
+         /* VCOMP on F16: one lane of one source a time, written
+          * into every lane of the group that has that source (iOS's
+          * `rsq.f16.f16 pa4.z, pa4.z`); a square root the reciprocal of
+          * the reciprocal square root, as iOS's (rsq, then rcp) */
+         unsigned left = group;
+
+         while (left) {
+            unsigned j0 = ffs(left) - 1, same = 0;
+            nir_scalar a0 = nir_scalar_chase_alu_src(l[j0].s, 0), v[4];
+            struct f16o oa;
+
+            u_foreach_bit(j, left) {
+               nir_scalar aj = nir_scalar_chase_alu_src(l[j].s, 0);
+
+               if (aj.def == a0.def && aj.comp == a0.comp)
+                  same |= 1u << j;
+            }
+            left &= ~same;
+            v[0] = v[1] = v[2] = v[3] = a0;
+            if (!f16_operand(g, v, NULL, 1u << j0, &oa))
+               return false;
+            if (oa.sw[j0] > 3) {
+               unsigned t = f16_temp(g);
+
+               if (!f16_move(g, &oa, 1u << j0, t))
+                  return false;
+               oa.reg = f16_reg(g, t);
+               memcpy(oa.sw, f16_xyzw, 4);
+               oa.neg = false;
+            }
+            oa.reg.neg = oa.neg;
+            emit(g->c, usse_fcomp16(f16_comp_op(key), f16_reg(g, pair), same, oa.reg, oa.sw[j0]));
+            if (key == nir_op_fsqrt)
+               emit(g->c, usse_fcomp16(USSE_COMP_RCP, f16_reg(g, pair), same, f16_reg(g, pair), j0));
+            f16_forget_lanes(g, pair, same);
+         }
+      } else if (key == nir_op_bcsel || key == nir_op_b32csel) {
+         /* a select on a comparison, iOS's way for refract's k < 0
+          * (corpus r01: `tst p0.x = sub.f16(k, c0) ge 0`, then `p0?` on
+          * what it writes): the third operand into the lanes, the
+          * comparison into p0, then the second operand moved in where p0
+          * holds.  The lanes of one condition together. */
+         unsigned left = group;
+
+         while (left) {
+            unsigned j0 = ffs(left) - 1, same = 0, at, chan;
+            nir_scalar c0 = nir_scalar_chase_alu_src(l[j0].s, 0), ca, cb, v1[4], v2[4], va[4], vb[4];
+            enum usse_cmp cmp;
+            struct f16o o1, oa, ob;
+            uint64_t *code;
+
+            u_foreach_bit(j, left) {
+               nir_scalar cj = nir_scalar_chase_alu_src(l[j].s, 0);
+
+               if (cj.def == c0.def && cj.comp == c0.comp)
+                  same |= 1u << j;
+            }
+            left &= ~same;
+            if (!f16_cmp_of(c0, &ca, &cb, &cmp))
+               return false;
+            u_foreach_bit(j, same) {
+               v1[j] = nir_scalar_chase_alu_src(l[j].s, 1);
+               v2[j] = nir_scalar_chase_alu_src(l[j].s, 2);
+            }
+            /* the second operand where it is (or worked out), the third
+             * into the lanes */
+            if (!f16_operand(g, v1, NULL, same, &o1) || !f16_into(g, v2, NULL, same, pair))
+               return false;
+            /* the comparison's operands in one lane of their pairs: a, then
+             * b in a's lane (0 is the special bank's constant) */
+            va[0] = va[1] = va[2] = va[3] = ca;
+            if (!f16_operand(g, va, NULL, 1u << j0, &oa))
+               return false;
+            if (oa.sw[j0] > 3 || oa.reg.bank == USSE_SA) {
+               unsigned t = f16_temp(g);
+
+               if (!f16_move(g, &oa, 1u << j0, t))
+                  return false;
+               oa.reg = f16_reg(g, t);
+               memcpy(oa.sw, f16_xyzw, 4);
+               oa.neg = false;
+            }
+            chan = oa.sw[j0];
+            if (nir_scalar_is_const(cb) && !nir_scalar_as_uint(cb)) {
+               ob.reg = usse_reg(USSE_SPECIAL, 0);
+            } else {
+               unsigned t = f16_temp(g);
+
+               vb[0] = vb[1] = vb[2] = vb[3] = cb;
+               if (!f16_into(g, vb, NULL, 1u << chan, t))
+                  return false;
+               ob.reg = f16_reg(g, t);
+            }
+            oa.reg.neg = oa.neg;
+            emit(g->c, usse_vtst16(0, chan, oa.reg, ob.reg, cmp));
+            /* the second operand moved in, each instruction on p0 */
+            at = util_dynarray_num_elements(&g->c->code, uint64_t);
+            if (!f16_move(g, &o1, same, pair))
+               return false;
+            code = util_dynarray_begin(&g->c->code);
+            for (unsigned k = at; k < util_dynarray_num_elements(&g->c->code, uint64_t); k++) {
+               if ((code[k] >> 59) > 0x02 && (code[k] >> 59) != 0x06)
+                  return false;
+               code[k] = usse_if_p0(code[k]);
+            }
+            f16_forget_lanes(g, pair, same);
          }
       } else if (key == nir_op_fsat) {
          nir_scalar a[4];
@@ -5921,7 +6085,8 @@ f16_tree_inputs(const struct comp *c, nir_scalar s, unsigned depth)
    unsigned m = 0;
 
    s = nir_scalar_chase_movs(s);
-   if (depth > 12)
+   /* (v2) 40: refract's colour (iOS's corpus r01) is deeper */
+   if (depth > (c->f16_v2 ? 40u : 12u))
       return ~0u;
    if (nir_scalar_is_alu(s)) {
       nir_op op = nir_scalar_alu_op(s);
@@ -5977,6 +6142,39 @@ f16_to_f32(struct f16g *g, nir_scalar s, struct usse_reg *out)
    emit(g->c, usse_unpack_f16(f16_reg(g, p), o.reg, lane & 2));
    *out = treg(g->c, 2 * p + (lane & 1));
    return true;
+}
+
+/* whether f16_coord() can make s for a chained lookup in F32: what
+ * F32 makes alone, an operation F32 does with such an operand (the rest of
+ * it the same way), or a value of texels the colour's tree makes and
+ * unpacks -- else the lookup's coordinates are made in F16 (iOS's way for
+ * refract's, `smp2d.f16.f16`) */
+static bool
+f16_chain_f32_ok(struct f16g *g, nir_scalar s, unsigned depth)
+{
+   struct comp *c = g->c;
+
+   s = nir_scalar_chase_movs(s);
+   if (depth > 16)
+      return false;
+   if (nir_scalar_is_const(s) || f16_f32_able(c, s, 0))
+      return true;
+   if (nir_scalar_is_alu(s)) {
+      nir_op op = nir_scalar_alu_op(s);
+      bool f32op = false;
+
+      if (op == nir_op_fadd || op == nir_op_fmul || op == nir_op_ffma || op == nir_op_fmin ||
+          op == nir_op_fmax || op == nir_op_fneg)
+         for (unsigned i = 0; i < nir_op_infos[op].num_inputs; i++)
+            f32op |= f16_f32_able(c, nir_scalar_chase_alu_src(s, i), 0);
+      if (f32op) {
+         for (unsigned i = 0; i < nir_op_infos[op].num_inputs; i++)
+            if (!f16_chain_f32_ok(g, nir_scalar_chase_alu_src(s, i), depth + 1))
+               return false;
+         return true;
+      }
+   }
+   return f16_has_texel(c, s, 0) && !(f16_tree_inputs(c, s, 0) & ~g->colour_inputs);
 }
 
 /* s's F32 value, part of a lookup's coordinates, in *out: a varying
@@ -6268,7 +6466,7 @@ f16_no(int line)
  * deep, too many nodes) */
 static unsigned
 f16_lookup_deps(nir_scalar s, nir_tex_instr *const *lookups, unsigned n, unsigned depth,
-                unsigned *budget)
+                unsigned *budget, bool v2)
 {
    nir_instr *in;
    unsigned m = 0;
@@ -6288,10 +6486,14 @@ f16_lookup_deps(nir_scalar s, nir_tex_instr *const *lookups, unsigned n, unsigne
    if (!nir_scalar_is_alu(s))
       return 0;
    op = nir_scalar_alu_op(s);
-   if (!f16_alu_ok(op))
+   if (!f16_alu_ok(op, v2) &&
+       !(v2 && (op == nir_op_flt || op == nir_op_fge || op == nir_op_feq || op == nir_op_fneu ||
+                op == nir_op_flt32 || op == nir_op_fge32 || op == nir_op_feq32 ||
+                op == nir_op_fneu32)))
       return ~0u;
    for (unsigned i = 0; i < nir_op_infos[op].num_inputs; i++) {
-      unsigned d = f16_lookup_deps(nir_scalar_chase_alu_src(s, i), lookups, n, depth + 1, budget);
+      unsigned d = f16_lookup_deps(nir_scalar_chase_alu_src(s, i), lookups, n, depth + 1, budget,
+                                   v2);
 
       if (d == ~0u)
          return ~0u;
@@ -6311,7 +6513,7 @@ f16_split_find(nir_scalar s, unsigned first, nir_tex_instr *const *lookups, unsi
    nir_op op;
 
    s = nir_scalar_chase_movs(s);
-   d = f16_lookup_deps(s, lookups, n, 0, &budget);
+   d = f16_lookup_deps(s, lookups, n, 0, &budget, false);
    if (d == ~0u || depth > 48)
       return false;
    if (!(d & first))
@@ -6333,13 +6535,128 @@ f16_split_find(nir_scalar s, unsigned first, nir_tex_instr *const *lookups, unsi
    return true;
 }
 
+/* (v2) s and what it reads counted: a use of each ALU value, the
+ * values in post-order (an fneg no value of its own: free as a source's
+ * modifier) */
+static void
+f16_scan(struct f16g *g, nir_scalar s, unsigned depth)
+{
+   unsigned k;
+
+   s = nir_scalar_chase_movs(s);
+   if (!nir_scalar_is_alu(s) || depth > 64 || g->nodes_full)
+      return;
+   if (nir_scalar_alu_op(s) == nir_op_fneg) {
+      f16_scan(g, nir_scalar_chase_alu_src(s, 0), depth + 1);
+      return;
+   }
+   for (k = 0; k < g->nnodes; k++)
+      if (g->nodes[k].def == s.def && g->nodes[k].comp == s.comp)
+         break;
+   if (k < g->nnodes) {
+      if (g->nodes[k].uses < 255)
+         g->nodes[k].uses++;
+      return;
+   }
+   if (g->nnodes == ARRAY_SIZE(g->nodes)) {
+      g->nodes_full = true;
+      return;
+   }
+   g->nodes[k].def = s.def;
+   g->nodes[k].comp = s.comp;
+   g->nodes[k].uses = 1;
+   g->nnodes++;
+   for (unsigned i = 0; i < nir_op_infos[nir_scalar_alu_op(s)].num_inputs; i++)
+      f16_scan(g, nir_scalar_chase_alu_src(s, i), depth + 1);
+   g->order[g->norder++] = k;
+}
+
+/* (v2) whether s reads t (within a bound) */
 static bool
-f16_colour_try(struct comp *c, nir_function_impl *impl, bool no_mad, bool split,
+f16_reads(nir_scalar s, nir_scalar t, unsigned depth, unsigned *budget)
+{
+   s = nir_scalar_chase_movs(s);
+   if (s.def == t.def && s.comp == t.comp)
+      return true;
+   if (!nir_scalar_is_alu(s) || depth > 64 || !*budget)
+      return depth > 64 || !*budget;   /* (cannot tell: as if it did) */
+   --*budget;
+   for (unsigned i = 0; i < nir_op_infos[nir_scalar_alu_op(s)].num_inputs; i++)
+      if (f16_reads(nir_scalar_chase_alu_src(s, i), t, depth + 1, budget))
+         return true;
+   return false;
+}
+
+/* (v2) the values used more than once that can be made now (the
+ * lookups they read, done: a mask of lookups' indices), made once and kept:
+ * floor raised over them.  Four to a pair, in the program's order, values
+ * of the same operation and not reading each other together -- a vector's
+ * components (scalars by now) the lanes of one pair, made by one
+ * instruction: iOS's code makes refract's normals, its vectors and their
+ * dot products once, in a register each (corpus r01) */
+static bool
+f16_share(struct f16g *g, nir_tex_instr *const *lookups, unsigned nlookups, unsigned done)
+{
+   for (;;) {
+      nir_scalar cand[128], v[4];
+      unsigned ncand = 0, mask = 0, n = 0;
+      struct f16o op;
+
+      for (unsigned o = 0; o < g->norder; o++) {
+         unsigned k = g->order[o], budget = 4096;
+         nir_scalar x = { .def = g->nodes[k].def, .comp = g->nodes[k].comp };
+
+         if (g->nodes[k].uses < 2 || f16_leaf(g, x).kind != F16K_ALU ||
+             !f16_alu_ok(nir_scalar_alu_op(x), true) ||
+             (f16_lookup_deps(x, lookups, nlookups, 0, &budget, true) & ~done))
+            continue;
+         cand[ncand++] = x;
+      }
+      if (!ncand)
+         return !g->failed;
+      /* the first in the program's order, then up to three more of its
+       * operation that neither it nor each other reads, in that order */
+      for (unsigned i = 1; i < ncand; i++)
+         for (unsigned j = i; j > 0 && nir_def_instr(cand[j].def)->index <
+                                       nir_def_instr(cand[j - 1].def)->index; j--) {
+            nir_scalar t = cand[j];
+
+            cand[j] = cand[j - 1];
+            cand[j - 1] = t;
+         }
+      v[n++] = cand[0];
+      /* (its operation's first: one instruction for them; then any other,
+       * the pair's lanes otherwise empty) */
+      for (unsigned pass = 0; pass < 2; pass++)
+      for (unsigned i = 1; i < ncand && n < 4; i++) {
+         bool ok = (nir_scalar_alu_op(cand[i]) == nir_scalar_alu_op(cand[0])) == !pass;
+
+         for (unsigned j = 0; j < n && ok; j++) {
+            unsigned b1 = 4096, b2 = 4096;
+
+            ok = (cand[i].def != v[j].def || cand[i].comp != v[j].comp) &&
+                 !f16_reads(cand[i], v[j], 0, &b1) && !f16_reads(v[j], cand[i], 0, &b2);
+         }
+         if (ok)
+            v[n++] = cand[i];
+      }
+      mask = BITFIELD_MASK(n);
+      if (!f16_operand(g, v, NULL, mask, &op))
+         return false;
+      g->floor = MAX2(g->floor, g->ntemp);
+      if (g->failed)
+         return false;
+   }
+}
+
+static bool
+f16_colour_try(struct comp *c, nir_function_impl *impl, bool no_mad, bool split, bool v2,
                unsigned *nmad, unsigned *nregs)
 {
    nir_intrinsic_instr *out = NULL;
    struct usse_reg o0 = usse_reg(USSE_OUTPUT, 0), colour;
-   struct f16g g = { .c = c, .f32_spare = -1, .spare_pair = -1, .no_mad = no_mad };
+   struct f16g g = { .c = c, .f32_spare = -1, .spare_pair = -1, .no_mad = no_mad, .v2 = v2 };
+   unsigned done = 0;   /* (v2) the lookups made so far */
    nir_tex_instr *lookups[12];   /* 12: glmark2's blur takes 11 */
    bool chained[12] = { false };
    unsigned nlookups = 0, nplain = 0, pa = 0, high = 0;
@@ -6347,7 +6664,10 @@ f16_colour_try(struct comp *c, nir_function_impl *impl, bool no_mad, bool split,
    uint8_t kill_one[4];
    bool has_kill = false;
    struct f16o col;
+   struct f16g *undo = NULL;   /* a chained lookup's F32 try */
+   unsigned undo_code = 0;
 
+   c->f16_v2 = v2;
    if (c->vs || c->kills || c->ncolours || c->logicop >= 0 ||
        c->fs->blend.rt_kind != SGX_RT_UNORM8 || c->fs->blend.rt_srgb ||
        c->fs->blend.rt_intensity || c->ubuf || exec_list_length(&impl->body) != 1)
@@ -6452,6 +6772,21 @@ f16_colour_try(struct comp *c, nir_function_impl *impl, bool no_mad, bool split,
       g.colour_inputs |= m == ~0u ? 0 : m;
    }
 
+   /* (v2) the values the colour and the chained lookups'
+    * coordinates read, their uses counted (f16_share()) */
+   if (v2) {
+      nir_index_instrs(impl);
+      for (unsigned i = 0; i < 4; i++)
+         f16_scan(&g, nir_get_scalar(out->src[0].ssa, i), 0);
+      for (unsigned k = 0; k < nlookups; k++) {
+         int ci = nir_tex_instr_src_index(lookups[k], nir_tex_src_coord);
+
+         for (unsigned i = 0; i < 2 && chained[k]; i++)
+            f16_scan(&g, nir_get_scalar(lookups[k]->src[ci].src.ssa, i), 0);
+      }
+      if (g.nodes_full)
+         { f16_no(__LINE__); goto fail; }
+   }
    /* the code: the inputs in pa, two registers each (four an F32 one), the
     * texels after them, two each; the pool's pairs after the program's
     * other sa words */
@@ -6524,6 +6859,7 @@ f16_colour_try(struct comp *c, nir_function_impl *impl, bool no_mad, bool split,
    nir_def *held_def[2] = { NULL, NULL };
    unsigned held_comp[2] = { 0, 0 };
    int held_cp = -1;
+   bool f16co = false;
 
    for (unsigned pass = 0, n = 0, m = nplain; pass < 2; pass++)
    for (unsigned k = 0; k < nlookups; k++) {
@@ -6584,10 +6920,58 @@ f16_colour_try(struct comp *c, nir_function_impl *impl, bool no_mad, bool split,
          held_cp = -1;
       }
       tp = pass ? m++ : n < nb ? n++ : n++ - nb;
+      /* (v2) the shared values that can be made by now, below the
+       * coordinates' pair */
+      if (v2 && pass == 1) {
+         if (!f16_share(&g, lookups, nlookups, done))
+            { f16_no(__LINE__); goto fail; }
+      }
       cp = f16_temp(&g);
+      /* a chained lookup whose coordinates F32 cannot make: made
+       * in F16 by the colour's tree into the pair's x and y, SMP with F16
+       * coordinates (iOS's refract, corpus r01: `smp2d.f16.f16 pa2, pa2`).
+       * What they took stays the tree's (the colour reads the same
+       * normals and vectors). */
+      if (v2 && pass == 1) {
+f16_coords:
+         nir_scalar v[4] = { nir_get_scalar(tex->src[ci].src.ssa, 0),
+                             nir_get_scalar(tex->src[ci].src.ssa, 1),
+                             nir_get_scalar(tex->src[ci].src.ssa, 0),
+                             nir_get_scalar(tex->src[ci].src.ssa, 1) };
+
+         g.spare_pair = cp;
+         g.spare_lanes = 0xc;
+         if (!f16_into(&g, v, NULL, 0x3, cp)) {
+            if (sgx_debug("f16"))
+               mesa_logi("sgx: F16: lookup %u's F16 coordinates not made (failed %d, %u pairs, "
+                         "floor %u)", k, g.failed, g.ntemp, g.floor);
+            f16_no(__LINE__);
+            goto fail;
+         }
+         emit(c, usse_smp2d(USSE_SMP_F16, USSE_SMP_COORD_F16, f16_reg(&g, tp), f16_reg(&g, cp),
+                            usse_reg(USSE_SA, c->sampler_sa + 4 * c->slot_of_unit[tex->texture_index]),
+                            USSE_SMP_NONE, treg(c, 0)));
+         emit(c, USSE_WDF0);
+         f16co = true;
+         /* (v2) the coordinates' pair dead once SMP has them, and what was
+          * made above the floor for them */
+         f16_pop(&g, cp);
+         goto texel;
+      }
       g.chain = pass == 1;
       if (pass == 1 || (int)cp != held_cp)
          held_def[0] = held_def[1] = NULL;
+      /* a chained lookup's F32 coordinates tried undoably: the
+       * tree's state and the code as they were, and F16 coordinates when
+       * F32 cannot make them after all */
+      if (v2 && pass == 1) {
+         if (!undo)
+            undo = malloc(sizeof(*undo));
+         if (!undo)
+            { f16_no(__LINE__); goto fail; }
+         *undo = g;
+         undo_code = util_dynarray_num_elements(&c->code, uint64_t);
+      }
       for (unsigned i = 0; i < 2; i++) {
          struct usse_reg d = treg(c, 2 * cp + i);
          nir_scalar cs = nir_scalar_chase_movs(nir_get_scalar(tex->src[ci].src.ssa, i));
@@ -6596,6 +6980,15 @@ f16_colour_try(struct comp *c, nir_function_impl *impl, bool no_mad, bool split,
             continue;
          if (!f16_coord(&g, nir_get_scalar(tex->src[ci].src.ssa, i), &d, &r)) {
             g.chain = false;
+            if (v2 && pass == 1 && !g.failed) {
+               g = *undo;
+               if (!util_dynarray_resize(&c->code, uint64_t, undo_code))
+                  { f16_no(__LINE__); goto fail; }
+               goto f16_coords;
+            }
+            if (sgx_debug("f16"))
+               mesa_logi("sgx: F16: lookup %u's coordinate %u not made (pass %u, failed %d, "
+                         "%u pairs)", k, i, pass, g.failed, g.ntemp);
             { f16_no(__LINE__); goto fail; }
          }
          held_def[i] = cs.def;
@@ -6610,6 +7003,7 @@ f16_colour_try(struct comp *c, nir_function_impl *impl, bool no_mad, bool split,
          outstanding++;
       else
          emit(c, USSE_WDF0);
+texel:
       /* (0..1: the texture's state word 3 bit 31, as the PDS's F16 lookups
        * have it (smp_norm, the draw's) -- without it the sampler hands an
        * 8-bit channel back as its integer value, as for F32 (texture())) */
@@ -6623,6 +7017,7 @@ f16_colour_try(struct comp *c, nir_function_impl *impl, bool no_mad, bool split,
          g.made[g.nmade++].lane = i;
       }
       c->smp = true;
+      done |= 1u << k;
       /* (batched) the SMP has its coordinates: the pairs after the texels'
        * are scratch again for the next lookup's */
       if (pass == 0) {
@@ -6642,20 +7037,27 @@ f16_colour_try(struct comp *c, nir_function_impl *impl, bool no_mad, bool split,
    if (outstanding)
       emit(c, USSE_WDF0);
    /* the coordinates' pairs the colour's tree's: what a chain made in them
-    * forgotten (made again where the colour needs it) */
-   if (nlookups) {
+    * forgotten (made again where the colour needs it) -- not after
+    * F16 coordinates: what they took (refract's normals, its refracted
+    * vector) the colour reads again */
+   if (nlookups && !f16co) {
+      unsigned lv = v2 ? MAX2(base, g.floor) : base;
+
       high = MAX2(high, g.ntemp);
-      g.ntemp = base;
+      g.ntemp = lv;
       g.f32_spare = -1;
       g.nf32made = 0;
       g.npacked = 0;
       for (unsigned k = 0; k < g.nmade;) {
-         if (g.made[k].pair >= base)
+         if (g.made[k].pair >= lv)
             g.made[k] = g.made[--g.nmade];
          else
             k++;
       }
    }
+   /* (v2) the shared values not made yet, now every lookup is */
+   if (v2 && !f16_share(&g, lookups, nlookups, done))
+      { f16_no(__LINE__); goto fail; }
    /* the colour: the kill's bcsel's third operand (or 1), or the store's
     * value */
    for (unsigned i = 0; i < 4; i++)
@@ -6682,7 +7084,8 @@ f16_colour_try(struct comp *c, nir_function_impl *impl, bool no_mad, bool split,
       emit(c, usse_vbw(USSE_VBW_AND, lo, lo, m, true));
       emit(c, usse_vbw(USSE_VBW_AND, hi, hi, m, true));
    }
-   if (g.failed || util_dynarray_num_elements(&c->code, uint64_t) > F16_MAX_CODE) {
+   /* (v2: 160, refract's shader the F32 way is 148) */
+   if (g.failed || util_dynarray_num_elements(&c->code, uint64_t) > (v2 ? 160u : F16_MAX_CODE)) {
       if (sgx_debug("f16"))
          mesa_logi("sgx: not F16: failed %d, %u instructions, %u temporary pairs, %u made, "
                    "%u pool pairs", g.failed,
@@ -6725,9 +7128,11 @@ f16_colour_try(struct comp *c, nir_function_impl *impl, bool no_mad, bool split,
       *nregs = regs;
       *nmad = g.nmad;
    }
+   free(undo);
    c->f16 = true;
    return true;
 fail:
+   free(undo);
    util_dynarray_fini(&c->code);
    c->nkconst = 0;
    c->nderived = 0;
@@ -6769,8 +7174,18 @@ f16_colour(struct comp *c, nir_function_impl *impl)
    unsigned top = c->top, nmad = 0, regs = 0;
    bool debug = sgx_debug("f16");
 
-   if (!f16_colour_try(c, impl, false, false, &nmad, &regs))
+   if (!f16_colour_try(c, impl, false, false, false, &nmad, &regs)) {
+      /* the second way (v2: shared values made once, VCOMPs, selects, F16
+       * coordinates) for what the first refuses */
+      c->top = top;
+      if (f16_colour_try(c, impl, false, false, true, &nmad, &regs)) {
+         if (debug)
+            mesa_logi("sgx: F16: the second way: %u registers a pixel", regs);
+         return true;
+      }
+      c->top = top;
       return false;
+   }
    if (!nmad || regs <= F16_MAD_MAX_REGS)
       return true;
    f16_undo(c, top);
@@ -6778,7 +7193,7 @@ f16_colour(struct comp *c, nir_function_impl *impl)
       mesa_logi("sgx: F16: %u VMAD2s at %u registers a pixel (over %u): made again", nmad,
                 regs, F16_MAD_MAX_REGS);
    /* the lookups in two halves (f16_colour_try()), VMAD2s kept */
-   if (f16_colour_try(c, impl, false, true, &nmad, &regs)) {
+   if (f16_colour_try(c, impl, false, true, false, &nmad, &regs)) {
       if (!nmad || regs <= F16_MAD_MAX_REGS) {
          if (debug)
             mesa_logi("sgx: F16: lookups in two halves: %u VMAD2s, %u registers a pixel",
@@ -6788,10 +7203,10 @@ f16_colour(struct comp *c, nir_function_impl *impl)
       f16_undo(c, top);
    }
    c->top = top;
-   if (f16_colour_try(c, impl, true, false, &nmad, &regs))
+   if (f16_colour_try(c, impl, true, false, false, &nmad, &regs))
       return true;
    c->top = top;
-   return f16_colour_try(c, impl, false, false, &nmad, &regs);
+   return f16_colour_try(c, impl, false, false, false, &nmad, &regs);
 }
 
 /* where a fragment program's sa words end: the uniforms, the textures'
