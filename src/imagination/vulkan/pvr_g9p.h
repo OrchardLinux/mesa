@@ -46,9 +46,12 @@ struct vk_graphics_pipeline_state;
 
 /*
  * The parameter buffer of a render (its local free list, bytes): the Apple
- * firmware does not grow it (pvr_arch_render_target_dataset_create())
+ * firmware does not grow it (pvr_arch_render_target_dataset_create()), and a
+ * geometry job that runs out of pages hangs. At 32 MiB comet-night-7 hung a
+ * geometry job in 2 of 4 runs after ~30 s of play; at 64 MiB 0 of 3 (and 0 of 3
+ * at 128 MiB), with >500 MiB of RAM still available.
  */
-#define G9P_FREE_LIST_SIZE (32U * 1024U * 1024U)
+#define G9P_FREE_LIST_SIZE (64U * 1024U * 1024U)
 
 /* One draw: vertices (or indices) from @offset (vertexOffset when indexed) */
 struct pvr_g9p_draw {
