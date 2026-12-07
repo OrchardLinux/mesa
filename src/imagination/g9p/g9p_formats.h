@@ -308,6 +308,12 @@ g9p_overflow_targets(const enum g9p_output *outputs, unsigned present)
 
    for (unsigned t = 0; t < 8; t++)
       total += present >> t & 1 ? g9p_output_words(outputs[t]) : 0;
+   for (unsigned t = 4; t < 8; t++) {
+      if (present >> t & 1) {
+         mask |= 1u << t;
+         total -= g9p_output_words(outputs[t]);
+      }
+   }
    for (unsigned o = 0; o < 3; o++) {
       for (int t = 7; t >= 0 && total > G9P_PIXEL_WORDS; t--) {
          if ((present >> t & 1) && outputs[t] == order[o]) {

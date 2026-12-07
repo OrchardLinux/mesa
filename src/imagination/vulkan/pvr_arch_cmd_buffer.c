@@ -5154,7 +5154,7 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
    dr_info->color_attachment_count = pRenderingInfo->colorAttachmentCount;
 
    /*
-    * G9P: an end of tile stores at most four surfaces (G9P_MAX_TARGETS, the image state
+    * G9P: an end of tile stores at most four surfaces (G9P_MAX_HW_TARGETS, the image state
     * blocks its emits reach). Targets and resolves past that: the resolves by transfer,
     * after the render.
     */
@@ -5169,7 +5169,7 @@ static VkResult pvr_dynamic_rendering_output_attachments_setup(
          if (a->imageView != VK_NULL_HANDLE)
             surfaces += 1 + (a->resolveMode && a->resolveImageView != VK_NULL_HANDLE);
       }
-      g9p_transfer_resolves = surfaces > G9P_MAX_TARGETS;
+      g9p_transfer_resolves = surfaces > G9P_MAX_HW_TARGETS;
    }
 
    if (dr_info->color_attachment_count) {

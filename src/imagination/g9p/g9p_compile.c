@@ -43,6 +43,7 @@
 #include "util/hash_table.h"
 #include "util/format/u_format.h"
 #include "g9p_compile.h"
+#include "g9p_home_recolor.h"
 #include "g9p_isa.h"
 #include "util/u_debug.h"
 #include "util/log.h"
@@ -145,6 +146,7 @@ g9p_a9_bank1_limit(unsigned threads)
 #define G9P_MAX_IF_DEPTH (63 - 3)
 /* nir_tex_instr.backend_flags: a seamful cube's gradients, for the hardware */
 #define G9P_TEX_NATIVE_GRADIENTS 1
+#define G9P_TEX_COMPUTE_FETCH 2
 
 static const struct spirv_to_nir_options spirv_options = {
    .environment = NIR_SPIRV_VULKAN,
@@ -179,6 +181,9 @@ static const nir_shader_compiler_options nir_options = {
    .lower_find_lsb = true,
    .lower_ifind_msb = true,
    .lower_iadd_sat = true,
+   /* WebGPU (Tint robustness clamps): no saturating add/sub instruction */
+   .lower_uadd_sat = true,
+   .lower_usub_sat = true,
    .lower_mul_2x32_64 = true,
    .lower_device_index_to_zero = true,
    .lower_bitfield_insert = true,
@@ -221,6 +226,9 @@ static const nir_shader_compiler_options nir_options_a9 = {
    .lower_find_lsb = true,
    .lower_ifind_msb = true,
    .lower_iadd_sat = true,
+   /* WebGPU (Tint robustness clamps): no saturating add/sub instruction */
+   .lower_uadd_sat = true,
+   .lower_usub_sat = true,
    .lower_mul_2x32_64 = true,
    .lower_device_index_to_zero = true,
    .lower_bitfield_insert = true,
@@ -261,8 +269,6 @@ struct g9p_vs_store {
 struct g9p_ctx {
    /* A9 compute: at most this many value registers in bank 1 (0: no cap; g9p_a9_bank1_limit()) */
    unsigned value_cap;
-   /* a sample iterated straight to the sampler has been emitted */
-   bool straight_done;
    /*
     * Fragment samples (each one's first word): W3 bit 8
     * of a sample lets helper pixels go after it, Apple's on the program's last sample only
@@ -273,6 +279,9 @@ struct g9p_ctx {
    unsigned if_depth;
    int frag_depth;
    int frag_mask; /* its coverage word's register, or -1 */
+   /* a shader writing its depth: the discard's condition, kept for the end (or -1) */
+   int disc_reg;
+   bool defer_discard;
    struct g9p_vs_store vs_stores[4 * 64];
    unsigned num_vs_high;
    unsigned num_vs_stores;
@@ -325,6 +334,13 @@ struct g9p_ctx {
     */
    int16_t *home;
    unsigned num_homes;
+   /*
+    * A10 compute past r239: homes from G9P_SPILL_HOME are per-lane threadgroup-memory slots
+    * (SSA values only). Slot s of lane i at spill_base + 4 * (s * spill_lanes + i); the
+    * lane's byte address waits in home spill_addr_home (set up at entry, generate()).
+    */
+   unsigned num_spill_slots, spill_lanes, spill_base;
+   int spill_addr_home;
    bool oom_low;      /* the failed allocation needs r0-r15 */
    bool oom;          /* the last generate() ran out of registers */
    unsigned oom_ip;
@@ -798,6 +814,31 @@ const_reg(struct g9p_ctx *ctx, uint32_t value)
    return r;
 }
 
+#define G9P_SPILL_HOME 1024
+
+/*
+ * A spill slot's threadgroup-memory access: the store of @data or the load into @data (the
+ * shared-variable form, emit_intrinsic()): base register the lane's address, the index the
+ * slot's first lane, times 4. Its temporaries are freed again.
+ */
+static bool
+spill_access(struct g9p_ctx *ctx, unsigned slot, int data, bool store)
+{
+   const uint64_t temps = ctx->temps;
+   int t = alloc_low_temp(ctx);
+   int z = t < 0 ? -1 : const_reg(ctx, slot * ctx->spill_lanes);
+
+   z = z < 0 ? z : low_reg(ctx, z);
+   if (t < 0 || z < 0 || data < 0 || data >= 32)
+      return false;
+   g9p_mov_from_high(ctx->c, t, ctx->spill_addr_home);
+   G9P_EMIT(ctx->c, 0x2114, (1 | t << 2) << 8 | (store ? 0x80 : 0) | data << 1, 0x8900 | z << 1, 0x0002);
+   g9p_wait(ctx->c);
+   ctx->busy &= ~(ctx->temps & ~temps);
+   ctx->temps = temps;
+   return true;
+}
+
 /* The register holding @s, materializing a constant into a temporary */
 static int
 src_reg(struct g9p_ctx *ctx, nir_scalar s)
@@ -810,9 +851,13 @@ src_reg(struct g9p_ctx *ctx, nir_scalar s)
    r = ctx->reg[key(s.def, s.comp)];
    if (r < 0 && ctx->home && ctx->home[key(s.def, s.comp)] >= 0) {
       /* parked above r31: back into a temporary for this instruction */
+      const int home = ctx->home[key(s.def, s.comp)];
+
       r = alloc_temp(ctx);
+      if (r >= 0 && home >= G9P_SPILL_HOME)
+         return spill_access(ctx, home - G9P_SPILL_HOME, r, false) ? r : -1;
       if (r >= 0)
-         g9p_mov_from_high(ctx->c, r, ctx->home[key(s.def, s.comp)]);
+         g9p_mov_from_high(ctx->c, r, home);
       return r;
    }
    if (r < 0 && ctx->uni && ctx->uni[key(s.def, s.comp)] >= 0) {
@@ -876,7 +921,15 @@ park_def(nir_def *def, void *data)
          continue;
       if (ctx->pending_regs & BITFIELD64_BIT(r))
          flush_loads(ctx);
-      g9p_mov_to_high(ctx->c, ctx->home[k], r);
+      if (ctx->home[k] >= G9P_SPILL_HOME) {
+         if (!spill_access(ctx, ctx->home[k] - G9P_SPILL_HOME, r, true)) {
+            ctx->oom = true;
+            ctx->oom_ip = ctx->ip;
+            return false;
+         }
+      } else {
+         g9p_mov_to_high(ctx->c, ctx->home[k], r);
+      }
       ctx->busy &= ~BITFIELD64_BIT(r);
       ctx->reg[k] = -1;
    }
@@ -1916,6 +1969,20 @@ pin(struct g9p_ctx *ctx, int r)
 }
 
 /*
+ * A fragment shader's storage buffer to write: the slot holding its address. Common store
+ * slots hold a fragment shader's buffer contents, so a real binding's address is a slot of
+ * its own (G9P_BINDING_ADDR); the overflow targets' "buffers" hold their address already.
+ */
+static int
+fs_addr_slot(struct g9p_ctx *ctx, int slot)
+{
+   if (slot < 0 || ctx->out->buffers[slot].set == G9P_OVERFLOW_TARGETS)
+      return slot;
+   return g9p_buffer_slot(ctx->out, ctx->out->buffers[slot].set,
+                          ctx->out->buffers[slot].binding | G9P_BINDING_ADDR);
+}
+
+/*
  * Loads/stores through a slot address in the common store: storage buffers
  * and push constants. @base is added to the register offset.
  */
@@ -1935,6 +2002,9 @@ emit_mem(struct g9p_ctx *ctx, nir_intrinsic_instr *intr, int slot, nir_scalar of
 
    /* A target past what a pixel holds: to memory, the address from the common store */
    if (value && ctx->stage == MESA_SHADER_FRAGMENT) {
+      slot = fs_addr_slot(ctx, slot);
+      if (slot < 0)
+         return false;
       off = src_reg(ctx, offset);
       data = src_reg(ctx, nir_get_scalar(value->ssa, 0));
       if (off < 0 || data < 0)
@@ -1967,6 +2037,54 @@ emit_mem(struct g9p_ctx *ctx, nir_intrinsic_instr *intr, int slot, nir_scalar of
       const unsigned byte = base + (nir_scalar_is_const(offset) ? nir_scalar_as_uint(offset) : 0);
       int zero;
 
+      if (!value && (!nir_scalar_is_const(offset) || byte / 4 >= G9P_FS_BUF_DWORDS) &&
+          !(byte % 4)) {
+         /*
+          * A dynamic offset (WebGPU/Tint's clamped array indexing): a memory load through the
+          * buffer's address, which a slot of its own holds (G9P_BINDING_ADDR); Apple's fragment
+          * load form (g9p_mem_at())
+          */
+         const int aslot = g9p_buffer_slot(ctx->out, ctx->out->buffers[slot].set,
+                                           ctx->out->buffers[slot].binding | G9P_BINDING_ADDR);
+         uint64_t pair_bits;
+
+         if (aslot < 0)
+            return false;
+         off = src_reg(ctx, offset);
+         if (off < 0)
+            return false;
+         if (base) {
+            int rb = const_reg(ctx, base);
+            int t = alloc_temp(ctx);
+
+            if (t < 0 || rb < 0)
+               return false;
+            g9p_alu2(ctx->c, G9P_IADD, t, off, rb, false);
+            off = t;
+         }
+         off = low_reg(ctx, off);
+         if (off < 0)
+            return false;
+         pair = alloc_pair(ctx);
+         if (pair < 0)
+            return false;
+         pair_bits = BITFIELD64_RANGE(pair, 2);
+         ctx->temps |= pair_bits;
+         ctx->out->buffers[aslot].dwords = MAX2(ctx->out->buffers[aslot].dwords, 2);
+         BITSET_SET(ctx->fs_used[aslot], 1);
+         g9p_addr(ctx->c, pair, fs_dword(ctx, aslot, 0), off, 0, false);
+         ctx->temps &= ~pair_bits;
+         release(ctx, &intr->instr);
+         data = alloc_reg(ctx);
+         if (data < 0)
+            return false;
+         g9p_fs_load(ctx->c, G9P_SIZE_U32, data, pair);
+         g9p_wait(ctx->c);
+         ctx->busy &= ~pair_bits;
+         ctx->busy |= BITFIELD64_BIT(data);
+         ctx->reg[key(&intr->def, 0)] = data;
+         return true;
+      }
       if (value || !nir_scalar_is_const(offset) || byte % 4 ||
           byte / 4 >= G9P_FS_BUF_DWORDS) {
          fprintf(stderr, "g9p: %s in a fragment shader: only constant offsets below %u\n",
@@ -2580,14 +2698,12 @@ emit_fb_fetch(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
       fprintf(stderr, "g9p: only colour attachments can be read\n");
       return false;
    }
-   /* The tile read starts at the pixel's first word: up to this target's */
-   for (unsigned t = 0; t < G9P_MAX_TARGETS; t++) {
+   for (unsigned t = 0; t <= target; t++) {
       const unsigned w = ctx->out->targets[t].present ? g9p_output_words(ctx->out->targets[t].output) : 0;
 
       if (t < target)
          before += w;
-      if (t <= target)
-         total += w;
+      total += w;
    }
    /* g9p_tile_read() reads an even number above four */
    if (total > 4)
@@ -2605,6 +2721,7 @@ emit_fb_fetch(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
       return false;
    }
    ctx->max_reg = MAX2(ctx->max_reg, pair + total - 1);
+   ctx->out->output_words = MAX2(ctx->out->output_words, total);
    g9p_tile_read(ctx->c, pair, total);
    g9p_wait(ctx->c);
    word += before;
@@ -2624,6 +2741,10 @@ sampler_key(nir_tex_instr *tex, int *set, int *binding, unsigned *index)
 
    *set = *binding = -1;
    *index = 0;
+   if (tex->backend_flags & G9P_TEX_COMPUTE_FETCH) {
+      *binding = G9P_FETCH_SAMPLER;
+      return false;
+   }
    if (s < 0 || t < 0)
       return false;
 
@@ -2644,14 +2765,18 @@ sampler_key(nir_tex_instr *tex, int *set, int *binding, unsigned *index)
 
 /* The texture slot of a combined image sampler deref, added if new */
 static bool
-texture_key(nir_tex_instr *tex, unsigned *set, unsigned *binding, unsigned *index)
+texture_key(nir_tex_instr *tex, unsigned *set, unsigned *binding, unsigned *index,
+            unsigned *plane)
 {
    int i = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   const int pi = nir_tex_instr_src_index(tex, nir_tex_src_plane);
    nir_deref_instr *deref;
    nir_variable *var;
 
    if (i < 0)
       return false;
+   /* a YCbCr image's plane (nir_vk_lower_ycbcr_tex()): its own state in the descriptor */
+   *plane = pi >= 0 && nir_src_is_const(tex->src[pi].src) ? nir_src_as_uint(tex->src[pi].src) : 0;
    deref = nir_src_as_deref(tex->src[i].src);
    var = nir_deref_instr_get_variable(deref);
    if (!var)
@@ -2670,15 +2795,16 @@ texture_key(nir_tex_instr *tex, unsigned *set, unsigned *binding, unsigned *inde
 static int
 texture_slot(struct g9p_ctx *ctx, nir_tex_instr *tex)
 {
-   unsigned set, binding, index, sindex, k;
+   unsigned set, binding, index, sindex, k, plane;
    int sset, sbinding;
 
-   if (!texture_key(tex, &set, &binding, &index))
+   if (!texture_key(tex, &set, &binding, &index, &plane))
       return -1;
    sampler_key(tex, &sset, &sbinding, &sindex);
    for (k = 0; k < ctx->out->num_textures; k++) {
       if (ctx->out->textures[k].set == set && ctx->out->textures[k].binding == binding &&
-          ctx->out->textures[k].index == index && ctx->out->textures[k].sampler_set == sset &&
+          ctx->out->textures[k].index == index && ctx->out->textures[k].plane == plane &&
+          ctx->out->textures[k].sampler_set == sset &&
           ctx->out->textures[k].sampler_binding == sbinding &&
           ctx->out->textures[k].sampler_index == sindex)
          return k;
@@ -2693,6 +2819,7 @@ texture_slot(struct g9p_ctx *ctx, nir_tex_instr *tex)
    ctx->out->textures[k].sampler_set = sset;
    ctx->out->textures[k].sampler_binding = sbinding;
    ctx->out->textures[k].sampler_index = sindex;
+   ctx->out->textures[k].plane = plane;
    ctx->out->num_textures++;
    return k;
 }
@@ -2701,25 +2828,26 @@ texture_slot(struct g9p_ctx *ctx, nir_tex_instr *tex)
 static unsigned
 count_textures(nir_function_impl *impl)
 {
-   struct { unsigned set, binding, index, sindex; int sset, sbinding; } seen[G9P_MAX_TEXTURES];
+   struct { unsigned set, binding, index, sindex, plane; int sset, sbinding; } seen[G9P_MAX_TEXTURES];
    unsigned n = 0;
 
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
-         unsigned set, binding, index, sindex, k;
+         unsigned set, binding, index, sindex, k, plane;
          int sset, sbinding;
 
          if (instr->type != nir_instr_type_tex ||
-             !texture_key(nir_instr_as_tex(instr), &set, &binding, &index))
+             !texture_key(nir_instr_as_tex(instr), &set, &binding, &index, &plane))
             continue;
          sampler_key(nir_instr_as_tex(instr), &sset, &sbinding, &sindex);
          for (k = 0; k < n; k++) {
             if (seen[k].set == set && seen[k].binding == binding && seen[k].index == index &&
+                seen[k].plane == plane &&
                 seen[k].sset == sset && seen[k].sbinding == sbinding && seen[k].sindex == sindex)
                break;
          }
          if (k == n && n < G9P_MAX_TEXTURES) {
-            seen[n].set = set, seen[n].binding = binding, seen[n].index = index;
+            seen[n].set = set, seen[n].binding = binding, seen[n].index = index, seen[n].plane = plane;
             seen[n].sset = sset, seen[n].sbinding = sbinding, seen[n].sindex = sindex;
             n++;
          }
@@ -2878,6 +3006,60 @@ emit_txs(struct g9p_ctx *ctx, nir_tex_instr *tex)
    ctx->temps = 0;
    ctx->reg[key(&tex->def, 0)] = w;
    ctx->reg[key(&tex->def, 1)] = h;
+   /*
+    * sizes never read (WebGPU's layer count of a 2D array, or its width and height for
+    * textureNumLayers): their registers free, or each held one to the end of the shader
+    */
+   for (unsigned c = 0; c < (third ? 3u : 2u); c++) {
+      if (!ctx->last_use[key(&tex->def, c)])
+         ctx->busy &= ~BITFIELD64_BIT(ctx->reg[key(&tex->def, c)]);
+   }
+   return true;
+}
+
+/*
+ * Mip level count of a texture view (query_levels), from its texture state in
+ * the common store: twiddled views store base_mip_level in bits 25-28 of d1
+ * and last_mip_level (= base + count - 1) in bits 0-3 of d2; linear views have
+ * both fields zero (1 level), so (last - base) + 1 holds for both.
+ */
+static bool
+emit_query_levels(struct g9p_ctx *ctx, nir_tex_instr *tex)
+{
+   const int slot = texture_slot(ctx, tex);
+   const unsigned u = tex_state_dword(ctx, MAX2(slot, 0));
+   int dst, d1, d2, t, zero;
+
+   if (slot < 0) {
+      fprintf(stderr, "g9p: query_levels of bound textures only\n");
+      return false;
+   }
+   release(ctx, &tex->instr);
+   dst = alloc_reg(ctx);
+   zero = const_reg(ctx, 0);
+   d1 = alloc_temp(ctx);
+   d2 = alloc_temp(ctx);
+   t = alloc_temp(ctx);
+   if (dst < 0 || zero < 0 || d1 < 0 || d2 < 0 || t < 0)
+      return false;
+   g9p_mov_uniform(ctx->c, d1, u + 1, zero);
+   g9p_mov_uniform(ctx->c, d2, u + 2, zero);
+   /* base = (d1 >> 25) & 15 */
+   g9p_mov_imm(ctx->c, t, 25);
+   g9p_shift(ctx->c, d1, d1, t, true);
+   g9p_mov_imm(ctx->c, t, 15);
+   g9p_alu2(ctx->c, G9P_AND, d1, d1, t, false);
+   /* last = d2 & 15 */
+   g9p_alu2(ctx->c, G9P_AND, d2, d2, t, false);
+   /* levels = (last - base) + 1 */
+   g9p_alu2(ctx->c, G9P_ISUB, dst, d2, d1, false);
+   g9p_mov_imm(ctx->c, t, 1);
+   g9p_alu2(ctx->c, G9P_IADD, dst, dst, t, false);
+   ctx->busy &= ~ctx->temps;
+   ctx->temps = 0;
+   ctx->reg[key(&tex->def, 0)] = dst;
+   if (!ctx->last_use[key(&tex->def, 0)])
+      ctx->busy &= ~BITFIELD64_BIT(dst);
    return true;
 }
 
@@ -3091,9 +3273,13 @@ emit_tex_layered(struct g9p_ctx *ctx, nir_tex_instr *tex)
 
    if (tex->op == nir_texop_txd)
       return emit_tex_grad(ctx, tex);
+   const bool gather = tex->op == nir_texop_tg4 && tex->is_array &&
+      tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_shadow &&
+      !tex->is_sparse && !tex->array_is_lowered_cube && !tex->is_gather_implicit_lod &&
+      tex->component == 0 && !nir_tex_instr_has_explicit_tg4_offsets(tex);
    if (ctx->stage != MESA_SHADER_FRAGMENT || ci < 0 || slot < 0 || (cube && tex->is_array) ||
        (!cube && !is3d && tex->sampler_dim != GLSL_SAMPLER_DIM_2D) ||
-       (tex->op != nir_texop_tex && tex->op != nir_texop_txl && tex->op != nir_texop_txb)) {
+       (!gather && tex->op != nir_texop_tex && tex->op != nir_texop_txl && tex->op != nir_texop_txb)) {
       fprintf(stderr, "g9p: only plain samples of 2D arrays, cubes and 3D textures\n");
       return false;
    }
@@ -3128,6 +3314,8 @@ emit_tex_layered(struct g9p_ctx *ctx, nir_tex_instr *tex)
    g9p_sample_regs(ctx->c, dst, tex_state_dword(ctx, slot), tex_sampler_dword(ctx, slot));
    (*g9p_code_word(ctx->c, at)) = ((*g9p_code_word(ctx->c, at)) & ~0x0f00) |
                    (cube ? G9P_TEX_CUBE : is3d ? G9P_TEX_3D : G9P_TEX_2D_ARRAY) << 8;
+   if (gather)
+      *g9p_code_word(ctx->c, at + 3) |= 0x4000;
    sample_lod(ctx, tex, at, lod);
    extras_patch(ctx, at, &extras);
    note_sample(ctx, tex, at);
@@ -3263,7 +3451,7 @@ emit_txf_ms(struct g9p_ctx *ctx, nir_tex_instr *tex)
  * index here.
  */
 static bool
-emit_tex_vertex(struct g9p_ctx *ctx, nir_tex_instr *tex)
+emit_tex_explicit_regs(struct g9p_ctx *ctx, nir_tex_instr *tex)
 {
    const bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
    const bool is3d = tex->sampler_dim == GLSL_SAMPLER_DIM_3D;
@@ -3374,15 +3562,20 @@ emit_tex(struct g9p_ctx *ctx, nir_tex_instr *tex)
       return emit_txs(ctx, tex);
    if (tex->op == nir_texop_txf_ms)
       return emit_txf_ms(ctx, tex);
+   if (tex->op == nir_texop_query_levels)
+      return emit_query_levels(ctx, tex);
    /* compute samples as vertex shaders do: explicit levels, no derivatives */
    if (ctx->stage == MESA_SHADER_VERTEX || ctx->stage == MESA_SHADER_COMPUTE)
-      return emit_tex_vertex(ctx, tex);
+      return emit_tex_explicit_regs(ctx, tex);
    if (tex->is_array || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ||
        tex->sampler_dim == GLSL_SAMPLER_DIM_3D)
       return emit_tex_layered(ctx, tex);
+   const bool gather = tex->op == nir_texop_tg4 && !tex->is_shadow &&
+      !tex->is_sparse && !tex->array_is_lowered_cube && !tex->is_gather_implicit_lod &&
+      tex->component == 0 && !nir_tex_instr_has_explicit_tg4_offsets(tex);
    if (ctx->stage != MESA_SHADER_FRAGMENT || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
        tex->is_array || ci < 0 || slot < 0 ||
-       (tex->op != nir_texop_tex && tex->op != nir_texop_txl && tex->op != nir_texop_txb)) {
+       (!gather && tex->op != nir_texop_tex && tex->op != nir_texop_txl && tex->op != nir_texop_txb)) {
       fprintf(stderr, "g9p: only plain 2D samples of combined image samplers so far\n");
       return false;
    }
@@ -3402,14 +3595,14 @@ emit_tex(struct g9p_ctx *ctx, nir_tex_instr *tex)
        * coordinates in a second one, and its level is wrong where a quad leaves the
        * primitive (dEQP samplers.multi_tex_2d). Later ones iterate into r0-r1.
        */
-      if (ctx->straight_done) {
+      if (ctx->num_frag_samples) {
          g9p_iterate(ctx->c, 0, first, 2, true);
          g9p_wait(ctx->c);
          g9p_sample_regs(ctx->c, dst, tex_state_dword(ctx, slot), tex_sampler_dword(ctx, slot));
       } else {
          g9p_sample_varying(ctx->c, dst, first, 2, tex_state_dword(ctx, slot),
                             tex_sampler_dword(ctx, slot));
-         ctx->straight_done = true;
+         ctx->out->straight_samples = true;
       }
       /* the sample is its last five words */
       extras_patch(ctx, ctx->c->n - 5, &extras);
@@ -3436,6 +3629,8 @@ emit_tex(struct g9p_ctx *ctx, nir_tex_instr *tex)
          const unsigned at = ctx->c->n;
 
          g9p_sample_regs(ctx->c, dst, tex_state_dword(ctx, slot), tex_sampler_dword(ctx, slot));
+         if (gather)
+            *g9p_code_word(ctx->c, at + 3) |= 0x4000;
          sample_lod(ctx, tex, at, lod);
          extras_patch(ctx, at, &extras);
          note_sample(ctx, tex, at);
@@ -3527,7 +3722,10 @@ emit_intrinsic(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
                0x1102, 0x8000 | data << 1);
       g9p_wait(ctx->c);
       release(ctx, &intr->instr);
-      {
+      /* The packet always executes. Only an SSA consumer needs the old
+       * value after its mandatory wait and instruction temporaries.
+       */
+      if (ctx->last_use[key(&intr->def, 0)]) {
          const int r = alloc_reg(ctx);
 
          if (r < 0)
@@ -3574,12 +3772,70 @@ emit_intrinsic(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
    case nir_intrinsic_get_ubo_size: {
       /*
        * The size from the descriptor: compute's binding DMA copies it
-       * (pvr_arch_g9p.c), and a draw fills the vertex shader's slot
-       * (buffer_addrs())
+       * (pvr_arch_g9p.c). Vertex and fragment: a slot whose "buffer" is the
+       * descriptor's size dword (buffer_addrs() in pvr_arch_g9p_gfx.c), read
+       * as its dword 0 like any constant-offset buffer load (WebGPU
+       * arrayLength(), Tint's bounds clamps)
        */
-      const int slot = ctx->stage == MESA_SHADER_COMPUTE || ctx->stage == MESA_SHADER_VERTEX
-                          ? buffer_slot_flags(ctx, intr->src[0], G9P_BINDING_SIZE) : -1;
+      const int slot = buffer_slot_flags(ctx, intr->src[0], G9P_BINDING_SIZE);
       int zero = const_reg(ctx, 0), r;
+
+      if (slot >= 0 && ctx->stage == MESA_SHADER_FRAGMENT) {
+         if (zero < 0)
+            return false;
+         ctx->out->buffers[slot].dwords = MAX2(ctx->out->buffers[slot].dwords, 1);
+         release(ctx, &intr->instr);
+         r = alloc_reg(ctx);
+         if (r < 0)
+            return false;
+         g9p_mov_uniform(ctx->c, r, fs_dword(ctx, slot, 0), zero);
+         ctx->reg[key(&intr->def, 0)] = r;
+         return true;
+      }
+      if (slot >= 0 && ctx->stage == MESA_SHADER_VERTEX) {
+         unsigned before = 0;
+
+         for (int k = 0; k < slot; k++)
+            before += ctx->prev_dwords[k];
+         const unsigned vs_base = g9p_vs_buf_base(ctx->tex_total);
+
+         if (before < G9P_VS_BUF_DWORDS && vs_base + before < G9P_VS_UNIFORM_LIMIT) {
+            /* the draw copies dword 0 of the slot's buffer into the common store */
+            ctx->out->buffers[slot].dwords = MAX2(ctx->out->buffers[slot].dwords, 1);
+            release(ctx, &intr->instr);
+            if (zero < 0)
+               return false;
+            r = alloc_reg(ctx);
+            if (r < 0)
+               return false;
+            g9p_mov_uniform(ctx->c, r, vs_base + before, zero);
+            ctx->reg[key(&intr->def, 0)] = r;
+            return true;
+         }
+         /* else a memory load through the slot's address (offset 0) */
+         int off = zero < 0 ? zero : low_reg(ctx, zero), pair;
+         if (off < 0)
+            return false;
+         pair = alloc_pair(ctx);
+         if (pair < 0)
+            return false;
+         ctx->temps |= BITFIELD64_RANGE(pair, 2);
+         g9p_addr(ctx->c, pair, 2 * slot, off, 0, false);
+         uint64_t pair_bits = BITFIELD64_RANGE(pair, 2);
+         ctx->temps &= ~pair_bits;
+         release(ctx, &intr->instr);
+         r = alloc_reg(ctx);
+         if (r < 0)
+            return false;
+         g9p_mem_at(ctx->c, false, G9P_SIZE_U32, r, pair);
+         g9p_wait(ctx->c);
+         ctx->busy &= ~pair_bits;
+         ctx->busy |= BITFIELD64_BIT(r);
+         ctx->reg[key(&intr->def, 0)] = r;
+         return true;
+      }
+      if (ctx->stage != MESA_SHADER_COMPUTE)
+         return false;
 
       zero = zero < 0 ? zero : low_reg(ctx, zero);
       if (slot < 0 || zero < 0)
@@ -3833,6 +4089,25 @@ emit_intrinsic(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
 
       if (r < 0 || zero < 0)
          return false;
+      if (ctx->defer_discard) {
+         /* its condition in its own register, for the depth's mask level at the end */
+         if (ctx->disc_reg >= 0)
+            return g9p_fail(ctx->out, "two discards in a shader writing its depth");
+         if (ctx->temps & BITFIELD64_BIT(r)) {
+            int own = alloc_reg(ctx);
+
+            if (own < 0)
+               return false;
+            g9p_alu2(ctx->c, G9P_OR, own, r, r, false);
+            r = own;
+         }
+         pin(ctx, r);
+         ctx->disc_reg = r;
+         ctx->c->uses_stack = true; /* the epilogue's push */
+         release(ctx, &intr->instr);
+         ctx->out->uses_discard = true;
+         return true;
+      }
       g9p_discard_cmp(ctx->c, G9P_DISCARD_INE, r, zero);
       release(ctx, &intr->instr);
       ctx->out->uses_discard = true;
@@ -4250,7 +4525,8 @@ emit_cf_list(struct g9p_ctx *ctx, struct exec_list *list)
                }
                return false;
             }
-            nir_foreach_def(instr, park_def, ctx);
+            if (!nir_foreach_def(instr, park_def, ctx))
+               return false; /* a spill store out of temporaries (ctx->oom) */
             expire_keys(ctx, ctx->ip, true);
          }
          break;
@@ -4270,6 +4546,27 @@ emit_cf_list(struct g9p_ctx *ctx, struct exec_list *list)
       }
    }
    return true;
+}
+
+/* The fragment shader writes gl_FragDepth (an output variable, or its store after lower_io) */
+static bool
+writes_frag_depth(nir_shader *nir)
+{
+   nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
+      if (var->data.location == FRAG_RESULT_DEPTH)
+         return true;
+   }
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_store_output &&
+                nir_intrinsic_io_semantics(nir_instr_as_intrinsic(instr)).location == FRAG_RESULT_DEPTH)
+               return true;
+         }
+      }
+   }
+   return false;
 }
 
 /* One code generation with the mask stack in @st */
@@ -4298,6 +4595,9 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
    ctx->frag_depth = -1;
    ctx->if_depth = 0;
    ctx->frag_mask = -1;
+   ctx->disc_reg = -1;
+   ctx->defer_discard = ctx->stage == MESA_SHADER_FRAGMENT &&
+                        writes_frag_depth(impl->function->shader);
    ctx->num_vs_high = 0;
    ctx->max_reg = 0;
    ctx->st = st;
@@ -4344,7 +4644,7 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
       g9p_alu2(ctx->c, G9P_OR, ctx->instance_reg, 1, 1, false);
    }
    /*
-    * A10 compute takes the vertex form's samples (emit_tex_vertex()), whose cubes use r0-r3
+    * A10 compute takes the vertex form's samples (emit_tex_explicit_regs()), whose cubes use r0-r3
     * too: the local index, r0 at entry, then in a copy
     */
    if (ctx->stage == MESA_SHADER_COMPUTE && !ctx->out->a9 && uses_layered_tex(impl)) {
@@ -4396,13 +4696,29 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
    if (ctx->c->error) return g9p_fail(ctx->out, "%s", ctx->c->error);
    body_n = ctx->c->n;
    G9P_A9_SET_BODYLESS(ctx, body_n);
+   /*
+    * An instruction-free A10 compute entrypoint needs no lane mask or stack.
+    * Emit the canonical jump to an aligned END used by Apple's empty kernel
+    * and g9p_usc_empty_kernel(). Require both empty NIR and empty emitted code:
+    * no-resource shaders may still contain barriers or other side effects.
+    * The command encoder still emits the dispatch and its ordinary fences.
+    * Keep the A9's separately established bodyless launch policy unchanged.
+    */
+   if (ctx->stage == MESA_SHADER_COMPUTE && !ctx->out->a9 &&
+       !body_n && is_empty(&impl->body)) {
+      if (getenv("G9P_PIPELOG"))
+         fprintf(stderr, "g9p: compute selected canonical empty-entrypoint frame\n");
+      g9p_end(ctx->c);
+      return !ctx->c->error || g9p_fail(ctx->out, "%s", ctx->c->error);
+   }
    body = malloc(body_n * sizeof(uint16_t) + 1);
    if (!body)
       return g9p_fail(ctx->out, "allocation failure framing program code");
    memcpy(body, ctx->c->w, body_n * sizeof(uint16_t));
    ctx->c->n = 0;
    if (ctx->stage == MESA_SHADER_COMPUTE)
-      g9p_prologue(ctx->c, 4 * ctx->out->num_buffers, ctx->out->uses_workgroup_id || ctx->out->shared_size);
+      g9p_prologue(ctx->c, 4 * ctx->out->num_buffers,
+                   ctx->out->uses_workgroup_id || ctx->out->shared_size || ctx->num_spill_slots);
    if (stack) {
       /*
        * Fragment code: the stack at level 0, all lanes on, as Apple's first level starts
@@ -4413,6 +4729,19 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
          G9P_EMIT(ctx->c, 0x0198, g9p_st_dst(ctx->c, st), 0x0101, 0x0120, 0x0154, 0x0038);
       else
          g9p_push_init(ctx->c, st);
+   }
+   if (ctx->num_spill_slots) {
+      /* the lane's spill address, spill_base + 4 * r0 (r0 the local invocation index at entry), in its home;
+       * r1-r2 are free before the body (the stack is in r@st) */
+      if (ctx->stage != MESA_SHADER_COMPUTE || st <= 2) {
+         free(body);
+         return g9p_fail(ctx->out, "spill slots without a compute frame");
+      }
+      g9p_alu2(ctx->c, G9P_IADD, 1, 0, 0, false);
+      g9p_alu2(ctx->c, G9P_IADD, 1, 1, 1, false);
+      g9p_mov_imm(ctx->c, 2, ctx->spill_base);
+      g9p_alu2(ctx->c, G9P_IADD, 1, 1, 2, false);
+      g9p_mov_to_high(ctx->c, ctx->spill_addr_home, 1);
    }
    g9p_emit(ctx->c, body, body_n);
    if (stack)
@@ -4536,9 +4865,22 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
          colour |= ctx->colour[i] >= 0;
       for (unsigned t = 0; t < G9P_MAX_TARGETS; t++)
          words += ctx->out->targets[t].present ? g9p_output_words(ctx->out->targets[t].output) : 0;
-      /* Before the colour moves, which may take these registers (as Apple's order) */
-      if (ctx->frag_depth >= 0)
+      /*
+       * Before the colour moves, which may take these registers (as Apple's order).
+       * A shader writing its depth and discarding: the depth only from the lanes kept, under
+       * a mask level, and no discard instruction (Rogue's form, a predicated `depthf`).
+       * The ISP keeps the depth buffer where no depth came. A `6004` anywhere in such a
+       * shader made whole 8x8 groups or tiles take the rasterized depth instead, at
+       * random, even when no lane discarded (comet's depth rebuild, cs/gen_deepvar.mjs).
+       */
+      if (ctx->disc_reg >= 0 && ctx->frag_depth >= 0) {
+         g9p_cmp_imm(ctx->c, G9P_UGT, ctx->disc_reg, 0);
+         g9p_push_if(ctx->c, ctx->st, true);
          G9P_EMIT(ctx->c, 0x2104, 2 * ctx->frag_depth);
+         g9p_pop_levels(ctx->c, ctx->st, 1);
+      } else if (ctx->frag_depth >= 0) {
+         G9P_EMIT(ctx->c, 0x2104, 2 * ctx->frag_depth);
+      }
       if (ctx->frag_mask >= 0)
          G9P_EMIT(ctx->c, 0x6104, 2 * ctx->frag_mask);
       if (colour) {
@@ -4556,6 +4898,7 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
          if (ctx->out->native_blend)
             g9p_blend(ctx->c, ctx->out->native_blend_kind, ctx->out->native_keep_alpha);
       }
+      ctx->out->output_words = MAX2(ctx->out->output_words, colour ? words : 0);
       g9p_end_fragment(ctx->c, colour ? words : 0);
       break;
    }
@@ -4591,6 +4934,35 @@ static uint8_t
 phis_scalar(const nir_instr *instr, const void *data)
 {
    return 1;
+}
+
+/* The A10 USC shifts saturate for an out-of-range count (0 for a count of 32 or
+ * more, in every stage). NIR's 32-bit shifts use the low five bits. Do this after algebraic optimization,
+ * which is allowed to remove an explicit count mask for NIR shifts.
+ */
+static bool
+mask_shift_count(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if ((alu->op != nir_op_ishl && alu->op != nir_op_ushr && alu->op != nir_op_ishr) ||
+       alu->def.bit_size != 32 || alu->def.num_components != 1)
+      return false;
+
+   nir_scalar count = nir_scalar_chase_movs(nir_get_scalar(alu->src[1].src.ssa,
+                                                           alu->src[1].swizzle[0]));
+   if (nir_scalar_is_const(count) && nir_scalar_as_uint(count) < 32)
+      return false;
+   /* a count already below 32 ((v & 1) << 4): no mask */
+   if (!nir_scalar_is_const(count) &&
+       nir_unsigned_upper_bound(b->shader, data, count) < 32)
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *masked = nir_scalar_is_const(count) ?
+      nir_imm_int(b, nir_scalar_as_uint(count) & 31) :
+      nir_iand_imm(b, nir_ssa_for_alu_src(b, alu, 1), 31);
+   nir_src_rewrite(&alu->src[1].src, masked);
+   alu->src[1].swizzle[0] = 0;
+   return true;
 }
 
 /* No native find-MSB emitter yet: branchless binary search, including zero
@@ -4883,6 +5255,65 @@ robust_access_filter(const nir_intrinsic_instr *intr, const void *data)
 }
 
 /*
+ * A fragment shader's storage-buffer atomics: the device atomic's fragment form is not
+ * known (the compute form does nothing in fragment code), so a load, the operation and a
+ * store through the fragment forms (emit_mem()). Not atomic between pixels that hit the
+ * same word at once; WebGPU content (bakes taking a maximum) runs, its races aside.
+ */
+static bool
+lower_fs_atomic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_ssbo_atomic && intr->intrinsic != nir_intrinsic_ssbo_atomic_swap)
+      return false;
+   if (intr->def.bit_size != 32 || intr->def.num_components != 1)
+      return false;
+   const nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+   nir_def *index = intr->src[0].ssa, *offset = intr->src[1].ssa, *value = intr->src[2].ssa;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *old = nir_load_ssbo(b, 1, 32, index, offset, .align_mul = 4, .access = ACCESS_COHERENT);
+   nir_def *now;
+
+   switch (op) {
+   case nir_atomic_op_xchg:
+      now = value;
+      break;
+   case nir_atomic_op_cmpxchg:
+      now = nir_bcsel(b, nir_ieq(b, old, value), intr->src[3].ssa, old);
+      break;
+   case nir_atomic_op_iadd: now = nir_iadd(b, old, value); break;
+   case nir_atomic_op_imin: now = nir_imin(b, old, value); break;
+   case nir_atomic_op_umin: now = nir_umin(b, old, value); break;
+   case nir_atomic_op_imax: now = nir_imax(b, old, value); break;
+   case nir_atomic_op_umax: now = nir_umax(b, old, value); break;
+   case nir_atomic_op_iand: now = nir_iand(b, old, value); break;
+   case nir_atomic_op_ior: now = nir_ior(b, old, value); break;
+   case nir_atomic_op_ixor: now = nir_ixor(b, old, value); break;
+   default:
+      return false;
+   }
+   nir_store_ssbo(b, now, index, offset, .align_mul = 4, .write_mask = 1, .access = ACCESS_COHERENT);
+   nir_def_replace(&intr->def, old);
+   return true;
+}
+
+/* The first spill slot (G9P_SPILL_HOME) no parked range overlapping [@start, @end] holds, or -1 */
+static int
+spill_slot(const struct g9p_home_range *homed, unsigned num_homed, unsigned start, unsigned end,
+           unsigned max_slots)
+{
+   for (unsigned s = 0; s < max_slots; s++) {
+      bool free = true;
+
+      for (unsigned i = 0; free && i < num_homed; i++)
+         free = homed[i].home != G9P_SPILL_HOME + (int)s || homed[i].end < start || end < homed[i].start;
+      if (free)
+         return s;
+   }
+   return -1;
+}
+
+/*
  * One function, globals as locals; buffers and push constants lowered,
  * bounded with @robust
  */
@@ -4908,6 +5339,8 @@ lower_front(nir_shader *nir, bool robust)
             nir_address_format_32bit_index_offset);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
             nir_address_format_32bit_offset);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_fs_atomic, nir_metadata_control_flow, NULL);
    /* shared variables: byte offsets into threadgroup memory (emit_shared()) */
    if (nir->info.stage == MESA_SHADER_COMPUTE) {
       NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
@@ -5290,6 +5723,14 @@ lower_dynamic_ubo_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    if (intr->intrinsic != nir_intrinsic_load_ubo || nir_src_is_const(intr->src[1]) ||
        intr->def.num_components != 1 || intr->def.bit_size != 32)
+      return false;
+   /*
+    * Past a few dwords: a memory load through the binding's address (emit_mem()). A
+    * ladder over all of a 5 KB buffer made a WebGPU game's fragment shader 35000
+    * instructions with 500 loads live, which no attempt fit (and missed what lay past
+    * G9P_FS_BUF_DWORDS).
+    */
+   if (nir_intrinsic_range(intr) / 4 > 16)
       return false;
 
    const unsigned end = nir_intrinsic_range_base(intr) +
@@ -5687,6 +6128,8 @@ lower_txf(nir_builder *b, nir_tex_instr *tex, void *data)
    else
       nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_imm_float(b, 0.0f));
    tex->op = nir_texop_txl;
+   if (data)
+      tex->backend_flags |= G9P_TEX_COMPUTE_FETCH;
    b->cursor = nir_after_instr(&tex->instr);
    nir_def *robust = nir_bcsel(b, inside, &tex->def, nir_imm_zero(b, tex->def.num_components,
                                                                    tex->def.bit_size));
@@ -5812,7 +6255,8 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
       }
       /* A9 compute reads texels with the sampler's read form and the fetch sampler (g9p_a9_tex.h) */
       if (!(out->a9 && stage == MESA_SHADER_COMPUTE))
-      NIR_PASS(_, nir, nir_shader_tex_pass, lower_txf, nir_metadata_control_flow, NULL);
+      NIR_PASS(_, nir, nir_shader_tex_pass, lower_txf, nir_metadata_control_flow,
+               stage == MESA_SHADER_COMPUTE && !out->a9 ? nir : NULL);
       if (out->a9 && stage == MESA_SHADER_COMPUTE) {
          nir_shader_clear_pass_flags(nir);
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_image_packed_load, nir_metadata_control_flow, NULL);
@@ -5837,7 +6281,7 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
    optimize(nir);
    NIR_PASS(_, nir, nir_lower_io_to_scalar,
             nir_var_mem_ssbo | nir_var_mem_ubo | nir_var_mem_push_const |
-               nir_var_shader_in | nir_var_shader_out,
+               nir_var_mem_shared | nir_var_shader_in | nir_var_shader_out,
             NULL, NULL);
    NIR_PASS(_, nir, nir_opt_algebraic_late);
    optimize(nir);
@@ -5854,6 +6298,16 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_dynamic_ubo_instr,
                nir_metadata_control_flow, NULL);
       optimize(nir);
+   }
+   /*
+    * Every stage: Comet Night 7's vertex shaders lost their meshes to `w >> (v & 31u)`
+    * with v >= 32 (the mask gone after algebraic optimization, the count saturating)
+    */
+   if (!out->a9) {
+      struct hash_table *range_ht = _mesa_pointer_hash_table_create(NULL);
+      NIR_PASS(_, nir, nir_shader_alu_pass, mask_shift_count,
+               nir_metadata_control_flow, range_ht);
+      _mesa_hash_table_destroy(range_ht, NULL);
    }
    /* registers hold one component: vec4 phis of loops and ifs too */
    NIR_PASS(_, nir, nir_lower_phis_to_scalar, phis_scalar, NULL);
@@ -5945,15 +6399,19 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
    ctx.loop_index = 0;
    walk_liveness(&ctx, &impl->body, true);
 
+   /* every stage: the spill slots read is_decl (compile_back()) */
+   ctx.released = rzalloc_array(mem_ctx, uint8_t, ctx.num_keys);
+   ctx.is_decl = rzalloc_array(mem_ctx, uint8_t, ctx.num_keys);
+   if (!ctx.released || !ctx.is_decl)
+      return g9p_fail(out, "allocation failure allocating release flags");
+   for (unsigned d = 0; d < ctx.num_decls; d++)
+      ctx.is_decl[key(ctx.decls[d], 0)] = 1;
+
    if (ctx.pressure) {
       reg_liveness(&ctx, impl, mem_ctx);
       const unsigned nip = ctx.ip + 2;
       unsigned total = 0;
       ctx.dies_at = rzalloc_array(mem_ctx, unsigned, nip + 1);
-      ctx.released = rzalloc_array(mem_ctx, uint8_t, ctx.num_keys);
-      ctx.is_decl = rzalloc_array(mem_ctx, uint8_t, ctx.num_keys);
-      for (unsigned d = 0; d < ctx.num_decls; d++)
-         ctx.is_decl[key(ctx.decls[d], 0)] = 1;
       for (unsigned k = 0; k < ctx.num_keys; k++)
          if (ctx.last_use[k] && ctx.last_use[k] < nip)
             ctx.dies_at[ctx.last_use[k] + 1]++, total++;
@@ -6021,16 +6479,13 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
     */
    ctx.home = ralloc_array(mem_ctx, int16_t, impl->ssa_alloc * 4);
    memset(ctx.home, -1, impl->ssa_alloc * 4 * sizeof(*ctx.home));
+   ctx.spill_addr_home = -1;
    /*
     * Homes are shared: a value parks in the first one no other parked value is live in.
     * One home each ran out at 96 in Firefox's shaders.
     */
-   struct {
-      unsigned start, end;
-      int16_t home;
-   } *homed = NULL;
    unsigned num_homed = 0, homed_capacity = 1024;
-   homed = ralloc_array(mem_ctx, __typeof__(*homed), homed_capacity);
+   struct g9p_home_range *homed = ralloc_array(mem_ctx, struct g9p_home_range, homed_capacity);
    if (!homed) return g9p_fail(out, "allocation failure allocating parked live ranges");
    /* retries that ran out at the same instruction: parking more does not help there */
    unsigned stuck = 0, last_oom_ip = UINT_MAX;
@@ -6154,12 +6609,94 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
             int home = -1;
 
             for (unsigned h = 0; home < 0 && h < max_homes; h++) {
-               bool free = !(out->a9 && 32 + (int)h > 239);
+               bool free = !(out->a9 && 32 + (int)h > 239) &&
+                           32 + (int)h != ctx.spill_addr_home;
 
                for (unsigned i = 0; free && i < num_homed; i++)
                   free = homed[i].home != 32 + (int)h || homed[i].end < start || end < homed[i].start;
                if (free)
                   home = 32 + h;
+            }
+            /*
+             * A10 compute past its homes: an SSA value goes to a threadgroup-memory slot of its
+             * lane (spill_access()). The lane's address takes a home of its own: the highest one
+             * without a NIR register, whose values move to slots first.
+             */
+            if (home < 0 && stage == MESA_SHADER_COMPUTE && !out->a9 && max_homes) {
+               const unsigned lanes = MAX2(out->local_size[0], 1) * MAX2(out->local_size[1], 1) *
+                                      MAX2(out->local_size[2], 1);
+               const unsigned base = G9P_SHARED_BASE + align(out->shared_size, 16);
+               const unsigned limit = 16384; /* maxComputeSharedMemorySize, bytes after the IDs too */
+               const unsigned max_slots = limit > base ? (limit - base) / (4 * lanes) : 0;
+               bool ok = max_slots > 0;
+
+               if (ok && ctx.spill_addr_home < 0) {
+                  int h = -1;
+
+                  for (int c = 32 + (int)MIN2(max_homes, 208) - 1; h < 0 && c >= 32; c--) {
+                     bool decl = false;
+
+                     for (unsigned i = 0; !decl && i < num_homed; i++)
+                        decl = homed[i].home == c && ctx.is_decl[homed[i].key];
+                     if (!decl)
+                        h = c;
+                  }
+                  ok = h >= 0;
+                  for (unsigned i = 0; ok && i < num_homed; i++) {
+                     if (homed[i].home != h)
+                        continue;
+                     const int sl = spill_slot(homed, num_homed, homed[i].start, homed[i].end, max_slots);
+
+                     ok = sl >= 0;
+                     if (ok) {
+                        homed[i].home = G9P_SPILL_HOME + sl;
+                        ctx.home[homed[i].key] = homed[i].home;
+                        ctx.num_spill_slots = MAX2(ctx.num_spill_slots, (unsigned)sl + 1);
+                     }
+                  }
+                  if (ok) {
+                     ctx.spill_addr_home = h;
+                     ctx.spill_lanes = lanes;
+                     ctx.spill_base = base;
+                     ctx.num_homes = MAX2(ctx.num_homes, (unsigned)h - 31);
+                  }
+               }
+               if (ok && !victim_decl) {
+                  const int sl = spill_slot(homed, num_homed, start, end, max_slots);
+
+                  if (sl >= 0) {
+                     home = G9P_SPILL_HOME + sl;
+                     ctx.num_spill_slots = MAX2(ctx.num_spill_slots, (unsigned)sl + 1);
+                  }
+               }
+               /* a NIR register (read in place, nir_reg()): a home whose values in its range move to slots */
+               for (int h = 32; ok && victim_decl && home < 0 && h < 32 + (int)max_homes && h <= 239; h++) {
+                  bool movable = h != ctx.spill_addr_home;
+
+                  for (unsigned i = 0; movable && i < num_homed; i++)
+                     movable = homed[i].home != h || homed[i].end < start || end < homed[i].start ||
+                               !ctx.is_decl[homed[i].key];
+                  if (!movable)
+                     continue;
+                  for (unsigned i = 0; movable && i < num_homed; i++) {
+                     if (homed[i].home != h || homed[i].end < start || end < homed[i].start)
+                        continue;
+                     const int sl = spill_slot(homed, num_homed, homed[i].start, homed[i].end, max_slots);
+
+                     movable = sl >= 0;
+                     if (movable) {
+                        homed[i].home = G9P_SPILL_HOME + sl;
+                        ctx.home[homed[i].key] = homed[i].home;
+                        ctx.num_spill_slots = MAX2(ctx.num_spill_slots, (unsigned)sl + 1);
+                     }
+                  }
+                  if (movable)
+                     home = h;
+               }
+               if (home < 0 && getenv("G9P_PIPELOG"))
+                  fprintf(stderr, "g9p: spill failed at instruction %u: %s, %u slots of %u, address home %d\n",
+                          ctx.oom_ip, victim_decl ? "NIR register" : "value", ctx.num_spill_slots, max_slots,
+                          ctx.spill_addr_home);
             }
             if (home < 0) {
                if (batch)
@@ -6176,9 +6713,10 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
                homed = ranges;
                homed_capacity = capacity;
             }
-            homed[num_homed++] = (__typeof__(*homed)){ start, end, (int16_t)home };
+            homed[num_homed++] = (struct g9p_home_range){ start, end, victim, (int16_t)home };
             ctx.home[victim] = home;
-            ctx.num_homes = MAX2(ctx.num_homes, (unsigned)home - 31);
+            if (home < G9P_SPILL_HOME)
+               ctx.num_homes = MAX2(ctx.num_homes, (unsigned)home - 31);
          }
       }
    }
@@ -6223,11 +6761,13 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
    /*
     * Buffers over the uniform operands' 512 dwords: only the dwords it reads, in as few runs
     * as fit: one for each buffer's reads, split at its widest gaps until they fit. Each run
-    * is a DMA of the texture and uniform program, whose data is at most 63 units of 16 bytes
-    * (3 dwords a DMA; G9P_FS_TEXTURE_DMAS() for the textures): too many hang the fragment job.
+    * is a DMA of the texture and uniform program. Its operands address only 128 constant
+    * dwords (3 dwords a DMA; G9P_FS_TEXTURE_DMAS() for the textures), even though the
+    * PDS allocation field can describe more data. Larger operands select temporary
+    * registers and can hang the fragment job.
     */
    if (stage == MESA_SHADER_FRAGMENT) {
-      const unsigned max_runs = MIN2(G9P_MAX_FS_RUNS, 84 - G9P_FS_TEXTURE_DMAS(out->num_textures));
+      const unsigned max_runs = MIN2(G9P_MAX_FS_RUNS, G9P_FS_MAX_DMAS - G9P_FS_TEXTURE_DMAS(out->num_textures));
       unsigned total = g9p_fs_buf_base(out->num_textures);
 
       for (unsigned k = 0; k < out->num_buffers; k++)
@@ -6302,6 +6842,12 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
       }
    }
 
+   if (ctx.num_spill_slots) {
+      out->shared_size = ctx.spill_base - G9P_SHARED_BASE + 4 * ctx.num_spill_slots * ctx.spill_lanes;
+      if (getenv("G9P_PIPELOG"))
+         fprintf(stderr, "g9p: compute spills %u slots of %u lanes to threadgroup memory at %u (address in r%d)\n",
+                 ctx.num_spill_slots, ctx.spill_lanes, ctx.spill_base, ctx.spill_addr_home);
+   }
    out->num_regs = MAX2(st + 1, ctx.num_homes || ctx.num_vs_high
                                    ? 32 + ctx.num_homes + ctx.num_vs_high
                                    : 0);
@@ -7177,6 +7723,47 @@ g9p_compile_vertex_attempts(nir_shader *nir, const struct g9p_vertex_attrib *att
 }
 
 /*
+ * A shader that writes its depth: its discards at the top level as one
+ * demote_if at the end, whose condition masks the depth write in the
+ * epilogue instead of a discard instruction (see generate())
+ */
+static bool
+discards_to_end(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_def *cond = NULL;
+   nir_builder b;
+
+   if (!writes_frag_depth(nir))
+      return nir_no_progress(impl);
+   b = nir_builder_at(nir_after_impl(impl));
+   nir_foreach_block_safe(block, impl) {
+      if (block->cf_node.parent->type != nir_cf_node_function)
+         continue;
+      nir_foreach_instr_safe(instr, block) {
+         nir_intrinsic_instr *intr;
+         nir_def *c;
+
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_demote && intr->intrinsic != nir_intrinsic_terminate &&
+             intr->intrinsic != nir_intrinsic_demote_if && intr->intrinsic != nir_intrinsic_terminate_if)
+            continue;
+         c = intr->intrinsic == nir_intrinsic_demote_if || intr->intrinsic == nir_intrinsic_terminate_if
+                ? intr->src[0].ssa
+                : nir_imm_true(&b);
+         cond = cond ? nir_ior(&b, cond, c) : c;
+         nir_instr_remove(instr);
+      }
+   }
+   if (!cond)
+      return nir_no_progress(impl);
+   nir_demote_if(&b, cond);
+   return nir_progress(true, impl, nir_metadata_none);
+}
+
+/*
  * `if (c) discard;` (an if with only a demote/terminate in its then-branch
  * and an empty else) to demote_if(c)/terminate_if(c), which compile to a
  * compare and `6004`
@@ -7535,11 +8122,15 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
    lower_front(nir, false);
    NIR_PASS(_, nir, discards_to_if);
    NIR_PASS(_, nir, discards_to_flag);
+   NIR_PASS(_, nir, discards_to_end);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_centroid, nir_metadata_control_flow, NULL);
    find_flat_varyings(nir, out);
    {
       /* the colour outputs present: lower_io() makes a location the base */
-      int base[G9P_MAX_TARGETS] = { -1, -1, -1, -1 };
+      int base[G9P_MAX_TARGETS];
+
+      for (unsigned t = 0; t < G9P_MAX_TARGETS; t++)
+         base[t] = -1;
 
       nir_foreach_shader_out_variable(var, nir) {
          if (var->data.location >= FRAG_RESULT_DATA0 &&

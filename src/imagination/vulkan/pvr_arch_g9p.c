@@ -33,6 +33,11 @@
 static_assert(ARRAY_SIZE(((struct pvr_g9p_compute_state *)0)->buffers) == G9P_MAX_BUFFERS,
               "pvr_pipeline.h sizes the shader's buffer slots by G9P_MAX_BUFFERS");
 
+/* A single PDS task can address 128 data registers. */
+#define G9P_CS_MAX_DMAS (128 / 3)
+static_assert(G9P_CS_TEX_BASE + 10 * G9P_MAX_TEXTURES <= 256,
+              "the sample encodes 8-bit common-store dwords");
+
 /* Kernel task data: DOUTU source, local-ID and workgroup-ID control words */
 #define G9P_KERNEL_DATA_DWORDS 8
 
@@ -251,6 +256,8 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
    if (result != VK_SUCCESS)
       goto out;
 
+   state->num_textures = shader.num_textures;
+   memcpy(state->textures, shader.textures, shader.num_textures * sizeof(shader.textures[0]));
    state->num_buffers = shader.num_buffers;
    for (unsigned i = 0; i < shader.num_buffers; i++) {
       state->buffers[i].set = shader.buffers[i].set;
@@ -261,15 +268,6 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
    memcpy(state->local_size, shader.local_size, sizeof(state->local_size));
    state->shared_size = shader.shared_size;
    state->shared_spill_stride = shader.shared_spill_stride;
-   state->num_textures = shader.num_textures;
-   for (unsigned i = 0; i < shader.num_textures; i++) {
-      state->textures[i].set = shader.textures[i].set;
-      state->textures[i].binding = shader.textures[i].binding;
-      state->textures[i].index = shader.textures[i].index;
-      state->textures[i].sampler_set = shader.textures[i].sampler_set;
-      state->textures[i].sampler_binding = shader.textures[i].sampler_binding;
-      state->textures[i].sampler_index = shader.textures[i].sampler_index;
-   }
 
 out:
    ralloc_free(mem_ctx);
@@ -341,7 +339,7 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
       state->local_size[0] * state->local_size[1] * state->local_size[2];
    const uint32_t count = threads | threads << 16;
    struct pvr_suballoc_bo *uniforms_bo;
-   uint32_t uniforms[2 * G9P_MAX_BUFFERS + 1] = { 0 };
+   uint32_t uniforms[2 * G9P_MAX_BUFFERS + 4] = { 0 };
    uint32_t bind_data[4 * (G9P_MAX_BUFFERS + 2) + 4] = { 0 };
    uint32_t bind_code[G9P_MAX_BUFFERS + 3];
    uint32_t kernel_data[G9P_KERNEL_DATA_DWORDS] = { 0 }, kernel_code[8];
@@ -446,8 +444,24 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
       }
    }
    uniforms[2 * n] = count;
+   const unsigned fetch_sampler_dword = 2 * n + 2;
+   unsigned upload_dwords = 2 * n + 1;
+   if (state->num_textures) {
+      const VkSamplerCreateInfo fetch_info = {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+         .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST,
+         .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+         .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+         .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+         .maxLod = VK_LOD_CLAMP_NONE,
+      };
+      const uint64_t fetch_sampler = pvr_arch_g9p_pack_sampler(&fetch_info);
+      memcpy(&uniforms[fetch_sampler_dword], &fetch_sampler, sizeof(fetch_sampler));
+      upload_dwords = fetch_sampler_dword + 2;
+   }
    result = pvr_arch_cmd_buffer_upload_general(cmd_buffer, uniforms,
-                                               sizeof(uint32_t) * (2 * n + 1),
+                                               sizeof(uint32_t) * upload_dwords,
                                                &uniforms_bo);
    if (result != VK_SUCCESS)
       return result;
@@ -469,6 +483,11 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
                                          state->textures[t].sampler_binding,
                                          state->textures[t].sampler_index,
                                          &block[g9p_tex_state(0, t)], &block[g9p_tex_sampler(0, nt, t)]);
+      /* texel fetches (G9P_FETCH_SAMPLER): nearest, clamped, whatever the descriptor holds */
+      for (unsigned t = 0; t < nt; t++) {
+         if (state->textures[t].sampler_binding == G9P_FETCH_SAMPLER)
+            memcpy(&block[g9p_tex_sampler(0, nt, t)], &uniforms[fetch_sampler_dword], 8);
+      }
       result = pvr_arch_cmd_buffer_upload_general(cmd_buffer, block, 40 * nt, &tex_bo);
       if (result != VK_SUCCESS)
          return result;
@@ -517,13 +536,19 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
       }
       bind_data[2 * k] = src;
       bind_data[2 * k + 1] = src >> 32;
+      const bool last = k + 1 == transfers;
       bind_data[ctrl0 + k] =
          (k == transfers - 1 ? BITFIELD_BIT(31) : 0) | BITFIELD_BIT(28) | dest << 13 | dwords;
       bind_code[nc++] = g9p_pds_dout(G9P_DOUTD, k, G9P_PDS_DATA, ctrl0 + k,
                                      k == transfers - 1 ? G9P_PDS_END : 0);
    }
    bind_code[nc++] = g9p_pds_halt();
-   bind_dwords = ALIGN_POT(ctrl0 + transfers, 4);
+   /*
+    * Reserve at least two 16-byte blocks for a DMA-only binding task. This
+    * avoids a zero data-size field without changing its DOUTD operands;
+    * bind_data is zero-initialized, including the unused second block.
+    */
+   bind_dwords = MAX2(ALIGN_POT(ctrl0 + transfers, 4), 8);
 
    result = pvr_arch_cmd_buffer_upload_pds(cmd_buffer, bind_data, bind_dwords,
                                            ROGUE_CDMCTRL_KERNEL1_DATA_ADDR_ALIGNMENT,
@@ -569,10 +594,16 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
 
    /*
     * Threadgroup memory: the workgroup IDs (G9P_SHARED_BASE bytes), then the shared
-    * variables; kernel record word 6's allocation (COMPUTE.md), in 16-byte units (one was enough
-    * so far; the unit is not measured)
+    * variables; kernel record word 6's allocation, G9P_CDM_TG_ALLOC_UNIT-byte units in 9 bits
+    * (g9p_cdm_kernel()). Accesses past it are dropped (a load leaves its register as it was).
     */
-   const uint32_t tg_alloc = MAX2(DIV_ROUND_UP(G9P_SHARED_BASE + state->shared_size, 16), 1);
+   const uint32_t tg_alloc =
+      MAX2(DIV_ROUND_UP(G9P_SHARED_BASE + state->shared_size, G9P_CDM_TG_ALLOC_UNIT), 1);
+
+   if (tg_alloc > G9P_CDM_TG_ALLOC_MAX)
+      return vk_errorf(cmd_buffer, VK_ERROR_UNKNOWN,
+                       "G9P: %u bytes of threadgroup memory, more than the allocation field holds",
+                       G9P_SHARED_BASE + state->shared_size);
    {
       struct pvr_csb *csb = &sub_cmd->control_stream;
       /* the buffers' addresses, the thread count after them and the textures' words */
