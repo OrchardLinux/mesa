@@ -5011,6 +5011,9 @@ struct f16g {
                            * shared value is then made when the first root
                            * that reads it is about to be worked out, not as
                            * soon as it can be */
+   /* p0 holds the comparison p0_c (the last VTST's) */
+   bool p0_ok;
+   nir_scalar p0_c;
    uint16_t order[256];
    unsigned nnodes, norder;
    bool nodes_full;
@@ -5306,6 +5309,8 @@ f16_move(struct f16g *g, const struct f16o *o, unsigned mask, unsigned pair)
    return true;
 }
 
+static bool f16_pool_const(struct f16g *g, struct f16o *o, unsigned mask);
+
 /* pair's lanes in mask = a op b: b as src2 if the table has its swizzle,
  * else a (the operations are commutative), else b moved first */
 static bool
@@ -5319,6 +5324,21 @@ f16_emit(struct f16g *g, enum usse_nmad_op op, unsigned pair, unsigned mask, str
 
       a = b;
       b = t;
+   }
+   /* (v2) neither fits src2 but one is all constants (NIR's 1 - x:
+    * x negated, 1 a swizzle constant): that one from the pool as src2, the
+    * other src1 -- no move */
+   if (k < 0 && g->v2) {
+      struct f16o pa = a, pb = b;
+
+      if (!pa.neg && f16_pool_const(g, &pa, mask)) {
+         a = b;
+         b = pa;
+         k = f16_sw2_of(&b, mask);
+      } else if (!pb.neg && f16_pool_const(g, &pb, mask)) {
+         b = pb;
+         k = f16_sw2_of(&b, mask);
+      }
    }
    if (k < 0) {
       unsigned p = f16_temp(g);
@@ -5565,13 +5585,27 @@ f16_mad(struct f16g *g, const nir_scalar *x, const nir_scalar *y, const nir_scal
       if (s2 < 0)
          return true;
    } else {
+      /* (v2) an addend negated in every lane: what it negates
+       * worked out into pair, the VMAD2's src2 negated (iOS's `mad.f16 r0,
+       * r6, sa18.zzzz, -r2`) -- not a move that negates it first */
+      nir_scalar dn[4];
+      bool alln = g->v2;
+
+      u_foreach_bit(j, group) {
+         nir_scalar t = nir_scalar_chase_movs(d[j]);
+
+         if (alln && nir_scalar_is_alu(t) && nir_scalar_alu_op(t) == nir_op_fneg)
+            dn[j] = nir_scalar_chase_alu_src(t, 0);
+         else
+            alln = false;
+      }
       g->spare_pair = pair;
       g->spare_lanes = free;
-      if (!f16_into(g, d, NULL, group, pair))
+      if (!f16_into(g, alln ? dn : d, NULL, group, pair))
          return false;
       od.reg = dest;
       memcpy(od.sw, f16_xyzw, 4);
-      od.neg = false;
+      od.neg = alln;
       s2 = 4;
    }
    oy.reg.neg = oy.neg;
@@ -6146,6 +6180,11 @@ f16_into(struct f16g *g, const nir_scalar *s, const uint8_t *csel, unsigned mask
              * into the lanes */
             if (!f16_operand(g, v1, NULL, same, &o1) || !f16_into(g, v2, NULL, same, pair))
                return false;
+            /* (v2) p0 still holding this comparison (the last VTST
+             * was of it: refract's k < 0 selects three times): not tested
+             * again */
+            if (g->v2 && g->p0_ok && g->p0_c.def == c0.def && g->p0_c.comp == c0.comp)
+               goto p0_held;
             /* the comparison's operands in one lane of their pairs: a, then
              * b in a's lane (0 is the special bank's constant) */
             va[0] = va[1] = va[2] = va[3] = ca;
@@ -6173,6 +6212,9 @@ f16_into(struct f16g *g, const nir_scalar *s, const uint8_t *csel, unsigned mask
             }
             oa.reg.neg = oa.neg;
             emit(g->c, usse_vtst16(0, chan, oa.reg, ob.reg, cmp));
+            g->p0_ok = true;
+            g->p0_c = c0;
+p0_held:
             /* the second operand moved in, each instruction on p0 */
             at = util_dynarray_num_elements(&g->c->code, uint64_t);
             if (!f16_move(g, &o1, same, pair))
