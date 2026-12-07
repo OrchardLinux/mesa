@@ -6271,6 +6271,13 @@ f16_colour(struct comp *c, nir_function_impl *impl)
     * one tap's time.  The chained ones (pass 1) read texels: a wait before
     * them, and after each. */
    unsigned outstanding = 0;
+   /* what the batched lookups' coordinate pair holds: a lookup
+    * whose coordinate is the same leaves it there -- glmark2's blur moves
+    * the varying's y in for each tap, where iOS keeps r0's (corpus b03).
+    * Nothing else writes the pair between two plain lookups. */
+   nir_def *held_def[2] = { NULL, NULL };
+   unsigned held_comp[2] = { 0, 0 };
+   int held_cp = -1;
 
    for (unsigned pass = 0, n = 0, m = nplain; pass < 2; pass++)
    for (unsigned k = 0; k < nlookups; k++) {
@@ -6295,14 +6302,22 @@ f16_colour(struct comp *c, nir_function_impl *impl)
       tp = pass ? m++ : n++;
       cp = f16_temp(&g);
       g.chain = pass == 1;
+      if (pass == 1 || (int)cp != held_cp)
+         held_def[0] = held_def[1] = NULL;
       for (unsigned i = 0; i < 2; i++) {
          struct usse_reg d = treg(c, 2 * cp + i);
+         nir_scalar cs = nir_scalar_chase_movs(nir_get_scalar(tex->src[ci].src.ssa, i));
 
+         if (pass == 0 && held_def[i] == cs.def && held_comp[i] == cs.comp)
+            continue;
          if (!f16_coord(&g, nir_get_scalar(tex->src[ci].src.ssa, i), &d, &r)) {
             g.chain = false;
             { f16_no(__LINE__); goto fail; }
          }
+         held_def[i] = cs.def;
+         held_comp[i] = cs.comp;
       }
+      held_cp = cp;
       g.chain = false;
       emit(c, usse_smp2d(USSE_SMP_F16, USSE_SMP_COORD_F32, f16_reg(&g, tp), treg(c, 2 * cp),
                          usse_reg(USSE_SA, c->sampler_sa + 4 * c->slot_of_unit[tex->texture_index]),
