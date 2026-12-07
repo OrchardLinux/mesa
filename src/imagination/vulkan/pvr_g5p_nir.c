@@ -713,6 +713,8 @@ g5p_nir_prepare(nir_shader *nir)
    nir_lower_returns(nir);
    nir_inline_functions(nir);
    nir_remove_non_entrypoints(nir);
+   nir_lower_variable_initializers(nir, ~nir_var_function_temp);
+   nir_lower_global_vars_to_local(nir);
    /* gl_PerVertex: one variable per member, each at its builtin's slot, as
     * the Vulkan runtime does (vk_nir.c); without it a member keeps its index
     * as its location (glslang's gl_PointSize became slot 1, COL0) */
