@@ -5449,6 +5449,30 @@ f16_mad_sw_of(const struct f16o *o, unsigned src, unsigned mask)
 static bool
 f16_into(struct f16g *g, const nir_scalar *s, const uint8_t *csel, unsigned mask, unsigned pair);
 
+/* (v2) an operand whose lanes in mask are all src1's swizzle
+ * constants (0, 1, 2, 0.5) as a pair of the constant pool instead: VMAD2's
+ * swizzle tables have no constants (iOS reads its constant registers,
+ * `c15.yyyy`).  False when some lane is not one (left as it is) */
+static bool
+f16_pool_const(struct f16g *g, struct f16o *o, unsigned mask)
+{
+   static const uint16_t h[4] = { 0x0000, 0x3c00, 0x4000, 0x3800 };   /* 0 1 2 0.5 */
+   uint16_t v[4] = { 0 };
+   int w;
+
+   u_foreach_bit(i, mask) {
+      if (o->sw[i] < F16_SEL_0 || o->sw[i] > F16_SEL_H)
+         return false;
+      v[i] = h[o->sw[i] - F16_SEL_0];
+   }
+   if (!g->v2 || (w = f16_pool(g->c, v)) < 0)
+      return false;
+   o->reg = usse_reg(USSE_SA, w);
+   o->reg.neg = false;
+   memcpy(o->sw, f16_xyzw, 4);
+   return true;
+}
+
 /* pair's lanes in group = x * y + d in one instruction, VMAD2 on
  * F16 -- iOS's blur (corpus b03) is a texel times its weight plus the sum
  * so far, `mad.f16 r0.xyzw, r10.xyzw, sa18.xxxx, r0.xyzw`, once a tap,
@@ -5461,19 +5485,51 @@ f16_into(struct f16g *g, const nir_scalar *s, const uint8_t *csel, unsigned mask
  * apply. */
 static bool
 f16_mad(struct f16g *g, const nir_scalar *x, const nir_scalar *y, const nir_scalar *d,
-        unsigned group, unsigned pair, unsigned free, bool *done)
+        unsigned group, unsigned pair, unsigned free, bool *done, bool negp)
 {
    unsigned halves = (group & 3 ? 3 : 0) | (group & 0xc ? 0xc : 0);
    struct usse_reg dest = f16_reg(g, pair);
    struct f16o ox, oy, od, t;
+   bool in_pair = false;
    int s0, s1, s2;
 
    *done = false;
    if (g->no_mad || (halves & ~group & ~free))
       return true;
    if (!f16_operand_x(g, x, NULL, group, &ox, false) ||
-       !f16_operand_x(g, y, NULL, group, &oy, false))
-      return true;
+       !f16_operand_x(g, y, NULL, group, &oy, false)) {
+      /* (v2) a factor that is not a leaf, the other one and the
+       * addend leaves: the factor worked out into pair itself, the VMAD2
+       * then reads and writes it -- one half written, nothing read from a
+       * half written before (iOS's `mad.f16 pa2.xy, pa2.xxxx, -sa18.zzzz,
+       * c15.yyyy`, refract's k) */
+      const nir_scalar *nl = NULL, *lf = NULL;
+      struct f16o ol;
+
+      if (!g->v2 || (halves != 3 && halves != 0xc) ||
+          !f16_operand_x(g, d, NULL, group, &od, false))
+         return true;
+      if (f16_operand_x(g, y, NULL, group, &ol, false))
+         nl = x, lf = y;
+      else if (f16_operand_x(g, x, NULL, group, &ol, false))
+         nl = y, lf = x;
+      if (!nl || (f16_mad_sw_of(&ol, 1, group) < 0 && !f16_pool_const(g, &ol, group)) ||
+          (f16_mad_sw_of(&od, 2, group) < 0 && !f16_pool_const(g, &od, group)))
+         return true;
+      g->spare_pair = pair;
+      g->spare_lanes = free;
+      if (!f16_into(g, nl, NULL, group, pair))
+         return false;
+      /* (the addend and the leaf factor read again: what the factor's work
+       * made may have moved them) */
+      if (!f16_operand_x(g, lf, NULL, group, &oy, false) ||
+          !f16_operand_x(g, d, NULL, group, &od, false))
+         return false;
+      ox.reg = dest;
+      memcpy(ox.sw, f16_xyzw, 4);
+      ox.neg = false;
+      in_pair = true;
+   }
    /* src0 a temporary or primary attribute, not negated: the product's
     * sign on src1 */
    if ((ox.reg.bank != USSE_TEMP && ox.reg.bank != USSE_PA) || f16_mad_sw_of(&ox, 0, group) < 0) {
@@ -5481,16 +5537,31 @@ f16_mad(struct f16g *g, const nir_scalar *x, const nir_scalar *y, const nir_scal
       ox = oy;
       oy = t;
    }
-   oy.neg ^= ox.neg;
+   oy.neg ^= ox.neg ^ negp;
    ox.neg = false;
+   /* (v2) a factor of constants from the pool */
+   if (f16_mad_sw_of(&oy, 1, group) < 0)
+      f16_pool_const(g, &oy, group);
    s0 = f16_mad_sw_of(&ox, 0, group);
    s1 = f16_mad_sw_of(&oy, 1, group);
    if ((ox.reg.bank != USSE_TEMP && ox.reg.bank != USSE_PA) || s0 < 0 || s1 < 0 ||
-       (ox.reg.bank == dest.bank && ox.reg.num == dest.num) ||
-       (oy.reg.bank == dest.bank && oy.reg.num == dest.num))
+       (!in_pair && ox.reg.bank == dest.bank && ox.reg.num == dest.num) ||
+       (oy.reg.bank == dest.bank && oy.reg.num == dest.num)) {
+      if (in_pair)
+         return false;   /* (pair written: no way back) */
       return true;
-   if (f16_operand_x(g, d, NULL, group, &od, false)) {
+   }
+   if (in_pair) {
       s2 = f16_mad_sw_of(&od, 2, group);
+      if (s2 < 0 && f16_pool_const(g, &od, group))
+         s2 = f16_mad_sw_of(&od, 2, group);
+      if (s2 < 0)
+         return false;   /* (pair written: no way back) */
+   } else if (f16_operand_x(g, d, NULL, group, &od, false)) {
+      s2 = f16_mad_sw_of(&od, 2, group);
+      /* (v2) an addend of constants from the pool (NIR's 1 - d d) */
+      if (s2 < 0 && f16_pool_const(g, &od, group))
+         s2 = f16_mad_sw_of(&od, 2, group);
       if (s2 < 0)
          return true;
    } else {
@@ -5567,6 +5638,192 @@ f16_operand2(struct f16g *g, const nir_scalar *a, const uint8_t *ca, struct f16o
    if (g->v2 && f16_need(g, b, cb, mask) > f16_need(g, a, ca, mask))
       return f16_operand(g, b, cb, mask, ob) && f16_operand(g, a, ca, mask, oa);
    return f16_operand(g, a, ca, mask, oa) && f16_operand(g, b, cb, mask, ob);
+}
+
+/* (v2) s as a dot product: a sum (fadd, ffma) of 2 to 4 products
+ * (fmul, or ffma's), NIR's scalarised fdot2..4.  The factors in x[] and
+ * y[], each term turned so that the x's come from one value and the y's
+ * from another where they do (the vectors NIR scalarised): iOS makes each
+ * of refract's dot products one dp.f16 (corpus r01).  Returns the terms,
+ * 0 when s is not one */
+static unsigned
+f16_dot_collect(nir_scalar s, nir_scalar *x, nir_scalar *y, unsigned n, unsigned depth,
+                int *sign)
+{
+   nir_op op;
+   int sg = 1;
+
+   s = nir_scalar_chase_movs(s);
+   if (!nir_scalar_is_alu(s) || depth > 4 || n > 4)
+      return 0;
+   op = nir_scalar_alu_op(s);
+   /* (a negated product: NIR's -(a.x b.x) - (a.y b.y) ..., every term the
+    * same sign -- the dot product negated) */
+   if (op == nir_op_fneg) {
+      s = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_fmul)
+         return 0;
+      op = nir_op_fmul;
+      sg = -1;
+   }
+   if (op == nir_op_fmul) {
+      if (n == 4 || (*sign && *sign != sg))
+         return 0;
+      *sign = sg;
+      x[n] = nir_scalar_chase_alu_src(s, 0);
+      y[n] = nir_scalar_chase_alu_src(s, 1);
+      return n + 1;
+   }
+   if (op == nir_op_ffma) {
+      if (n == 4 || (*sign && *sign != 1))
+         return 0;
+      *sign = 1;
+      x[n] = nir_scalar_chase_alu_src(s, 0);
+      y[n] = nir_scalar_chase_alu_src(s, 1);
+      return f16_dot_collect(nir_scalar_chase_alu_src(s, 2), x, y, n + 1, depth + 1, sign);
+   }
+   if (op == nir_op_fadd) {
+      unsigned m = f16_dot_collect(nir_scalar_chase_alu_src(s, 0), x, y, n, depth + 1, sign);
+
+      return m ? f16_dot_collect(nir_scalar_chase_alu_src(s, 1), x, y, m, depth + 1, sign) : 0;
+   }
+   return 0;
+}
+
+static nir_def *
+f16_dot_def(nir_scalar s)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_fneg)
+      s = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+   return s.def;
+}
+
+static unsigned
+f16_dot(struct f16g *g, nir_scalar s, nir_scalar *x, nir_scalar *y, int *sign)
+{
+   unsigned n;
+
+   *sign = 0;
+   if (!g->v2)
+      return 0;
+   s = nir_scalar_chase_movs(s);
+   if (!nir_scalar_is_alu(s) ||
+       (nir_scalar_alu_op(s) != nir_op_fadd && nir_scalar_alu_op(s) != nir_op_ffma))
+      return 0;
+   n = f16_dot_collect(s, x, y, 0, 0, sign);
+   /* (three terms or more: two are a product and a mad already, and the
+    * vectors cost moves) */
+   if (n < 3)
+      return 0;
+   /* each term turned to match the first's sides */
+   for (unsigned k = 1; k < n; k++) {
+      nir_def *dx = f16_dot_def(x[0]), *dy = f16_dot_def(y[0]);
+
+      if (f16_dot_def(x[k]) != dx && f16_dot_def(y[k]) != dy &&
+          (f16_dot_def(y[k]) == dx || f16_dot_def(x[k]) == dy)) {
+         nir_scalar t = x[k];
+
+         x[k] = y[k];
+         y[k] = t;
+      }
+   }
+   return n;
+}
+
+/* (v2) pair's lane j = the dot product of x[] and y[] (n terms):
+ * iOS's `dp.f16 pa4.z, -pa0.xyz0, r0.xyz1` -- src1 through its swizzle,
+ * the lanes past the terms its constant 0; src2 xyz1 (three terms), xyzw
+ * (four) or xyxy (two), so no lane it reads is anything but a factor or 1
+ * (0 times a stale NaN is not 0) */
+static bool
+f16_dot_emit(struct f16g *g, const nir_scalar *x, const nir_scalar *y, unsigned n, unsigned pair,
+             unsigned j, int sign)
+{
+   unsigned mask = BITFIELD_MASK(n), sw1 = 0, sw2 = n == 4 ? 4 : n == 3 ? 15 : 8;
+   nir_scalar a[4], b[4];
+   struct f16o oa, ob;
+   bool ident = true;
+
+   for (unsigned i = 0; i < n; i++) {
+      a[i] = x[i];
+      b[i] = y[i];
+   }
+   if (!f16_operand2(g, a, NULL, &oa, b, NULL, &ob, mask))
+      return false;
+   /* the terms negated: the product's sign on src1 */
+   if (sign < 0)
+      oa.neg = !oa.neg;
+   /* dot(a, -b) = dot(-a, b): src2 takes no negation */
+   if (ob.neg) {
+      ob.neg = false;
+      oa.neg = !oa.neg;
+   }
+   for (unsigned i = 0; i < n; i++)
+      ident &= ob.sw[i] == i;
+   /* the terms in another order -- a sum -- so that src2's lanes
+    * are one of the table's swizzles (yzw1 for pa2.wzy as well as xyz1):
+    * no move first */
+   if (!ident && ob.reg.bank != USSE_SA) {
+      static const uint8_t perm3[6][3] = { { 0, 1, 2 }, { 0, 2, 1 }, { 1, 0, 2 },
+                                           { 1, 2, 0 }, { 2, 0, 1 }, { 2, 1, 0 } };
+      static const uint8_t perm2[2][3] = { { 0, 1, 2 }, { 1, 0, 2 } };
+
+      for (unsigned q = 0; q < (n == 3 ? 6u : n == 2 ? 2u : 0u) && !ident; q++) {
+         const uint8_t *pm = n == 3 ? perm3[q] : perm2[q];
+         uint8_t bs[4] = { 0, 0, 0, 0 };
+
+         for (unsigned i = 0; i < n; i++)
+            bs[i] = ob.sw[pm[i]];
+         /* xyz1 (15), or a table row whose first n lanes these are */
+         if (n == 3 && bs[0] == 0 && bs[1] == 1 && bs[2] == 2) {
+            sw2 = 15;
+            ident = true;
+         }
+         for (unsigned k = 0; k < ARRAY_SIZE(f16_sw2) && !ident; k++) {
+            bool ok = true;
+
+            for (unsigned i = 0; i < n && ok; i++)
+               ok = f16_sw2[k][i] == bs[i];
+            /* (the lanes past the terms read factors' lanes: no stale
+             * NaN times src1's 0) */
+            for (unsigned i = n; i < 4 && ok; i++) {
+               bool f = false;
+
+               for (unsigned m = 0; m < n; m++)
+                  f |= f16_sw2[k][i] == bs[m];
+               ok = f;
+            }
+            if (ok) {
+               sw2 = k;
+               ident = true;
+            }
+         }
+         if (ident) {
+            uint8_t as[4];
+
+            for (unsigned i = 0; i < n; i++)
+               as[i] = oa.sw[pm[i]];
+            for (unsigned i = 0; i < n; i++) {
+               oa.sw[i] = as[i];
+               ob.sw[i] = bs[i];
+            }
+         }
+      }
+   }
+   if (!ident || ob.reg.bank == USSE_SA) {
+      unsigned t = f16_temp(g);
+
+      if (!f16_move(g, &ob, mask, t))
+         return false;
+      ob.reg = f16_reg(g, t);
+      memcpy(ob.sw, f16_xyzw, 4);
+   }
+   for (unsigned i = 0; i < 4; i++)
+      sw1 |= (i < n ? oa.sw[i] : F16_SEL_0) << (3 * i);
+   oa.reg.neg = oa.neg;
+   emit(g->c, usse_hop_ex(USSE_NMAD_DP, f16_reg(g, pair), 1u << j, oa.reg, sw1, ob.reg, sw2));
+   return !g->failed;
 }
 
 static bool
@@ -5655,6 +5912,58 @@ f16_into(struct f16g *g, const nir_scalar *s, const uint8_t *csel, unsigned mask
             group |= 1u << j;
       todo &= ~group;
 
+      /* (v2) the group's dot products, each one dp.f16 */
+      if (g->v2 && (key == nir_op_fadd || key == nir_op_ffma)) {
+         u_foreach_bit(j, group) {
+            nir_scalar x[4], y[4];
+            int sign;
+            unsigned n = f16_dot(g, l[j].s, x, y, &sign);
+
+            if (!n)
+               continue;
+            if (!f16_dot_emit(g, x, y, n, pair, j, sign))
+               return false;
+            f16_remember(g, l[j].s, pair, j);
+            group &= ~(1u << j);
+         }
+         if (!group)
+            continue;
+      }
+      /* (v2) a group whose operands lie in different registers:
+       * gathered by moves into a pair each (two moves to save one
+       * instruction) -- the lanes split by where their operands are, the
+       * rest left for the next round */
+      if (g->v2 && util_bitcount(group) > 1 && !csel &&
+          (key == nir_op_fmul || key == nir_op_fadd || key == nir_op_fsub ||
+           key == nir_op_fmin || key == nir_op_fmax)) {
+         nir_scalar a[4], b[4];
+         struct f16o oa, ob;
+
+         u_foreach_bit(j, group) {
+            a[j] = nir_scalar_chase_alu_src(l[j].s, 0);
+            b[j] = nir_scalar_chase_alu_src(l[j].s, 1);
+         }
+         if (!f16_operand_x(g, a, NULL, group, &oa, false) ||
+             !f16_operand_x(g, b, NULL, group, &ob, false)) {
+            unsigned j0 = ffs(group) - 1, sub = 1u << j0;
+            struct f16o a0, b0, aj, bj;
+
+            if (f16_operand_x(g, a, NULL, sub, &a0, false) &&
+                f16_operand_x(g, b, NULL, sub, &b0, false)) {
+               u_foreach_bit(j, group & ~sub) {
+                  if (f16_operand_x(g, a, NULL, 1u << j, &aj, false) &&
+                      f16_operand_x(g, b, NULL, 1u << j, &bj, false) &&
+                      aj.reg.bank == a0.reg.bank && aj.reg.num == a0.reg.num &&
+                      aj.neg == a0.neg && bj.reg.bank == b0.reg.bank &&
+                      bj.reg.num == b0.reg.num && bj.neg == b0.neg)
+                     sub |= 1u << j;
+               }
+               todo |= group & ~sub;
+               group = sub;
+            }
+         }
+      }
+
       if (key == nir_op_fmul || key == nir_op_fadd || key == nir_op_fsub ||
           key == nir_op_fmin || key == nir_op_fmax || key == nir_op_ffma) {
          nir_scalar a[4], b[4], d[4];
@@ -5713,23 +6022,36 @@ f16_into(struct f16g *g, const nir_scalar *s, const uint8_t *csel, unsigned mask
          if (!promoted && (key == nir_op_fadd || key == nir_op_ffma)) {
             bool done = false;
 
-            if (key == nir_op_ffma && !f16_mad(g, a, b, d, group, pair, spare | todo, &done))
+            if (key == nir_op_ffma && !f16_mad(g, a, b, d, group, pair, spare | todo, &done, false))
                return false;
             for (unsigned q = 0; q < 2 && !done && key == nir_op_fadd; q++) {
                nir_scalar x[4], y[4], dd[4];
                bool all = true;
+               int neg = -1;
 
                u_foreach_bit(j, group) {
                   struct f16leaf m = f16_leaf(g, q ? b[j] : a[j]);
+                  int ng = 0;
 
-                  all &= m.kind == F16K_ALU && m.op == nir_op_fmul;
+                  /* (v2) a negated product too: its sign on the
+                   * VMAD2's src1 (NIR's 1 - d * d) */
+                  if (g->v2 && m.kind == F16K_ALU && m.op == nir_op_fneg) {
+                     struct f16leaf in = f16_leaf(g, nir_scalar_chase_alu_src(m.s, 0));
+
+                     if (in.kind == F16K_ALU && in.op == nir_op_fmul) {
+                        m = in;
+                        ng = 1;
+                     }
+                  }
+                  all &= m.kind == F16K_ALU && m.op == nir_op_fmul && (neg < 0 || neg == ng);
                   if (all) {
+                     neg = ng;
                      x[j] = nir_scalar_chase_alu_src(m.s, 0);
                      y[j] = nir_scalar_chase_alu_src(m.s, 1);
                      dd[j] = q ? a[j] : b[j];
                   }
                }
-               if (all && !f16_mad(g, x, y, dd, group, pair, spare | todo, &done))
+               if (all && !f16_mad(g, x, y, dd, group, pair, spare | todo, &done, neg == 1))
                   return false;
             }
             if (done) {
@@ -5922,16 +6244,54 @@ f16_late_ok(struct f16g *g, const struct f16leaf *l, unsigned mask)
        op != nir_op_fmax)
       return false;
    if (op == nir_op_fadd)
+      u_foreach_bit(i, mask) {
+         nir_scalar x[4], y[4];
+         int sign;
+
+         if (f16_dot(g, l[i].s, x, y, &sign))
+            return false;
+      }
+   /* (lanes whose leaf operands lie in different registers: f16_into
+    * splits them rather than gathering them by moves) */
+   if (util_bitcount(mask) > 1) {
+      nir_scalar a[4], b[4];
+      struct f16o oa, ob;
+      bool la = true, lb = true;
+
+      u_foreach_bit(j, mask) {
+         a[j] = nir_scalar_chase_alu_src(l[j].s, 0);
+         b[j] = nir_scalar_chase_alu_src(l[j].s, 1);
+         la &= !f16_need1(g, a[j], 0);
+         lb &= !f16_need1(g, b[j], 0);
+      }
+      if (la && lb && (!f16_operand_x(g, a, NULL, mask, &oa, false) ||
+                       !f16_operand_x(g, b, NULL, mask, &ob, false)))
+         return false;
+   }
+   if (op == nir_op_fadd)
       for (unsigned p = 0; p < 2; p++) {
-         bool mad = true;
+         bool mad = true, half = (mask & 3) == mask || (mask & 0xc) == mask;
 
          u_foreach_bit(i, mask) {
             nir_scalar x = nir_scalar_chase_movs(nir_scalar_chase_alu_src(l[i].s, p));
+            nir_scalar dd = nir_scalar_chase_alu_src(l[i].s, !p);
             struct f16leaf t = f16_leaf(g, x);
+            unsigned leaves;
 
-            mad &= t.kind == F16K_ALU && t.op == nir_op_fmul &&
-                   !f16_need1(g, nir_scalar_chase_alu_src(x, 0), 0) &&
-                   !f16_need1(g, nir_scalar_chase_alu_src(x, 1), 0);
+            /* (a negated product too: f16_mad takes its sign) */
+            if (t.kind == F16K_ALU && t.op == nir_op_fneg) {
+               x = nir_scalar_chase_movs(nir_scalar_chase_alu_src(x, 0));
+               t = f16_leaf(g, x);
+            }
+            if (!(t.kind == F16K_ALU && t.op == nir_op_fmul)) {
+               mad = false;
+               continue;
+            }
+            leaves = !f16_need1(g, nir_scalar_chase_alu_src(x, 0), 0) +
+                     !f16_need1(g, nir_scalar_chase_alu_src(x, 1), 0);
+            /* both factors leaves; or one, with a leaf addend, in one half
+             * (f16_mad works the other out into the pair) */
+            mad &= leaves == 2 || (leaves == 1 && half && !f16_need1(g, dd, 0));
          }
          if (mad)
             return false;
@@ -6924,10 +7284,24 @@ f16_share(struct f16g *g, nir_tex_instr *const *lookups, unsigned nlookups, unsi
          }
       v[n++] = cand[0];
       /* (its operation's first: one instruction for them; then any other,
-       * the pair's lanes otherwise empty) */
-      for (unsigned pass = 0; pass < 2; pass++)
+       * the pair's lanes otherwise empty.  Of its operation, those
+       * reading a value cand[0] reads first: a vector's components --
+       * refract's normal, normalised -- together in one pair, not spread
+       * over pairs that each later reader gathers by moves) */
+      for (unsigned pass = 0; pass < 3; pass++)
       for (unsigned i = 1; i < ncand && n < 4; i++) {
-         bool ok = (nir_scalar_alu_op(cand[i]) == nir_scalar_alu_op(cand[0])) == !pass;
+         bool same = nir_scalar_alu_op(cand[i]) == nir_scalar_alu_op(cand[0]);
+         bool shares = false, ok;
+
+         for (unsigned a = 0; same && a < nir_op_infos[nir_scalar_alu_op(cand[i])].num_inputs; a++)
+            for (unsigned b = 0; b < nir_op_infos[nir_scalar_alu_op(cand[0])].num_inputs; b++)
+               shares |= nir_scalar_chase_alu_src(cand[i], a).def ==
+                         nir_scalar_chase_alu_src(cand[0], b).def;
+         ok = pass == 0 ? same && shares : pass == 1 ? same && !shares : !same;
+         /* (a round that found related values is not filled with others:
+          * those form their own) */
+         if (pass > 0 && n > 1)
+            ok = false;
 
          for (unsigned j = 0; j < n && ok; j++) {
             unsigned b1 = 4096, b2 = 4096;
