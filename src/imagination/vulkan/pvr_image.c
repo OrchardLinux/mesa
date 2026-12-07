@@ -129,10 +129,16 @@ static void pvr_image_plane_init_physical_extent(
                pCreateInfo->pNext,
                IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
          if (explicit_mod) {
-            const uint32_t bpp =
-              vk_format_get_blocksize(image->vk.format);
+            /* the plane's own texels (NV12: R8, then R8G8 at half width) */
+            const uint32_t bpp = vk_format_get_blocksize(
+               vk_format_get_plane_format(image->vk.format, i));
             plane->physical_extent.width =
               explicit_mod->pPlaneLayouts[i].rowPitch / bpp;
+            if (ycbcr_info) {
+               plane->physical_extent.height /=
+                  ycbcr_info->planes[i].denominator_scales[1];
+               return;
+            }
          }
       }
    }
@@ -349,11 +355,21 @@ static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
             *modifier = DRM_FORMAT_MOD_LINEAR;
 
    if (explicit_mod) {
-      const uint32_t bpp = vk_format_get_blocksize(pCreateInfo->format);
+      const uint32_t plane_count = vk_format_get_plane_count(pCreateInfo->format);
 
       if (explicit_mod->drmFormatModifier != DRM_FORMAT_MOD_LINEAR ||
-          explicit_mod->drmFormatModifierPlaneCount != 1)
+          explicit_mod->drmFormatModifierPlaneCount != plane_count)
          return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+      /* every plane's rows must suit its texel size (NV12: R8, R8G8) */
+      for (uint32_t p = 1; p < plane_count; p++) {
+         const uint32_t pbpp = vk_format_get_blocksize(
+            vk_format_get_plane_format(pCreateInfo->format, p));
+         if (explicit_mod->pPlaneLayouts[p].rowPitch % (pbpp * pbe_stride_align) != 0 ||
+             explicit_mod->pPlaneLayouts[p].offset < explicit_mod->pPlaneLayouts[0].offset)
+            return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+      }
+      const uint32_t bpp = vk_format_get_blocksize(
+         vk_format_get_plane_format(pCreateInfo->format, 0));
       *modifier = explicit_mod->drmFormatModifier;
 
       /* A plane that starts inside the memory, such as a client's buffer
@@ -447,6 +463,25 @@ VkResult pvr_image_init(struct pvr_device *device,
       pbe_stride_align = MAX2(pbe_stride_align, 64 / vk_format_get_blocksize(image->vk.format));
    pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
    pvr_image_setup_mip_levels(image);
+   /*
+    * Imported multi-planar images (NV12 video frames): the planes sit where the
+    * exporter put them, relative to plane 0 (bound at import_offset).
+    */
+   if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+       image->plane_count > 1) {
+      const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_mod =
+         vk_find_struct_const(pCreateInfo->pNext,
+                              IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
+      if (explicit_mod) {
+         VkDeviceSize end = 0;
+         for (uint8_t p = 0; p < image->plane_count; p++) {
+            image->planes[p].offset = explicit_mod->pPlaneLayouts[p].offset -
+                                      explicit_mod->pPlaneLayouts[0].offset;
+            end = MAX2(end, image->planes[p].offset + image->planes[p].size);
+         }
+         image->total_size = end;
+      }
+   }
    /* G5P: the A9's colour layouts (pvr_g5p_image.c) */
    if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p))
       pvr_g5p_image_layout(image, pbe_stride_align);

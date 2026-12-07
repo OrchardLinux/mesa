@@ -620,7 +620,7 @@ static void pvr_get_drm_format_modifier_properties_list(
 
       vk_outarray_append_typed(VkDrmFormatModifierPropertiesEXT, &out, mp) {
          mp->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
-         mp->drmFormatModifierPlaneCount = 1;
+         mp->drmFormatModifierPlaneCount = vk_format_get_plane_count(vk_format);
          mp->drmFormatModifierTilingFeatures =
             vk_format_features2_to_features(linear_features);
       }
@@ -635,7 +635,7 @@ static void pvr_get_drm_format_modifier_properties_list(
 
       vk_outarray_append_typed(VkDrmFormatModifierProperties2EXT, &out, mp) {
          mp->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
-         mp->drmFormatModifierPlaneCount = 1;
+         mp->drmFormatModifierPlaneCount = vk_format_get_plane_count(vk_format);
          mp->drmFormatModifierTilingFeatures = linear_features;
       }
       break;
