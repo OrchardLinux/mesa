@@ -132,6 +132,7 @@ struct wsi_wl_output_watch {
    struct wl_display *display;
    struct wl_registry *registry;
    struct wl_list outputs;
+   int32_t logged_transform; /* last single-output transform logged */
 };
 
 /* Vulkan VkSurfaceTransformFlagBitsKHR defines clockwise rotations, while
@@ -1773,6 +1774,10 @@ wsi_wl_get_output_watch(struct wsi_wayland *wsi, struct wl_display *wl_display)
          watch->display = NULL;
       }
    }
+   watch->logged_transform = -2;
+   mesa_logi("wsi/wayland: output watch on %s: %s, %d output(s)", addr.sun_path,
+             watch->display ? "connected" : "connection failed",
+             watch->display ? wl_list_length(&watch->outputs) : 0);
    wl_list_insert(&wsi->output_watches, &watch->link);
 
 out:
@@ -1820,6 +1825,11 @@ wsi_wl_output_watch_single_transform(struct wsi_wl_output_watch *watch)
       struct wsi_wl_output *output =
          wl_container_of(watch->outputs.next, output, link);
       transform = output->transform;
+   }
+   if (transform != watch->logged_transform) {
+      mesa_logi("wsi/wayland: %d output(s), single-output transform %d",
+                wl_list_length(&watch->outputs), transform);
+      watch->logged_transform = transform;
    }
 
 out:

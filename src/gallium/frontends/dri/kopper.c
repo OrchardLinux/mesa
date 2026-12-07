@@ -204,9 +204,21 @@ static void
 kopper_latch_rotation(struct dri_drawable *drawable, struct pipe_resource *ptex)
 {
    unsigned rotation = 0;
-   if (kopper_can_prerotate(drawable)) {
-      int mode = kopper_prerotate_mode();
+   const bool can = kopper_can_prerotate(drawable);
+   const int mode = kopper_prerotate_mode();
+   if (can)
       rotation = mode ? mode : zink_kopper_query_rotation(drawable->screen->base.screen, ptex);
+   /* one line per decision change, for MESA_LOG_LEVEL=info */
+   if (!drawable->prerotate_logged || rotation != drawable->pending_rotation) {
+      mesa_logi("kopper: GL pre-rotation %u -> %u degrees (%s; window %d, wayland %d, image loader %d, "
+                "samples %u, back %d)", drawable->pending_rotation * 90, rotation * 90,
+                !can ? (mode == 4 ? "MESA_GL_PREROTATE=0" : "not eligible") :
+                mode ? "forced" : "from the surface's current transform",
+                drawable->is_window,
+                drawable->info.bos.sType == VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+                !!drawable->screen->loader.image, drawable->stvis.samples,
+                !!(drawable->stvis.buffer_mask & ST_ATTACHMENT_BACK_LEFT_MASK));
+      drawable->prerotate_logged = true;
    }
    drawable->pending_rotation = rotation;
 }
