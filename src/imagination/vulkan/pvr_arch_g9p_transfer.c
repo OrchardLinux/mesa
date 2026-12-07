@@ -33,6 +33,7 @@
 #include "util/bitset.h"
 
 #include "util/format/u_format.h"
+#include "util/u_atomic.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "util/os_time.h"
@@ -177,6 +178,169 @@ row_offset(const struct surface *s, unsigned y)
    return (size_t)y * s->stride * s->bpp;
 }
 
+/*
+ * Block access to the GPU's memory. The CPU maps it write-combined, i.e.
+ * uncached: every load is a bus transaction of its own, so texel-sized loads
+ * scattered over a twiddled surface crawl (a 1024x1024 four-sample resolve
+ * took about 300 ms). The bytes a block of texels spans are copied out with
+ * one memcpy instead, which streams them in wide sequential loads, and the
+ * texels are gathered from that cached copy; writes go out the same way.
+ */
+#define G9P_BLOCK_BYTES 16384
+
+/*
+ * The side of the aligned squares of texels that a twiddled surface keeps
+ * contiguous (their x and y bits are the index's lowest ones while both
+ * dimensions have bits): a power of two no larger than either padded
+ * dimension, and at most G9P_BLOCK_BYTES of texel_bytes each.
+ */
+static unsigned
+twiddled_block_side(const struct surface *s, unsigned texel_bytes)
+{
+   unsigned side = MIN2(util_next_power_of_two(MAX2(s->width, 1)),
+                        util_next_power_of_two(MAX2(s->height, 1)));
+
+   while (side > 1 && (size_t)side * side * texel_bytes > G9P_BLOCK_BYTES)
+      side /= 2;
+   return side;
+}
+
+/* The offsets of the columns x0 + i * step, i < n */
+static void
+column_offsets(const struct surface *s, unsigned x0, unsigned step, unsigned n, size_t *out)
+{
+   for (unsigned i = 0; i < n; i++)
+      out[i] = column_offset(s, x0 + i * step);
+}
+
+/* The offsets of the rows y0 + i * step, i < n */
+static void
+row_offsets(const struct surface *s, unsigned y0, unsigned step, unsigned n, size_t *out)
+{
+   for (unsigned i = 0; i < n; i++)
+      out[i] = row_offset(s, y0 + i * step);
+}
+
+static inline void
+copy_texel(uint8_t *restrict to, const uint8_t *restrict from, unsigned bytes)
+{
+   switch (bytes) {
+   case 1:
+      *to = *from;
+      break;
+   case 2:
+      memcpy(to, from, 2);
+      break;
+   case 4:
+      memcpy(to, from, 4);
+      break;
+   case 8:
+      memcpy(to, from, 8);
+      break;
+   case 16:
+      memcpy(to, from, 16);
+      break;
+   default:
+      memcpy(to, from, bytes);
+      break;
+   }
+}
+
+/*
+ * The texels [x0, x1) x [y0, y1) of a mapping (rows[] and cols[] are the
+ * offsets of its rows and columns) into out, row after row, bpp bytes each:
+ * a linear surface a row at a time; a twiddled one through scratch
+ * (G9P_BLOCK_BYTES) when the bytes the block spans fit it, as a block within
+ * an aligned twiddled_block_side() square does, else a texel at a time.
+ */
+static void
+read_block(const struct surface *s, const size_t *rows, const size_t *cols, unsigned x0,
+           unsigned x1, unsigned y0, unsigned y1, unsigned bpp, uint8_t *scratch, uint8_t *out)
+{
+   const size_t lo = rows[y0] + cols[x0];
+   const size_t span = rows[y1 - 1] + cols[x1 - 1] + bpp - lo;
+   const size_t row_bytes = (size_t)(x1 - x0) * bpp;
+
+   if (!s->twiddled) {
+      for (unsigned y = y0; y < y1; y++, out += row_bytes)
+         memcpy(out, s->base + rows[y] + cols[x0], row_bytes);
+   } else if (span <= G9P_BLOCK_BYTES) {
+      memcpy(scratch, s->base + lo, span);
+      for (unsigned y = y0; y < y1; y++, out += row_bytes) {
+         const size_t row = rows[y] - lo;
+
+         for (unsigned x = x0; x < x1; x++)
+            copy_texel(out + (size_t)(x - x0) * bpp, scratch + (row + cols[x]), bpp);
+      }
+   } else {
+      for (unsigned y = y0; y < y1; y++, out += row_bytes)
+         for (unsigned x = x0; x < x1; x++)
+            copy_texel(out + (size_t)(x - x0) * bpp, s->base + rows[y] + cols[x], bpp);
+   }
+}
+
+/*
+ * read_block() the other way: in (row after row) into the texels
+ * [x0, x1) x [y0, y1) of a mapping, a linear surface a row at a time. A
+ * twiddled block that is all the bytes it spans is scattered in scratch and
+ * written in one piece; the other texels between a block's first and last
+ * must not be written, so a partial block goes a texel at a time.
+ */
+static void
+write_block(const struct surface *s, const size_t *rows, const size_t *cols, unsigned x0,
+            unsigned x1, unsigned y0, unsigned y1, unsigned bpp, uint8_t *scratch,
+            const uint8_t *in)
+{
+   const size_t lo = rows[y0] + cols[x0];
+   const size_t span = rows[y1 - 1] + cols[x1 - 1] + bpp - lo;
+   const size_t row_bytes = (size_t)(x1 - x0) * bpp;
+
+   if (!s->twiddled) {
+      for (unsigned y = y0; y < y1; y++, in += row_bytes)
+         memcpy(s->base + rows[y] + cols[x0], in, row_bytes);
+   } else if (span == row_bytes * (y1 - y0) && span <= G9P_BLOCK_BYTES) {
+      for (unsigned y = y0; y < y1; y++, in += row_bytes) {
+         const size_t row = rows[y] - lo;
+
+         for (unsigned x = x0; x < x1; x++)
+            copy_texel(scratch + (row + cols[x]), in + (size_t)(x - x0) * bpp, bpp);
+      }
+      memcpy(s->base + lo, scratch, span);
+   } else {
+      for (unsigned y = y0; y < y1; y++, in += row_bytes)
+         for (unsigned x = x0; x < x1; x++)
+            copy_texel(s->base + rows[y] + cols[x], in + (size_t)(x - x0) * bpp, bpp);
+   }
+}
+
+/* The end of the block of side texels (aligned in the surface) that holds start + i, relative to start, at most n */
+static unsigned
+block_end(unsigned start, unsigned i, unsigned side, unsigned n)
+{
+   return MIN2(n, (start + i) / side * side + side - start);
+}
+
+/*
+ * D32_SFLOAT_S8_UINT is two planes in one allocation, as the ZLS has it
+ * (g9p_ds_stencil_offset()): D32 first, S8 after it. A surface's view of one
+ * plane, unchanged for a surface that holds only that aspect.
+ */
+static struct surface
+ds_plane(const struct surface *s, bool depth)
+{
+   struct surface p = *s;
+
+   if (s->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
+      p.bpp = depth ? 4 : 1;
+      if (!depth && s->stencil_offset)
+         p.base += s->stencil_offset;
+      else if (!depth)
+         p.base += (size_t)(s->twiddled ? util_next_power_of_two(s->width) : s->stride) *
+                   (s->twiddled ? util_next_power_of_two(s->height) : s->height) * 4;
+   }
+   return p;
+}
+
 static void
 fill(const struct pvr_transfer_cmd *cmd, const struct surface *dst)
 {
@@ -184,6 +348,49 @@ fill(const struct pvr_transfer_cmd *cmd, const struct surface *dst)
                              { cmd->scissor.extent.width * dst->sx, cmd->scissor.extent.height * dst->sy } };
    const VkRect2D *r = &scaled;
    uint8_t packed[16] = { 0 };
+
+   /*
+    * Depth/stencil: the formats have no RGBA pack function (a NULL call, which
+    * crashed Chromium's GPU process on ANGLE's depth clears). The value is
+    * clear_color[0].f for depth and clear_color[1].ui for stencil; with
+    * DSMERGE only the aspect PICKD names is written. D32F_S8 is two planes
+    * (ds_plane()); packed formats keep the other aspect, the zs pack
+    * functions merge into the texel.
+    */
+   if (util_format_is_depth_or_stencil(dst->format)) {
+      const bool merge = cmd->flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE;
+      const bool do_depth = util_format_has_depth(util_format_description(dst->format)) &&
+                            (!merge || (cmd->flags & PVR_TRANSFER_CMD_FLAGS_PICKD));
+      const bool do_stencil = util_format_has_stencil(util_format_description(dst->format)) &&
+                              (!merge || !(cmd->flags & PVR_TRANSFER_CMD_FLAGS_PICKD));
+      const float z = CLAMP(cmd->clear_color[0].f, 0.0f, 1.0f);
+      const uint8_t s = cmd->clear_color[1].ui;
+
+      for (unsigned aspect = 0; aspect < 2; aspect++) {
+         const bool depth = aspect == 0;
+         struct surface p = *dst;
+
+         if (depth ? !do_depth : !do_stencil)
+            continue;
+         if (dst->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
+            p = ds_plane(dst, depth);
+            p.format = depth ? PIPE_FORMAT_Z32_FLOAT : PIPE_FORMAT_S8_UINT;
+         }
+         for (unsigned y = 0; y < r->extent.height; y++) {
+            uint8_t *row = p.base + row_offset(&p, r->offset.y + y);
+
+            for (unsigned x = 0; x < r->extent.width; x++) {
+               uint8_t *t = row + column_offset(&p, r->offset.x + x);
+
+               if (depth)
+                  util_format_pack_z_float(p.format, t, &z, 1);
+               else
+                  util_format_pack_s_8uint(p.format, t, &s, 1);
+            }
+         }
+      }
+      return;
+   }
 
    if (util_format_is_pure_integer(dst->format))
       util_format_pack_rgba(dst->format, packed, (const uint32_t[4]){ cmd->clear_color[0].ui,
@@ -212,26 +419,6 @@ fill(const struct pvr_transfer_cmd *cmd, const struct surface *dst)
    free(cols);
 }
 
-/*
- * D32_SFLOAT_S8_UINT is two planes in one allocation, as the ZLS has it
- * (g9p_ds_stencil_offset()): D32 first, S8 after it. A surface's view of one
- * plane, unchanged for a surface that holds only that aspect.
- */
-static struct surface
-ds_plane(const struct surface *s, bool depth)
-{
-   struct surface p = *s;
-
-   if (s->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
-      p.bpp = depth ? 4 : 1;
-      if (!depth && s->stencil_offset)
-         p.base += s->stencil_offset;
-      else if (!depth)
-         p.base += (size_t)(s->twiddled ? util_next_power_of_two(s->width) : s->stride) *
-                   (s->twiddled ? util_next_power_of_two(s->height) : s->height) * 4;
-   }
-   return p;
-}
 
 /* One aspect: the format pack functions have no depth/stencil conversions */
 static void copy_samples(const struct pvr_rect_mapping *m, const struct surface *src, const struct surface *dst);
@@ -259,6 +446,56 @@ copy_ds_aspect(const struct pvr_rect_mapping *m, const struct surface *src,
          memcpy(d + column_offset(&dp, m->dst_rect.offset.x + x),
                 s + column_offset(&sp, m->src_rect.offset.x + x), dp.bpp);
    }
+}
+
+/*
+ * copy() of a format into itself, unscaled and unflipped, from or to a
+ * twiddled surface: a block at a time, the blocks aligned to the source's
+ * contiguous squares when it is twiddled (reading the mapping is the slow
+ * part), else to the destination's. Chromium reads its frame back from a
+ * twiddled image every frame (vkCmdCopyImageToBuffer), a texel-sized
+ * uncached load per texel before. False when out of memory.
+ */
+static bool
+copy_blocks(const struct pvr_rect_mapping *m, const struct surface *src, const struct surface *dst)
+{
+   const unsigned w = m->dst_rect.extent.width, h = m->dst_rect.extent.height, bpp = dst->bpp;
+   const struct surface *t = src->twiddled ? src : dst;
+   const VkOffset2D origin = src->twiddled ? m->src_rect.offset : m->dst_rect.offset;
+   const unsigned side = twiddled_block_side(t, bpp);
+
+   if (!w || !h)
+      return true;
+
+   size_t *tables = malloc(sizeof(size_t) * 2 * (w + h));
+   /* the source span, the block, the destination's scatter */
+   uint8_t *bytes = malloc(3 * G9P_BLOCK_BYTES);
+
+   if (!tables || !bytes) {
+      free(bytes);
+      free(tables);
+      return false;
+   }
+
+   size_t *scols = tables, *dcols = tables + w, *srows = tables + 2 * w, *drows = srows + h;
+   uint8_t *block = bytes + G9P_BLOCK_BYTES, *wscratch = block + G9P_BLOCK_BYTES;
+
+   column_offsets(src, m->src_rect.offset.x, 1, w, scols);
+   row_offsets(src, m->src_rect.offset.y, 1, h, srows);
+   column_offsets(dst, m->dst_rect.offset.x, 1, w, dcols);
+   row_offsets(dst, m->dst_rect.offset.y, 1, h, drows);
+
+   for (unsigned y0 = 0, y1; y0 < h; y0 = y1) {
+      y1 = block_end(origin.y, y0, side, h);
+      for (unsigned x0 = 0, x1; x0 < w; x0 = x1) {
+         x1 = block_end(origin.x, x0, side, w);
+         read_block(src, srows, scols, x0, x1, y0, y1, bpp, bytes, block);
+         write_block(dst, drows, dcols, x0, x1, y0, y1, bpp, wscratch, block);
+      }
+   }
+   free(bytes);
+   free(tables);
+   return true;
 }
 
 static void
@@ -321,6 +558,10 @@ copy(const struct pvr_rect_mapping *m, const struct surface *src, const struct s
          }
       }
    }
+
+   if (same && sw == dw && sh == dh && !m->flip_x && !m->flip_y &&
+       (src->twiddled || dst->twiddled) && copy_blocks(m, src, dst))
+      return;
 
    /* each destination column's source and destination offsets */
    size_t *cols = malloc(2 * dw * sizeof(*cols));
@@ -561,6 +802,264 @@ ms_rect(const VkRect2D *r, const struct surface *s)
 }
 
 /*
+ * The average of four RGBA8/BGRA8 unorm samples (or RGBX8/BGRX8) as resolve() computes it, a
+ * byte at a time: resolve() unpacks with ubyte_to_float(), sums the samples in double, divides
+ * by 4 and packs with float_to_ubyte(). The integer (a + b + c + d + 2) >> 2 differs from that
+ * in the last bit for some channels (where the mean lands near a half), so the same operations
+ * are kept: q[] is the unpacked byte (from the format's own unpack), a double sum (exact for
+ * four floats, so in any order) / 4, and float_to_ubyte() inline. Its multiply-add
+ * (f * 255/256 + 32768) rounds differently fused or not, as the compiler chose for the format
+ * table (clang fuses it on aarch64), so unorm8_check() compares both with util_format on a set
+ * of samples once per format and uses the one that matches, or none.
+ */
+union g9p_fi {
+   float f;
+   uint32_t i;
+};
+
+static ALWAYS_INLINE uint8_t
+unorm8_pack(float f, bool fused)
+{
+   if (!(f > 0.0f))
+      return 0;
+   if (f >= 1.0f)
+      return 255;
+
+   union g9p_fi t;
+
+   if (fused) {
+      t.f = fmaf(f, 255.0f / 256.0f, 32768.0f);
+   } else {
+      const float scaled = f * (255.0f / 256.0f);
+
+      t.f = scaled + 32768.0f;
+   }
+   return (uint8_t)t.i;
+}
+
+/* A pixel's four samples (16 bytes, sample after sample) into one; X formats write 0 in byte 3 */
+static ALWAYS_INLINE void
+unorm8_resolve(const uint8_t *samples, uint8_t *out, const float *q, bool x, bool fused)
+{
+   for (unsigned c = 0; c < 4; c++) {
+      double sum = 0;
+
+      for (unsigned s = 0; s < 4; s++)
+         sum += q[samples[4 * s + c]];
+      out[c] = unorm8_pack((float)(sum / 4), fused);
+   }
+   if (x)
+      out[3] = 0;
+}
+
+enum unorm8_mode {
+   UNORM8_UNKNOWN,
+   UNORM8_FUSED,
+   UNORM8_SPLIT,
+   UNORM8_NONE,
+};
+
+/* unorm8_resolve() against resolve()'s arithmetic through util_format, on pseudo-random samples */
+static enum unorm8_mode
+unorm8_check(enum pipe_format format, const float *q, bool x)
+{
+   enum { N = 1024 };
+   uint8_t *samples = malloc(16 * N + 3 * 4 * N);
+   float *texels = malloc(sizeof(float) * 4 * 5 * N);
+   enum unorm8_mode mode = UNORM8_NONE;
+
+   if (samples && texels) {
+      uint8_t *want = samples + 16 * N, *fused = want + 4 * N, *split = fused + 4 * N;
+      float *sums = texels + 16 * N;
+      uint32_t r = 0x12345678;
+
+      for (unsigned i = 0; i < 16 * N; i++) {
+         r = r * 1664525u + 1013904223u;
+         samples[i] = r >> 24;
+      }
+      util_format_unpack_rgba(format, texels, samples, 4 * N);
+      for (unsigned p = 0; p < N; p++) {
+         for (unsigned c = 0; c < 4; c++) {
+            double sum = 0;
+
+            for (unsigned s = 0; s < 4; s++)
+               sum += texels[16 * p + 4 * s + c];
+            sums[4 * p + c] = sum / 4;
+         }
+         unorm8_resolve(samples + 16 * p, fused + 4 * p, q, x, true);
+         unorm8_resolve(samples + 16 * p, split + 4 * p, q, x, false);
+      }
+      util_format_pack_rgba(format, want, sums, N);
+      if (!memcmp(want, fused, 4 * N))
+         mode = UNORM8_FUSED;
+      else if (!memcmp(want, split, 4 * N))
+         mode = UNORM8_SPLIT;
+   }
+   free(texels);
+   free(samples);
+   return mode;
+}
+
+/*
+ * The mode of a resolve from format into dst_format, UNORM8_NONE unless they are the same
+ * 8-bit unorm RGBA/BGRA/RGBX/BGRX format whose float arithmetic unorm8_resolve() reproduces;
+ * q[] gets the unpacked bytes.
+ */
+static enum unorm8_mode
+unorm8_mode(enum pipe_format format, enum pipe_format dst_format, float *q, bool *x)
+{
+   static int modes[4];
+   unsigned i;
+
+   if (format != dst_format)
+      return UNORM8_NONE;
+   switch (format) {
+   case PIPE_FORMAT_R8G8B8A8_UNORM:
+      i = 0;
+      break;
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
+      i = 1;
+      break;
+   case PIPE_FORMAT_R8G8B8X8_UNORM:
+      i = 2;
+      break;
+   case PIPE_FORMAT_B8G8R8X8_UNORM:
+      i = 3;
+      break;
+   default:
+      return UNORM8_NONE;
+   }
+   *x = i >= 2;
+   for (unsigned b = 0; b < 256; b++) {
+      const uint8_t texel[4] = { b, b, b, b };
+      float rgba[4];
+
+      util_format_unpack_rgba(format, rgba, texel, 1);
+      q[b] = rgba[0];
+   }
+
+   int mode = p_atomic_read(&modes[i]);
+
+   if (mode == UNORM8_UNKNOWN) {
+      mode = unorm8_check(format, q, *x);
+      p_atomic_set(&modes[i], mode);
+   }
+   return mode;
+}
+
+/*
+ * resolve() of a twiddled four-sample surface, unscaled, a block at a time
+ * (other sample counts take resolve()'s loop).
+ * A pixel's samples are four consecutive texels there: x and y bit 0 are the
+ * index's lowest bits (y first), so sample s, at (2x + (s >> 1), 2y + (s & 1)),
+ * is the pixel's first texel + s. Blocks of pixels within the source's
+ * contiguous squares are copied out of the mapping in one piece; the samples
+ * of a row of pixels are unpacked, averaged and packed together, with
+ * resolve()'s arithmetic unchanged (the same functions, the same order of
+ * operations, a double sum), so the results are the same bits. False when the
+ * mapping is not one this handles.
+ */
+static bool
+resolve_blocks(const struct pvr_rect_mapping *m, const struct surface *src,
+               const struct surface *dst, bool first)
+{
+   const unsigned w = m->dst_rect.extent.width, h = m->dst_rect.extent.height;
+   const unsigned sbpp = src->bpp, dbpp = dst->bpp, pixel = 4 * sbpp;
+   const unsigned sx0 = m->src_rect.offset.x, sy0 = m->src_rect.offset.y;
+   const unsigned side = twiddled_block_side(src, sbpp), pside = side / 2;
+
+   if (!src->twiddled || src->samples != 4 || src->sx != 2 || src->sy != 2 ||
+       w != m->src_rect.extent.width || h != m->src_rect.extent.height ||
+       column_offset(src, 1) != 2 * sbpp || row_offset(src, 1) != sbpp || dbpp > pixel ||
+       side < 2)
+      return false;
+   if (!w || !h)
+      return true;
+
+   size_t *tables = malloc(sizeof(size_t) * 2 * (w + h));
+   /* source span, its rows' samples, the destination block, its scatter */
+   const size_t gather_bytes = (size_t)pside * pixel, out_bytes = (size_t)pside * pside * dbpp;
+   uint8_t *bytes = malloc(2 * G9P_BLOCK_BYTES + gather_bytes + out_bytes);
+   /* the samples' channels, the pixels' sums */
+   float *texels = malloc(sizeof(float) * 4 * 5 * pside);
+
+   if (!tables || !bytes || !texels) {
+      free(texels);
+      free(bytes);
+      free(tables);
+      return false;
+   }
+
+   size_t *scols = tables, *dcols = tables + w, *srows = tables + 2 * w, *drows = srows + h;
+   uint8_t *scratch = bytes, *wscratch = bytes + G9P_BLOCK_BYTES;
+   uint8_t *gather = wscratch + G9P_BLOCK_BYTES, *out = gather + gather_bytes;
+   float *sums = texels + 16 * pside;
+
+   float q[256];
+   bool xpad = false;
+   const enum unorm8_mode unorm8 =
+      first ? UNORM8_NONE : unorm8_mode(src->format, dst->format, q, &xpad);
+
+   column_offsets(src, 2 * sx0, 2, w, scols);
+   row_offsets(src, 2 * sy0, 2, h, srows);
+   column_offsets(dst, m->dst_rect.offset.x, 1, w, dcols);
+   row_offsets(dst, m->dst_rect.offset.y, 1, h, drows);
+
+   for (unsigned y0 = 0, y1; y0 < h; y0 = y1) {
+      y1 = block_end(sy0, y0, pside, h);
+      for (unsigned x0 = 0, x1; x0 < w; x0 = x1) {
+         x1 = block_end(sx0, x0, pside, w);
+
+         const unsigned n = x1 - x0;
+         const size_t lo = srows[y0] + scols[x0];
+         const size_t span = srows[y1 - 1] + scols[x1 - 1] + pixel - lo;
+         uint8_t *o = out;
+
+         assert(span <= G9P_BLOCK_BYTES);
+         memcpy(scratch, src->base + lo, span);
+         for (unsigned y = y0; y < y1; y++, o += (size_t)n * dbpp) {
+            const size_t row = srows[y] - lo;
+
+            if (first) {
+               /* sample 0 */
+               for (unsigned x = x0; x < x1; x++)
+                  copy_texel(o + (size_t)(x - x0) * dbpp, scratch + (row + scols[x]), dbpp);
+               continue;
+            }
+            if (unorm8 == UNORM8_FUSED) {
+               for (unsigned x = x0; x < x1; x++)
+                  unorm8_resolve(scratch + (row + scols[x]), o + (size_t)(x - x0) * 4, q, xpad, true);
+               continue;
+            }
+            if (unorm8 == UNORM8_SPLIT) {
+               for (unsigned x = x0; x < x1; x++)
+                  unorm8_resolve(scratch + (row + scols[x]), o + (size_t)(x - x0) * 4, q, xpad, false);
+               continue;
+            }
+            for (unsigned x = x0; x < x1; x++)
+               memcpy(gather + (size_t)(x - x0) * pixel, scratch + (row + scols[x]), pixel);
+            util_format_unpack_rgba(src->format, texels, gather, 4 * n);
+            for (unsigned x = 0; x < n; x++) {
+               for (unsigned c = 0; c < 4; c++) {
+                  double sum = 0;
+
+                  for (unsigned s = 0; s < 4; s++)
+                     sum += texels[16 * x + 4 * s + c];
+                  sums[4 * x + c] = sum / 4;
+               }
+            }
+            util_format_pack_rgba(dst->format, o, sums, n);
+         }
+         write_block(dst, drows, dcols, x0, x1, y0, y1, dbpp, wscratch, out);
+      }
+   }
+   free(texels);
+   free(bytes);
+   free(tables);
+   return true;
+}
+
+/*
  * Several samples into one: the average, or sample 0 for integers and depth/stencil. Nearest
  * for a scaled mapping, as a resolve has none in Vulkan.
  */
@@ -568,6 +1067,9 @@ static void
 resolve(const struct pvr_rect_mapping *m, const struct surface *src, const struct surface *dst)
 {
    const bool first = util_format_is_pure_integer(src->format) || util_format_is_depth_or_stencil(src->format);
+
+   if (resolve_blocks(m, src, dst, first))
+      return;
 
    for (unsigned y = 0; y < m->dst_rect.extent.height; y++) {
       const unsigned sy = m->src_rect.offset.y + y * m->src_rect.extent.height / m->dst_rect.extent.height;
