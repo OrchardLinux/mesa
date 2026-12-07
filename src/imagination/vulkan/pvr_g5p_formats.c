@@ -117,6 +117,27 @@ pvr_g5p_color_format_features(VkFormat format, VkImageTiling tiling, VkFormatFea
    if (a8_render_row(format))
       r |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT |
            VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
+   if (g5p_usc_g4p) {
+      switch (format) {
+      case VK_FORMAT_B8G8R8A8_UNORM:
+      case VK_FORMAT_B8G8R8A8_SRGB:
+      case VK_FORMAT_R8G8B8A8_UNORM:
+      case VK_FORMAT_R8G8B8A8_SRGB:
+      case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+      case VK_FORMAT_R16G16B16A16_SFLOAT:
+      case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+      case VK_FORMAT_R8_UNORM:
+      case VK_FORMAT_R8G8_UNORM:
+      case VK_FORMAT_R8G8B8A8_UINT:
+      case VK_FORMAT_R32_SFLOAT:
+         break;
+      default:
+         r &= ~(VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
+                VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT |
+                VK_FORMAT_FEATURE_2_BLIT_DST_BIT);
+         break;
+      }
+   }
    return r;
 }
 

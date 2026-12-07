@@ -1899,7 +1899,9 @@ PVR_PER_ARCH(g5p_frag_stream)(const struct pvr_device *device, const struct pvr_
    /* the depth/stencil attachment's ZLS words and background object
     * (pvr_arch_g5p_ds.c; without one, depth 1.0f and tag | mask) */
    struct pvr_g5p_zls_words zls;
-   pvr_arch_g5p_ds_pass(job, PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p), &zls);
+   bool zls_g4p = PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p) &&
+                  !PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_isp_zls_pixels);
+   pvr_arch_g5p_ds_pass(job, zls_g4p, &zls);
    /* bo_log: how often a depth/stencil attachment is loaded or stored (what lazily allocated memory would save) */
    if (unlikely(device->bo_log) && job->ds.iview && (job->has_depth_attachment || job->has_stencil_attachment))
       pvr_bo_log_zls((struct pvr_device *)device, job->ds.iview->vk.extent.width, job->ds.iview->vk.extent.height,

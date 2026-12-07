@@ -24,6 +24,8 @@
 static const struct pvr_device_features pvr_device_features_7_V_8_3 = {
    .has_apple_g5p = true,
    .has_apple_g4p = true,
+   /* CR 0x0fd0 ISP_ZLS_PIXELS, loaded by gfx-t7001.bin from W + 0x1d8; the A8 (T7000) has no such register */
+   .has_apple_isp_zls_pixels = true,
    .has_apple_compute_dispatch = true,
    /* A8: AGXMetalA8 (iOS 12.4) ComputeProgramVariant constructor
     * (0x1a13eb034) -> +0x790, what -[AGXA8ComputePipeline
