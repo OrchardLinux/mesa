@@ -6343,7 +6343,18 @@ f16_colour(struct comp *c, nir_function_impl *impl)
    }
    if (g.failed)
       goto fail;
-   c->top = MAX2(c->top, 2 * MAX2(g.ntemp, high));
+   /* a pixel's registers as compile_fs() counts them, checked
+    * here: over 64 there the whole program failed and was drawn without
+    * (a flat colour) -- glmark2's blur of 11 lookups, its texels' pairs
+    * and the tree's, did; the F32 way then takes it */
+   {
+      unsigned top = MAX2(c->top, 2 * MAX2(g.ntemp, high));
+      unsigned regs = align(4 * c->ninputs + c->ncolours + c->nfetch, 4) + top;
+
+      if (regs > 64)
+         goto fail;
+      c->top = top;
+   }
    c->f16 = true;
    return true;
 fail:
