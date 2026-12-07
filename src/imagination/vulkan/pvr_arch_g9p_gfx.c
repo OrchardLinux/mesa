@@ -27,6 +27,10 @@
 #include "util/u_atomic.h"
 #include "util/format/u_format.h"
 #include "util/ralloc.h"
+#include "util/blob.h"
+#include "util/os_time.h"
+#include "util/hash_table.h"
+#include "nir_serialize.h"
 
 #include "g9p_cdm.h"
 #include "g9p_compile.h"
@@ -47,6 +51,7 @@
 #include "pvr_image.h"
 #include "pvr_job_render.h"
 #include "pvr_pass.h"
+#include "pvr_g9p_cache.h"
 #include "pvr_physical_device.h"
 #include "pvr_pipeline.h"
 #include "pvr_descriptor_set.h"
@@ -1077,6 +1082,11 @@ lower_input_attachments(const VkGraphicsPipelineCreateInfo *create_info, nir_sha
             nir_metadata_control_flow, target);
 }
 
+/* G9P_PIPELOG: hashes of the last fragment [0] and vertex [1] shader compiled by this thread */
+static __thread uint32_t g9p_pipelog_hash[2];
+/* G9P_PIPELOG: their backend compile times (us) */
+static __thread int64_t g9p_pipelog_us[2];
+
 static VkResult
 compile_stage(struct pvr_device *device, nir_shader *nir,
               const VkPipelineShaderStageCreateInfo *stage,
@@ -1089,35 +1099,82 @@ compile_stage(struct pvr_device *device, nir_shader *nir,
    /* G9P_CAPTURE: the shader as the backend got it, kept for a refusal (g9p_replay) */
    nir_shader *capture = getenv("G9P_CAPTURE") ? nir_shader_clone(mem_ctx, nir) : NULL;
 
-   if (stage->stage == VK_SHADER_STAGE_VERTEX_BIT)
+   /* G9P_PIPELOG: the hash G9P_CAPTURE names this shader's file with */
+   if (getenv("G9P_PIPELOG")) {
+      struct blob blob;
+
+      blob_init(&blob);
+      nir_serialize(&blob, nir, false);
+      g9p_pipelog_hash[stage->stage == VK_SHADER_STAGE_VERTEX_BIT] =
+         blob.out_of_memory ? 0 : _mesa_hash_data(blob.data, blob.size);
+      blob_finish(&blob);
+      fprintf(stderr, "g9p: stage %s %08x start\n", stage->stage == VK_SHADER_STAGE_VERTEX_BIT ? "vs" : "fs",
+              g9p_pipelog_hash[stage->stage == VK_SHADER_STAGE_VERTEX_BIT]);
+   }
+
+   const int64_t t0 = os_time_get_nano();
+   struct g9p_capture_args args = {
+      .stage = nir->info.stage,
+      .frag_coord_slot = frag_coord_slot,
+      .point_coord = point_coord,
+      .point_size = point_size,
+      .has_blend = blend != NULL,
+      .has_coverage = coverage != NULL,
+      .zs_attachment = zs_attachment,
+   };
+
+   if (attribs)
+      memcpy(args.attribs, attribs, sizeof(args.attribs));
+   if (blend)
+      args.blend = *blend;
+   if (coverage)
+      args.coverage = *coverage;
+   if (targets)
+      memcpy(args.targets, targets, sizeof(args.targets));
+   /* the disk cache (pvr_g9p_cache.c): args fully zeroed for a stable key */
+   struct g9p_capture_args key_args;
+   cache_key key;
+
+   memset(&key_args, 0, sizeof(key_args));
+   key_args.stage = args.stage;
+   key_args.frag_coord_slot = args.frag_coord_slot;
+   key_args.point_coord = args.point_coord;
+   key_args.point_size = args.point_size;
+   key_args.has_blend = args.has_blend;
+   key_args.has_coverage = args.has_coverage;
+   key_args.zs_attachment = args.zs_attachment;
+   if (attribs)
+      memcpy(key_args.attribs, attribs, sizeof(key_args.attribs));
+   if (blend)
+      memcpy(&key_args.blend, blend, sizeof(key_args.blend));
+   if (coverage)
+      memcpy(&key_args.coverage, coverage, sizeof(key_args.coverage));
+   if (targets)
+      memcpy(key_args.targets, targets, sizeof(key_args.targets));
+   struct disk_cache *dcache = device->pdevice->vk.disk_cache;
+   const bool keyed = !capture && g9p_cache_key(dcache, nir, &key_args, key);
+   const int cached = keyed ? g9p_cache_get(dcache, key, out, mem_ctx) : 0;
+
+   if (cached)
+      ok = cached > 0;
+   else if (stage->stage == VK_SHADER_STAGE_VERTEX_BIT)
       ok = g9p_compile_vertex(nir, attribs, frag_coord_slot, point_coord, out, point_size,
                               mem_ctx);
    else
       ok = g9p_compile_fragment(nir, frag_coord_slot, blend, coverage, targets, zs_attachment, out,
                                 mem_ctx);
+   if (keyed && !cached) {
+      if (ok)
+         g9p_cache_put(dcache, key, out);
+      else
+         g9p_cache_put_refusal(dcache, key);
+   }
+   g9p_pipelog_us[stage->stage == VK_SHADER_STAGE_VERTEX_BIT] = (os_time_get_nano() - t0) / 1000;
    /* G9P_CAPTURE_REGS=N: also the shaders that compiled to N registers or more */
    if (ok && capture && getenv("G9P_CAPTURE_REGS") &&
        out->num_regs >= (unsigned)atoi(getenv("G9P_CAPTURE_REGS")))
       ok = false, capture_ok = true;
    if (!ok && capture) {
-      struct g9p_capture_args args = {
-         .stage = capture->info.stage,
-         .frag_coord_slot = frag_coord_slot,
-         .point_coord = point_coord,
-         .point_size = point_size,
-         .has_blend = blend != NULL,
-         .has_coverage = coverage != NULL,
-         .zs_attachment = zs_attachment,
-      };
-
-      if (attribs)
-         memcpy(args.attribs, attribs, sizeof(args.attribs));
-      if (blend)
-         args.blend = *blend;
-      if (coverage)
-         args.coverage = *coverage;
-      if (targets)
-         memcpy(args.targets, targets, sizeof(args.targets));
       g9p_capture_failure(capture, &args);
       ok = capture_ok;
    }
@@ -1622,6 +1679,10 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
    }
    if (result != VK_SUCCESS)
       goto out;
+   if (getenv("G9P_PIPELOG"))
+      fprintf(stderr, "g9p: pipeline %u vs %08x fs %08x vs regs %u fs regs %u vs %" PRId64 " us fs %" PRId64 " us\n",
+              state->id, g9p_pipelog_hash[1], g9p_pipelog_hash[0], vs.num_regs, fs.num_regs,
+              g9p_pipelog_us[1], g9p_pipelog_us[0]);
    if (fs.num_varyings > vs.num_varyings) {
       result = g9p_error(device,
                          "G9P: the fragment shader reads varyings the vertex shader "
@@ -1814,8 +1875,16 @@ PVR_PER_ARCH(g9p_graphics_pipeline_compile)(struct pvr_device *device,
 {
    struct pvr_g9p_graphics_state *state = &pipeline->g9p;
    bool has_cube = false;
+   const int64_t t0 = os_time_get_nano();
+
+   if (getenv("G9P_PIPELOG"))
+      fprintf(stderr, "g9p: pipeline start %p\n", (void *)pipeline);
    VkResult result = g9p_compile_state(device, create_info, pipeline, vk_state, state, false,
                                        false, &has_cube);
+
+   if (getenv("G9P_PIPELOG"))
+      fprintf(stderr, "g9p: pipeline %p id %u total %" PRId64 " us%s\n", (void *)pipeline, state->id,
+              (os_time_get_nano() - t0) / 1000, result == VK_SUCCESS ? "" : " FAILED");
 
    if (result != VK_SUCCESS || !has_cube)
       return result;

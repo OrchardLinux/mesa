@@ -32,6 +32,7 @@
 #include "pvr_free_list.h"
 #include "pvr_g9p.h"
 #include "pvr_image.h"
+#include "pvr_g9p_cache.h"
 #include "pvr_physical_device.h"
 #include "pvr_pipeline.h"
 
@@ -213,7 +214,27 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
    nir_shader *capture = getenv("G9P_CAPTURE") ? nir_shader_clone(mem_ctx, nir) : NULL;
    nir_shader *again = nir_shader_clone(mem_ctx, nir);
 
-   if (!g9p_compile_compute(nir, &shader, mem_ctx)) {
+   const int64_t g9p_t0 = os_time_get_nano();
+
+   if (getenv("G9P_PIPELOG"))
+      fprintf(stderr, "g9p: compute start %p\n", (void *)state);
+   /* the disk cache (pvr_g9p_cache.c) */
+   struct disk_cache *dcache = device->pdevice->vk.disk_cache;
+   cache_key key;
+   const bool keyed = !capture && g9p_cache_key(dcache, nir, NULL, key);
+   const int cached = keyed ? g9p_cache_get(dcache, key, &shader, mem_ctx) : 0;
+   const bool compiled = cached ? cached > 0 : g9p_compile_compute(nir, &shader, mem_ctx);
+
+   if (keyed && !cached) {
+      if (compiled)
+         g9p_cache_put(dcache, key, &shader);
+      else
+         g9p_cache_put_refusal(dcache, key);
+   }
+   if (getenv("G9P_PIPELOG"))
+      fprintf(stderr, "g9p: compute %p compile %" PRId64 " us%s\n", (void *)state,
+              (os_time_get_nano() - g9p_t0) / 1000, compiled ? "" : " FAILED");
+   if (!compiled) {
       mesa_loge("G9P: compute shader not supported by the backend yet");
       if (capture)
          g9p_capture_failure(capture, &(struct g9p_capture_args){ .stage = MESA_SHADER_COMPUTE });
