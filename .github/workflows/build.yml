@@ -40,14 +40,20 @@ jobs:
           path: packages
           persist-credentials: false
       # pacman made usable in a container and the system brought up to date, as
-      # for every package build there; then the recipe's dependencies.
+      # for every package build there; then what makepkg would install: base-devel
+      # (the compiler: makepkg takes it as given, so the recipe does not list it)
+      # and the recipe's dependencies, those for every architecture and those for
+      # this one (depends_aarch64, makedepends_aarch64: clang, llvm, libclc...).
       - name: Prepare the build system
         run: |
           bash packages/ci/prepare-pacman
-          pacman -S --noconfirm --needed git ccache
+          pacman -S --noconfirm --needed base-devel git ccache
           # shellcheck disable=SC1091
           source packages/packages/mesa/arch/PKGBUILD
-          pacman -S --noconfirm --needed --asdeps "${depends[@]}" "${makedepends[@]}"
+          arch_depends="depends_${ORCHARD_ARCH}[@]" arch_makedepends="makedepends_${ORCHARD_ARCH}[@]"
+          pacman -S --noconfirm --needed --asdeps "${depends[@]}" "${makedepends[@]}" \
+            "${!arch_depends}" "${!arch_makedepends}"
+          command -v cc gcc clang
       - uses: actions/checkout@v4
         with:
           path: mesa

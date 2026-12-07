@@ -554,7 +554,7 @@ bool pvr_image_g9p_alias_samples(struct pvr_image *alias,
        alias->vk.mip_levels != 1 || alias->vk.array_layers != 1 ||
        alias->vk.extent.width != 2 * src->vk.extent.width ||
        alias->vk.extent.height != 2 * src->vk.extent.height ||
-       layer >= src->vk.array_layers || !src->dev_addr.addr)
+       layer >= src->vk.array_layers || !pvr_image_addr_peek(src).addr)
       return false;
 
    alias->memlayout = PVR_MEMLAYOUT_TWIDDLED;
@@ -573,7 +573,8 @@ bool pvr_image_g9p_alias_samples(struct pvr_image *alias,
 
    alias->vma = NULL;
    alias->import_offset = 0;
-   alias->dev_addr = PVR_DEV_ADDR_OFFSET(src->dev_addr, (uint64_t)layer * s->layer_size);
+   /* the alias reads @src's memory: back @src now if it is lazily backed */
+   alias->dev_addr_ = PVR_DEV_ADDR_OFFSET(pvr_image_addr(src), (uint64_t)layer * s->layer_size);
    return true;
 }
 
