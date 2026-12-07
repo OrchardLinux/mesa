@@ -139,6 +139,67 @@ g9p_image_format(VkFormat format)
       return G9P_RG01(0x1b1);
    case VK_FORMAT_R32G32B32A32_SINT:
       return G9P_RGBA(0x1b8);
+   /* ETC2/EAC (PR #6's A9 table, twiddled 4x4 blocks; sRGB via d[3] bit 13) */
+   case VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK:
+   case VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK:
+      return G9P_RGB1(0x58);
+   case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK:
+   case VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK:
+      return G9P_RGBA(0x5a);
+   case VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK:
+   case VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK:
+      return G9P_RGBA(0x59);
+   case VK_FORMAT_EAC_R11_UNORM_BLOCK:
+      return G9P_R001(0x5b);
+   case VK_FORMAT_EAC_R11_SNORM_BLOCK:
+      return G9P_R001(0xdb);
+   case VK_FORMAT_EAC_R11G11_UNORM_BLOCK:
+      return G9P_RG01(0x5c);
+   case VK_FORMAT_EAC_R11G11_SNORM_BLOCK:
+      return G9P_RG01(0xdc);
+   /* ASTC LDR 4x4..12x12 (PR #6's A9 table, twiddled over pow2 block grids) */
+   case VK_FORMAT_ASTC_4x4_UNORM_BLOCK:
+   case VK_FORMAT_ASTC_4x4_SRGB_BLOCK:
+      return G9P_RGBA(0x60);
+   case VK_FORMAT_ASTC_5x4_UNORM_BLOCK:
+   case VK_FORMAT_ASTC_5x4_SRGB_BLOCK:
+      return G9P_RGBA(0x61);
+   case VK_FORMAT_ASTC_5x5_UNORM_BLOCK:
+   case VK_FORMAT_ASTC_5x5_SRGB_BLOCK:
+      return G9P_RGBA(0x62);
+   case VK_FORMAT_ASTC_6x5_UNORM_BLOCK:
+   case VK_FORMAT_ASTC_6x5_SRGB_BLOCK:
+      return G9P_RGBA(0x63);
+   case VK_FORMAT_ASTC_6x6_UNORM_BLOCK:
+   case VK_FORMAT_ASTC_6x6_SRGB_BLOCK:
+      return G9P_RGBA(0x64);
+   case VK_FORMAT_ASTC_8x5_UNORM_BLOCK:
+   case VK_FORMAT_ASTC_8x5_SRGB_BLOCK:
+      return G9P_RGBA(0x65);
+   case VK_FORMAT_ASTC_8x6_UNORM_BLOCK:
+   case VK_FORMAT_ASTC_8x6_SRGB_BLOCK:
+      return G9P_RGBA(0x66);
+   case VK_FORMAT_ASTC_8x8_UNORM_BLOCK:
+   case VK_FORMAT_ASTC_8x8_SRGB_BLOCK:
+      return G9P_RGBA(0x67);
+   case VK_FORMAT_ASTC_10x5_UNORM_BLOCK:
+   case VK_FORMAT_ASTC_10x5_SRGB_BLOCK:
+      return G9P_RGBA(0x68);
+   case VK_FORMAT_ASTC_10x6_UNORM_BLOCK:
+   case VK_FORMAT_ASTC_10x6_SRGB_BLOCK:
+      return G9P_RGBA(0x69);
+   case VK_FORMAT_ASTC_10x8_UNORM_BLOCK:
+   case VK_FORMAT_ASTC_10x8_SRGB_BLOCK:
+      return G9P_RGBA(0x6a);
+   case VK_FORMAT_ASTC_10x10_UNORM_BLOCK:
+   case VK_FORMAT_ASTC_10x10_SRGB_BLOCK:
+      return G9P_RGBA(0x6b);
+   case VK_FORMAT_ASTC_12x10_UNORM_BLOCK:
+   case VK_FORMAT_ASTC_12x10_SRGB_BLOCK:
+      return G9P_RGBA(0x6c);
+   case VK_FORMAT_ASTC_12x12_UNORM_BLOCK:
+   case VK_FORMAT_ASTC_12x12_SRGB_BLOCK:
+      return G9P_RGBA(0x6d);
    default:
       return 0;
    }
