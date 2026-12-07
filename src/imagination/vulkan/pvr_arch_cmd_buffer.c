@@ -262,6 +262,7 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
          util_dynarray_fini(&sub_cmd->gfx.g9p_realigns);
          util_dynarray_fini(&sub_cmd->gfx.g9p_indirects);
          util_dynarray_fini(&sub_cmd->gfx.g9p_fills);
+         util_dynarray_fini(&sub_cmd->gfx.g9p_timestamps);
          util_dynarray_fini(&sub_cmd->gfx.g9p_view_kicks);
          util_dynarray_fini(&sub_cmd->gfx.g9p_group_ppps);
          util_dynarray_foreach (&sub_cmd->gfx.g9p_view_bos, struct pvr_bo *, bo)
@@ -3679,6 +3680,7 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
       sub_cmd->gfx.g9p_realigns = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.g9p_indirects = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.g9p_fills = UTIL_DYNARRAY_INIT;
+      sub_cmd->gfx.g9p_timestamps = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.g9p_view_kicks = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.g9p_group_ppps = UTIL_DYNARRAY_INIT;
       memset(sub_cmd->gfx.g9p_group_stream, 0, sizeof(sub_cmd->gfx.g9p_group_stream));
@@ -12205,7 +12207,36 @@ void PVR_PER_ARCH(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
                                       VkQueryPool queryPool,
                                       uint32_t query)
 {
-   UNREACHABLE("Timestamp queries are not supported.");
+   VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
+
+   if (!PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p))
+      UNREACHABLE("Timestamp queries are not supported.");
+
+   PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   if (cmd_buffer->state.current_sub_cmd &&
+       cmd_buffer->state.current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
+      struct g9p_timestamp_write ts = {
+         .query_pool = queryPool,
+         .query = query,
+         .at_begin = (stage == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT),
+      };
+      util_dynarray_append_typed(&cmd_buffer->state.current_sub_cmd->gfx.g9p_timestamps,
+                                 struct g9p_timestamp_write, ts);
+      return;
+   }
+
+   pvr_arch_g9p_merge_flush(cmd_buffer);
+
+   struct pvr_query_info query_info = {
+      .type = PVR_QUERY_TYPE_WRITE_TIMESTAMP,
+      .write_timestamp = {
+         .query_pool = queryPool,
+         .query = query,
+      },
+   };
+
+   pvr_arch_add_query_program(cmd_buffer, &query_info);
 }
 
 VkResult PVR_PER_ARCH(EndCommandBuffer)(VkCommandBuffer commandBuffer)

@@ -153,6 +153,12 @@ struct pvr_dynamic_render_info {
    struct pvr_renderpass_hwsetup_render hw_render;
 };
 
+struct g9p_timestamp_write {
+   VkQueryPool query_pool;
+   uint32_t query;
+   bool at_begin;
+};
+
 struct pvr_sub_cmd_gfx {
    /* PVR_DEBUG=pass_log (pvr_pass_log.h): its draws, and its serial once recorded (0: none) */
    struct pvr_pass_log_stats pass_log;
@@ -195,10 +201,12 @@ struct pvr_sub_cmd_gfx {
 
    /* G9P: vertex bindings to copy when the job is submitted */
    struct util_dynarray g9p_realigns;
-   /* G9P: indirect draws to fill when the job is submitted (struct g9p_indirect) */
-   struct util_dynarray g9p_indirects;
    /* G9P: clears of targets the fragment program writes to memory (struct g9p_fill) */
    struct util_dynarray g9p_fills;
+   /* G9P: indirect draws' words to fill in when the job is submitted (struct g9p_indirect) */
+   struct util_dynarray g9p_indirects;
+   /* G9P: timestamp writes recorded inside a render pass (struct g9p_timestamp_write) */
+   struct util_dynarray g9p_timestamps;
    /*
     * G9P multiview: where each draw that reads the view index names its vertex kick
     * (struct g9p_view_kick), and per view a copy of the control stream with those words

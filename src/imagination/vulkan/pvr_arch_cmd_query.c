@@ -31,10 +31,21 @@ void PVR_PER_ARCH(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
    {
       VK_FROM_HANDLE(pvr_query_pool, pool, queryPool);
 
-      if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p) &&
-          pool->query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
-         PVR_PER_ARCH(g9p_xfb_query_reset)(cmd_buffer, pool, firstQuery, queryCount);
-         return;
+      if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
+         if (pool->query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
+            PVR_PER_ARCH(g9p_xfb_query_reset)(cmd_buffer, pool, firstQuery, queryCount);
+            return;
+         }
+         if (pool->query_type == VK_QUERY_TYPE_TIMESTAMP) {
+            if (queryCount == 0)
+               return;
+            query_info.type = PVR_QUERY_TYPE_RESET_QUERY_POOL;
+            query_info.reset_query_pool.query_pool = queryPool;
+            query_info.reset_query_pool.first_query = firstQuery;
+            query_info.reset_query_pool.query_count = queryCount;
+            pvr_arch_add_query_program(cmd_buffer, &query_info);
+            return;
+         }
       }
    }
 
@@ -105,11 +116,26 @@ void PVR_PER_ARCH(CmdCopyQueryPoolResults)(VkCommandBuffer commandBuffer,
    {
       VK_FROM_HANDLE(pvr_query_pool, pool, queryPool);
 
-      if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p) &&
-          pool->query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
-         PVR_PER_ARCH(g9p_xfb_query_copy)(cmd_buffer, pool, firstQuery, queryCount, dstBuffer, dstOffset,
-                                        stride, flags);
-         return;
+      if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
+         if (pool->query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
+            PVR_PER_ARCH(g9p_xfb_query_copy)(cmd_buffer, pool, firstQuery, queryCount, dstBuffer, dstOffset,
+                                           stride, flags);
+            return;
+         }
+         if (pool->query_type == VK_QUERY_TYPE_TIMESTAMP) {
+            if (queryCount == 0)
+               return;
+            query_info.type = PVR_QUERY_TYPE_COPY_QUERY_RESULTS;
+            query_info.copy_query_results.query_pool = queryPool;
+            query_info.copy_query_results.first_query = firstQuery;
+            query_info.copy_query_results.query_count = queryCount;
+            query_info.copy_query_results.dst_buffer = dstBuffer;
+            query_info.copy_query_results.dst_offset = dstOffset;
+            query_info.copy_query_results.stride = stride;
+            query_info.copy_query_results.flags = flags;
+            pvr_arch_add_query_program(cmd_buffer, &query_info);
+            return;
+         }
       }
    }
 
