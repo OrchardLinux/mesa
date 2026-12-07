@@ -390,6 +390,13 @@ struct pvr_device_features {
     */
    bool has_apple_g3 : 1;
 
+   /*
+    * Apple A8X GPU (T7001): has CR 0x0fd0 (ROGUE_CR_ISP_ZLS_PIXELS), which
+    * its firmware loads from the 3D job, so its ZLS words take the A9's form
+    * (zls[5] carries the pixel count) although it is an apple_g4p core.
+    */
+   bool has_apple_isp_zls_pixels : 1;
+
    /* Only set where Apple's compute residency parameters are established. */
    bool has_apple_compute_dispatch : 1;
    struct pvr_apple_compute_dispatch_limits apple_compute_dispatch;
