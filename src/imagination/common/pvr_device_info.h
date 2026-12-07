@@ -400,6 +400,12 @@ struct pvr_device_features {
    /* Only set where Apple's compute residency parameters are established. */
    bool has_apple_compute_dispatch : 1;
    struct pvr_apple_compute_dispatch_limits apple_compute_dispatch;
+
+   /* Default memory-cut policy (pvr_device_init_mem_cut()). */
+   bool has_lazy_zls_default : 1;
+   bool has_rt_dataset_trim_default : 1;
+   uint32_t rt_dataset_cache_max;   /* 0 selects PVR_RT_DATASET_CACHE_MAX. */
+   uint64_t rt_dataset_cache_bytes; /* 0 selects PVR_RT_DATASET_CACHE_BYTES. */
 };
 
 struct pvr_device_enhancements {
