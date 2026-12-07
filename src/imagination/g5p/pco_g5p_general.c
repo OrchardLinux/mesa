@@ -8845,6 +8845,7 @@ static bool codegen(struct gctx *c)
    if (out->varyings > 1)
       out->evidence |= PCO_G5P_EV_VARYINGS;
    out->side_effects = impl_has_side_effects(c->impl);
+   out->early_tests = c->nir->info.stage == MESA_SHADER_FRAGMENT && c->nir->info.fs.early_fragment_tests;
    out->refusal[0] = 0;
    return true;
 }
