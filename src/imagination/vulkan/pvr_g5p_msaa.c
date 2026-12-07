@@ -97,7 +97,7 @@ g5p_twiddle2d(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 uint64_t
 pvr_g5p_msaa_layout(uint32_t width, uint32_t height, uint32_t cpp)
 {
-   if (cpp != 4 || !width || !height)
+   if ((cpp != 1 && cpp != 2 && cpp != 4 && cpp != 8) || !width || !height)
       return 0;
    return (uint64_t)g5p_pot(width) * g5p_pot(height) * cpp * 4;
 }

@@ -41,10 +41,13 @@ struct pvr_g5p_msaa_words pvr_g5p_msaa_pass(uint32_t samples, bool resolve);
 /* The framebuffer sample counts: 1 and 4 */
 VkSampleCountFlags pvr_g5p_msaa_sample_counts(void);
 
-/* A 4-sample colour image: one 16-byte element of four samples per pixel in
- * Morton order (y in bit 0) over power-of-two sides, sample s at s * cpp
- * (the captured 64x64 store surface, all 16384 samples). Returns the size,
- * or 0 for a format without 4-byte samples. */
+/* A 4-sample colour image: one element of four samples per pixel (16 bytes
+ * for 4-byte samples) in Morton order (y in bit 0) over power-of-two sides,
+ * sample s at s * cpp (the captured 64x64 store surface, all 16384
+ * samples). AGXMetalA9's PBE encoder (PBEStateEncoderGen3::StateFields)
+ * takes the 2D-multisample layout whatever the format, so 1-, 2- and 8-byte
+ * samples use the same form (inferred for those sizes: no capture). Returns
+ * the size, or 0 for a sample size other than 1, 2, 4 or 8 bytes. */
 uint64_t pvr_g5p_msaa_layout(uint32_t width, uint32_t height, uint32_t cpp);
 uint64_t pvr_g5p_msaa_sample_offset(uint32_t width, uint32_t height, uint32_t cpp, uint32_t x,
                                     uint32_t y, uint32_t s);
@@ -92,6 +95,12 @@ void pvr_g5p_msaa_resolve_cpu(const uint8_t *src, uint8_t *dst, uint32_t dst_str
 
 struct pvr_physical_device;
 struct vk_properties;
+
+/* A colour format whose 4x images are built (pvr_g5p_image.c): every
+ * non-integer colour format Apple's A9 driver multisamples, 1-, 2-, 4- and
+ * 8-byte samples with no channel wider than 16 bits (AGXMetalA9's
+ * supports32bpcMSAATextures and isMsaa32bSupported are NO). */
+bool pvr_g5p_msaa_format_ok(VkFormat format);
 
 /* pvr_g5p_image.c: the device's sample counts (4 for framebuffers when the
  * kernel takes 4-sample passes, 1 for sampled and storage images) and an

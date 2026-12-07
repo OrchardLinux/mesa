@@ -266,7 +266,9 @@ pvr_g5p_ds_image_layout(struct pvr_image *image)
       image->total_size = align64(plane->offset + plane->size, image->alignment);
       return;
    }
-   if (image->vk.samples == VK_SAMPLE_COUNT_4_BIT && vk_format_is_color(image->vk.format))
+   /* every colour format built at 4x (pvr_g5p_msaa_format_ok()) */
+   if (image->vk.samples == VK_SAMPLE_COUNT_4_BIT && vk_format_is_color(image->vk.format) &&
+       pvr_g5p_msaa_format_ok(image->vk.format))
       layer = pvr_g5p_msaa_layout(image->vk.extent.width, image->vk.extent.height,
                                   vk_format_get_blocksize(image->vk.format));
    if (!layer)
@@ -274,6 +276,22 @@ pvr_g5p_ds_image_layout(struct pvr_image *image)
    plane->layer_size = MAX2(plane->layer_size, layer);
    plane->size = MAX2(plane->size, plane->layer_size * image->vk.array_layers);
    image->total_size = MAX2(image->total_size, align64(plane->offset + plane->size, image->alignment));
+}
+
+bool
+pvr_g5p_msaa_format_ok(VkFormat format)
+{
+   if (!vk_format_is_color(format) || vk_format_is_int(format) || vk_format_is_compressed(format))
+      return false;
+   /* Apple's A9 multisamples no 32-bit channel (supports32bpcMSAATextures and isMsaa32bSupported
+    * are NO): R32F, RG32F and RGBA32F stay one sample */
+   const struct util_format_description *desc = vk_format_description(format);
+   for (unsigned c = 0; c < desc->nr_channels; c++) {
+      if (desc->channel[c].size > 16)
+         return false;
+   }
+   const unsigned cpp = vk_format_get_blocksize(format);
+   return cpp == 1 || cpp == 2 || cpp == 4 || cpp == 8;
 }
 
 /*
@@ -305,8 +323,8 @@ pvr_g5p_msaa_limits(struct pvr_physical_device *pdevice, struct vk_properties *p
 
 /*
  * An image format's sample counts: 4 as well only for what a 4x pass
- * renders (our ICD's rule): a 2D optimal colour attachment of 4-byte
- * samples, or one of the depth/stencil formats the ZLS keeps on chip, not
+ * renders (our ICD's rule): a 2D optimal colour attachment of a format built
+ * at 4x (pvr_g5p_msaa_format_ok()), or one of the depth/stencil formats the ZLS keeps on chip, not
  * used as a storage image, nor as a sampled depth/stencil image. Upstream's Rogue answer is every count up to 8.
  */
 void
@@ -318,9 +336,7 @@ pvr_g5p_msaa_image_samples(struct pvr_physical_device *pdevice, const VkPhysical
     * attachments have no limit of their own and do not change the 4x layout. Multisample subpass
     * reads stay refused by the compiler (tex_shape_refusal()). */
    const VkImageUsageFlags read = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
-   const bool format_ok = pvr_g5p_ds_format(info->format) ||
-                          (vk_format_is_color(info->format) && !vk_format_is_compressed(info->format) &&
-                           !vk_format_is_int(info->format) && vk_format_get_blocksize(info->format) == 4);
+   const bool format_ok = pvr_g5p_ds_format(info->format) || pvr_g5p_msaa_format_ok(info->format);
    /* a 4-sample colour attachment may also be sampled (its view is the 2Wx2H twiddled texture of
     * its samples, pvr_arch_g5p_tex.c); sampled depth/stencil and storage images stay 1x */
    const VkImageUsageFlags colour_read = vk_format_is_color(info->format) ? VK_IMAGE_USAGE_SAMPLED_BIT : 0;
@@ -335,14 +351,16 @@ pvr_g5p_msaa_image_samples(struct pvr_physical_device *pdevice, const VkPhysical
 
 /*
  * Whether the PBE resolves a colour attachment at the end of each tile:
- * 4 samples of a 4-byte, non-integer colour format, averaged (Apple's
- * msaa4-resolve, exact on the A9 with our ICD: (sum + 2) / 4 per byte).
+ * 4 samples of a colour format built at 4x (pvr_g5p_msaa_format_ok()),
+ * averaged (Apple's msaa4-resolve, exact on the A9 with our ICD for 4-byte
+ * formats: (sum + 2) / 4 per byte; the PBE's resolve bit does not depend on
+ * the format in AGXMetalA9's StateFields, so the other formats resolve the
+ * same way, their arithmetic not yet device-checked).
  * Upstream decides this with gs_rta_support, which the A9 lacks, and would
  * store every 4x attachment for a transfer resolve instead.
  */
 bool
 pvr_g5p_msaa_pbe_resolvable(VkFormat format, uint32_t samples, VkResolveModeFlagBits mode)
 {
-   return samples == VK_SAMPLE_COUNT_4_BIT && mode == VK_RESOLVE_MODE_AVERAGE_BIT && vk_format_is_color(format) &&
-          !vk_format_is_int(format) && !vk_format_is_compressed(format) && vk_format_get_blocksize(format) == 4;
+   return samples == VK_SAMPLE_COUNT_4_BIT && mode == VK_RESOLVE_MODE_AVERAGE_BIT && pvr_g5p_msaa_format_ok(format);
 }
