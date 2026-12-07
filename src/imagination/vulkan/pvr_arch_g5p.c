@@ -1053,8 +1053,11 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
    /* No colour target, no depth/stencil attachment and no draw: the render changes no memory. Not run (such
     * an empty null-target render hung the A9: a pass whose only colour attachment is not stored, e.g. one a
     * later subpass reads as an input attachment). */
+   static int run_empty = -1;
+   if (unlikely(run_empty < 0))
+      run_empty = getenv("G5P_RUN_EMPTY") != NULL;
    if (null_target && hw_render->ds_attach_idx == VK_ATTACHMENT_UNUSED && sub_cmd->empty_cmd &&
-       !getenv("G5P_RUN_EMPTY")) {
+       !run_empty) {
       g->noop = true;
       return VK_SUCCESS;
    }
