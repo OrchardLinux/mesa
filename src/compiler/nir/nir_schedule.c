@@ -96,6 +96,12 @@ typedef struct {
    /* Map from nir_instr to nir_schedule_node * */
    struct hash_table *instr_map;
 
+   /* Set of nir_def * whose other uses in the block already had their
+    * partially_evaluated_path set (the flag is never cleared, so once is enough;
+    * walking all uses again for each use is quadratic in values with many uses).
+    */
+   struct set *bumped_defs;
+
    /* Set of nir_def * that have had any instruction scheduled on them. */
    struct set *live_values;
 
@@ -909,7 +915,9 @@ nir_schedule_mark_src_scheduled(nir_src *src, void *state)
        * they're often folded as immediates into backend instructions and have
        * many unrelated instructions all referencing the same value (0).
        */
-      if (!nir_def_is_const(src->ssa)) {
+      if (!nir_def_is_const(src->ssa) &&
+          !_mesa_set_search(scoreboard->bumped_defs, src->ssa)) {
+         _mesa_set_add(scoreboard->bumped_defs, src->ssa);
          nir_foreach_use(other_src, src->ssa) {
             if (nir_src_use_instr(other_src) == nir_src_use_instr(src))
                continue;
@@ -1141,6 +1149,7 @@ nir_schedule_block(nir_schedule_scoreboard *scoreboard, nir_block *block)
 {
    void *mem_ctx = ralloc_context(NULL);
    scoreboard->instr_map = _mesa_pointer_hash_table_create(mem_ctx);
+   scoreboard->bumped_defs = _mesa_pointer_set_create(mem_ctx);
 
    scoreboard->dag = dag_create(mem_ctx);
 
@@ -1164,6 +1173,7 @@ nir_schedule_block(nir_schedule_scoreboard *scoreboard, nir_block *block)
 
    ralloc_free(mem_ctx);
    scoreboard->instr_map = NULL;
+   scoreboard->bumped_defs = NULL;
 }
 
 static bool

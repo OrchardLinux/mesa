@@ -205,6 +205,7 @@ struct pvr_render_job {
     */
    struct {
       unsigned num_draws;
+      unsigned max_fs_words;
       unsigned pipelines[16];
       VkRect2D render_area;
       uint32_t tiles[4];

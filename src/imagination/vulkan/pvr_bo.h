@@ -57,6 +57,11 @@ struct pvr_bo {
    struct pvr_winsys_bo *bo;
    struct pvr_winsys_vma *vma;
    uint32_t ref_count;
+
+   /* Allocated by pvr_bo_cache_alloc() with the parameters the BO cache
+    * keeps: pvr_bo_cache_free() may keep it, mapped, for reuse.
+    */
+   bool cacheable;
 };
 
 struct pvr_suballocator {
@@ -142,6 +147,30 @@ VkResult pvr_bo_alloc_mirrored(struct pvr_device *device,
                                uint64_t alignment,
                                uint64_t flags,
                                struct pvr_bo **const pvr_bo_out);
+
+/* Size of the BOs the device BO cache recycles (PVR_CMD_BUFFER_CSB_BO_SIZE). */
+#define PVR_BO_CACHE_BO_SIZE 4096U
+/* Most BOs the device BO cache holds; freed BOs beyond it are released. */
+#define PVR_BO_CACHE_MAX_BOS 64U
+
+/* Same as pvr_bo_alloc(), but a request for PVR_BO_CACHE_BO_SIZE bytes of
+ * the general heap with only PVR_BO_ALLOC_FLAG_CPU_MAPPED is served from the
+ * device BO cache when it holds one: a BO freed by pvr_bo_cache_free(), still
+ * CPU and GPU mapped, zeroed again so that it reads like a fresh allocation.
+ * Free BOs from here with pvr_bo_cache_free(), and only once the GPU is done
+ * with them (where pvr_bo_free() would have been called).
+ */
+VkResult pvr_bo_cache_alloc_tagged(const char *tag,
+                                   struct pvr_device *device,
+                                   struct pvr_winsys_heap *heap,
+                                   uint64_t size,
+                                   uint64_t alignment,
+                                   uint64_t flags,
+                                   struct pvr_bo **const bo_out);
+#define pvr_bo_cache_alloc(...) pvr_bo_cache_alloc_tagged(__func__, __VA_ARGS__)
+void pvr_bo_cache_free(struct pvr_device *device, struct pvr_bo *bo);
+void pvr_bo_cache_init(struct pvr_device *device);
+void pvr_bo_cache_finish(struct pvr_device *device);
 
 VkResult pvr_bo_cpu_map(struct pvr_device *device, struct pvr_bo *bo);
 void pvr_bo_cpu_unmap(struct pvr_device *device, struct pvr_bo *bo);

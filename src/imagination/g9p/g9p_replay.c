@@ -12,6 +12,7 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_serialize.h"
 #include "util/blob.h"
+#include "util/hash_table.h"
 #include "util/ralloc.h"
 #include "g9p_compile.h"
 
@@ -24,8 +25,11 @@ replay(const char *path)
    uint64_t size;
    bool ok = false;
 
+   memset(&args, 0, sizeof(args));
    if (!f || fread(head, sizeof(head), 1, f) != 1 || head[0] != G9P_CAPTURE_MAGIC ||
-       head[1] != sizeof(args) || fread(&args, sizeof(args), 1, f) != 1 ||
+       (head[1] != sizeof(args) &&
+        head[1] != sizeof(args) - (G9P_MAX_TARGETS - G9P_MAX_HW_TARGETS) * sizeof(args.targets[0])) ||
+       fread(&args, head[1], 1, f) != 1 ||
        fread(&size, sizeof(size), 1, f) != 1) {
       fprintf(stderr, "%s: not a capture of this build\n", path);
       if (f)
@@ -58,7 +62,8 @@ replay(const char *path)
       }
       printf("%s: %s", path, ok ? "ok" : "REFUSED");
       if (ok)
-         printf(", %u bytes, %u registers", out.code_size, out.num_regs);
+         printf(", %u bytes, %u registers, code %08x", out.code_size, out.num_regs,
+                _mesa_hash_data(out.code, out.code_size));
       printf("\n");
    }
    fclose(f);

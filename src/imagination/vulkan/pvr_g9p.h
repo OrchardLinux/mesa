@@ -46,9 +46,12 @@ struct vk_graphics_pipeline_state;
 
 /*
  * The parameter buffer of a render (its local free list, bytes): the Apple
- * firmware does not grow it (pvr_arch_render_target_dataset_create())
+ * firmware does not grow it (pvr_arch_render_target_dataset_create()), and a
+ * geometry job that runs out of pages hangs. At 32 MiB comet-night-7 hung a
+ * geometry job in 2 of 4 runs after ~30 s of play; at 64 MiB 0 of 3 (and 0 of 3
+ * at 128 MiB), with >500 MiB of RAM still available.
  */
-#define G9P_FREE_LIST_SIZE (32U * 1024U * 1024U)
+#define G9P_FREE_LIST_SIZE (64U * 1024U * 1024U)
 
 /* One draw: vertices (or indices) from @offset (vertexOffset when indexed) */
 struct pvr_g9p_draw {
@@ -145,6 +148,8 @@ void PVR_PER_ARCH(g9p_graphics_pipeline_destroy)(struct pvr_graphics_pipeline *p
 VkResult PVR_PER_ARCH(g9p_cmd_draw)(struct pvr_cmd_buffer *cmd_buffer,
                                     const struct pvr_g9p_draw *draw);
 
+struct pvr_sub_cmd_gfx;
+
 VkResult PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
                                     const struct pvr_renderpass_hwsetup_render *hw_render,
                                     struct pvr_render_job *job);
@@ -229,6 +234,8 @@ void PVR_PER_ARCH(g9p_pack_image_view)(const struct pvr_image_view *iview, uint6
 struct g9p_storage_image;
 void PVR_PER_ARCH(g9p_storage_image_record)(const struct pvr_image_view *iview,
                                             struct g9p_storage_image *rec);
+void PVR_PER_ARCH(g9p_pack_image_view_plane)(const struct pvr_image_view *iview, unsigned p,
+                                             uint64_t words[2]);
 uint64_t PVR_PER_ARCH(g9p_pack_sampler)(const VkSamplerCreateInfo *info);
 struct pvr_descriptor_state;
 void PVR_PER_ARCH(g9p_texture_words)(const struct pvr_descriptor_state *desc, unsigned set_idx,
@@ -246,12 +253,18 @@ VkResult PVR_PER_ARCH(g9p_transfer_submit)(struct pvr_device *device,
 VkResult PVR_PER_ARCH(g9p_meta_init)(struct pvr_device *device);
 void PVR_PER_ARCH(g9p_meta_finish)(struct pvr_device *device);
 struct pvr_cmd_buffer;
+struct pvr_image;
 bool PVR_PER_ARCH(g9p_meta_blit)(struct pvr_cmd_buffer *cmd_buffer, const VkBlitImageInfo2 *info);
 bool PVR_PER_ARCH(g9p_meta_copy)(struct pvr_cmd_buffer *cmd_buffer, const VkCopyImageInfo2 *info);
 bool PVR_PER_ARCH(g9p_meta_clear_color)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_image *image,
                                         VkImageLayout layout, const VkClearColorValue *color,
                                         uint32_t range_count, const VkImageSubresourceRange *ranges);
 bool PVR_PER_ARCH(g9p_meta_upload)(struct pvr_cmd_buffer *cmd_buffer, const VkCopyBufferToImageInfo2 *info);
+bool PVR_PER_ARCH(g9p_meta_resolve)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_image *src,
+                                    VkFormat src_format, VkImageLayout src_layout,
+                                    struct pvr_image *dst, VkFormat dst_format,
+                                    VkImageLayout dst_layout, const VkImageResolve2 *region,
+                                    bool check_only);
 
 #   define pvr_arch_g9p_transfer_submit PVR_PER_ARCH(g9p_transfer_submit)
 #   define pvr_arch_g9p_meta_init PVR_PER_ARCH(g9p_meta_init)
@@ -260,7 +273,9 @@ bool PVR_PER_ARCH(g9p_meta_upload)(struct pvr_cmd_buffer *cmd_buffer, const VkCo
 #   define pvr_arch_g9p_meta_copy PVR_PER_ARCH(g9p_meta_copy)
 #   define pvr_arch_g9p_meta_clear_color PVR_PER_ARCH(g9p_meta_clear_color)
 #   define pvr_arch_g9p_meta_upload PVR_PER_ARCH(g9p_meta_upload)
+#   define pvr_arch_g9p_meta_resolve PVR_PER_ARCH(g9p_meta_resolve)
 #   define pvr_arch_g9p_pack_image_view PVR_PER_ARCH(g9p_pack_image_view)
+#   define pvr_arch_g9p_pack_image_view_plane PVR_PER_ARCH(g9p_pack_image_view_plane)
 #   define pvr_arch_g9p_pack_sampler PVR_PER_ARCH(g9p_pack_sampler)
 #   define pvr_arch_g9p_gfx_device_init PVR_PER_ARCH(g9p_gfx_device_init)
 #   define pvr_arch_g9p_gfx_device_finish PVR_PER_ARCH(g9p_gfx_device_finish)

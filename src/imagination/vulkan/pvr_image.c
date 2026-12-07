@@ -78,7 +78,8 @@ static void pvr_image_init_memlayout(const struct pvr_device *device,
       else if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) &&
                image->vk.image_type == VK_IMAGE_TYPE_2D && image->vk.mip_levels == 1 &&
                image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
-               !vk_format_is_depth_or_stencil(image->vk.format))
+               !vk_format_is_depth_or_stencil(image->vk.format) &&
+               !vk_format_is_compressed(image->vk.format))
          image->memlayout = PVR_MEMLAYOUT_LINEAR;
       else if (image->vk.image_type == VK_IMAGE_TYPE_3D)
          image->memlayout = PVR_MEMLAYOUT_3DTWIDDLED;
@@ -129,10 +130,16 @@ static void pvr_image_plane_init_physical_extent(
                pCreateInfo->pNext,
                IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
          if (explicit_mod) {
-            const uint32_t bpp =
-              vk_format_get_blocksize(image->vk.format);
+            /* the plane's own texels (NV12: R8, then R8G8 at half width) */
+            const uint32_t bpp = vk_format_get_blocksize(
+               vk_format_get_plane_format(image->vk.format, i));
             plane->physical_extent.width =
               explicit_mod->pPlaneLayouts[i].rowPitch / bpp;
+            if (ycbcr_info) {
+               plane->physical_extent.height /=
+                  ycbcr_info->planes[i].denominator_scales[1];
+               return;
+            }
          }
       }
    }
@@ -177,6 +184,44 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
    {
       const struct pvr_device *g9p_device =
          container_of(image->vk.base.device, struct pvr_device, vk);
+
+      if (PVR_HAS_FEATURE(&g9p_device->pdevice->dev_info, apple_g9p) &&
+          vk_format_is_compressed(plane_format) &&
+          image->memlayout == PVR_MEMLAYOUT_TWIDDLED) {
+         const unsigned cpp_c = vk_format_get_blocksize(plane_format);
+         const unsigned bw = vk_format_get_blockwidth(plane_format);
+         const unsigned bh = vk_format_get_blockheight(plane_format);
+         const bool pow2_blocks = bw != 4 || bh != 4;
+         const uint32_t pw = plane->physical_extent.width, ph = plane->physical_extent.height;
+         const uint32_t chain = image->vk.mip_levels > 1 ? util_logbase2(MAX2(pw, ph)) + 1 : 1;
+         VkDeviceSize size = 0, own = 0;
+
+         for (uint32_t l = 0; l < MAX2(chain, image->vk.mip_levels); l++) {
+            uint32_t ew = DIV_ROUND_UP(u_minify(pw, l), bw);
+            uint32_t eh = DIV_ROUND_UP(u_minify(ph, l), bh);
+            if (pow2_blocks) {
+               ew = util_next_power_of_two(ew);
+               eh = util_next_power_of_two(eh);
+            }
+            const VkDeviceSize level_size = (VkDeviceSize)cpp_c * ew * eh;
+
+            if (l < image->vk.mip_levels) {
+               plane->mip_levels[l].pitch = cpp_c * ew;
+               plane->mip_levels[l].height_pitch = eh;
+               plane->mip_levels[l].size = level_size;
+               plane->mip_levels[l].offset = own;
+            }
+            if (l < chain)
+               size += level_size;
+            if (l < image->vk.mip_levels)
+               own += level_size;
+         }
+         plane->layer_size = image->vk.array_layers > 1
+                                ? align64(size, size >= 16384 ? 16384 : 64)
+                                : own;
+         plane->size = plane->layer_size * image->vk.array_layers;
+         return;
+      }
 
       if (PVR_HAS_FEATURE(&g9p_device->pdevice->dev_info, apple_g9p) &&
           image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED) {
@@ -349,11 +394,21 @@ static VkResult pvr_pick_modifier(const VkImageCreateInfo *pCreateInfo,
             *modifier = DRM_FORMAT_MOD_LINEAR;
 
    if (explicit_mod) {
-      const uint32_t bpp = vk_format_get_blocksize(pCreateInfo->format);
+      const uint32_t plane_count = vk_format_get_plane_count(pCreateInfo->format);
 
       if (explicit_mod->drmFormatModifier != DRM_FORMAT_MOD_LINEAR ||
-          explicit_mod->drmFormatModifierPlaneCount != 1)
+          explicit_mod->drmFormatModifierPlaneCount != plane_count)
          return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+      /* every plane's rows must suit its texel size (NV12: R8, R8G8) */
+      for (uint32_t p = 1; p < plane_count; p++) {
+         const uint32_t pbpp = vk_format_get_blocksize(
+            vk_format_get_plane_format(pCreateInfo->format, p));
+         if (explicit_mod->pPlaneLayouts[p].rowPitch % (pbpp * pbe_stride_align) != 0 ||
+             explicit_mod->pPlaneLayouts[p].offset < explicit_mod->pPlaneLayouts[0].offset)
+            return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+      }
+      const uint32_t bpp = vk_format_get_blocksize(
+         vk_format_get_plane_format(pCreateInfo->format, 0));
       *modifier = explicit_mod->drmFormatModifier;
 
       /* A plane that starts inside the memory, such as a client's buffer
@@ -447,6 +502,25 @@ VkResult pvr_image_init(struct pvr_device *device,
       pbe_stride_align = MAX2(pbe_stride_align, 64 / vk_format_get_blocksize(image->vk.format));
    pvr_image_init_physical_extent(image, pCreateInfo, pbe_stride_align);
    pvr_image_setup_mip_levels(image);
+   /*
+    * Imported multi-planar images (NV12 video frames): the planes sit where the
+    * exporter put them, relative to plane 0 (bound at import_offset).
+    */
+   if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
+       image->plane_count > 1) {
+      const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_mod =
+         vk_find_struct_const(pCreateInfo->pNext,
+                              IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
+      if (explicit_mod) {
+         VkDeviceSize end = 0;
+         for (uint8_t p = 0; p < image->plane_count; p++) {
+            image->planes[p].offset = explicit_mod->pPlaneLayouts[p].offset -
+                                      explicit_mod->pPlaneLayouts[0].offset;
+            end = MAX2(end, image->planes[p].offset + image->planes[p].size);
+         }
+         image->total_size = end;
+      }
+   }
    /* G5P: the A9's colour layouts (pvr_g5p_image.c) */
    if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p))
       pvr_g5p_image_layout(image, pbe_stride_align);
@@ -455,6 +529,51 @@ VkResult pvr_image_init(struct pvr_device *device,
    if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p))
       pvr_g5p_image_a8_tile_pad_image(image, pCreateInfo);
    return VK_SUCCESS;
+}
+
+/*
+ * G9P: a four-sample image's memory as a one-sample image of twice its size.
+ * Four samples are stored as a twiddled surface of twice the width and height,
+ * each pixel's samples its 2x2 block (pvr_image_plane_setup_mip_levels() gives
+ * the level samples * pitch * height bytes; g9p_pack_view_plane() samples it as
+ * that 2Wx2H texture). @alias was made by pvr_image_init() from a one-sample
+ * create info of twice @src's width and height, the format of the view, one
+ * level and one layer; it is laid out again here as twiddled (pvr_image_init()
+ * makes such an image linear on G9P) and pointed at layer @layer of @src. It
+ * takes no vma of its own: @src's memory must outlive it. False when the
+ * layouts would not match, the alias then unusable.
+ */
+bool pvr_image_g9p_alias_samples(struct pvr_image *alias,
+                                 const struct pvr_image *src,
+                                 uint32_t layer)
+{
+   if (src->vk.samples != VK_SAMPLE_COUNT_4_BIT || src->vk.mip_levels != 1 ||
+       src->memlayout != PVR_MEMLAYOUT_TWIDDLED || src->plane_count != 1 ||
+       alias->plane_count != 1 || alias->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       alias->vk.mip_levels != 1 || alias->vk.array_layers != 1 ||
+       alias->vk.extent.width != 2 * src->vk.extent.width ||
+       alias->vk.extent.height != 2 * src->vk.extent.height ||
+       layer >= src->vk.array_layers || !src->dev_addr.addr)
+      return false;
+
+   alias->memlayout = PVR_MEMLAYOUT_TWIDDLED;
+   /* the twiddled path reads no create info (only a linear DRM modifier image's does) */
+   pvr_image_init_physical_extent(alias, NULL, 1);
+   pvr_image_setup_mip_levels(alias);
+
+   const struct pvr_image_plane *a = &alias->planes[0], *s = &src->planes[0];
+
+   if (a->physical_extent.width != 2 * s->physical_extent.width ||
+       a->physical_extent.height != 2 * s->physical_extent.height ||
+       a->mip_levels[0].size != s->mip_levels[0].size ||
+       a->mip_levels[0].offset != 0 || s->mip_levels[0].offset != 0 ||
+       a->offset != 0 || s->offset != 0)
+      return false;
+
+   alias->vma = NULL;
+   alias->import_offset = 0;
+   alias->dev_addr = PVR_DEV_ADDR_OFFSET(src->dev_addr, (uint64_t)layer * s->layer_size);
+   return true;
 }
 
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)

@@ -150,6 +150,9 @@ struct pvr_image_view {
 
    /* Prepacked Sampler Words with YCbCr plane addresses */
    uint64_t sampler_words[ROGUE_NUM_TEXSTATE_SAMPLER_WORDS];
+   /* G9P, a two-plane YCbCr view: the chroma plane's texture state (g9p_plane_state_offset()) */
+   bool g9p_has_plane1;
+   uint64_t g9p_plane1[2];
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
@@ -204,5 +207,9 @@ VkResult pvr_image_init(struct pvr_device *device,
                         const VkImageCreateInfo *pCreateInfo,
                         struct pvr_image *image);
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image);
+
+bool pvr_image_g9p_alias_samples(struct pvr_image *alias,
+                                 const struct pvr_image *src,
+                                 uint32_t layer);
 
 #endif /* PVR_IMAGE_H */
