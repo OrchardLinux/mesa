@@ -93,6 +93,8 @@ struct pvr_device {
    struct {
       simple_mtx_t lock;
       struct util_dynarray vmas; /* struct pvr_winsys_vma * */
+      /* set by g9p_device_init(): driver BOs (pvr_bo_alloc()) are added from then on */
+      bool ready;
    } g9p_vmas;
 
    /* G5P memory cuts, read once at device creation (pvr_arch_g5p.c). Each is

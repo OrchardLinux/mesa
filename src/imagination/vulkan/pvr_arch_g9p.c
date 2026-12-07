@@ -55,6 +55,7 @@ PVR_PER_ARCH(g9p_device_init)(struct pvr_device *device)
    simple_mtx_init(&device->g9p.zls_scratch.lock, mtx_plain);
    simple_mtx_init(&device->g9p.barriers.lock, mtx_plain);
    util_dynarray_init(&device->g9p_vmas.vmas, NULL);
+   device->g9p_vmas.ready = true;
 
    for (unsigned i = 0; i < ARRAY_SIZE(empty); i++)
       empty[i] = 0xc000;
@@ -114,6 +115,7 @@ PVR_PER_ARCH(g9p_device_finish)(struct pvr_device *device)
    pvr_bo_suballoc_free(device->g9p.fence.pvr_bo);
    pvr_bo_suballoc_free(device->g9p.kick.pvr_bo);
    pvr_bo_suballoc_free(device->g9p.empty_kernel);
+   device->g9p_vmas.ready = false;
    if (device->g9p.zls_scratch.bo) {
       util_dynarray_delete_unordered(&device->g9p_vmas.vmas, struct pvr_winsys_vma *,
                                      device->g9p.zls_scratch.bo->vma);
