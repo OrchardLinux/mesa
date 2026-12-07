@@ -1350,20 +1350,29 @@ unsigned g5p_usc_gather(uint8_t *out, const struct g5p_tex *t)
 unsigned g5p_usc_gather_ext(uint8_t *out, const struct g5p_tex_ext *t, unsigned component)
 {
    CHECK(component < 4, "gather component beyond rgba");
-   CHECK(t->dim == G5P_TEX_2D && t->mask == 15 && !t->read && !t->compare &&
+   CHECK((t->dim == G5P_TEX_2D || t->dim == G5P_TEX_2D_ARRAY || t->dim == G5P_TEX_CUBE) &&
+         t->mask == 15 && !t->read &&
          t->lod == G5P_TEX_LOD_NONE && t->tuple == G5P_TEX_TUPLE_ORDINARY,
-         "only ordinary bank0 2D non-shadow gather is qualified");
-   CHECK(!t->offset || t->extras_half <= 63, "gather offset half beyond r31");
+         "gather requires an ordinary bank0 2D/array/cube recipe");
+   CHECK(!t->compare || component == 0, "comparison gather has no component selector");
+   CHECK(!t->offset || t->dim != G5P_TEX_CUBE, "cube gather has no offsets");
+   CHECK(!(t->offset || t->compare) || t->extras_half <= (t->compare && t->offset ? 60u : 63u),
+         "gather extras exceed r31");
+   CHECK(!t->compare || !(t->extras_half & 1), "gather reference must be a complete f32");
    struct g5p_tex base = {.dst_half = t->dst_half, .image_qword = t->image_qword,
       .sampler_qword = t->sampler_qword, .coord_dword = t->coord_dword,
-      .coord_control = true, .dim = G5P_TEX_2D};
+      .coord_control = true, .dim = t->dim};
    uint8_t raw[10];
-   unsigned n = g5p_usc_gather(raw, &base);
+   unsigned n = texture_base(raw, &base);
    if (!n) return 0;
-   if (t->offset || component) {
+   raw[5] |= 1;
+   raw[6] = 0;
+   raw[7] = 0x40;
+   n = 8;
+   if (t->offset || t->compare || component) {
       raw[5] |= t->offset ? 0x40 : 0;
-      raw[7] |= 1;
-      raw[8] = t->offset ? 0x40 | t->extras_half : 0;
+      raw[7] |= 1 | (t->compare ? 0x80 : 0);
+      raw[8] = t->offset || t->compare ? 0x40 | t->extras_half : 0;
       raw[9] = component << 2;
       n = 10;
    }
