@@ -4978,6 +4978,7 @@ struct f16g {
    unsigned nf32made;
    int f32_spare;
    bool failed;
+   unsigned hw;                         /* the most pairs ever taken at once */
    /* (M50) a lookup's coordinates or a kill's comparison being worked out:
     * what F32 cannot make (a texel, a varying iterated as F16, the colour's
     * arithmetic of them) the colour's tree makes in F16, then unpacked --
@@ -5004,7 +5005,43 @@ f16_temp(struct f16g *g)
 {
    if (2 * (g->ntemp + 1) > MAX_TEMPS)
       g->failed = true;
-   return g->ntemp++;
+   g->ntemp++;
+   g->hw = MAX2(g->hw, g->ntemp);
+   return g->ntemp - 1;
+}
+
+/* the pairs from level on free again: what was worked out in them
+ * forgotten (made again where it is needed).  An operand of the colour's
+ * tree is worked out into its own pair, and the pairs its operands took
+ * on the way are dead once it is there -- a stack, as deep as the tree:
+ * glmark2's blur of 10 lookups took 70 registers a pixel, a pair for every
+ * product and sum, where 64 is all a pixel has */
+static void
+f16_pop(struct f16g *g, unsigned level)
+{
+   if (g->ntemp <= level)
+      return;
+   g->ntemp = level;
+   for (unsigned k = 0; k < g->nmade;) {
+      if (g->made[k].pair >= level)
+         g->made[k] = g->made[--g->nmade];
+      else
+         k++;
+   }
+   for (unsigned k = 0; k < g->npacked;) {
+      if (g->packed[k].reg.bank == USSE_TEMP && g->packed[k].reg.num >= 2 * level)
+         g->packed[k] = g->packed[--g->npacked];
+      else
+         k++;
+   }
+   for (unsigned k = 0; k < g->nf32made;) {
+      if (g->f32made[k].reg.bank == USSE_TEMP && g->f32made[k].reg.num >= 2 * level)
+         g->f32made[k] = g->f32made[--g->nf32made];
+      else
+         k++;
+   }
+   if (g->f32_spare >= (int)(2 * level))
+      g->f32_spare = -1;
 }
 
 static struct usse_reg
@@ -5598,6 +5635,8 @@ f16_operand_x(struct f16g *g, const nir_scalar *s, const uint8_t *csel, unsigned
    p = f16_temp(g);
    if (!f16_into(g, s, csel, mask, p))
       return false;
+   /* (the value is in p: what its operands took is dead) */
+   f16_pop(g, p + 1);
    o->reg = f16_reg(g, p);
    memcpy(o->sw, f16_xyzw, 4);
    o->neg = false;
@@ -6373,7 +6412,7 @@ f16_colour(struct comp *c, nir_function_impl *impl)
     * (a flat colour) -- glmark2's blur of 11 lookups, its texels' pairs
     * and the tree's, did; the F32 way then takes it */
    {
-      unsigned top = MAX2(c->top, 2 * MAX2(g.ntemp, high));
+      unsigned top = MAX2(c->top, 2 * MAX3(g.ntemp, g.hw, high));
       unsigned regs = align(4 * c->ninputs + c->ncolours + c->nfetch, 4) + top;
 
       if (sgx_debug("f16"))
