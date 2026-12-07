@@ -219,6 +219,8 @@ struct pvr_g5p_programs {
  */
 #define PVR_G5P_FREE_LIST_SIZE (16U * 1024U * 1024U)
 
+bool pvr_g5p_alpha_coverage_enabled(void);
+
 /* G5P's per-device state (pvr_device::g5p), allocated by g5p_device_init() */
 struct g3_program;
 struct pvr_g5p_device {
@@ -411,6 +413,7 @@ struct pvr_g5p_pipeline {
    /* the fragment program discards (punch-through, no triangle merging);
     * it reads a flat varying */
    bool fs_discard, fs_flat;
+   bool fs_coverage;
    /* it reads gl_FragCoord.z (TA_OUTPUT_SEL tsp_unclamped_z_pres) */
    bool fs_position_z;
    unsigned fs_discard_tokens;

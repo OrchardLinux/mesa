@@ -519,11 +519,19 @@ g5p_check_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo *c
                  s->rs->line.stipple.enable))
       return G5P_REFUSE(device, "line rasterization mode %d, stipple %d", s->rs->line.mode,
                         s->rs->line.stipple.enable);
-   /* 1 or 4 samples (pvr_g5p_msaa.c); sample shading, alpha to coverage and a partial sample mask need the
-    * program's coverage feedback, which is not built */
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+   const bool a9 = PVR_HAS_FEATURE(dev_info, apple_g5p) && !PVR_HAS_FEATURE(dev_info, apple_g4p) &&
+                   !PVR_HAS_FEATURE(dev_info, apple_g3);
+   /* These states select a compiled fragment program on A9. */
+   if (a9 && (BITSET_TEST(s->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_MASK) ||
+              BITSET_TEST(s->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
+              BITSET_TEST(s->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) ||
+              BITSET_TEST(s->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE)))
+      return G5P_REFUSE(device, "dynamic multisample sample-mask/sample-count/alpha state is not implemented on G5P");
+   const bool alpha = s->ms && (s->ms->alpha_to_coverage_enable || s->ms->alpha_to_one_enable);
    if (s->ms && ((s->ms->rasterization_samples != VK_SAMPLE_COUNT_1_BIT &&
                   s->ms->rasterization_samples != VK_SAMPLE_COUNT_4_BIT) ||
-                 s->ms->sample_shading_enable || s->ms->alpha_to_coverage_enable || s->ms->alpha_to_one_enable ||
+                 s->ms->sample_shading_enable || (alpha && (!a9 || !pvr_g5p_alpha_coverage_enabled())) ||
                  (s->ms->sample_mask & BITFIELD_MASK(s->ms->rasterization_samples)) !=
                     BITFIELD_MASK(s->ms->rasterization_samples)))
       return G5P_REFUSE(device, "multisample state (1 or 4 samples, every sample, no sample shading or alpha to "
@@ -582,6 +590,14 @@ g5p_check_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo *c
       key->color_targets = colors > 1 ? colors : 0;
       if (colors > 1 && colors <= 4)
          key->mrt_blend_state = true;
+   }
+   if (alpha) {
+      if (colors != 1 || key->write_mask != 0xf || key->blend || key->logic_op_enable)
+         return G5P_REFUSE(device, "alpha coverage requires one full-write unblended colour target");
+      if (s->ms->rasterization_samples == 4 && s->ms->alpha_to_coverage_enable && ds)
+         return G5P_REFUSE(device, "alpha-to-coverage at 4 samples with depth/stencil is not qualified");
+      key->alpha_to_coverage = s->ms->alpha_to_coverage_enable;
+      key->alpha_to_one = s->ms->alpha_to_one_enable;
    }
    /* three colour targets compile as four: the fourth (the pass's null target) is written zeros */
    if (colors == 3)
@@ -961,7 +977,8 @@ g5p_pipeline_build(struct pvr_device *device, const VkGraphicsPipelineCreateInfo
    g->vs_clip_count = vs->clip_count;
    g->vs_id_mask = vs->id_mask;
    memcpy(g->vs_id_reg, vs->id_reg, sizeof(g->vs_id_reg));
-   g->fs_discard = (fs->evidence & PCO_G5P_EV_DISCARD) != 0;
+   g->fs_discard = (fs->evidence & (PCO_G5P_EV_DISCARD | PCO_G5P_EV_COVERAGE)) != 0;
+   g->fs_coverage = (fs->evidence & PCO_G5P_EV_COVERAGE) != 0;
    g->fs_discard_tokens = fs->discard_tokens;
    g->fs_discard_select = fs->discard_select;
    if (g->punch_variant && (fs->discard_tokens != 1 || fs->discard_select))
@@ -1511,6 +1528,23 @@ g5p_lod_bias_select(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g5p_pipe
    return VK_SUCCESS;
 }
 
+/* The ISP runs both coverage feedback and real discards as punch-through.
+ * Only real shader discards contribute discard tokens. */
+static const char *
+g5p_multisample_feedback_refusal(const struct pvr_g5p_pipeline *g, bool testing)
+{
+   if (g->samples == 1 || !g->fs_discard)
+      return NULL;
+   const bool coverage_only = g->fs_coverage && g->fs_discard_tokens == 0 && !g->fs_discard_select;
+   if (g->fs_coverage && !coverage_only)
+      return "alpha-to-coverage with a shader discard at 4 samples is not ported";
+   if (coverage_only)
+      return testing ? "alpha-to-coverage at 4 samples with depth/stencil is not qualified" : NULL;
+   if (g->fs_discard_tokens != 1 || g->fs_discard_select)
+      return "several discards at 4 samples (Apple's several-discard 4x form is not ported)";
+   return NULL;
+}
+
 /* Program variants are checked at creation under the selected refusal
  * policy. The draw selects its punch variant from dynamic depth/stencil
  * state (g5p_draw()); this takes every state the pipeline allows: a dynamic enable may be on, a
@@ -1543,9 +1577,9 @@ g5p_pipeline_check_draw_variants(struct pvr_device *device,
     * mode admits it and skips only draws that select the missing variant. */
    /* 4x: one conditional discard kills the four samples (Apple's 4x test, pco_g5p_fs_key::ms4_kill), run
     * FAST_PUNCH_THROUGH as at one sample (an iOS 4x punch-through capture); several discards are not ported */
-   const char *why = needs_punch && !g->punch ? "discard under depth/stencil requires an unsupported punch-through variant"
-                   : g->fs_discard && g->samples != 1 && (g->fs_discard_tokens != 1 || g->fs_discard_select)
-                      ? "several discards at 4 samples (Apple's several-discard 4x form is not ported)" : NULL;
+   const char *why = g5p_multisample_feedback_refusal(g, testing);
+   if (needs_punch && !g->punch && !g->fs_coverage)
+      why = "discard under depth/stencil requires an unsupported punch-through variant";
    if (!why)
       return VK_SUCCESS;
    if (!device->pdevice->skip_refused_work)
@@ -2658,19 +2692,21 @@ PVR_PER_ARCH(g5p_cmd_draw)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g
     * vertex fetch, uploads, varyings or fragment state is emitted. */
    const VkImageAspectFlags punch_aspects = dyn->rs.rasterizer_discard_enable
                                               ? 0 : pvr_arch_g5p_ds_aspects(cmd_buffer);
+   bool testing = false;
    if (punch_aspects) {
       struct vk_depth_stencil_state ds = dyn->ds;
       vk_optimize_depth_stencil_state(&ds, punch_aspects, true);
-      const bool testing = ds.depth.test_enable || ds.stencil.test_enable;
+      testing = ds.depth.test_enable || ds.stencil.test_enable;
       const bool writing = ds.depth.write_enable || ds.stencil.write_enable;
-      if ((testing && g->fs_discard_tokens > 1) || (writing && g->fs_discard_select)) {
+      if (!g->fs_coverage && ((testing && g->fs_discard_tokens > 1) || (writing && g->fs_discard_select))) {
          if (!g->punch)
             return G5P_REFUSE(cmd_buffer, "discard under depth/stencil requires an unsupported punch-through variant");
          g = g->punch;
       }
    }
-   if (g->fs_discard && g->samples != 1 && (g->fs_discard_tokens != 1 || g->fs_discard_select))
-      return G5P_REFUSE(cmd_buffer, "several discards at 4 samples (Apple's several-discard 4x form is not ported)");
+   const char *feedback_why = g5p_multisample_feedback_refusal(g, testing);
+   if (feedback_why)
+      return G5P_REFUSE(cmd_buffer, "%s", feedback_why);
    result = pvr_arch_g5p_vertex_draw_check(cmd_buffer, g, draw);
    if (result != VK_SUCCESS)
       return result;

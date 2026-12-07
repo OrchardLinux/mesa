@@ -10,6 +10,7 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "compiler/glsl_types.h"
@@ -786,6 +787,23 @@ drop_unattached_output(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+static bool alpha_coverage_enabled;
+
+static void
+read_alpha_coverage_option(void)
+{
+   const char *value = getenv("PVR_G5P_ALPHA_COVERAGE");
+   alpha_coverage_enabled = !value || strcmp(value, "0") != 0;
+}
+
+bool
+pvr_g5p_alpha_coverage_enabled(void)
+{
+   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
+   util_call_once(&once, read_alpha_coverage_option);
+   return alpha_coverage_enabled;
+}
+
 /* SampleMask at one sample: gl_SampleMaskIn is 1, and a written mask without
  * bit 0 removes the fragment's only sample, a demote (the discard path's
  * rules apply). */
@@ -807,6 +825,77 @@ lower_sample_mask_1x(nir_builder *b, nir_intrinsic_instr *in, void *data)
    nir_demote_if(b, nir_ieq_imm(b, nir_iand_imm(b, mask, 1), 0));
    nir_instr_remove(&in->instr);
    return true;
+}
+
+/* Alpha to coverage and alpha to one (default on, PVR_G5P_ALPHA_COVERAGE=0 refuses), as
+ * Apple's A9 compiler builds them: in the program, its coverage feedback fed
+ * by a mask computed from render target 0's alpha. At one sample the mask is
+ * alpha > 0.5, byte-identical to Apple's alphaToCoverage program
+ * (desktop-gl-alpha-coverage.md); at four, k samples for alpha past k of
+ * the thresholds (2i + 1) / 8, in Apple's pattern (0x9 at alpha 0.5; non-
+ * decreasing, none at 0, all at 1). At one sample the mask intersects any
+ * shader mask before lower_sample_mask_1x(). At four samples the generated
+ * mask feeds coverage directly. */
+static bool
+lower_alpha_coverage(nir_shader *nir, unsigned samples, bool coverage, bool one)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_intrinsic_instr *color = NULL, *mask_store = NULL;
+   unsigned alpha_chan = 0;
+   nir_foreach_block(block, impl)
+      nir_foreach_instr(ins, block) {
+         if (ins->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(ins);
+         if (in->intrinsic != nir_intrinsic_store_output)
+            continue;
+         const nir_io_semantics sem = nir_intrinsic_io_semantics(in);
+         const unsigned c0 = nir_intrinsic_component(in);
+         if (sem.location == FRAG_RESULT_SAMPLE_MASK) {
+            mask_store = in;
+         } else if (sem.location == FRAG_RESULT_DATA0 && sem.dual_source_blend_index == 0 && c0 <= 3 &&
+                    (nir_intrinsic_write_mask(in) & BITFIELD_BIT(3 - c0)) && in->src[0].ssa->bit_size == 32) {
+            color = in;
+            alpha_chan = 3 - c0;
+         }
+      }
+   /* no alpha written: it is undefined, taken as 1.0 (full coverage, nothing to change) */
+   if (!color)
+      return false;
+   /* Stores inside control flow are refused by name by the compiler; leave
+    * them untouched for that refusal. Top-level stores dominate the end of the
+    * program, where the mask store goes. */
+   if (color->instr.block->cf_node.parent->type != nir_cf_node_function ||
+       (mask_store && mask_store->instr.block->cf_node.parent->type != nir_cf_node_function))
+      return false;
+   if (coverage) {
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+      nir_def *alpha = nir_channel(&b, color->src[0].ssa, alpha_chan);
+      /* k covered samples for alpha past k thresholds (2i + 1) / 2n; at four
+       * samples the masks are 0x1/0x9/0xb/0xf: 0x9 is Apple's (g3b-a2c,
+       * experiments/msaa.md: alpha 0.5 keeps samples 0 and 3), 0x1/0xb the
+       * pre-merge ICD's flown completion. A select chain: compares and
+       * selects only. */
+      static const uint8_t masks4[4] = {0x1, 0x9, 0xb, 0xf};
+      nir_def *mask = nir_imm_int(&b, 0);
+      for (unsigned i = 0; i < samples; i++)
+         mask = nir_bcsel(&b, nir_fgt_imm(&b, alpha, (2.0 * i + 1.0) / (2.0 * samples)),
+                          nir_imm_int(&b, samples == 4 ? masks4[i] : (int)BITFIELD_MASK(i + 1)), mask);
+      if (mask_store) {
+         mask = nir_iand(&b, nir_channel(&b, mask_store->src[0].ssa, 0), mask);
+         nir_instr_remove(&mask_store->instr);
+      }
+      nir_store_output(&b, mask, nir_imm_int(&b, 0), .base = 0, .component = 0, .write_mask = 1,
+                       .src_type = nir_type_uint32,
+                       .io_semantics = (nir_io_semantics){ .location = FRAG_RESULT_SAMPLE_MASK, .num_slots = 1 });
+      nir->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
+   }
+   if (one) {
+      nir_builder b = nir_builder_at(nir_before_instr(&color->instr));
+      nir_src_rewrite(&color->src[0], nir_vector_insert_imm(&b, color->src[0].ssa, nir_imm_float(&b, 1.0f),
+                                                            alpha_chan));
+   }
+   return nir_progress(true, impl, nir_metadata_control_flow);
 }
 
 /* gl_PointSize has no effect outside point pipelines (polygon mode FILL
@@ -1132,7 +1221,8 @@ lod_bias_lower(nir_shader *nir)
 
 /* The graphics lowerings of a prepared stage (the ICD's graphics_nir()) */
 static nir_shader *
-graphics_lower(nir_shader *nir, unsigned color_targets, bool *sample_mask, bool point_size, bool *psize_dropped)
+graphics_lower(nir_shader *nir, unsigned color_targets, bool *sample_mask, bool point_size, bool *psize_dropped,
+               unsigned samples, const struct pco_g5p_fs_key *key)
 {
    const mesa_shader_stage stage = nir ? nir->info.stage : MESA_SHADER_NONE;
 
@@ -1179,7 +1269,30 @@ graphics_lower(nir_shader *nir, unsigned color_targets, bool *sample_mask, bool 
    }
    if (nir && stage == MESA_SHADER_FRAGMENT && color_targets > 1)
       pad_color_slots(nir, color_targets);
-   if (nir && stage == MESA_SHADER_FRAGMENT &&
+   if (nir && stage == MESA_SHADER_FRAGMENT && key && (key->alpha_to_coverage || key->alpha_to_one)) {
+      /* Only the mask generated here is qualified at four samples. Inspect
+       * the prepared intrinsics before generating or transforming any mask. */
+      if (samples > 1) {
+         nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               if (in->intrinsic == nir_intrinsic_load_sample_mask_in ||
+                   (in->intrinsic == nir_intrinsic_store_output &&
+                    nir_intrinsic_io_semantics(in).location == FRAG_RESULT_SAMPLE_MASK)) {
+                  *sample_mask = true;
+                  return nir;
+               }
+            }
+         }
+      }
+      if (lower_alpha_coverage(nir, samples, key->alpha_to_coverage, key->alpha_to_one)) {
+         nir_opt_dce(nir);
+         nir_index_ssa_defs(nir_shader_get_entrypoint(nir));
+      }
+   }
+   if (nir && stage == MESA_SHADER_FRAGMENT && !(samples == 4 && key && key->alpha_to_coverage) &&
        nir_shader_intrinsics_pass(nir, lower_sample_mask_1x, nir_metadata_control_flow, sample_mask)) {
       nir->info.outputs_written &= ~BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
       BITSET_CLEAR(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_MASK_IN);
@@ -1193,9 +1306,11 @@ graphics_lower(nir_shader *nir, unsigned color_targets, bool *sample_mask, bool 
 
 static nir_shader *
 graphics_nir(const uint32_t *spv, size_t words, mesa_shader_stage stage, const char *entry, unsigned color_targets,
-             bool *sample_mask, bool point_size, bool *psize_dropped)
+             bool *sample_mask, bool point_size, bool *psize_dropped,
+             unsigned samples, const struct pco_g5p_fs_key *key)
 {
-   return graphics_lower(g5p_nir(spv, words, stage, entry), color_targets, sample_mask, point_size, psize_dropped);
+   return graphics_lower(g5p_nir(spv, words, stage, entry), color_targets, sample_mask, point_size, psize_dropped,
+                         samples, key);
 }
 
 /* Vertex system values: the hardware index the PDS writes is the draw's
@@ -1353,9 +1468,9 @@ compile_stage(const VkPipelineShaderStageCreateInfo *stage_info, bool half_outpu
       clone->options = stage == MESA_SHADER_VERTEX ? &g5p_vertex_options : &g5p_options;
    }
    nir_shader *nir = internal ? graphics_lower(g5p_nir_prepare(clone), color_targets,
-                                               &sample_mask, point_size, &psize_dropped)
+                                               &sample_mask, point_size, &psize_dropped, samples, key)
                               : graphics_nir(spv, bytes / 4, stage, entry, color_targets, &sample_mask, point_size,
-                                             &psize_dropped);
+                                             &psize_dropped, samples, key);
    bool ok = false;
    if (!nir) {
       snprintf(out->refusal, sizeof(out->refusal), "SPIR-V -> NIR failed");
@@ -1443,7 +1558,7 @@ g5p_compile_load_type(struct pco_g5p_program *out, unsigned raw)
    nir_store_var(&b, color, texel, 0xf);
 
    bool sample_mask = false; /* the load program reads no sample mask */
-   nir_shader *nir = graphics_lower(g5p_nir_prepare(b.shader), 1, &sample_mask, false, NULL);
+   nir_shader *nir = graphics_lower(g5p_nir_prepare(b.shader), 1, &sample_mask, false, NULL, 1, NULL);
    /* Apple's source groups, as every pipeline's fragment program (g5p_check_state()): 1 only on a register's last
     * read. The default, 1 on every read, returns a wrong value on a re-read: the LOAD probe's texelFetch wrote only
     * output component 0 (B G R A = 0 0 R 0). */
@@ -1540,7 +1655,7 @@ pvr_g5p_compile_load_ms(struct pco_g5p_program *out)
    nir_store_var(&b, color, texel, 0xf);
 
    bool sample_mask = false;
-   nir_shader *nir = graphics_lower(g5p_nir_prepare(b.shader), 1, &sample_mask, false, NULL);
+   nir_shader *nir = graphics_lower(g5p_nir_prepare(b.shader), 1, &sample_mask, false, NULL, 4, NULL);
    struct pco_g5p_fs_key key = PCO_G5P_FS_KEY_DEFAULT;
    key.last_read_groups = true;
    key.ms_own_sample = true;
@@ -1575,7 +1690,7 @@ pvr_g5p_compile_load_mrt(struct pco_g5p_program *out, unsigned targets, bool bgr
       nir_store_var(&b, color, texel, 0xf);
    }
    bool sample_mask = false;
-   nir_shader *nir = graphics_lower(g5p_nir_prepare(b.shader), targets, &sample_mask, false, NULL);
+   nir_shader *nir = graphics_lower(g5p_nir_prepare(b.shader), targets, &sample_mask, false, NULL, 1, NULL);
    struct pco_g5p_fs_key key = PCO_G5P_FS_KEY_DEFAULT;
    key.last_read_groups = true;
    key.txf_own_sampler = true;
