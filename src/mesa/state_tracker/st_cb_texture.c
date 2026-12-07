@@ -86,6 +86,8 @@
 #include "util/u_memory.h"
 #include "util/u_cpu_detect.h"
 #include "util/u_thread.h"
+#include "util/u_call_once.h"
+#include "util/u_debug.h"
 #include "cso_cache/cso_context.h"
 
 #define DBG if (0) printf
@@ -2274,6 +2276,22 @@ fail:
 }
 
 
+static bool st_pbo_copy_enabled;
+
+static void
+st_pbo_copy_init(void)
+{
+   st_pbo_copy_enabled = debug_get_bool_option("PVR_G5P_CDM_COPY", false);
+}
+
+static bool
+st_pbo_copy_buffer_enabled(void)
+{
+   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
+   util_call_once(&once, st_pbo_copy_init);
+   return st_pbo_copy_enabled;
+}
+
 void
 st_TexSubImage(struct gl_context *ctx, GLuint dims,
                struct gl_texture_image *texImage,
@@ -2390,6 +2408,35 @@ st_TexSubImage(struct gl_context *ctx, GLuint dims,
    }
 
    if (unpack->BufferObj) {
+      if (pipe->image_copy_buffer && st_pbo_copy_buffer_enabled() &&
+          dims == 2 && gl_target == GL_TEXTURE_2D && !is_ms &&
+          dst->target == PIPE_TEXTURE_2D && width > 0 && height > 0 &&
+          !unpack->Invert && !unpack->SkipImages &&
+          util_format_is_plain(dst->format) &&
+          !util_format_is_depth_or_stencil(dst->format) &&
+          _mesa_texstore_can_use_memcpy(ctx, texImage->_BaseFormat,
+                                        texImage->TexFormat, format, type, unpack)) {
+         struct pipe_resource *pbo = unpack->BufferObj->buffer;
+         unsigned bpp = util_format_get_blocksize(dst->format);
+         uint64_t row_bytes = (uint64_t)width * bpp;
+         GLint stride = _mesa_image_row_stride(unpack, width, format, type);
+         intptr_t off = (intptr_t)_mesa_image_address(dims, unpack, pixels,
+                                                      width, height, format, type, 0, 0, 0);
+
+         /* A buffer-image copy uses a whole-texel offset and row length.
+          * GL also permits overlapping source rows. */
+         if (pbo && off >= 0 && (uint64_t)off <= pbo->width0 &&
+             stride > 0 && row_bytes <= (unsigned)stride &&
+             !(off % 4) && !(off % bpp) && !(stride % 4) && !(stride % bpp) &&
+             !(row_bytes % 4) &&
+             (uint64_t)(height - 1) * stride + row_bytes <= pbo->width0 - (uint64_t)off) {
+            struct pipe_box box;
+            u_box_3d(xoffset, yoffset, zoffset + dstz, width, height, 1, &box);
+            pipe->image_copy_buffer(pipe, dst, pbo, (unsigned)off, stride, 0, dst_level, &box);
+            return;
+         }
+      }
+
       if (try_pbo_upload(ctx, dims, texImage, format, type, dst_format,
                          xoffset, yoffset, zoffset,
                          width, height, depth, pixels, unpack))
