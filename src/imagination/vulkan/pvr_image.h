@@ -208,4 +208,8 @@ VkResult pvr_image_init(struct pvr_device *device,
                         struct pvr_image *image);
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image);
 
+bool pvr_image_g9p_alias_samples(struct pvr_image *alias,
+                                 const struct pvr_image *src,
+                                 uint32_t layer);
+
 #endif /* PVR_IMAGE_H */

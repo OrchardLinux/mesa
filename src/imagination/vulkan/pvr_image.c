@@ -531,6 +531,51 @@ VkResult pvr_image_init(struct pvr_device *device,
    return VK_SUCCESS;
 }
 
+/*
+ * G9P: a four-sample image's memory as a one-sample image of twice its size.
+ * Four samples are stored as a twiddled surface of twice the width and height,
+ * each pixel's samples its 2x2 block (pvr_image_plane_setup_mip_levels() gives
+ * the level samples * pitch * height bytes; g9p_pack_view_plane() samples it as
+ * that 2Wx2H texture). @alias was made by pvr_image_init() from a one-sample
+ * create info of twice @src's width and height, the format of the view, one
+ * level and one layer; it is laid out again here as twiddled (pvr_image_init()
+ * makes such an image linear on G9P) and pointed at layer @layer of @src. It
+ * takes no vma of its own: @src's memory must outlive it. False when the
+ * layouts would not match, the alias then unusable.
+ */
+bool pvr_image_g9p_alias_samples(struct pvr_image *alias,
+                                 const struct pvr_image *src,
+                                 uint32_t layer)
+{
+   if (src->vk.samples != VK_SAMPLE_COUNT_4_BIT || src->vk.mip_levels != 1 ||
+       src->memlayout != PVR_MEMLAYOUT_TWIDDLED || src->plane_count != 1 ||
+       alias->plane_count != 1 || alias->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       alias->vk.mip_levels != 1 || alias->vk.array_layers != 1 ||
+       alias->vk.extent.width != 2 * src->vk.extent.width ||
+       alias->vk.extent.height != 2 * src->vk.extent.height ||
+       layer >= src->vk.array_layers || !src->dev_addr.addr)
+      return false;
+
+   alias->memlayout = PVR_MEMLAYOUT_TWIDDLED;
+   /* the twiddled path reads no create info (only a linear DRM modifier image's does) */
+   pvr_image_init_physical_extent(alias, NULL, 1);
+   pvr_image_setup_mip_levels(alias);
+
+   const struct pvr_image_plane *a = &alias->planes[0], *s = &src->planes[0];
+
+   if (a->physical_extent.width != 2 * s->physical_extent.width ||
+       a->physical_extent.height != 2 * s->physical_extent.height ||
+       a->mip_levels[0].size != s->mip_levels[0].size ||
+       a->mip_levels[0].offset != 0 || s->mip_levels[0].offset != 0 ||
+       a->offset != 0 || s->offset != 0)
+      return false;
+
+   alias->vma = NULL;
+   alias->import_offset = 0;
+   alias->dev_addr = PVR_DEV_ADDR_OFFSET(src->dev_addr, (uint64_t)layer * s->layer_size);
+   return true;
+}
+
 void pvr_image_fini(struct pvr_device *device, struct pvr_image *image)
 {
    if (unlikely(device->bo_log))

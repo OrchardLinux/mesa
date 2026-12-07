@@ -10,8 +10,8 @@
  * the y bit first over the power-of-two padded size, interleaving while both
  * dimensions have bits (the A10 notes' RENDER.md "Textures with our
  * encodings"). Copies convert formats through util_format when they differ
- * and scale with nearest or linear sampling; MSAA resolves and YUV are not
- * handled.
+ * and scale with nearest or linear sampling; YUV is not handled. MSAA colour
+ * resolves are drawn by the GPU where they can be (g9p_meta_resolve()).
  *
  * The same copies serve VK_EXT_host_image_copy: an upload goes straight from
  * the application's memory into the image, without a staging buffer and a
@@ -1659,6 +1659,152 @@ PVR_PER_ARCH(g9p_meta_copy)(struct pvr_cmd_buffer *cmd_buffer, const VkCopyImage
    };
 
    return PVR_PER_ARCH(g9p_meta_blit)(cmd_buffer, &blit);
+}
+
+/*
+ * MSAA colour resolves drawn by the GPU. G9P has no PBE resolve: every resolve (a render
+ * pass's resolve attachments, vkCmdResolveImage) was a CPU transfer after the render,
+ * which waited for the GPU and read the four samples of every pixel through the uncached
+ * mapping. Chromium's WebGL canvases are 4x MSAA: a 1024x1024 canvas resolved on the CPU
+ * every frame held the field and blob demos at 3-6 fps with a core busy.
+ *
+ * Four samples are stored as a twiddled surface of twice the width and height, pixel
+ * (x, y)'s samples its 2x2 block at (2x, 2y): sample s at (2x + (s >> 1), 2y + (s & 1)),
+ * the index in Morton order with y in bit 0 (surface_init(), resolve(), g9p_compile.c's
+ * txf_ms lowering, iOS msaa4-store). A one-sample image of that size over the same memory
+ * (pvr_image_g9p_alias_samples()) is an ordinary texture, and a linear blit of its
+ * (2x0, 2y0, 2w, 2h) rectangle into the destination's (x0, y0, w, h) samples each
+ * destination pixel at the centre of its 2x2 block, (2x + 1, 2y + 1) in source texels:
+ * the bilinear tap weighs the four samples 1/4 each, their average, as resolve() takes.
+ * vk_meta's blit computes that centre as gl_FragCoord * 1/W + offset in normalized
+ * coordinates, a few 1e-4 texels off at most at 4096 texels, far under the sampler's
+ * sub-texel steps.
+ *
+ * sRGB: the views have the format of the resolve (the render pass's view format, as the
+ * CPU path swaps in), so the sampler decodes each sample to linear before it filters
+ * (the order Vulkan requires of sRGB filtering) and the render target encodes the
+ * average: the average in linear space, as resolve() does through util_format's unpack
+ * and pack. Integer formats stay on the CPU (sample 0 there: a nearest tap at a block
+ * centre lands on a texel edge, any of the four samples), as do depth/stencil, other
+ * sample counts, formats the sampler cannot filter, sizes over the 2D limit at twice the
+ * size, and what g9p_meta_blit() leaves on the CPU (destinations under 4x4, arrays).
+ * G9P_NO_GPU_BLIT: every resolve on the CPU, as before.
+ *
+ * The blit records a render into the command buffer after the one that stored the
+ * samples: fragment jobs run in order on G9P (CmdPipelineBarrier2() needs no barrier
+ * between them either), so the resolve reads what the render stored without a CPU wait.
+ */
+bool
+PVR_PER_ARCH(g9p_meta_resolve)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_image *src,
+                               VkFormat src_format, VkImageLayout src_layout,
+                               struct pvr_image *dst, VkFormat dst_format,
+                               VkImageLayout dst_layout, const VkImageResolve2 *region,
+                               bool check_only)
+{
+   struct pvr_device *device = cmd_buffer->device;
+   const uint32_t max_dim = device->pdevice->vk.properties.maxImageDimension2D;
+   const enum pipe_format pformat = vk_format_to_pipe_format(src_format);
+   const VkImageSubresourceLayers *ss = &region->srcSubresource, *ds = &region->dstSubresource;
+   VkFormatProperties3 props3 = { .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 };
+   VkFormatProperties2 props = { .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = &props3 };
+
+   if (!device->meta_ready || getenv("G9P_NO_GPU_BLIT"))
+      return false;
+   if (src->vk.image_type != VK_IMAGE_TYPE_2D || src->vk.samples != VK_SAMPLE_COUNT_4_BIT ||
+       src->vk.mip_levels != 1 || src->memlayout != PVR_MEMLAYOUT_TWIDDLED ||
+       src->plane_count != 1 || dst->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       src_format != dst_format || pformat == PIPE_FORMAT_NONE ||
+       util_format_is_pure_integer(pformat) || util_format_is_depth_or_stencil(pformat) ||
+       util_format_is_compressed(pformat) || util_format_is_yuv(pformat) ||
+       vk_format_get_plane_count(src_format) != 1 ||
+       vk_format_get_blocksize(src_format) != vk_format_get_blocksize(src->vk.format))
+      return false;
+   if (ss->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || ds->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+       ss->mipLevel != 0 || vk_image_subresource_layer_count(&src->vk, ss) != 1 ||
+       vk_image_subresource_layer_count(&dst->vk, ds) != 1 || region->extent.depth > 1 ||
+       region->srcOffset.z != 0 || region->dstOffset.z != 0)
+      return false;
+   /* g9p_meta_blit()'s smallest destination; the CPU does those in microseconds */
+   if (region->extent.width < 4 || region->extent.height < 4 ||
+       region->srcOffset.x < 0 || region->srcOffset.y < 0 ||
+       region->srcOffset.x + region->extent.width > src->vk.extent.width ||
+       region->srcOffset.y + region->extent.height > src->vk.extent.height)
+      return false;
+   if (2 * src->vk.extent.width > max_dim || 2 * src->vk.extent.height > max_dim)
+      return false;
+   /* one bilinear tap per pixel: the format must filter */
+   device->pdevice->vk.dispatch_table.GetPhysicalDeviceFormatProperties2(
+      vk_physical_device_to_handle(&device->pdevice->vk), src_format, &props);
+   if (!(props3.optimalTilingFeatures & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
+      return false;
+
+   /* the destination in the resolve's format (a render pass view's), as the CPU path */
+   const VkFormat dst_image_format = dst->vk.format;
+   bool ok;
+
+   if (vk_format_get_blocksize(dst_format) != vk_format_get_blocksize(dst_image_format))
+      return false;
+   /* (swapped only when they differ: another thread may be recording with the image) */
+   if (dst_format != dst_image_format)
+      dst->vk.format = dst_format;
+   ok = g9p_meta_image_ok(device, dst, dst_format, true);
+   if (dst_format != dst_image_format)
+      dst->vk.format = dst_image_format;
+   if (!ok || check_only)
+      return ok;
+
+   const VkImageCreateInfo alias_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = src_format,
+      .extent = { 2 * src->vk.extent.width, 2 * src->vk.extent.height, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   };
+   VkImage alias_handle;
+
+   /* destroyed with the command buffer's other meta objects, when it is reset or freed */
+   if (vk_meta_create_image(&cmd_buffer->vk, &device->meta, &alias_info, &alias_handle) != VK_SUCCESS)
+      return false;
+   if (!pvr_image_g9p_alias_samples(pvr_image_from_handle(alias_handle), src, ss->baseArrayLayer)) {
+      mesa_logw_once("G9P: MSAA resolve alias layout mismatch (%s %ux%u), CPU resolve",
+                     vk_Format_to_str(src_format), src->vk.extent.width, src->vk.extent.height);
+      return false;
+   }
+
+   const VkImageBlit2 blit_region = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+      .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+      .srcOffsets = { { 2 * region->srcOffset.x, 2 * region->srcOffset.y, 0 },
+                      { 2 * (region->srcOffset.x + (int32_t)region->extent.width),
+                        2 * (region->srcOffset.y + (int32_t)region->extent.height), 1 } },
+      .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, ds->mipLevel, ds->baseArrayLayer, 1 },
+      .dstOffsets = { { region->dstOffset.x, region->dstOffset.y, 0 },
+                      { region->dstOffset.x + (int32_t)region->extent.width,
+                        region->dstOffset.y + (int32_t)region->extent.height, 1 } },
+   };
+   const VkBlitImageInfo2 blit = {
+      .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
+      .srcImage = alias_handle,
+      .srcImageLayout = src_layout,
+      .dstImage = pvr_image_to_handle(dst),
+      .dstImageLayout = dst_layout,
+      .regionCount = 1,
+      .pRegions = &blit_region,
+      .filter = VK_FILTER_LINEAR,
+   };
+
+   if (dst_format != dst_image_format)
+      dst->vk.format = dst_format;
+   ok = PVR_PER_ARCH(g9p_meta_blit)(cmd_buffer, &blit);
+   if (dst_format != dst_image_format)
+      dst->vk.format = dst_image_format;
+   return ok;
 }
 
 /*

@@ -4831,9 +4831,79 @@ pvr_resolve_image_copy_region_init(const struct pvr_image_view *const src_view,
 }
 /* clang-format on */
 
+/*
+ * G9P: resolve attachments drawn by the GPU (pvr_arch_g9p_transfer.c, g9p_meta_resolve()).
+ * vk_meta's blit begins a dynamic render of its own, which takes over the render pass
+ * state: pvr_resolve_unemitted_resolve_attachments() lists them, and the end of the render
+ * pass or dynamic render draws them once its own state is torn down (pvr_end_rendering_now(),
+ * CmdEndRenderPass2()). Between two renders of a pass (CmdNextSubpass2()) they stay on the
+ * CPU. The source view's format is the resolve's on both sides, as for the CPU path below.
+ */
+struct g9p_gpu_resolves {
+   uint32_t count;
+   struct {
+      struct pvr_image_view *src, *dst;
+      VkImageResolve2 region;
+   } r[8];
+};
+
+static VkResult
+g9p_cpu_resolve_attachment(struct pvr_cmd_buffer *cmd_buffer, struct pvr_image_view *src_view,
+                           struct pvr_image_view *dst_view, const VkImageCopy2 *region)
+{
+   const VkFormat src_format = src_view->vk.image->format;
+   const VkFormat dst_format = dst_view->vk.image->format;
+   VkResult result;
+
+   src_view->vk.image->format = src_view->vk.format;
+   dst_view->vk.image->format = dst_view->vk.format;
+   result = pvr_copy_or_resolve_color_image_region(cmd_buffer,
+                                                   vk_to_pvr_image(src_view->vk.image),
+                                                   vk_to_pvr_image(dst_view->vk.image),
+                                                   region);
+   src_view->vk.image->format = src_format;
+   dst_view->vk.image->format = dst_format;
+   if (result == VK_SUCCESS)
+      cmd_buffer->state.current_sub_cmd->transfer.serialize_with_frag = true;
+   return result;
+}
+
+static void
+g9p_run_gpu_resolves(struct pvr_cmd_buffer *cmd_buffer, const struct g9p_gpu_resolves *gpu)
+{
+   for (uint32_t i = 0; i < gpu->count; i++) {
+      struct pvr_image_view *src_view = gpu->r[i].src, *dst_view = gpu->r[i].dst;
+      const VkImageResolve2 *r = &gpu->r[i].region;
+
+      if (PVR_PER_ARCH(g9p_meta_resolve)(cmd_buffer,
+                                         container_of(src_view->vk.image, struct pvr_image, vk),
+                                         src_view->vk.format, VK_IMAGE_LAYOUT_GENERAL,
+                                         container_of(dst_view->vk.image, struct pvr_image, vk),
+                                         dst_view->vk.format, VK_IMAGE_LAYOUT_GENERAL, r, false))
+         continue;
+
+      /* not expected after the check (out of memory): on the CPU as before */
+      const VkImageCopy2 region = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+         .srcSubresource = r->srcSubresource,
+         .srcOffset = r->srcOffset,
+         .dstSubresource = r->dstSubresource,
+         .dstOffset = r->dstOffset,
+         .extent = r->extent,
+      };
+      VkResult result = g9p_cpu_resolve_attachment(cmd_buffer, src_view, dst_view, &region);
+
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd_buffer->vk, result);
+         return;
+      }
+   }
+}
+
 static VkResult
 pvr_resolve_unemitted_resolve_attachments(struct pvr_cmd_buffer *cmd_buffer,
-                                          struct pvr_render_pass_info *info)
+                                          struct pvr_render_pass_info *info,
+                                          struct g9p_gpu_resolves *gpu)
 {
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    const struct pvr_renderpass_hwsetup_render *hw_render =
@@ -4863,6 +4933,31 @@ pvr_resolve_unemitted_resolve_attachments(struct pvr_cmd_buffer *cmd_buffer,
       pvr_resolve_image_copy_region_init(src_view, dst_view, info, &region);
       region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
       region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+
+      if (gpu && gpu->count < ARRAY_SIZE(gpu->r) &&
+          PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
+         const VkImageResolve2 r = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_RESOLVE_2,
+            .srcSubresource = region.srcSubresource,
+            .srcOffset = region.srcOffset,
+            .dstSubresource = region.dstSubresource,
+            .dstOffset = region.dstOffset,
+            .extent = region.extent,
+         };
+
+         if (PVR_PER_ARCH(g9p_meta_resolve)(cmd_buffer,
+                                            container_of(src_view->vk.image, struct pvr_image, vk),
+                                            src_view->vk.format, VK_IMAGE_LAYOUT_GENERAL,
+                                            container_of(dst_view->vk.image, struct pvr_image, vk),
+                                            dst_view->vk.format, VK_IMAGE_LAYOUT_GENERAL, &r,
+                                            true)) {
+            gpu->r[gpu->count].src = src_view;
+            gpu->r[gpu->count].dst = dst_view;
+            gpu->r[gpu->count].region = r;
+            gpu->count++;
+            continue;
+         }
+      }
 
       /* TODO: if ERN_46863 is supported, Depth and stencil are sampled
        * separately from images with combined depth+stencil. Add logic here to
@@ -6055,7 +6150,10 @@ err_destroy_dynamic_render_info:
 
 static VkResult
 pvr_resolve_unemitted_resolve_attachments(struct pvr_cmd_buffer *cmd_buffer,
-                                          struct pvr_render_pass_info *info);
+                                          struct pvr_render_pass_info *info,
+                                          struct g9p_gpu_resolves *gpu);
+static void g9p_run_gpu_resolves(struct pvr_cmd_buffer *cmd_buffer,
+                                 const struct g9p_gpu_resolves *gpu);
 
 static void pvr_end_rendering_now(struct pvr_cmd_buffer *cmd_buffer);
 
@@ -6321,6 +6419,7 @@ void PVR_PER_ARCH(CmdEndRendering)(VkCommandBuffer commandBuffer)
 static void pvr_end_rendering_now(struct pvr_cmd_buffer *cmd_buffer)
 {
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
+   struct g9p_gpu_resolves gpu = { 0 };
    VkResult result;
 
    state->g9p_merge.continued = false;
@@ -6331,7 +6430,8 @@ static void pvr_end_rendering_now(struct pvr_cmd_buffer *cmd_buffer)
    }
 
    result = pvr_resolve_unemitted_resolve_attachments(cmd_buffer,
-                                                      &state->render_pass_info);
+                                                      &state->render_pass_info,
+                                                      &gpu);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd_buffer->vk, result);
       goto exit_teardown_render;
@@ -6341,6 +6441,9 @@ exit_teardown_render:
    state->render_pass_info.dynamic_render = false;
    pvr_cmd_buffer_clear_values_free(cmd_buffer);
    pvr_cmd_buffer_attachments_free(cmd_buffer);
+   /* G9P: the resolves drawn by the GPU, renders of their own (g9p_gpu_resolves) */
+   if (result == VK_SUCCESS && gpu.count)
+      g9p_run_gpu_resolves(cmd_buffer, &gpu);
 }
 
 static void pvr_cmd_buffer_state_from_dynamic_inheritance(
@@ -11100,8 +11203,11 @@ void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,
    if (result != VK_SUCCESS)
       return;
 
+   struct g9p_gpu_resolves gpu = { 0 };
+
    result = pvr_resolve_unemitted_resolve_attachments(cmd_buffer,
-                                                      &state->render_pass_info);
+                                                      &state->render_pass_info,
+                                                      &gpu);
    if (result != VK_SUCCESS)
       return;
 
@@ -11113,6 +11219,10 @@ void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,
 
    state->render_pass_info.attachments = attachments;
    state->render_pass_info.clear_values = clear_values;
+   /* G9P: the resolves drawn by the GPU, renders of their own, before the pass's
+    * dependencies below (g9p_gpu_resolves) */
+   if (gpu.count)
+      g9p_run_gpu_resolves(cmd_buffer, &gpu);
    /* G5P: the pass's subpass -> EXTERNAL dependencies, after it ended: a transfer or
     * draw after the pass that the pass declares it must precede (xapi-present V4, arr0:
     * a copy of the pass's colour read the memory before the render wrote it) */
@@ -11601,7 +11711,7 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
       if (result != VK_SUCCESS)
          return;
 
-      result = pvr_resolve_unemitted_resolve_attachments(cmd_buffer, rp_info);
+      result = pvr_resolve_unemitted_resolve_attachments(cmd_buffer, rp_info, NULL);
       if (result != VK_SUCCESS)
          return;
 
