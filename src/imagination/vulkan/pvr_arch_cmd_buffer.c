@@ -225,12 +225,14 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
          util_dynarray_fini(&sub_cmd->gfx.g9p_view_kicks);
          util_dynarray_fini(&sub_cmd->gfx.g9p_group_ppps);
          util_dynarray_foreach (&sub_cmd->gfx.g9p_view_bos, struct pvr_bo *, bo)
-            pvr_bo_free(cmd_buffer->device, *bo);
+            pvr_bo_cache_free(cmd_buffer->device, *bo);
          util_dynarray_fini(&sub_cmd->gfx.g9p_view_bos);
          util_dynarray_fini(&sub_cmd->gfx.unbound_deferred_clears);
          pvr_cmd_buffer_retire_csb(cmd_buffer, &sub_cmd->gfx.control_stream);
-         pvr_bo_free(cmd_buffer->device, sub_cmd->gfx.terminate_ctrl_stream);
-         pvr_bo_free(cmd_buffer->device, sub_cmd->gfx.multiview_ctrl_stream);
+         pvr_bo_cache_free(cmd_buffer->device,
+                           sub_cmd->gfx.terminate_ctrl_stream);
+         pvr_bo_cache_free(cmd_buffer->device,
+                           sub_cmd->gfx.multiview_ctrl_stream);
          pvr_bo_suballoc_free(sub_cmd->gfx.depth_bias_bo);
          pvr_bo_suballoc_free(sub_cmd->gfx.scissor_bo);
          if (sub_cmd->is_dynamic_render && !secondary_cont) {

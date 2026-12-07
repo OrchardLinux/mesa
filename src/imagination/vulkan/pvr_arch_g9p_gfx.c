@@ -3543,13 +3543,19 @@ g9p_copy_stream(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd_gfx *sub_c
    unsigned i;
 
    for (i = 0; i < nbo; i++) {
-      VkResult result = pvr_bo_alloc(device, device->heaps.general_heap, orig[i]->bo->size,
-                                     pvr_get_slc_cache_line_size(&device->pdevice->dev_info),
-                                     PVR_BO_ALLOC_FLAG_CPU_MAPPED, &copy[i]);
+      /* a control stream segment is asked for as PVR_CMD_BUFFER_CSB_BO_SIZE (bo->size may be
+       * that rounded up to the CPU page): ask the same, so the copy can come from the BO cache
+       */
+      const uint64_t size = orig[i]->cacheable ? PVR_CMD_BUFFER_CSB_BO_SIZE : orig[i]->bo->size;
+      VkResult result = pvr_bo_cache_alloc(device, device->heaps.general_heap, size,
+                                           pvr_get_slc_cache_line_size(&device->pdevice->dev_info),
+                                           PVR_BO_ALLOC_FLAG_CPU_MAPPED, &copy[i]);
 
       if (result != VK_SUCCESS)
          return result;
       util_dynarray_append_typed(&sub_cmd->g9p_view_bos, struct pvr_bo *, copy[i]);
+      if (copy[i]->bo->size < orig[i]->bo->size)
+         return vk_errorf(cmd_buffer, VK_ERROR_UNKNOWN, "G9P: view control stream copy too small");
       memcpy(copy[i]->bo->map, orig[i]->bo->map, orig[i]->bo->size);
    }
    /* each buffer's link to the next, packed as pvr_csb_emit_link_unmarked() does */

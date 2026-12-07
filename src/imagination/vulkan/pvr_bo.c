@@ -357,6 +357,7 @@ VkResult pvr_bo_alloc_mirrored(struct pvr_device *device,
    if (!pvr_bo)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
    pvr_bo->ref_count = 1;
+   pvr_bo->cacheable = false;
 
    result = device->ws->ops->buffer_create(device->ws, size, alignment, PVR_WINSYS_BO_TYPE_GPU,
                                            pvr_bo_alloc_to_winsys_flags(flags), &pvr_bo->bo);
@@ -420,6 +421,7 @@ VkResult pvr_bo_alloc_tagged(const char *tag,
    }
 
    pvr_bo->ref_count = 1;
+   pvr_bo->cacheable = false;
 
    result = device->ws->ops->buffer_create(device->ws,
                                            size,
@@ -543,14 +545,8 @@ void pvr_bo_cpu_unmap(struct pvr_device *device, struct pvr_bo *pvr_bo)
  *
  * \sa #pvr_bo_alloc()
  */
-void pvr_bo_free(struct pvr_device *device, struct pvr_bo *pvr_bo)
+static void pvr_bo_destroy(struct pvr_device *device, struct pvr_bo *pvr_bo)
 {
-   if (!pvr_bo)
-      return;
-
-   if (!p_atomic_dec_zero(&pvr_bo->ref_count))
-      return;
-
 #if defined(HAVE_VALGRIND)
    vk_free(&device->vk.alloc, pvr_bo->bo->vbits);
 #endif /* defined(HAVE_VALGRIND) */
@@ -571,6 +567,143 @@ void pvr_bo_free(struct pvr_device *device, struct pvr_bo *pvr_bo)
    device->ws->ops->buffer_destroy(pvr_bo->bo);
 
    pvr_bo_free_bo(device, pvr_bo);
+}
+
+void pvr_bo_free(struct pvr_device *device, struct pvr_bo *pvr_bo)
+{
+   if (!pvr_bo)
+      return;
+
+   if (!p_atomic_dec_zero(&pvr_bo->ref_count))
+      return;
+
+   pvr_bo_destroy(device, pvr_bo);
+}
+
+/*
+ * Device BO cache: every control stream segment (pvr_csb) is a
+ * PVR_BO_CACHE_BO_SIZE BO of its own, and creating one costs a buffer
+ * create, a CPU map and a GPU VA allocation and map in the kernel (the map
+ * alone ~200 us on the A10), a few times per submission. A freed one is kept
+ * here as it is, still mapped on both sides, and handed out again.
+ *
+ * A BO only comes here from pvr_bo_cache_free(), which takes the place of
+ * pvr_bo_free() where the owner (a command buffer being reset or destroyed)
+ * releases it, so the GPU is done with it exactly as when it was freed. Only
+ * BOs made by pvr_bo_cache_alloc() from the parameters below (cacheable) are
+ * kept, so every BO in the cache is interchangeable with a new one of those
+ * parameters, apart from its contents, which are zeroed on reuse.
+ *
+ * BO logging turns it off: its accounting follows the kernel allocations.
+ */
+static inline bool pvr_bo_cache_wants(const struct pvr_device *device,
+                                      const struct pvr_winsys_heap *heap,
+                                      uint64_t size,
+                                      uint64_t flags)
+{
+   return device->bo_cache.enabled && heap == device->heaps.general_heap &&
+          size == PVR_BO_CACHE_BO_SIZE &&
+          flags == PVR_BO_ALLOC_FLAG_CPU_MAPPED;
+}
+
+void pvr_bo_cache_init(struct pvr_device *device)
+{
+   simple_mtx_init(&device->bo_cache.mtx, mtx_plain);
+   list_inithead(&device->bo_cache.bos);
+   device->bo_cache.count = 0;
+   device->bo_cache.enabled = !device->bo_log;
+}
+
+void pvr_bo_cache_finish(struct pvr_device *device)
+{
+   simple_mtx_lock(&device->bo_cache.mtx);
+   /* Anything freed from now on is released at once. */
+   device->bo_cache.enabled = false;
+   list_for_each_entry_safe (struct pvr_bo, pvr_bo, &device->bo_cache.bos, link) {
+      list_del(&pvr_bo->link);
+      pvr_bo_destroy(device, pvr_bo);
+   }
+   device->bo_cache.count = 0;
+   simple_mtx_unlock(&device->bo_cache.mtx);
+   simple_mtx_destroy(&device->bo_cache.mtx);
+}
+
+VkResult pvr_bo_cache_alloc_tagged(const char *tag,
+                                   struct pvr_device *device,
+                                   struct pvr_winsys_heap *heap,
+                                   uint64_t size,
+                                   uint64_t alignment,
+                                   uint64_t flags,
+                                   struct pvr_bo **const pvr_bo_out)
+{
+   const bool cacheable = pvr_bo_cache_wants(device, heap, size, flags);
+   VkResult result;
+
+   if (cacheable) {
+      struct pvr_bo *pvr_bo = NULL;
+
+      simple_mtx_lock(&device->bo_cache.mtx);
+      list_for_each_entry (struct pvr_bo, entry, &device->bo_cache.bos, link) {
+         /* Every heap allocation is page aligned, so this always holds for
+          * the cache line alignment the control stream asks for.
+          */
+         if (!alignment || !(entry->vma->dev_addr.addr & (alignment - 1))) {
+            pvr_bo = entry;
+            break;
+         }
+      }
+      if (pvr_bo) {
+         list_del(&pvr_bo->link);
+         device->bo_cache.count--;
+      }
+      simple_mtx_unlock(&device->bo_cache.mtx);
+
+      if (pvr_bo) {
+         assert(pvr_bo->cacheable && pvr_bo->ref_count == 0);
+         pvr_bo->ref_count = 1;
+         /* A new BO comes zeroed from the kernel: the stream's guard bytes
+          * and whatever follows its end read as zero, keep it that way.
+          */
+         memset(pvr_bo->bo->map, 0, pvr_bo->bo->size);
+         *pvr_bo_out = pvr_bo;
+         return VK_SUCCESS;
+      }
+   }
+
+   result =
+      pvr_bo_alloc_tagged(tag, device, heap, size, alignment, flags, pvr_bo_out);
+   if (result == VK_SUCCESS)
+      (*pvr_bo_out)->cacheable = cacheable;
+
+   return result;
+}
+
+void pvr_bo_cache_free(struct pvr_device *device, struct pvr_bo *pvr_bo)
+{
+   if (!pvr_bo)
+      return;
+
+   if (!p_atomic_dec_zero(&pvr_bo->ref_count))
+      return;
+
+   if (pvr_bo->cacheable && pvr_bo->bo->map) {
+      bool kept = false;
+
+      simple_mtx_lock(&device->bo_cache.mtx);
+      if (device->bo_cache.enabled &&
+          device->bo_cache.count < PVR_BO_CACHE_MAX_BOS) {
+         /* Most recently freed first: its pages are the warmest. */
+         list_add(&pvr_bo->link, &device->bo_cache.bos);
+         device->bo_cache.count++;
+         kept = true;
+      }
+      simple_mtx_unlock(&device->bo_cache.mtx);
+
+      if (kept)
+         return;
+   }
+
+   pvr_bo_destroy(device, pvr_bo);
 }
 
 /**
