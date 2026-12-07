@@ -16,6 +16,8 @@
 
 #include <stdint.h>
 
+#include "util/macros.h"
+#include "util/u_atomic.h"
 #include "vk_image.h"
 
 #include "pvr_common.h"
@@ -57,8 +59,25 @@ struct pvr_image {
    /* vma this image is bound to */
    struct pvr_winsys_vma *vma;
 
-   /* Device address the image is mapped to in device virtual address space */
-   pvr_dev_addr_t dev_addr;
+   /* Device address the image is mapped to in device virtual address space.
+    * Read it with pvr_image_addr(), which gives a lazily backed image its
+    * pages first, or with pvr_image_addr_peek() where the address is only
+    * compared, logged or baked into state whose GPU use backs it elsewhere.
+    */
+   pvr_dev_addr_t dev_addr_;
+
+   /* PVR_MEM_LAZY_ZLS (G5P): a depth/stencil image whose memory is not yet
+    * mapped into the GPU. Its address range is reserved (vma, dev_addr_), its
+    * memory gets VM_MAPped, and so its pages, at the first use that reads or
+    * writes it: a ZLS load or store, a descriptor, a transfer or any other
+    * pvr_image_addr() reader. A render that neither loads nor stores it never
+    * touches its memory.
+    */
+   struct pvr_device *lazy_device;
+   struct pvr_winsys_bo *lazy_bo;
+   VkDeviceSize lazy_offset;
+   VkDeviceSize lazy_size;
+   uint32_t lazy_backed;
 
    enum pvr_memlayout memlayout;
 
@@ -174,6 +193,29 @@ pvr_image_view_get_image(const struct pvr_image_view *const iview)
    return vk_to_pvr_image(iview->vk.image);
 }
 
+/* PVR_MEM_LAZY_ZLS: map a lazily backed image's memory into the GPU now.
+ * VK_SUCCESS when it is backed (or never was lazy). */
+VkResult pvr_image_ensure_backed(const struct pvr_image *image);
+/* The same where no error can be returned: on failure the device is lost,
+ * so nothing reaches the GPU with an unmapped address. */
+void pvr_image_back_or_lose(const struct pvr_image *image);
+
+/* The image's device address, for a use that may read or write its memory. */
+static inline pvr_dev_addr_t pvr_image_addr(const struct pvr_image *image)
+{
+   if (unlikely(image->lazy_device) && !p_atomic_read(&image->lazy_backed))
+      pvr_image_back_or_lose(image);
+   return image->dev_addr_;
+}
+
+/* The image's device address where it is only compared, logged, or baked
+ * into state whose GPU use backs the image itself (image view creation, the
+ * ZLS words: pvr_arch_render_job_submit() and the descriptor writes back it). */
+static inline pvr_dev_addr_t pvr_image_addr_peek(const struct pvr_image *image)
+{
+   return image->dev_addr_;
+}
+
 /* Barrier precision (pvr_geom_hazard.h): the device addresses an image may
  * occupy, from its bound address over its import offset and size (wider than
  * the image is harmless: it only keeps a wait). Empty when unbound.
@@ -181,7 +223,7 @@ pvr_image_view_get_image(const struct pvr_image_view *const iview)
 static inline struct pvr_geom_range
 pvr_geom_image_range(const struct pvr_image *image)
 {
-   const uint64_t start = image->dev_addr.addr;
+   const uint64_t start = pvr_image_addr_peek(image).addr;
    const uint64_t size = image->import_offset + MAX2(image->total_size, 1);
 
    if (!start)

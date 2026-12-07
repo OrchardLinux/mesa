@@ -662,6 +662,9 @@ PVR_PER_ARCH(g5p_device_init)(struct pvr_device *device)
     * size keeps. */
    device->mem_cut.rt_cache_max =
       (uint32_t)CLAMP(debug_get_num_option("PVR_RT_CACHE_MAX", 256), 0, 1024);
+   /* PVR_MEM_LAZY_ZLS (pvr_image.c) */
+   simple_mtx_init(&device->mem_cut.lazy_lock, mtx_plain);
+   device->mem_cut.lazy_zls = debug_get_bool_option("PVR_MEM_LAZY_ZLS", true);
 
    /* vkCmdClearAttachments' clear quad: its pipelines are made at first use (pvr_arch_g5p_gfx.c) */
    simple_mtx_init(&device->g5p->clear_lock, mtx_plain);
@@ -711,6 +714,7 @@ PVR_PER_ARCH(g5p_device_finish)(struct pvr_device *device)
    g5p_free_programs(device, &device->g5p->programs);
    util_dynarray_fini(&device->g9p_vmas.vmas);
    simple_mtx_destroy(&device->g9p_vmas.lock);
+   simple_mtx_destroy(&device->mem_cut.lazy_lock);
    vk_free(&device->vk.alloc, device->g5p);
    device->g5p = NULL;
 }
@@ -1212,7 +1216,7 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
             const struct pvr_image *image = pvr_image_view_get_image(iview);
             const struct pvr_image_plane *plane = pvr_single_plane_const(image);
             const struct pvr_mip_level *level = &plane->mip_levels[iview->vk.base_mip_level];
-            const uint64_t addr = image->dev_addr.addr + plane->offset + level->offset +
+            const uint64_t addr = pvr_image_addr(image).addr + plane->offset + level->offset +
                                   iview->vk.base_array_layer * plane->layer_size;
             uint32_t key;
             bool srgb;
@@ -1232,7 +1236,7 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
             const struct pvr_image *ri = pvr_image_view_get_image(r);
             const struct pvr_image_plane *rplane = pvr_single_plane_const(ri);
             const struct pvr_mip_level *rlevel = &rplane->mip_levels[r->vk.base_mip_level];
-            const uint64_t raddr = ri->dev_addr.addr + rplane->offset + rlevel->offset +
+            const uint64_t raddr = pvr_image_addr(ri).addr + rplane->offset + rlevel->offset +
                                    r->vk.base_array_layer * rplane->layer_size;
             const bool rtwiddled = ri->memlayout != PVR_MEMLAYOUT_LINEAR;
             uint32_t key;
@@ -1256,7 +1260,7 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
       const struct pvr_image *image = pvr_image_view_get_image(iview);
       const struct pvr_image_plane *plane = pvr_single_plane_const(image);
       const struct pvr_mip_level *level = &plane->mip_levels[iview->vk.base_mip_level];
-      uint64_t addr = image->dev_addr.addr + plane->offset + level->offset +
+      uint64_t addr = pvr_image_addr(image).addr + plane->offset + level->offset +
                       iview->vk.base_array_layer * plane->layer_size;
       if (!t)
          target0_addr = addr;
@@ -1543,7 +1547,7 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
       const struct pvr_image_view *src = info->attachments[ms_plan.color_att[0]];
       const struct pvr_image *image = pvr_image_view_get_image(src);
       const struct pvr_image_plane *plane = pvr_single_plane_const(image);
-      const uint64_t addr = image->dev_addr.addr + plane->offset;
+      const uint64_t addr = pvr_image_addr(image).addr + plane->offset;
       uint32_t key;
       bool srgb;
       if (image->vk.samples != VK_SAMPLE_COUNT_4_BIT || !g5p_pbe_key(src->vk.format, &key, &srgb) || addr % 64)

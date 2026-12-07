@@ -973,6 +973,10 @@ static VkResult pvr_setup_texture_state_words(
 {
    const struct pvr_image *image = vk_to_pvr_image(image_view->vk.image);
    const struct pvr_image_plane *plane = pvr_single_plane_const(image);
+   VkResult backed = pvr_image_ensure_backed(image);
+
+   if (backed != VK_SUCCESS)
+      return backed;
 
    STATIC_ASSERT(sizeof(descriptor->image) ==
                  sizeof(image_view->image_state[PVR_TEXTURE_STATE_SAMPLE]));
@@ -2279,7 +2283,7 @@ pvr_pass_log_record(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd_gfx *s
          store = pass_att[eot->attachment_idx].store_op == VK_ATTACHMENT_STORE_OP_STORE ? 'S' : 'D';
       /* the surface: the image, its level and layer (a split pass continues the same one) */
       if (!t) {
-         first_target = image->dev_addr.addr ^ (uint64_t)iview->vk.base_mip_level << 56 ^
+         first_target = pvr_image_addr_peek(image).addr ^ (uint64_t)iview->vk.base_mip_level << 56 ^
                         (uint64_t)iview->vk.base_array_layer << 40;
          first_load = load;
       }
@@ -2287,7 +2291,7 @@ pvr_pass_log_record(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd_gfx *s
              pvr_pass_log_format(iview->vk.format), iview->vk.extent.width, iview->vk.extent.height,
              image->vk.samples, image->memlayout == PVR_MEMLAYOUT_LINEAR ? "lin" : "twd",
              image->vk.external_handle_types ? ":ext" : "", load, store, eot->need_resolve,
-             image->dev_addr.addr, iview->vk.base_mip_level, iview->vk.base_array_layer);
+             pvr_image_addr_peek(image).addr, iview->vk.base_mip_level, iview->vk.base_array_layer);
    }
    /* colour inits of attachments that are not stored */
    for (uint32_t i = 0; hw && i < hw->color_init_count; i++) {
@@ -2558,7 +2562,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
          bool d_load = false, s_load = false;
 
          job->ds.iview = ds_iview;
-         job->ds.addr = ds_image->dev_addr;
+         job->ds.addr = pvr_image_addr_peek(ds_image); /* backed at submit if loaded or stored */
 
          job->ds.stride =
             pvr_stride_from_pitch(level_pitch, ds_iview->vk.format);
@@ -6340,7 +6344,7 @@ static bool g9p_merge_reads_open_attachment(const struct pvr_cmd_buffer *cmd_buf
    for (unsigned i = 0; i < n; i++) {
       const struct pvr_image *im = container_of(images[i], struct pvr_image, vk);
 
-      if (addr >= im->dev_addr.addr && addr < im->dev_addr.addr + im->total_size)
+      if (addr >= pvr_image_addr_peek(im).addr && addr < pvr_image_addr_peek(im).addr + im->total_size)
          return true;
    }
    return false;

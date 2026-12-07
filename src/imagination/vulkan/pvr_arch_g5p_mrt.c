@@ -118,7 +118,7 @@ g5p_mrt_target_va(const struct pvr_image_view *iview, uint64_t *bytes)
       *bytes = level->size;
    else
       *bytes = (uint64_t)level->pitch * iview->vk.extent.height;
-   return image->dev_addr.addr + plane->offset + level->offset + iview->vk.base_array_layer * plane->layer_size;
+   return pvr_image_addr(image).addr + plane->offset + level->offset + iview->vk.base_array_layer * plane->layer_size;
 }
 
 VkResult

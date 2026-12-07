@@ -101,6 +101,13 @@ struct pvr_device {
     * on by default; its PVR_MEM_<NAME>=0 switch turns it off.
     */
    struct {
+      /* PVR_MEM_LAZY_ZLS: depth/stencil memory gets its GPU mapping (and
+       * so its pages) at the first use that touches it (pvr_image.c) */
+      bool lazy_zls;
+      simple_mtx_t lazy_lock;
+      /* bo_log: bytes bound lazily, and of those, bytes backed since */
+      uint64_t lazy_bound_bytes;
+      uint64_t lazy_backed_bytes;
       /* PVR_MEM_RT_TRIM: cached render-target datasets idle for longer than
        * rt_trim_ms are freed (pvr_rt_dataset.c) */
       bool rt_trim;

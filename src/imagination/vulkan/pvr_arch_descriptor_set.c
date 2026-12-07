@@ -138,7 +138,7 @@ pvr_pass_log_note_image(const struct pvr_descriptor_set *cset,
       lin_big = lin && (uint64_t)w * h >= 256 * 256;
       if (pvr_pass_log_enabled() && pvr_pass_log_image_first(img)) {
          pvr_pass_log_printf("T img=@%" PRIx64 " fmt=%s %ux%u levels=%u layers=%u layout=%s usage=%" PRIx64 " ext=%u",
-                             img->dev_addr.addr, pvr_pass_log_format(img->vk.format), w, h,
+                             pvr_image_addr_peek(img).addr, pvr_pass_log_format(img->vk.format), w, h,
                              img->vk.mip_levels, img->vk.array_layers, lin ? "lin" : "twd",
                              (uint64_t)img->vk.usage, (unsigned)ext);
       }
@@ -216,6 +216,8 @@ write_image_sampler(const struct pvr_descriptor_set *set,
 
    if (image_info->imageView != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
+      /* PVR_MEM_LAZY_ZLS: a view's state carries the image's address */
+      pvr_image_back_or_lose(pvr_image_view_get_image(image_view));
       image_sampler_desc.image =
          image_view->image_state[PVR_TEXTURE_STATE_SAMPLE];
 
@@ -261,6 +263,7 @@ write_input_attachment(const struct pvr_descriptor_set *set,
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
+   pvr_image_back_or_lose(pvr_image_view_get_image(image_view));
    struct pvr_image_descriptor image_desc =
       image_view->image_state[PVR_TEXTURE_STATE_ATTACHMENT];
 
@@ -279,6 +282,7 @@ write_sampled_image(const struct pvr_descriptor_set *set,
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
+   pvr_image_back_or_lose(pvr_image_view_get_image(image_view));
    struct pvr_image_descriptor sampled_image_desc =
       image_view->image_state[PVR_TEXTURE_STATE_SAMPLE];
 
@@ -309,6 +313,8 @@ write_storage_image(const struct pvr_descriptor_set *set,
    }
 
    VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
+
+   pvr_image_back_or_lose(pvr_image_view_get_image(image_view));
 
    /* G9P: the record its compute shaders address the texels with */
    if (PVR_HAS_FEATURE(dev_info, apple_g9p)) {
