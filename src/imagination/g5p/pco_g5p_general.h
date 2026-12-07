@@ -101,6 +101,8 @@ struct pco_g5p_fs_key {
    /* Real kill feedback for depth/stencil writes; merge conditions into one token. */
    bool punch;
    bool depth_feedback; /* qualification admission; false by default */
+   bool logic_op_enable;
+   uint8_t logic_op; /* VkLogicOp numbering, the 16 Boolean functions */
    uint8_t src_rgb, dst_rgb, src_a, dst_a, op_rgb, op_a;
    uint8_t write_mask; /* VkColorComponentFlags; 0xf = all */
    bool srgb;          /* _AGCDrawBuffer.gammaCorrection (bit location unmeasured: refused) */
