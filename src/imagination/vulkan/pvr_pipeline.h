@@ -215,6 +215,7 @@ struct pvr_g9p_graphics_state {
       unsigned set, binding, index;
       int sampler_set, sampler_binding; /* a separate sampler, binding -1 if none */
       unsigned sampler_index;
+      unsigned plane; /* a YCbCr image's plane: its state at g9p_plane_state_offset() */
    } textures[16]; /* G9P_MAX_TEXTURES */
    /* the vertex shader's, and the size of its common store in dwords */
    unsigned vs_num_textures, vs_common_dwords;
@@ -240,6 +241,7 @@ struct pvr_g9p_graphics_state {
       unsigned set, binding, index;
       int sampler_set, sampler_binding; /* a separate sampler, binding -1 if none */
       unsigned sampler_index;
+      unsigned plane;
    } vs_textures[16]; /* G9P_MAX_TEXTURES */
 };
 

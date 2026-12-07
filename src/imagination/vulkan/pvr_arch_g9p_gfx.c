@@ -40,6 +40,7 @@
 #include "pvr_cmd_buffer.h"
 #include "pvr_csb.h"
 #include "pvr_descriptor_set.h"
+#include "pvr_sampler.h"
 #include "pvr_device.h"
 #include "pvr_g9p.h"
 #include "pvr_hw_pass.h"
@@ -48,6 +49,10 @@
 #include "pvr_pass.h"
 #include "pvr_physical_device.h"
 #include "pvr_pipeline.h"
+#include "pvr_descriptor_set.h"
+#include "vk_nir_convert_ycbcr.h"
+#include "vk_pipeline_layout.h"
+#include "vk_ycbcr_conversion.h"
 
 static_assert(ARRAY_SIZE(((struct pvr_g9p_graphics_state *)0)->buffers) == G9P_MAX_BUFFERS &&
                  ARRAY_SIZE(((struct pvr_g9p_graphics_state *)0)->fs_buffers) == G9P_MAX_BUFFERS,
@@ -1272,6 +1277,29 @@ g9p_same_interface(const struct g9p_shader *a, const struct g9p_shader *b)
           !memcmp(a->textures, b->textures, a->num_textures * sizeof(a->textures[0]));
 }
 
+/* A binding's immutable sampler's YCbCr conversion (pvr_arch_pipeline.c's lookup_ycbcr_conversion()) */
+static const struct vk_ycbcr_conversion_state *
+g9p_ycbcr_lookup(const void *data, uint32_t set, uint32_t binding, uint32_t array_index)
+{
+   const struct vk_pipeline_layout *layout = data;
+
+   if (!layout || set >= layout->set_count || !layout->set_layouts[set])
+      return NULL;
+   const struct pvr_descriptor_set_layout *set_layout =
+      vk_to_pvr_descriptor_set_layout(layout->set_layouts[set]);
+
+   if (binding >= set_layout->binding_count)
+      return NULL;
+   const struct pvr_descriptor_set_layout_binding *b = &set_layout->bindings[binding];
+
+   if (!b->immutable_samplers || !b->immutable_sampler_count)
+      return NULL;
+   const struct pvr_sampler *sampler =
+      b->immutable_samplers[MIN2(array_index, b->immutable_sampler_count - 1)];
+
+   return sampler && sampler->vk.ycbcr_conversion ? &sampler->vk.ycbcr_conversion->state : NULL;
+}
+
 static VkResult
 g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo *create_info,
                   struct pvr_graphics_pipeline *pipeline,
@@ -1350,6 +1378,13 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
             nir_print_shader(fs_nir, stderr);
       if (result != VK_SUCCESS)
          goto out;
+      {
+         /* YCbCr samplers: a sample per plane and the conversion in the shader */
+         VK_FROM_HANDLE(vk_pipeline_layout, layout, create_info->layout);
+
+         NIR_PASS(_, vs_nir, nir_vk_lower_ycbcr_tex, g9p_ycbcr_lookup, layout);
+         NIR_PASS(_, fs_nir, nir_vk_lower_ycbcr_tex, g9p_ycbcr_lookup, layout);
+      }
       vs_xfb = vs_nir->xfb_info;
       if (seamful) {
          g9p_lower_cubes_seamful(vs_nir, mag_at_half);
@@ -1537,6 +1572,7 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
       state->textures[i].sampler_set = fs.textures[i].sampler_set;
       state->textures[i].sampler_binding = fs.textures[i].sampler_binding;
       state->textures[i].sampler_index = fs.textures[i].sampler_index;
+      state->textures[i].plane = fs.textures[i].plane;
    }
    state->vs_num_textures = vs.num_textures;
    {
@@ -1589,6 +1625,7 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
       state->vs_textures[i].sampler_set = vs.textures[i].sampler_set;
       state->vs_textures[i].sampler_binding = vs.textures[i].sampler_binding;
       state->vs_textures[i].sampler_index = vs.textures[i].sampler_index;
+      state->vs_textures[i].plane = vs.textures[i].plane;
    }
 
    result = pvr_gpu_upload_usc(device, vs.code, vs.code_size, 64, &state->vs_bo);
@@ -1890,6 +1927,17 @@ PVR_PER_ARCH(g9p_texture_words)(const struct pvr_descriptor_state *desc, unsigne
       memcpy(sampler, (const uint8_t *)ss->mapping + so, 8);
 }
 
+/*
+ * Where a combined image sampler descriptor keeps a plane's texture state: plane 0's is the
+ * image's own, plane 1's of a YCbCr view the sampler's gather words, which G9P doesn't use
+ * (pvr_arch_descriptor_set.c write_image_sampler())
+ */
+static inline unsigned
+g9p_plane_state_offset(unsigned plane)
+{
+   return plane ? offsetof(struct pvr_combined_image_sampler_descriptor, sampler.gather_words) : 0;
+}
+
 #define TEX_SAMPLER_AT(desc, tex, offset)                                                  \
    tex_sampler_at(desc, (tex).set, (tex).binding, (tex).index, (tex).sampler_set,         \
                   (tex).sampler_binding, (tex).sampler_index, offset)
@@ -2019,7 +2067,8 @@ upload_textures(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics
       if (set) {
          const struct pvr_descriptor_set_layout_binding *b =
             &set->layout->bindings[state->textures[t].binding];
-         const unsigned offset = b->offset + state->textures[t].index * b->stride;
+         const unsigned offset = b->offset + state->textures[t].index * b->stride +
+                                 g9p_plane_state_offset(state->textures[t].plane);
 
          addr = set->dev_addr.addr + offset;
          if (set->mapping)
@@ -2043,7 +2092,8 @@ upload_textures(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics
          if (set && set->mapping) {
             const struct pvr_descriptor_set_layout_binding *b =
                &set->layout->bindings[state->textures[t].binding];
-            const uint8_t *d = (const uint8_t *)set->mapping + b->offset + state->textures[t].index * b->stride;
+            const uint8_t *d = (const uint8_t *)set->mapping + b->offset + state->textures[t].index * b->stride +
+                               g9p_plane_state_offset(state->textures[t].plane);
 
             unsigned so = 0;
             const struct pvr_descriptor_set *ss = TEX_SAMPLER_AT(desc, state->textures[t], &so);
@@ -4172,27 +4222,46 @@ PVR_PER_ARCH(g9p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer, uint32_t 
  * The texture state of an image view's base level and layer (dwords 0-3;
  * the draw's DMA zeroes 4-7): the image state layout of render targets
  */
-void
-PVR_PER_ARCH(g9p_pack_image_view)(const struct pvr_image_view *iview, uint64_t words[2])
+static void
+g9p_pack_view_plane(const struct pvr_image_view *iview, unsigned p, uint64_t words[2])
 {
    const struct pvr_image *image = pvr_image_view_get_image(iview);
-   const struct pvr_image_plane *plane = pvr_single_plane_const(image);
-   const VkComponentMapping *sw = &iview->vk.swizzle;
+   /*
+    * A YCbCr view: plane p as a texture of its own (R8 luma, R8G8 chroma at its
+    * subsampled size), the shader does the conversion (nir_vk_lower_ycbcr_tex()).
+    * A single plane's view of a multi-planar image: that plane.
+    */
+   const struct vk_format_ycbcr_info *ycbcr = vk_format_get_ycbcr_info(iview->vk.format);
+   unsigned pi = p;
+
+   if (image->plane_count > 1 && !ycbcr)
+      pi = iview->vk.aspects & VK_IMAGE_ASPECT_PLANE_2_BIT ? 2 :
+           iview->vk.aspects & VK_IMAGE_ASPECT_PLANE_1_BIT ? 1 : 0;
+   const struct pvr_image_plane *plane =
+      image->plane_count > 1 ? &image->planes[MIN2(pi, image->plane_count - 1)]
+                             : pvr_single_plane_const(image);
+   const VkFormat view_format = ycbcr ? vk_format_get_plane_format(iview->vk.format, p)
+                                      : iview->vk.format;
+   const VkComponentMapping identity = { 0 };
+   const VkComponentMapping *sw = ycbcr ? &identity : &iview->vk.swizzle;
    /* D32F_S8's stencil aspect: the plane after the depth, bytes (g9p_ds_stencil_offset()) */
    const bool stencil_plane = image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
                               iview->vk.aspects == VK_IMAGE_ASPECT_STENCIL_BIT;
    const uint64_t plane_offset =
       stencil_plane ? image->total_size / 2 : 0;
-   uint32_t fmt = g9p_image_format(stencil_plane ? VK_FORMAT_R8_UINT : iview->vk.format);
+   uint32_t fmt = g9p_image_format(stencil_plane ? VK_FORMAT_R8_UINT : view_format);
    const bool linear = image->memlayout == PVR_MEMLAYOUT_LINEAR;
    const uint64_t addr = image->dev_addr.addr + plane->offset + plane_offset +
                          plane->mip_levels[iview->vk.base_mip_level].offset +
                          iview->vk.base_array_layer * plane->layer_size;
-   const uint32_t w = iview->vk.extent.width, h = iview->vk.extent.height;
+   const uint32_t w = ycbcr ? DIV_ROUND_UP(iview->vk.extent.width, ycbcr->planes[p].denominator_scales[0])
+                            : iview->vk.extent.width;
+   const uint32_t h = ycbcr ? DIV_ROUND_UP(iview->vk.extent.height, ycbcr->planes[p].denominator_scales[1])
+                            : iview->vk.extent.height;
    uint32_t d[4];
 
    if (!fmt) {
-      mesa_logw("G9P: texture format %s not decoded yet", vk_Format_to_str(iview->vk.format));
+      mesa_logw("G9P: texture format %s not decoded yet", vk_Format_to_str(view_format));
       fmt = g9p_image_format(VK_FORMAT_B8G8R8A8_UNORM);
    }
    /*
@@ -4265,10 +4334,24 @@ PVR_PER_ARCH(g9p_pack_image_view)(const struct pvr_image_view *iview, uint64_t w
       d[3] = (uint32_t)(addr >> 33) |
              (plane->mip_levels[iview->vk.base_mip_level].pitch / 64 - 1) << 15;
    }
-   if (vk_format_is_srgb(iview->vk.format))
+   if (vk_format_is_srgb(view_format))
       d[3] |= BITFIELD_BIT(13);
    words[0] = d[0] | (uint64_t)d[1] << 32;
    words[1] = d[2] | (uint64_t)d[3] << 32;
+}
+
+void
+PVR_PER_ARCH(g9p_pack_image_view)(const struct pvr_image_view *iview, uint64_t words[2])
+{
+   g9p_pack_view_plane(iview, 0, words);
+}
+
+/* plane p's state of a YCbCr view (g9p_plane_state_offset()) */
+void
+PVR_PER_ARCH(g9p_pack_image_view_plane)(const struct pvr_image_view *iview, unsigned p,
+                                        uint64_t words[2])
+{
+   g9p_pack_view_plane(iview, p, words);
 }
 
 /*
