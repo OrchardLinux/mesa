@@ -676,6 +676,8 @@ PVR_PER_ARCH(g5p_device_finish)(struct pvr_device *device)
       return;
 
    PVR_PER_ARCH(g5p_meta_finish)(device);
+   if (device->g5p->cdm_copy_init)
+      PVR_PER_ARCH(g5p_cdm_copy_finish)(device);
 
    /* the clear quad's pipelines and their layout */
    const VkDevice vk_dev = pvr_device_to_handle(device);

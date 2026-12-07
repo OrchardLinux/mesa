@@ -1277,6 +1277,11 @@ void pvr_rogue_CmdCopyBufferToImage2(
        pvr_arch_g9p_meta_upload(cmd_buffer, pCopyBufferToImageInfo))
       return;
 
+   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g5p) &&
+       !PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3) &&
+       pvr_arch_g5p_cdm_copy_buffer_to_image(cmd_buffer, pCopyBufferToImageInfo))
+      return;
+
    PVR_TRACE_BEGIN_TRANSFER(cmd_buffer, PVR_TRANSFER_OP_COPY_BUFFER_TO_IMAGE);
 
    for (uint32_t i = 0; i < pCopyBufferToImageInfo->regionCount; i++) {
