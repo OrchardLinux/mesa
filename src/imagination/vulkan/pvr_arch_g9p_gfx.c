@@ -1152,7 +1152,10 @@ compile_stage(struct pvr_device *device, nir_shader *nir,
    if (targets)
       memcpy(key_args.targets, targets, sizeof(key_args.targets));
    struct disk_cache *dcache = device->pdevice->vk.disk_cache;
-   const bool keyed = !capture && g9p_cache_key(dcache, nir, &key_args, key);
+   const bool keyed = !capture && g9p_cache_key(dcache, nir, &key_args,
+                                                /* fragment shaders: no buffer bounds to drop */
+                                                stage->stage != VK_SHADER_STAGE_VERTEX_BIT || robust,
+                                                key);
    const int cached = keyed ? g9p_cache_get(dcache, key, out, mem_ctx) : 0;
 
    if (cached)

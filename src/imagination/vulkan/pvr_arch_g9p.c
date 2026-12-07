@@ -248,7 +248,7 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
    /* the disk cache (pvr_g9p_cache.c) */
    struct disk_cache *dcache = device->pdevice->vk.disk_cache;
    cache_key key;
-   const bool keyed = !capture && g9p_cache_key(dcache, nir, NULL, key);
+   const bool keyed = !capture && g9p_cache_key(dcache, nir, NULL, robust, key);
    const int cached = keyed ? g9p_cache_get(dcache, key, &shader, mem_ctx) : 0;
    const bool compiled = cached ? cached > 0 : g9p_compile_compute(nir, &shader, robust, mem_ctx);
 
