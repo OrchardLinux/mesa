@@ -999,6 +999,84 @@ reads_view_index(nir_shader *nir)
    return false;
 }
 
+/*
+ * Input attachments (subpassLoad) that are colour attachments of the same subpass: that
+ * target's value in the tile, a framebuffer fetch as nir_lower_blend's (lower_fb_fetch_instr()
+ * reads and converts it). Skia's dst reads (uDstTextureInput, a render pass whose one
+ * attachment is input 0 and colour 0) and ANGLE's framebuffer fetch are of this kind; without
+ * it their pipelines failed and Chromium's GPU process went down (the omnibox popup's blends).
+ * Other input attachments (another subpass's output, depth/stencil) stay unsupported.
+ * data: the colour target of each input attachment index, -1 for none.
+ */
+#define G9P_MAX_INPUT_ATTACHMENTS 8
+
+static bool
+lower_input_attachment_fetch(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const int8_t *target = data;
+
+   if (intr->intrinsic != nir_intrinsic_image_deref_input_attachment_load ||
+       nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_SUBPASS)
+      return false;
+   /* not folded yet: the offset is a vector of the coordinate's channels */
+   const nir_scalar ia = nir_scalar_resolved(intr->src[3].ssa, 0);
+   const nir_scalar dx = nir_scalar_resolved(intr->src[1].ssa, 0);
+   const nir_scalar dy = nir_scalar_resolved(intr->src[1].ssa, 1);
+
+   /* subpassLoad's offset is a constant zero; a load at an offset reads another pixel */
+   if (!nir_scalar_is_const(ia) || !nir_scalar_is_const(dx) || !nir_scalar_is_const(dy) ||
+       nir_scalar_as_int(dx) || nir_scalar_as_int(dy))
+      return false;
+   const unsigned index = nir_intrinsic_base(intr) + nir_scalar_as_uint(ia);
+
+   if (index >= G9P_MAX_INPUT_ATTACHMENTS || target[index] < 0)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_io_semantics sem = {
+      .location = FRAG_RESULT_DATA0 + target[index],
+      .num_slots = 1,
+      .fb_fetch_output = true,
+      .fb_fetch_output_coherent = true,
+   };
+   nir_def *v = nir_load_output(b, intr->def.num_components, 32, nir_imm_int(b, 0), .base = 0,
+                                .component = 0, .dest_type = nir_intrinsic_dest_type(intr),
+                                .io_semantics = sem);
+
+   nir_def_replace(&intr->def, v);
+   b->shader->info.fs.uses_fbfetch_output = true;
+   return true;
+}
+
+static void
+lower_input_attachments(const VkGraphicsPipelineCreateInfo *create_info, nir_shader *fs)
+{
+   int8_t target[G9P_MAX_INPUT_ATTACHMENTS];
+
+   if (!create_info->renderPass)
+      return;
+   VK_FROM_HANDLE(pvr_render_pass, pass, create_info->renderPass);
+
+   if (create_info->subpass >= pass->subpass_count)
+      return;
+   const struct pvr_render_subpass *subpass = &pass->subpasses[create_info->subpass];
+
+   memset(target, -1, sizeof(target));
+   for (unsigned i = 0; i < MIN2(subpass->input_count, G9P_MAX_INPUT_ATTACHMENTS); i++) {
+      const uint32_t a = subpass->input_attachments[i].attachment_idx;
+
+      if (a == VK_ATTACHMENT_UNUSED)
+         continue;
+      for (unsigned c = 0; c < MIN2(subpass->color_count, G9P_MAX_TARGETS); c++) {
+         if (subpass->color_attachments[c] == a) {
+            target[i] = c;
+            break;
+         }
+      }
+   }
+   NIR_PASS(_, fs, nir_shader_intrinsics_pass, lower_input_attachment_fetch,
+            nir_metadata_control_flow, target);
+}
+
 static VkResult
 compile_stage(struct pvr_device *device, nir_shader *nir,
               const VkPipelineShaderStageCreateInfo *stage,
@@ -1378,6 +1456,7 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
             nir_print_shader(fs_nir, stderr);
       if (result != VK_SUCCESS)
          goto out;
+      lower_input_attachments(create_info, fs_nir);
       {
          /* YCbCr samplers: a sample per plane and the conversion in the shader */
          VK_FROM_HANDLE(vk_pipeline_layout, layout, create_info->layout);

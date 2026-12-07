@@ -5007,7 +5007,8 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
    assert(cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY);
 
    /* G5P: the pass's EXTERNAL -> subpass dependencies, before it begins (pvr_render_pass::ext_begin) */
-   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g5p) && pass->ext_begin) {
+   if ((PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g5p) ||
+        PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) && pass->ext_begin) {
       const VkDependencyInfo ext = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1,
                                      .pMemoryBarriers = &pass->ext_begin_barrier };
       PVR_PER_ARCH(CmdPipelineBarrier2)(commandBuffer, &ext);
@@ -5882,7 +5883,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          const VkRenderingAttachmentInfo *a = pRenderingInfo->pDepthAttachment;
          VK_FROM_HANDLE(pvr_image_view, iv, a->imageView);
 
-         fprintf(stderr, " depth x%u load %d store %d resolve %d", iv->vk.image->samples,
+         fprintf(stderr, " depth fmt %d x%u load %d store %d resolve %d", iv->vk.format, iv->vk.image->samples,
                  a->loadOp, a->storeOp, a->resolveMode);
       }
       fprintf(stderr, "\n");
@@ -11113,7 +11114,8 @@ void PVR_PER_ARCH(CmdEndRenderPass2)(VkCommandBuffer commandBuffer,
    /* G5P: the pass's subpass -> EXTERNAL dependencies, after it ended: a transfer or
     * draw after the pass that the pass declares it must precede (xapi-present V4, arr0:
     * a copy of the pass's colour read the memory before the render wrote it) */
-   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g5p) && ended_pass->ext_end) {
+   if ((PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g5p) ||
+        PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) && ended_pass->ext_end) {
       const VkDependencyInfo ext = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1,
                                      .pMemoryBarriers = &ended_pass->ext_end_barrier };
       PVR_PER_ARCH(CmdPipelineBarrier2)(commandBuffer, &ext);
