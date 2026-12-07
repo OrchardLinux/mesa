@@ -1603,9 +1603,22 @@ dri_set_damage_region(struct dri_drawable *drawable, unsigned int nrects, int *r
       else
          resource = drawable->textures[ST_ATTACHMENT_BACK_LEFT];
 
+      struct pipe_box *rects = drawable->damage_rects;
+      struct pipe_box *rotated = NULL;
+      if (drawable->base.rotation && drawable->num_damage_rects) {
+         rotated = CALLOC(drawable->num_damage_rects, sizeof(*rotated));
+         if (rotated) {
+            dri_drawable_physical_boxes(drawable, rects,
+                                        drawable->num_damage_rects, rotated);
+            rects = rotated;
+         }
+      }
+      /* without the rotated copy, damage nothing less than everything */
       screen->set_damage_region(screen, resource,
-                                drawable->num_damage_rects,
-                                drawable->damage_rects);
+                                rotated || !drawable->base.rotation ?
+                                drawable->num_damage_rects : 0,
+                                rects);
+      FREE(rotated);
    }
 }
 

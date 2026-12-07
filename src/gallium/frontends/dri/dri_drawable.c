@@ -63,6 +63,42 @@ dri_drawable_allocate_textures(struct dri_context *ctx,
    }
 }
 
+/**
+ * Map lower-left-origin boxes in GL window coordinates (damage regions) to
+ * lower-left-origin boxes of the pre-rotated, physical-shaped image.
+ */
+void
+dri_drawable_physical_boxes(const struct dri_drawable *drawable,
+                            const struct pipe_box *in, unsigned n,
+                            struct pipe_box *out)
+{
+   const unsigned rot = drawable->base.rotation & 3;
+   const int W = drawable->w, H = drawable->h;
+   const int PH = rot & 1 ? W : H;
+
+   for (unsigned i = 0; i < n; i++) {
+      const int x[2] = { in[i].x, in[i].x + in[i].width };
+      const int y[2] = { in[i].y, in[i].y + in[i].height };
+      int gx[2], gy[2];
+      for (unsigned c = 0; c < 2; c++) {
+         /* GL window (y up) -> physical top-left coordinates */
+         switch (rot) {
+         case 0: gx[c] = x[c];     gy[c] = H - y[c]; break;
+         case 1: gx[c] = y[c];     gy[c] = x[c];     break;
+         case 2: gx[c] = W - x[c]; gy[c] = y[c];     break;
+         default: gx[c] = H - y[c]; gy[c] = W - x[c]; break;
+         }
+      }
+      const int x0 = MIN2(gx[0], gx[1]), x1 = MAX2(gx[0], gx[1]);
+      const int y0 = MIN2(gy[0], gy[1]), y1 = MAX2(gy[0], gy[1]);
+      out[i] = in[i];
+      out[i].x = x0;
+      out[i].width = x1 - x0;
+      out[i].y = PH - y1; /* back to a lower-left origin */
+      out[i].height = y1 - y0;
+   }
+}
+
 static void
 dri_drawable_update_info(struct dri_drawable *drawable)
 {
@@ -135,9 +171,21 @@ dri_st_framebuffer_validate(struct st_context *st,
       struct pipe_resource *resource = textures[ST_ATTACHMENT_BACK_LEFT];
 
       if (resource) {
+         struct pipe_box *rects = drawable->damage_rects;
+         struct pipe_box *rotated = NULL;
+         if (drawable->base.rotation && drawable->num_damage_rects) {
+            rotated = CALLOC(drawable->num_damage_rects, sizeof(*rotated));
+            if (rotated) {
+               dri_drawable_physical_boxes(drawable, rects,
+                                           drawable->num_damage_rects, rotated);
+               rects = rotated;
+            }
+         }
          pscreen->set_damage_region(pscreen, resource,
-                                    drawable->num_damage_rects,
-                                    drawable->damage_rects);
+                                    rotated || !drawable->base.rotation ?
+                                    drawable->num_damage_rects : 0,
+                                    rects);
+         FREE(rotated);
       }
    }
 
