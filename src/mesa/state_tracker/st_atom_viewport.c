@@ -31,6 +31,8 @@
 #include "main/framebuffer.h"
 #include "st_context.h"
 #include "st_atom.h"
+#include "st_rotation.h"
+#include <math.h>
 #include "pipe/p_context.h"
 #include "cso_cache/cso_context.h"
 
@@ -61,8 +63,23 @@ st_update_viewport( struct st_context *st )
       _mesa_get_viewport_xform(ctx, i, scale, translate);
 
       /* _NEW_BUFFERS */
-      /* Drawing to a window where the coordinate system is upside down. */
-      if (st->state.fb_orientation == Y_0_TOP) {
+      if (st->state.fb_rotation) {
+         /* Pre-rotated window (st_rotation.h): the last vertex stage maps
+          * clip x/y by P = A * sign(D); the viewport is the logical one
+          * mapped by A, with a positive scale A * |D| * A^T.
+          */
+         int a[2][2];
+         st_rotation_matrix(st->state.fb_rotation, a);
+         const struct gl_framebuffer *fb = st->ctx->DrawBuffer;
+         float cx, cy;
+         st_fb_map_point(fb, translate[0], translate[1], &cx, &cy);
+         const float d[2] = { fabsf(scale[0]), fabsf(scale[1]) };
+         scale[0] = a[0][0] ? d[0] : d[1];
+         scale[1] = a[1][0] ? d[0] : d[1];
+         translate[0] = cx;
+         translate[1] = cy;
+      } else if (st->state.fb_orientation == Y_0_TOP) {
+         /* Drawing to a window where the coordinate system is upside down. */
          scale[1] *= -1;
          translate[1] = st->state.fb_height - translate[1];
       }

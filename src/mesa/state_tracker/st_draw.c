@@ -52,6 +52,7 @@
 #include "st_draw.h"
 #include "st_program.h"
 #include "st_util.h"
+#include "st_rotation.h"
 
 #include "pipe/p_context.h"
 #include "pipe/p_defines.h"
@@ -423,6 +424,31 @@ st_get_draw_context(struct st_context *st)
 /**
  * Draw a quad with given position, texcoords and color.
  */
+/**
+ * Set the viewport for an internal window-coordinate quad (glBitmap,
+ * glDrawPixels, clears): the quad's clip coordinates are computed for a
+ * logical width x height window.  For a pre-rotated window (st_rotation.h)
+ * the next st_draw_quad() maps the corners onto the physical surface
+ * instead of inverting Y.
+ */
+void
+st_set_quad_viewport(struct st_context *st, const struct gl_framebuffer *fb,
+                     unsigned width, unsigned height, bool invert)
+{
+   if (_mesa_fb_rotation(fb)) {
+      st->quad_rotation.fb = fb;
+      st->quad_rotation.w = width;
+      st->quad_rotation.h = height;
+      if (st_fb_swaps_axes(fb))
+         cso_set_viewport_dims(st->cso_context, height, width, false);
+      else
+         cso_set_viewport_dims(st->cso_context, width, height, false);
+   } else {
+      st->quad_rotation.fb = NULL;
+      cso_set_viewport_dims(st->cso_context, width, height, invert);
+   }
+}
+
 bool
 st_draw_quad(struct st_context *st,
              float x0, float y0, float x1, float y1, float z,
@@ -484,6 +510,21 @@ st_draw_quad(struct st_context *st,
    verts[3].a = color[3];
    verts[3].s = s0;
    verts[3].t = t1;
+
+   if (st->quad_rotation.fb) {
+      const struct gl_framebuffer *fb = st->quad_rotation.fb;
+      const float w = st->quad_rotation.w, h = st->quad_rotation.h;
+      const float pw = st_fb_swaps_axes(fb) ? h : w;
+      const float ph = st_fb_swaps_axes(fb) ? w : h;
+      for (unsigned i = 0; i < 4; i++) {
+         float gx, gy;
+         st_fb_map_point(fb, (verts[i].x + 1.0f) * 0.5f * w,
+                         (verts[i].y + 1.0f) * 0.5f * h, &gx, &gy);
+         verts[i].x = gx / pw * 2.0f - 1.0f;
+         verts[i].y = gy / ph * 2.0f - 1.0f;
+      }
+      st->quad_rotation.fb = NULL;
+   }
 
    u_upload_unmap(st->pipe->stream_uploader);
 

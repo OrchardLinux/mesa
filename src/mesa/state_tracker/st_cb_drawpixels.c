@@ -33,6 +33,7 @@
 #include "main/errors.h"
 
 #include "main/image.h"
+#include "main/pixel.h"
 #include "main/bufferobj.h"
 #include "main/blit.h"
 #include "main/format_pack.h"
@@ -56,6 +57,9 @@
 #include "st_cb_bitmap.h"
 #include "st_cb_drawpixels.h"
 #include "st_context.h"
+#include "st_cb_readpixels.h"
+#include "st_rotation.h"
+#include "st_draw.h"
 #include "st_debug.h"
 #include "st_draw.h"
 #include "st_format.h"
@@ -885,7 +889,7 @@ draw_textured_quad(struct gl_context *ctx, GLint x, GLint y, GLfloat z,
    }
 
    /* viewport state: viewport matching window dims */
-   cso_set_viewport_dims(cso, fb_width, fb_height, true);
+   st_set_quad_viewport(st, ctx->DrawBuffer, fb_width, fb_height, true);
 
    st->util_velems.count = 3;
    cso_set_vertex_elements(cso, &st->util_velems);
@@ -963,7 +967,16 @@ draw_stencil_pixels(struct gl_context *ctx, GLint x, GLint y,
 
    rb = ctx->DrawBuffer->Attachment[BUFFER_STENCIL].Renderbuffer;
 
-   if (_mesa_fb_orientation(ctx->DrawBuffer) == Y_0_TOP) {
+   /* a pre-rotated window buffer is written through its rotated mapping,
+    * in GL bottom-to-top row order (st_rotation.h)
+    */
+   const bool rotated = rb->Rotation != 0;
+   const bool invert = !rotated &&
+                       _mesa_fb_orientation(ctx->DrawBuffer) == Y_0_TOP;
+   unsigned stride;
+   const enum pipe_format dst_format = rb->texture->format;
+
+   if (invert) {
       y = ctx->DrawBuffer->Height - y - height;
    }
 
@@ -976,11 +989,27 @@ draw_stencil_pixels(struct gl_context *ctx, GLint x, GLint y,
       usage = PIPE_MAP_WRITE;
    }
 
-   stmap = pipe_texture_map(pipe, rb->texture,
-                             rb->surface.level,
-                             rb->surface.first_layer,
-                             usage, x, y,
-                             width, height, &pt);
+   if (rotated) {
+      GLubyte *m = NULL;
+      GLint mstride = 0;
+      _mesa_map_renderbuffer(ctx, rb, x, y, width, height,
+                             GL_MAP_READ_BIT | GL_MAP_WRITE_BIT, &m, &mstride,
+                             true);
+      stmap = m;
+      stride = mstride;
+      pt = NULL;
+   } else {
+      stmap = pipe_texture_map(pipe, rb->texture,
+                                rb->surface.level,
+                                rb->surface.first_layer,
+                                usage, x, y,
+                                width, height, &pt);
+      stride = pt ? pt->stride : 0;
+   }
+   if (!stmap) {
+      _mesa_error(ctx, GL_OUT_OF_MEMORY, "glDrawPixels()");
+      return;
+   }
 
    pixels = _mesa_map_pbo_source(ctx, &clippedUnpack, pixels);
    assert(pixels);
@@ -1003,7 +1032,7 @@ draw_stencil_pixels(struct gl_context *ctx, GLint x, GLint y,
 
          if (format == GL_DEPTH_STENCIL) {
             GLenum ztype =
-               pt->resource->format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ?
+               dst_format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ?
                GL_FLOAT : GL_UNSIGNED_INT;
 
             _mesa_unpack_depth_span(ctx, width, ztype, zValues,
@@ -1019,7 +1048,7 @@ draw_stencil_pixels(struct gl_context *ctx, GLint x, GLint y,
          {
             GLint spanY;
 
-            if (_mesa_fb_orientation(ctx->DrawBuffer) == Y_0_TOP) {
+            if (invert) {
                spanY = height - row - 1;
             }
             else {
@@ -1027,17 +1056,17 @@ draw_stencil_pixels(struct gl_context *ctx, GLint x, GLint y,
             }
 
             /* now pack the stencil (and Z) values in the dest format */
-            switch (pt->resource->format) {
+            switch (dst_format) {
             case PIPE_FORMAT_S8_UINT:
                {
-                  uint8_t *dest = stmap + spanY * pt->stride;
+                  uint8_t *dest = stmap + spanY * stride;
                   assert(usage == PIPE_MAP_WRITE);
                   memcpy(dest, sValues, width);
                }
                break;
             case PIPE_FORMAT_Z24_UNORM_S8_UINT:
                if (format == GL_DEPTH_STENCIL) {
-                  uint *dest = (uint *) (stmap + spanY * pt->stride);
+                  uint *dest = (uint *) (stmap + spanY * stride);
                   GLint k;
                   assert(usage == PIPE_MAP_WRITE);
                   for (k = 0; k < width; k++) {
@@ -1045,7 +1074,7 @@ draw_stencil_pixels(struct gl_context *ctx, GLint x, GLint y,
                   }
                }
                else {
-                  uint *dest = (uint *) (stmap + spanY * pt->stride);
+                  uint *dest = (uint *) (stmap + spanY * stride);
                   GLint k;
                   assert(usage == PIPE_MAP_READ_WRITE);
                   for (k = 0; k < width; k++) {
@@ -1055,7 +1084,7 @@ draw_stencil_pixels(struct gl_context *ctx, GLint x, GLint y,
                break;
             case PIPE_FORMAT_S8_UINT_Z24_UNORM:
                if (format == GL_DEPTH_STENCIL) {
-                  uint *dest = (uint *) (stmap + spanY * pt->stride);
+                  uint *dest = (uint *) (stmap + spanY * stride);
                   GLint k;
                   assert(usage == PIPE_MAP_WRITE);
                   for (k = 0; k < width; k++) {
@@ -1063,7 +1092,7 @@ draw_stencil_pixels(struct gl_context *ctx, GLint x, GLint y,
                   }
                }
                else {
-                  uint *dest = (uint *) (stmap + spanY * pt->stride);
+                  uint *dest = (uint *) (stmap + spanY * stride);
                   GLint k;
                   assert(usage == PIPE_MAP_READ_WRITE);
                   for (k = 0; k < width; k++) {
@@ -1073,7 +1102,7 @@ draw_stencil_pixels(struct gl_context *ctx, GLint x, GLint y,
                break;
             case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
                if (format == GL_DEPTH_STENCIL) {
-                  uint *dest = (uint *) (stmap + spanY * pt->stride);
+                  uint *dest = (uint *) (stmap + spanY * stride);
                   GLfloat *destf = (GLfloat*)dest;
                   GLint k;
                   assert(usage == PIPE_MAP_WRITE);
@@ -1083,7 +1112,7 @@ draw_stencil_pixels(struct gl_context *ctx, GLint x, GLint y,
                   }
                }
                else {
-                  uint *dest = (uint *) (stmap + spanY * pt->stride);
+                  uint *dest = (uint *) (stmap + spanY * stride);
                   GLint k;
                   assert(usage == PIPE_MAP_READ_WRITE);
                   for (k = 0; k < width; k++) {
@@ -1107,7 +1136,10 @@ draw_stencil_pixels(struct gl_context *ctx, GLint x, GLint y,
    _mesa_unmap_pbo_source(ctx, &clippedUnpack);
 
    /* unmap the stencil buffer */
-   pipe_texture_unmap(pipe, pt);
+   if (rotated)
+      _mesa_unmap_renderbuffer(ctx, rb);
+   else
+      pipe_texture_unmap(pipe, pt);
 }
 
 
@@ -1126,6 +1158,9 @@ get_color_fp_variant(struct st_context *st)
 
    key.st = st->screen->caps.shareable_shaders ? NULL : st;
    key.drawpixels = 1;
+   if (_mesa_fb_rotation(st->ctx->DrawBuffer))
+      key.fb_rotation = _mesa_fb_rotation(st->ctx->DrawBuffer) |
+                        (st->ctx->Point.SpriteOrigin == GL_UPPER_LEFT ? 4 : 0);
    key.scaleAndBias = (ctx->Pixel.RedBias != 0.0 ||
                        ctx->Pixel.RedScale != 1.0 ||
                        ctx->Pixel.GreenBias != 0.0 ||
@@ -1159,6 +1194,9 @@ get_color_index_fp_variant(struct st_context *st)
 
    key.st = st->screen->caps.shareable_shaders ? NULL : st;
    key.drawpixels = 1;
+   if (_mesa_fb_rotation(st->ctx->DrawBuffer))
+      key.fb_rotation = _mesa_fb_rotation(st->ctx->DrawBuffer) |
+                        (st->ctx->Point.SpriteOrigin == GL_UPPER_LEFT ? 4 : 0);
    /* Since GL is always in RGBA mode MapColorFlag does not
     * affect GL_COLOR_INDEX format.
     * Scale and bias also never affect GL_COLOR_INDEX format.
@@ -1648,6 +1686,69 @@ blit_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy,
    return GL_FALSE;
 }
 
+/**
+ * glCopyPixels with a pre-rotated window on either side (st_rotation.h):
+ * read the source like glReadPixels (through the rotated mapping, with no
+ * pixel transfer), then draw it like glDrawPixels, where the pixel transfer
+ * operations and the zoom apply once, as for a copy.
+ */
+static void
+copy_pixels_rotated(struct gl_context *ctx, GLint srcx, GLint srcy,
+                    GLsizei width, GLsizei height,
+                    GLint dstx, GLint dsty, GLenum type)
+{
+   if (type == GL_DEPTH_STENCIL) {
+      copy_pixels_rotated(ctx, srcx, srcy, width, height, dstx, dsty, GL_DEPTH);
+      copy_pixels_rotated(ctx, srcx, srcy, width, height, dstx, dsty, GL_STENCIL);
+      return;
+   }
+   if (width <= 0 || height <= 0)
+      return;
+
+   GLenum format, datatype;
+   unsigned texel;
+   switch (type) {
+   case GL_DEPTH:
+      format = GL_DEPTH_COMPONENT;
+      datatype = GL_FLOAT;
+      texel = sizeof(float);
+      break;
+   case GL_STENCIL:
+      format = GL_STENCIL_INDEX;
+      datatype = GL_UNSIGNED_INT;
+      texel = sizeof(GLuint);
+      break;
+   default:
+      format = GL_RGBA;
+      datatype = GL_FLOAT;
+      texel = 4 * sizeof(float);
+      break;
+   }
+
+   void *pixels = malloc((size_t)width * height * texel);
+   if (!pixels) {
+      _mesa_error(ctx, GL_OUT_OF_MEMORY, "glCopyPixels");
+      return;
+   }
+
+   struct gl_pixel_attrib saved = ctx->Pixel;
+   ctx->Pixel.RedBias = ctx->Pixel.GreenBias = ctx->Pixel.BlueBias = 0.0f;
+   ctx->Pixel.AlphaBias = ctx->Pixel.DepthBias = 0.0f;
+   ctx->Pixel.RedScale = ctx->Pixel.GreenScale = ctx->Pixel.BlueScale = 1.0f;
+   ctx->Pixel.AlphaScale = ctx->Pixel.DepthScale = 1.0f;
+   ctx->Pixel.IndexShift = ctx->Pixel.IndexOffset = 0;
+   ctx->Pixel.MapColorFlag = ctx->Pixel.MapStencilFlag = GL_FALSE;
+   _mesa_update_pixel(ctx);
+   st_ReadPixels(ctx, srcx, srcy, width, height, format, datatype,
+                 &ctx->DefaultPacking, pixels);
+   ctx->Pixel = saved;
+   _mesa_update_pixel(ctx);
+
+   st_DrawPixels(ctx, dstx, dsty, width, height, format, datatype,
+                 &ctx->DefaultPacking, pixels);
+   free(pixels);
+}
+
 void
 st_CopyPixels(struct gl_context *ctx, GLint srcx, GLint srcy,
               GLsizei width, GLsizei height,
@@ -1678,6 +1779,11 @@ st_CopyPixels(struct gl_context *ctx, GLint srcx, GLint srcy,
 
    ST_PIPELINE_META_STATE_MASK(mask);
    st_validate_state(st, mask);
+
+   if (_mesa_fb_rotation(ctx->ReadBuffer) || _mesa_fb_rotation(ctx->DrawBuffer)) {
+      copy_pixels_rotated(ctx, srcx, srcy, width, height, dstx, dsty, type);
+      return;
+   }
 
    if (blit_copy_pixels(ctx, srcx, srcy, width, height, dstx, dsty, type))
       return;

@@ -30,6 +30,7 @@
 #include "main/image.h"
 #include "main/macros.h"
 #include "main/varray.h"
+#include "main/viewport.h"
 
 #include "vbo/vbo.h"
 
@@ -136,7 +137,19 @@ st_feedback_draw_vbo(struct gl_context *ctx,
     * code sends state updates to the pipe, not to our private draw module.
     */
    assert(draw);
-   draw_set_viewport_states(draw, 0, 1, &st->state.viewport[0]);
+   if (st->state.fb_rotation) {
+      /* A pre-rotated window: the draw module's shader isn't rotated, so give
+       * it the unrotated window viewport; feedback, selection and the raster
+       * position then see logical window coordinates as for any window.
+       */
+      struct pipe_viewport_state vp_state = st->state.viewport[0];
+      _mesa_get_viewport_xform(ctx, 0, vp_state.scale, vp_state.translate);
+      vp_state.scale[1] *= -1;
+      vp_state.translate[1] = ctx->DrawBuffer->Height - vp_state.translate[1];
+      draw_set_viewport_states(draw, 0, 1, &vp_state);
+   } else {
+      draw_set_viewport_states(draw, 0, 1, &st->state.viewport[0]);
+   }
    draw_set_clip_state(draw, &st->state.clip);
    draw_set_rasterizer_state(draw, &st->state.rasterizer, NULL);
    draw_bind_vertex_shader(draw, vp_variant->base.driver_shader);

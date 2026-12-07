@@ -223,6 +223,8 @@ struct st_context
       } window_rects;
 
       GLuint poly_stipple[32];  /**< In OpenGL's bottom-to-top order */
+      /** window layout the stipple pattern was laid out for (pre-rotation) */
+      unsigned poly_stipple_layout[3];
 
       /**
        * Primitive type of the current draw for stippling purposes (set by
@@ -231,6 +233,9 @@ struct st_context
       enum mesa_prim stipple_input_prim;
 
       GLuint fb_orientation;
+      /** _mesa_fb_rotation() of the draw framebuffer the bound shader
+       * variants, viewport and scissor were made for */
+      unsigned fb_rotation;
 
       bool enable_sample_locations;
       unsigned sample_locations_samples;
@@ -370,6 +375,19 @@ struct st_context
 
    /** passthrough vertex shader matching the util_velem attributes */
    void *passthrough_vs;
+
+   /** st_set_quad_viewport(): the pre-rotated window the next st_draw_quad()
+    * maps its logical quad onto (NULL: draw as given) */
+   struct {
+      const struct gl_framebuffer *fb;
+      float w, h;
+   } quad_rotation;
+
+   /** blits with a pre-rotated window (st_cb_rotblit.c) */
+   struct {
+      void *vs;
+      void *fs[3]; /* float, uint, sint */
+   } rotblit;
 
    enum pipe_texture_target internal_target;
 

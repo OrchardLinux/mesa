@@ -892,6 +892,13 @@ st_create_common_variant(struct st_context *st,
       NIR_PASS(finalize, state.ir.nir, drop_clip_dist);
    }
 
+   /* after the clip lowering, which reads the unrotated position */
+   if (key->fb_rotation) {
+      NIR_PASS(_, state.ir.nir, st_nir_lower_fb_rotation_position,
+               key->fb_rotation);
+      finalize = true;
+   }
+
    if (!st->screen->caps.gl_clamp &&
          (key->gl_clamp[0] || key->gl_clamp[1] || key->gl_clamp[2])) {
       nir_lower_tex_options tex_opts = {0};
@@ -1254,6 +1261,13 @@ st_create_fp_variant(struct st_context *st,
                nir_type_bool1);
       variant->stipple_sampler = unit;
       assert(variant->stipple_sampler < PIPE_MAX_SAMPLERS);
+   }
+
+   /* Last of the fragment coordinate users (incl. the stipple lowering). */
+   if (key->fb_rotation) {
+      NIR_PASS(_, state.ir.nir, st_nir_lower_fb_rotation_fs, key->fb_rotation,
+               fp->Parameters, st->ctx->Const.PackedDriverUniformStorage);
+      finalize = true;
    }
 
    bool need_lower_tex_src_plane = false;

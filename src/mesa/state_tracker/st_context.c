@@ -47,6 +47,7 @@
 #include "st_cb_clear.h"
 #include "st_cb_drawpixels.h"
 #include "st_cb_drawtex.h"
+#include "st_cb_rotblit.h"
 #include "st_cb_eglimage.h"
 #include "st_cb_feedback.h"
 #include "st_cb_flush.h"
@@ -84,6 +85,14 @@ st_invalidate_buffers(struct st_context *st)
                  ST_NEW_FS_STATE, ST_NEW_POLY_STIPPLE, ST_NEW_VIEWPORT);
    ST_SET_STATE3(st->ctx->NewDriverState, ST_NEW_RASTERIZER,
                  ST_NEW_SCISSOR, ST_NEW_WINDOW_RECTANGLES);
+
+   /* The last vertex stage's variant depends on a window pre-rotation
+    * (st_rotation.h).  Rotation changes of the bound window itself are
+    * caught in st_update_framebuffer_state().
+    */
+   if (_mesa_fb_rotation(st->ctx->DrawBuffer) != st->state.fb_rotation)
+      ST_SET_STATE4(st->ctx->NewDriverState, ST_NEW_VS_STATE, ST_NEW_TES_STATE,
+                    ST_NEW_GS_STATE, ST_NEW_FS_CONSTANTS);
 }
 
 
@@ -119,6 +128,10 @@ st_invalidate_state(struct gl_context *ctx)
    if (new_state & (_NEW_LIGHT_STATE |
                     _NEW_POINT))
       ST_SET_STATE(ctx->NewDriverState, ST_NEW_RASTERIZER);
+
+   /* the point sprite origin is in the fragment key of a rotated window */
+   if ((new_state & _NEW_POINT) && st->state.fb_rotation)
+      ST_SET_STATE(ctx->NewDriverState, ST_NEW_FS_STATE);
 
    if ((new_state & _NEW_LIGHT_STATE) &&
        (!st->screen->caps.flatshade || !st->screen->caps.two_sided_color)) {
@@ -365,6 +378,7 @@ st_destroy_context_priv(struct st_context *st, bool destroy_pipe)
    st_destroy_bitmap(st);
    st_destroy_drawpix(st);
    st_destroy_drawtex(st);
+   st_destroy_rotblit(st);
    st_destroy_pbo_helpers(st);
 
    if (_mesa_has_compute_shaders(st->ctx) && st->transcode_astc)

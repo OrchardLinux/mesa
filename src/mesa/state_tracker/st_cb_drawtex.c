@@ -24,6 +24,7 @@
 
 #include "st_context.h"
 #include "st_atom.h"
+#include "st_rotation.h"
 #include "st_cb_bitmap.h"
 #include "st_cb_drawtex.h"
 #include "st_nir.h"
@@ -194,10 +195,18 @@ st_DrawTex(struct gl_context *ctx, GLfloat x, GLfloat y, GLfloat z,
          const GLfloat clip_x1 = (GLfloat)(x1 / fb_width * 2.0 - 1.0);
          const GLfloat clip_y1 = (GLfloat)(y1 / fb_height * 2.0 - 1.0);
 
-         SET_ATTRIB(0, 0, clip_x0, clip_y0, z, 1.0f);   /* lower left */
-         SET_ATTRIB(1, 0, clip_x1, clip_y0, z, 1.0f);   /* lower right */
-         SET_ATTRIB(2, 0, clip_x1, clip_y1, z, 1.0f);   /* upper right */
-         SET_ATTRIB(3, 0, clip_x0, clip_y1, z, 1.0f);   /* upper left */
+         if (_mesa_fb_rotation(fb)) {
+            /* pre-rotated window: physical corners, unflipped viewport */
+            float ndc[4][2];
+            st_fb_window_quad_to_ndc(fb, x0, y0, x1, y1, ndc);
+            for (unsigned c = 0; c < 4; c++)
+               SET_ATTRIB(c, 0, ndc[c][0], ndc[c][1], z, 1.0f);
+         } else {
+            SET_ATTRIB(0, 0, clip_x0, clip_y0, z, 1.0f);   /* lower left */
+            SET_ATTRIB(1, 0, clip_x1, clip_y0, z, 1.0f);   /* lower right */
+            SET_ATTRIB(2, 0, clip_x1, clip_y1, z, 1.0f);   /* upper right */
+            SET_ATTRIB(3, 0, clip_x0, clip_y1, z, 1.0f);   /* upper left */
+         }
 
          slots[0] = VARYING_SLOT_POS;
       }
@@ -275,9 +284,12 @@ st_DrawTex(struct gl_context *ctx, GLfloat x, GLfloat y, GLfloat z,
    /* viewport state: viewport matching window dims */
    {
       const struct gl_framebuffer *fb = ctx->DrawBuffer;
-      const GLboolean invert = (_mesa_fb_orientation(fb) == Y_0_TOP);
-      const GLfloat wfb = (GLfloat)_mesa_geometric_width(fb);
-      const GLfloat hfb = (GLfloat)_mesa_geometric_height(fb);
+      const bool rotated = _mesa_fb_rotation(fb) != 0;
+      const GLboolean invert = !rotated && (_mesa_fb_orientation(fb) == Y_0_TOP);
+      const GLfloat wfb = (GLfloat)(st_fb_swaps_axes(fb) ? _mesa_geometric_height(fb)
+                                                         : _mesa_geometric_width(fb));
+      const GLfloat hfb = (GLfloat)(st_fb_swaps_axes(fb) ? _mesa_geometric_width(fb)
+                                                         : _mesa_geometric_height(fb));
       struct pipe_viewport_state vp;
       vp.scale[0] =  0.5f * wfb;
       vp.scale[1] = hfb * (invert ? -0.5f : 0.5f);

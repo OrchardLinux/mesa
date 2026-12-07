@@ -105,6 +105,10 @@ st_draw_gallium(struct gl_context *ctx,
                 const struct pipe_draw_start_count_bias *draws,
                 unsigned num_draws);
 
+void
+st_set_quad_viewport(struct st_context *st, const struct gl_framebuffer *fb,
+                     unsigned width, unsigned height, bool invert);
+
 bool
 st_draw_quad(struct st_context *st,
              float x0, float y0, float x1, float y1, float z,

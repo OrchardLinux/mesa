@@ -204,7 +204,10 @@ st_update_rasterizer(struct st_context *st)
     */
    if (ctx->Point.PointSprite) {
       /* origin */
-      if ((ctx->Point.SpriteOrigin == GL_UPPER_LEFT) ^
+      if (st->state.fb_rotation)
+         /* physical; the fragment variant maps it (st_nir_lower_fb_rotation_fs) */
+         raster->sprite_coord_mode = PIPE_SPRITE_COORD_UPPER_LEFT;
+      else if ((ctx->Point.SpriteOrigin == GL_UPPER_LEFT) ^
           (st->state.fb_orientation == Y_0_BOTTOM))
          raster->sprite_coord_mode = PIPE_SPRITE_COORD_UPPER_LEFT;
       else

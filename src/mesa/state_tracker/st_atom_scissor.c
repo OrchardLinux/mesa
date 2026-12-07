@@ -36,6 +36,7 @@
 #include "st_context.h"
 #include "pipe/p_context.h"
 #include "st_atom.h"
+#include "st_rotation.h"
 #include "st_util.h"
 
 
@@ -86,7 +87,16 @@ st_update_scissor( struct st_context *st )
       /* Now invert Y if needed.
        * Gallium drivers use the convention Y=0=top for surfaces.
        */
-      if (st->state.fb_orientation == Y_0_TOP) {
+      if (st->state.fb_rotation) {
+         /* pre-rotated window (st_rotation.h) */
+         int x0, y0, x1, y1;
+         st_fb_map_rect(fb, scissor[i].minx, scissor[i].miny,
+                        scissor[i].maxx, scissor[i].maxy, &x0, &y0, &x1, &y1);
+         scissor[i].minx = x0;
+         scissor[i].miny = y0;
+         scissor[i].maxx = x1;
+         scissor[i].maxy = y1;
+      } else if (st->state.fb_orientation == Y_0_TOP) {
          miny = fb->Height - scissor[i].maxy;
          maxy = fb->Height - scissor[i].miny;
          scissor[i].miny = miny;
