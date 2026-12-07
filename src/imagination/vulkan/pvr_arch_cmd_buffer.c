@@ -95,9 +95,29 @@
 #define G5P_UPLOAD_BLOCK_SIZE (64u * 1024u)
 #define G5P_UPLOAD_MAX (4u * 1024u) /* larger uploads keep the device suballocator */
 
+/* G9P: larger blocks, kept across resets (pvr_cmd_buffer.h g9p_blocks) */
+#define G9P_UPLOAD_BLOCK_SIZE (256u * 1024u)
+#define G9P_UPLOAD_SPARE_MAX 32u /* blocks per heap a reset command buffer keeps (8 MiB) */
+
+static bool g9p_upload_blocks_on(const struct pvr_device *device)
+{
+   return PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p);
+}
+
+/* G9P_TIME: draw recording time per command buffer; read once, as the
+ * clock is read around every draw only with it */
+static bool g9p_timing(void)
+{
+   static int on = -1;
+
+   if (on < 0)
+      on = getenv("G9P_TIME") != NULL;
+   return on;
+}
+
 static bool g5p_upload_blocks_on(const struct pvr_device *device)
 {
-   return PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p);
+   return PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p) || g9p_upload_blocks_on(device);
 }
 
 /* A view into this command buffer's block for heap idx (0 general, 1 PDS).
@@ -125,10 +145,30 @@ static VkResult g5p_upload_alloc(struct pvr_cmd_buffer *cmd_buffer, unsigned idx
          idx ? pvr_cmd_suballocator(device, &device->suballoc_pds)
              : pvr_cmd_suballocator(device, &device->suballoc_general);
       struct pvr_suballoc_bo *block;
-      VkResult result = pvr_bo_suballoc(allocator, G5P_UPLOAD_BLOCK_SIZE, line, false, &block);
-      if (result != VK_SUCCESS)
-         return result;
-      list_add(&block->link, &cmd_buffer->bo_list);
+
+      if (g9p_upload_blocks_on(device)) {
+         /*
+          * A block of an earlier recording of this command buffer first: the
+          * GPU is done with it (the command buffer was reset). Each pvr_bo_suballoc()
+          * of a fresh block is a new BO (G9P_UPLOAD_BLOCK_SIZE is the
+          * allocator's whole cacheable size), mapped and faulted in.
+          */
+         if (!list_is_empty(&cmd_buffer->g9p_spare_blocks[idx])) {
+            block = list_first_entry(&cmd_buffer->g9p_spare_blocks[idx], struct pvr_suballoc_bo, link);
+            list_del(&block->link);
+            cmd_buffer->g9p_spare_count[idx]--;
+         } else {
+            VkResult result = pvr_bo_suballoc(allocator, G9P_UPLOAD_BLOCK_SIZE, line, false, &block);
+            if (result != VK_SUCCESS)
+               return result;
+         }
+         list_addtail(&block->link, &cmd_buffer->g9p_blocks[idx]);
+      } else {
+         VkResult result = pvr_bo_suballoc(allocator, G5P_UPLOAD_BLOCK_SIZE, line, false, &block);
+         if (result != VK_SUCCESS)
+            return result;
+         list_add(&block->link, &cmd_buffer->bo_list);
+      }
       cmd_buffer->g5p_upload[idx].block = block;
       cmd_buffer->g5p_upload[idx].used = 0;
       offset = 0;
@@ -307,6 +347,18 @@ static void pvr_cmd_buffer_free_resources(struct pvr_cmd_buffer *cmd_buffer)
    memset(cmd_buffer->g5p_retire, 0, sizeof(cmd_buffer->g5p_retire));
 
    memset(cmd_buffer->g5p_upload, 0, sizeof(cmd_buffer->g5p_upload));
+   /* G9P: this recording's blocks wait for the next one (up to G9P_UPLOAD_SPARE_MAX) */
+   for (unsigned idx = 0; idx < ARRAY_SIZE(cmd_buffer->g9p_blocks); idx++) {
+      list_for_each_entry_safe (struct pvr_suballoc_bo, block, &cmd_buffer->g9p_blocks[idx], link) {
+         list_del(&block->link);
+         if (cmd_buffer->g9p_spare_count[idx] < G9P_UPLOAD_SPARE_MAX) {
+            list_addtail(&block->link, &cmd_buffer->g9p_spare_blocks[idx]);
+            cmd_buffer->g9p_spare_count[idx]++;
+         } else {
+            pvr_bo_suballoc_free(block);
+         }
+      }
+   }
    if (cmd_buffer->g5p_views) {
       linear_free_context(cmd_buffer->g5p_views);
       cmd_buffer->g5p_views = NULL;
@@ -358,6 +410,13 @@ static void pvr_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
    pvr_cmd_buffer_utrace_fini(cmd_buffer);
 
    pvr_cmd_buffer_free_resources(cmd_buffer);
+   for (unsigned idx = 0; idx < ARRAY_SIZE(cmd_buffer->g9p_spare_blocks); idx++) {
+      list_for_each_entry_safe (struct pvr_suballoc_bo, block, &cmd_buffer->g9p_spare_blocks[idx], link) {
+         list_del(&block->link);
+         pvr_bo_suballoc_free(block);
+      }
+      cmd_buffer->g9p_spare_count[idx] = 0;
+   }
    vk_command_buffer_finish(&cmd_buffer->vk);
    vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer);
 }
@@ -402,6 +461,11 @@ static VkResult pvr_cmd_buffer_create(struct pvr_device *device,
    list_inithead(&cmd_buffer->deferred_clears);
    list_inithead(&cmd_buffer->sub_cmds);
    list_inithead(&cmd_buffer->bo_list);
+   for (unsigned idx = 0; idx < ARRAY_SIZE(cmd_buffer->g9p_blocks); idx++) {
+      list_inithead(&cmd_buffer->g9p_blocks[idx]);
+      list_inithead(&cmd_buffer->g9p_spare_blocks[idx]);
+      cmd_buffer->g9p_spare_count[idx] = 0;
+   }
 
    *pCommandBuffer = pvr_cmd_buffer_to_handle(cmd_buffer);
 
@@ -646,6 +710,42 @@ pvr_arch_cmd_buffer_upload_pds(struct pvr_cmd_buffer *const cmd_buffer,
 {
    struct pvr_device *const device = cmd_buffer->device;
    VkResult result;
+
+   /*
+    * G9P: a program with code too, laid out as pvr_gpu_upload_pds() does
+    * (code after the data at code_alignment, every other byte zero)
+    */
+   if (g9p_upload_blocks_on(device) && code && code_size_dwords && data && data_size_dwords &&
+       util_is_power_of_two_nonzero(data_alignment) && util_is_power_of_two_nonzero(code_alignment)) {
+      const uint32_t data_size = PVR_DW_TO_BYTES(data_size_dwords);
+      const uint32_t code_size = PVR_DW_TO_BYTES(code_size_dwords);
+      const uint32_t data_aligned = ALIGN_POT(data_size, data_alignment);
+      const uint32_t code_aligned = ALIGN_POT(code_size, code_alignment);
+      const uint32_t code_offset = ALIGN_POT(data_aligned, code_alignment);
+      const uint32_t align = MAX2((uint32_t)min_alignment, data_alignment);
+      const uint32_t line = pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
+      struct pvr_suballoc_bo *view;
+      /* the block's views start on an SLC line: code_alignment beyond it is not kept */
+      VkResult r = code_alignment <= line
+                      ? g5p_upload_alloc(cmd_buffer, 1, code_offset + code_aligned, align, &view)
+                      : VK_NOT_READY;
+      if (r == VK_SUCCESS) {
+         uint8_t *map = pvr_bo_suballoc_get_map_addr(view);
+         memcpy(map, data, data_size);
+         memset(map + data_size, 0, code_offset - data_size);
+         memcpy(map + code_offset, code, code_size);
+         memset(map + code_offset + code_size, 0, view->size - code_offset - code_size);
+         pds_upload_out->pvr_bo = view;
+         pds_upload_out->data_offset = view->dev_addr.addr - device->heaps.pds_heap->base_addr.addr;
+         pds_upload_out->data_size = data_aligned / 4;
+         pds_upload_out->code_offset =
+            view->dev_addr.addr + code_offset - device->heaps.pds_heap->base_addr.addr;
+         pds_upload_out->code_size = code_aligned / 4;
+         return VK_SUCCESS;
+      }
+      if (r != VK_NOT_READY)
+         return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, r);
+   }
 
    if (g5p_upload_blocks_on(device) && !code && data && data_size_dwords) {
       const uint32_t data_size = PVR_DW_TO_BYTES(data_size_dwords);
@@ -10469,10 +10569,11 @@ void PVR_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer,
       result = pvr_flush_push_descriptors(cmd_buffer, &state->gfx_desc_state);
       if (result == VK_SUCCESS)
       {
-         const int64_t g9p_t0 = os_time_get_nano();
+         const int64_t g9p_t0 = g9p_timing() ? os_time_get_nano() : 0;
 
          result = pvr_arch_g9p_cmd_draw(cmd_buffer, &draw);
-         cmd_buffer->g9p_draw_ns += os_time_get_nano() - g9p_t0;
+         if (g9p_t0)
+            cmd_buffer->g9p_draw_ns += os_time_get_nano() - g9p_t0;
          cmd_buffer->g9p_draw_count++;
       }
       if (result != VK_SUCCESS)
@@ -10570,10 +10671,11 @@ void PVR_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
       result = pvr_flush_push_descriptors(cmd_buffer, &state->gfx_desc_state);
       if (result == VK_SUCCESS)
       {
-         const int64_t g9p_t0 = os_time_get_nano();
+         const int64_t g9p_t0 = g9p_timing() ? os_time_get_nano() : 0;
 
          result = pvr_arch_g9p_cmd_draw(cmd_buffer, &draw);
-         cmd_buffer->g9p_draw_ns += os_time_get_nano() - g9p_t0;
+         if (g9p_t0)
+            cmd_buffer->g9p_draw_ns += os_time_get_nano() - g9p_t0;
          cmd_buffer->g9p_draw_count++;
       }
       if (result != VK_SUCCESS)
@@ -12120,7 +12222,7 @@ VkResult PVR_PER_ARCH(EndCommandBuffer)(VkCommandBuffer commandBuffer)
    result = pvr_arch_cmd_buffer_end_sub_cmd(cmd_buffer);
    if (result != VK_SUCCESS)
       pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
-   if (cmd_buffer->g9p_draw_count && getenv("G9P_TIME"))
+   if (cmd_buffer->g9p_draw_count && g9p_timing())
       fprintf(stderr, "g9p: recorded %u draws in %" PRIu64 " us\n", cmd_buffer->g9p_draw_count,
               cmd_buffer->g9p_draw_ns / 1000);
    cmd_buffer->g9p_draw_ns = 0;

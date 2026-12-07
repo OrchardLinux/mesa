@@ -32,6 +32,7 @@
 #include "g9p_compile.h"
 #include "g9p_formats.h"
 #include "util/half_float.h"
+#include "util/u_call_once.h"
 #include "g9p_isa.h"
 
 #include "pvr_bo.h"
@@ -69,6 +70,52 @@ dumping(void)
    if (on < 0)
       on = getenv("G9P_DUMP") != NULL;
    return on;
+}
+
+/*
+ * Debug variables the draw path reads: looked up once per process, not per
+ * draw (getenv() walks the whole environment; a few per draw were a sixth of
+ * the aquarium's 5000-draw recording)
+ */
+struct g9p_draw_env {
+   bool has_vs_maxinst;    /* G9P_VS_MAXINST */
+   unsigned vs_maxinst;
+   bool vs_reglog;         /* G9P_VS_REGLOG */
+   bool has_vs_dma_units;  /* G9P_VS_DMA_UNITS */
+   int vs_dma_units;
+   unsigned vs_dma_chunk;  /* G9P_VS_DMA_CHUNK, 64 without it */
+   bool vsu_log;           /* G9P_VSU_LOG */
+   bool dump_full;         /* G9P_DUMP_FULL */
+   bool waitlog;           /* G9P_WAITLOG */
+   bool realign_wait;      /* G9P_REALIGN_WAIT */
+};
+
+static struct g9p_draw_env g9p_env_values;
+
+static void
+g9p_draw_env_init(void)
+{
+   struct g9p_draw_env *e = &g9p_env_values;
+
+   e->has_vs_maxinst = getenv("G9P_VS_MAXINST") != NULL;
+   e->vs_maxinst = e->has_vs_maxinst ? (unsigned)atoi(getenv("G9P_VS_MAXINST")) : 0;
+   e->vs_reglog = getenv("G9P_VS_REGLOG") != NULL;
+   e->has_vs_dma_units = getenv("G9P_VS_DMA_UNITS") != NULL;
+   e->vs_dma_units = e->has_vs_dma_units ? atoi(getenv("G9P_VS_DMA_UNITS")) : 0;
+   e->vs_dma_chunk = getenv("G9P_VS_DMA_CHUNK") ? atoi(getenv("G9P_VS_DMA_CHUNK")) : 64;
+   e->vsu_log = getenv("G9P_VSU_LOG") != NULL;
+   e->dump_full = getenv("G9P_DUMP_FULL") != NULL;
+   e->waitlog = getenv("G9P_WAITLOG") != NULL;
+   e->realign_wait = getenv("G9P_REALIGN_WAIT") != NULL;
+}
+
+static const struct g9p_draw_env *
+g9p_env(void)
+{
+   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
+
+   util_call_once(&once, g9p_draw_env_init);
+   return &g9p_env_values;
 }
 
 static void
@@ -2233,7 +2280,7 @@ realign_vertex_binding(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_verte
 
    if (!src)
       return VK_SUCCESS; /* not mapped: as it is */
-   if (getenv("G9P_WAITLOG"))
+   if (g9p_env()->waitlog)
       fprintf(stderr, "g9p: realign addr 0x%" PRIx64 " stride %u size %" PRIu64 " copy %" PRIu64 "\n",
               vb->buffer->dev_addr.addr + vb->offset, stride, size, copy_size);
    dst = calloc(1, copy_size);
@@ -2252,7 +2299,7 @@ realign_vertex_binding(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_verte
       .count = count,
       .stride = stride,
       .new_stride = new_stride,
-      .gpu_written = vb->buffer->g9p_gpu_written || getenv("G9P_REALIGN_WAIT"),
+      .gpu_written = vb->buffer->g9p_gpu_written || g9p_env()->realign_wait,
       .buffer = vb->buffer,
    };
 
@@ -2419,7 +2466,7 @@ buffer_addrs(struct pvr_cmd_buffer *cmd_buffer, unsigned n, const unsigned (*set
             /* G9P_DUMP_FULL: whole buffers (128 dwords), for replaying a draw */
             if (v)
                dump32(stage == PVR_STAGE_ALLOCATION_FRAGMENT ? "fs buffer" : "vs buffer",
-                      addrs[k], v, getenv("G9P_DUMP_FULL") ? 128 : 16);
+                      addrs[k], v, g9p_env()->dump_full ? 128 : 16);
          }
       }
    }
@@ -2555,7 +2602,7 @@ upload_vs_uniforms(struct pvr_cmd_buffer *cmd_buffer,
       if (!state->vs_buf_dwords[k])
          continue;
       /* in chunks: one DOUTD of 129 dwords left the vertex uniforms wrong (dEQP ubo) */
-      const unsigned chunk = getenv("G9P_VS_DMA_CHUNK") ? atoi(getenv("G9P_VS_DMA_CHUNK")) : 64;
+      const unsigned chunk = g9p_env()->vs_dma_chunk;
 
       for (unsigned d = 0; vs_addrs[k] && d < state->vs_buf_dwords[k]; d += chunk) {
          src[n] = vs_addrs[k] + 4 * d;
@@ -2564,7 +2611,7 @@ upload_vs_uniforms(struct pvr_cmd_buffer *cmd_buffer,
       dest += state->vs_buf_dwords[k];
    }
    ctrl[n - 1] |= BITFIELD_BIT(31);
-   if (getenv("G9P_VSU_LOG")) {
+   if (g9p_env()->vsu_log) {
       fprintf(stderr, "g9p: vs uniforms pipeline %u: %u buffers, block %u dwords:", state->id,
               state->num_buffers, state->vs_block_dwords);
       for (unsigned k = 0; k < state->num_buffers; k++)
@@ -2958,6 +3005,12 @@ g9p_cmd_draw_now(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_draw *d
 
       if (job->g9p_draws.num_draws < ARRAY_SIZE(job->g9p_draws.pipelines))
          job->g9p_draws.pipelines[job->g9p_draws.num_draws] = state->id;
+      /* G9P_DRAWLOG (debug): each draw's pipeline and counts */
+      if (unlikely(getenv("G9P_DRAWLOG")))
+         fprintf(stderr, "g9p: draw pipeline %u %s count %u instances %u%s topo %d tiles %u,%u-%u,%u\n",
+                 state->id, draw->indexed ? "indexed" : "linear", draw->count, draw->instances,
+                 draw->indirect ? " indirect" : "", (int)cmd_buffer->vk.dynamic_graphics_state.ia.primitive_topology,
+                 dp.region[0], dp.region[1], dp.region[2], dp.region[3]);
       if (!job->g9p_draws.num_draws) {
          job->g9p_draws.render_area = info->render_area;
          memcpy(t, dp.region, sizeof(dp.region));
@@ -3093,12 +3146,29 @@ vs_max_instances(unsigned regs, bool xfb)
     * At least 4: vertex shaders of 68 to 124 registers (2 here) drew wrong values or hung
     * the geometry job, and passed with 4 (dEQP indexing with homes, 2026-11-08)
     */
-   const unsigned fit = MIN2(MAX2(256 / allocated, 4), 32);
-   const unsigned n = getenv("G9P_VS_MAXINST") ? (unsigned)atoi(getenv("G9P_VS_MAXINST"))
+   /*
+    * At least 8 for shaders of 34 to 64 registers (up to 512 register-instances,
+    * beyond the bound above): comet-night-7's 61-register vertex shader (clustered
+    * lights, 78 indirect draws a frame) took 214-234 ms of geometry a render with 4
+    * and 114 ms with 8 (336 renders), and ran 5 browser runs and a 134 s soak with 8
+    * without a hang (2026-12-03). The recorded stalls above were 32 instances or odd
+    * counts.
+    *
+    * Not 16 for 25 to 64 registers: Chromium's WebGL Aquarium at 10000 fish (26-register
+    * vertex shaders, about 29 fps) froze the whole SoC 50-140 s into the run three times out
+    * of three with 16 and ran 300 s with 8 (2026-12-05). Nor full tasks (32 instances) for up
+    * to 64 registers: a 14-register shader with 32 instances hangs the geometry job in
+    * pvr-tri (448 register-instances), and a full-task build hung the geometry job three
+    * times in one 8-tab Chromium soak.
+    */
+   const unsigned floor_n = allocated > 64 ? 4 : 8;
+   const unsigned fit = MIN2(MAX2(256 / allocated, floor_n), 32);
+   const struct g9p_draw_env *env = g9p_env();
+   const unsigned n = env->has_vs_maxinst ? env->vs_maxinst
                       : xfb ? 1u << util_logbase2(fit)
                             : fit & ~1u;
 
-   if (getenv("G9P_VS_REGLOG"))
+   if (env->vs_reglog)
       fprintf(stderr, "g9p: vertex shader %u registers, %u instances\n", regs, n);
 
    return n >= 32 ? 0 : n;
@@ -3401,8 +3471,8 @@ emit_draw(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics_state
       s0.usc_common_size = MAX2(DIV_ROUND_UP(4 * state->vs_common_dwords, 16), 2);
       s0.pds_data_size = DIV_ROUND_UP(PVR_DW_TO_BYTES(dma->data_size),
                                       ROGUE_VDMCTRL_PDS_STATE0_PDS_DATA_SIZE_UNIT_SIZE);
-      if (getenv("G9P_VS_DMA_UNITS"))
-         s0.pds_data_size = atoi(getenv("G9P_VS_DMA_UNITS"));
+      if (g9p_env()->has_vs_dma_units)
+         s0.pds_data_size = g9p_env()->vs_dma_units;
    }
    {
       /* a draw with vertex uniforms has its own DMA program (upload_vs_uniforms()) */

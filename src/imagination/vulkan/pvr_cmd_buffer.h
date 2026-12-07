@@ -740,6 +740,14 @@ struct pvr_cmd_buffer {
     * last reset (pvr_g5p_reuse.h) */
    uint64_t g5p_retire[PVR_MAX_QUEUES];
    struct linear_ctx *g5p_views;
+   /* G9P: the upload blocks of this recording (not on bo_list), per heap as
+    * g5p_upload[], and those kept from earlier recordings for the next ones:
+    * a reset command buffer reuses them instead of allocating (and mapping)
+    * new memory. Freed when the command buffer is destroyed.
+    */
+   struct list_head g9p_blocks[2];
+   struct list_head g9p_spare_blocks[2];
+   unsigned g9p_spare_count[2];
 
    struct list_head sub_cmds;
 
