@@ -29,6 +29,7 @@
 #include "hwdef/rogue_hw_defs.h"
 #include "hwdef/rogue_hw_utils.h"
 #include "pvr_bo.h"
+#include "pvr_bo_log.h"
 #include "pvr_border.h"
 #include "pvr_cmd_buffer.h"
 #include "pvr_csb.h"
@@ -1626,13 +1627,23 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
    VkResult result;
 
    /* PVR_MEM_LAZY_ZLS: a depth/stencil attachment the ZLS loads or stores
-    * gets its GPU mapping before the job can reach it (the ZLS words carry
-    * its reserved address either way, pvr_arch_g5p_ds_pass()) */
+    * gets its GPU mapping before the job can reach it. pvr_arch_g5p_ds_pass()
+    * and g9p_ds_zls() encode the reserved address either way.
+    */
    if (job->ds.iview && (job->ds.load.d || job->ds.load.s ||
                          job->ds.store.d || job->ds.store.s)) {
       result = pvr_image_ensure_backed(pvr_image_view_get_image(job->ds.iview));
       if (result != VK_SUCCESS)
          return result;
+   }
+
+   if (unlikely(device->bo_log) && job->ds.iview &&
+       (job->has_depth_attachment || job->has_stencil_attachment)) {
+      pvr_bo_log_zls(device,
+                     job->ds.iview->vk.extent.width,
+                     job->ds.iview->vk.extent.height,
+                     job->ds.load.d || job->ds.load.s,
+                     job->ds.store.d || job->ds.store.s);
    }
 
    pvr_render_job_ws_submit_info_init(ctx,
