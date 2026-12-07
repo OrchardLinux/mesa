@@ -1347,6 +1347,29 @@ unsigned g5p_usc_gather(uint8_t *out, const struct g5p_tex *t)
    return finish(out, raw, 8);
 }
 
+unsigned g5p_usc_gather_ext(uint8_t *out, const struct g5p_tex_ext *t, unsigned component)
+{
+   CHECK(component < 4, "gather component beyond rgba");
+   CHECK(t->dim == G5P_TEX_2D && t->mask == 15 && !t->read && !t->compare &&
+         t->lod == G5P_TEX_LOD_NONE && t->tuple == G5P_TEX_TUPLE_ORDINARY,
+         "only ordinary bank0 2D non-shadow gather is qualified");
+   CHECK(!t->offset || t->extras_half <= 63, "gather offset half beyond r31");
+   struct g5p_tex base = {.dst_half = t->dst_half, .image_qword = t->image_qword,
+      .sampler_qword = t->sampler_qword, .coord_dword = t->coord_dword,
+      .coord_control = true, .dim = G5P_TEX_2D};
+   uint8_t raw[10];
+   unsigned n = g5p_usc_gather(raw, &base);
+   if (!n) return 0;
+   if (t->offset || component) {
+      raw[5] |= t->offset ? 0x40 : 0;
+      raw[7] |= 1;
+      raw[8] = t->offset ? 0x40 | t->extras_half : 0;
+      raw[9] = component << 2;
+      n = 10;
+   }
+   return finish(out, raw, n);
+}
+
 unsigned g5p_usc_sample_ext(uint8_t *out, const struct g5p_tex_ext *t)
 {
    /* The A8 takes only the narrow implicit-LOD 2D sample (sample_g4p()) */
