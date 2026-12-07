@@ -265,6 +265,26 @@ static VkResult pvr_drm_check_job_fences(struct pvr_winsys *base,
       const int ret = ioctl(fd, SYNC_IOC_FILE_INFO, &info);
       close(fd);
       if (!ret && info.status < 0) {
+         /* A GPU restart ends every job in flight with -ETIMEDOUT, the hung
+          * one and those queued behind it, and ends a fragment job whose
+          * geometry job was lost with -ECANCELED (linux pvr_apple.c). Those
+          * jobs are gone, the device is not: the client goes on. The bound
+          * for a client that hangs the GPU every time is the kernel's: it
+          * marks the hung job's context faulty, so that client's next
+          * submit fails with EIO and it sees the device lost
+          * (pvr_apple_queue.c), one restart rather than a loop of them.
+          */
+         if (info.status == -ECANCELED) {
+            if (p_atomic_inc_return(&ws->jobs_cancelled) == 1)
+               mesa_logw("pvr: job=%s not run after a GPU restart: no loss",
+                         job_type);
+            continue;
+         }
+         if (info.status == -ETIMEDOUT) {
+            p_atomic_inc(&ws->jobs_timed_out);
+            mesa_logw("pvr: job=%s ended by a GPU restart: no loss", job_type);
+            continue;
+         }
          pvr_drm_report_loss(ws, job_type, "fence status", info.status);
          return VK_ERROR_DEVICE_LOST;
       }
