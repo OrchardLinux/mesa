@@ -149,6 +149,15 @@ uint64_t usse_vtstmsk_f32(struct usse_reg dest, struct usse_reg src1, struct uss
 bool usse_nosched(uint64_t *w);
 /* dest = op(src), F32, one lane */
 uint64_t usse_fcomp(enum usse_comp_op op, struct usse_reg dest, struct usse_reg src);
+/* the same on F16: dest's lanes in mask (four a pair), src's lane
+ * src_lane of its pair */
+uint64_t usse_fcomp16(enum usse_comp_op op, struct usse_reg dest, unsigned mask, struct usse_reg src,
+                      unsigned src_lane);
+/* p<pred> = src1 - src2 CMP 0 on F16, the lane chan of the pairs */
+uint64_t usse_vtst16(unsigned pred, unsigned chan, struct usse_reg src1, struct usse_reg src2,
+                     enum usse_cmp cmp);
+/* w predicated on p0 (V16NMAD, V32NMAD, VCOMP, VMAD2) */
+uint64_t usse_if_p0(uint64_t w);
 /* dest = src, F32, one lane (any lanes) */
 uint64_t usse_fmov(struct usse_reg dest, struct usse_reg src);
 /* (M47) dest's pair = src's pair, F32, both lanes (dest, src even) */
