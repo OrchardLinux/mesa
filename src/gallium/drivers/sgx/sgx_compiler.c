@@ -5005,8 +5005,8 @@ struct f16g {
    struct {
       nir_def *def;
       uint8_t comp, uses;
-   } nodes[128];
-   uint8_t order[128];
+   } nodes[256];          /* (glmark2 refract's real shader: over 128) */
+   uint16_t order[256];
    unsigned nnodes, norder;
    bool nodes_full;
 };
@@ -5968,7 +5968,61 @@ f16_lookup_ok(const struct comp *c, const nir_tex_instr *tex)
           !tex->is_shadow && !tex->is_array && coord >= 0 &&
           tex->src[coord].src.ssa->num_components == 2 && tex->texture_index < MAX_UNITS &&
           c->slot_of_unit[tex->texture_index] >= 0 &&
-          !((c->fs->blend.tex_f16 | c->fs->blend.tex_depth) >> tex->texture_index & 1);
+          !(c->fs->blend.tex_f16 >> tex->texture_index & 1) &&
+          /* (v2) a depth texture's lookup: f16_smp() */
+          (!(c->fs->blend.tex_depth >> tex->texture_index & 1) ||
+           (c->f16_v2 && !(c->fs->blend.tex_shadow >> tex->texture_index & 1)));
+}
+
+static unsigned f16_temp(struct f16g *g);
+static bool f16_move(struct f16g *g, const struct f16o *o, unsigned mask, unsigned pair);
+
+/* a lookup's SMP into the texel pair tp, at coordinates coords
+ * (F16 or F32): a depth texture's (v2) as the F32 way reads one -- raw, its
+ * word the F32 depth (M37) -- waited for, packed to F16 into x, the view's
+ * swizzle's 0s and 1s moved into the other lanes; *waited when it waited */
+static bool
+f16_smp(struct f16g *g, const nir_tex_instr *tex, unsigned tp, struct usse_reg coords,
+        enum usse_smp_coord cf, bool *waited)
+{
+   struct comp *c = g->c;
+   struct usse_reg state = usse_reg(USSE_SA, c->sampler_sa + 4 * c->slot_of_unit[tex->texture_index]);
+   const uint8_t *swz = c->fs->blend.depth_swizzle[tex->texture_index];
+   struct f16o k = { .reg = usse_reg(USSE_PA, 0) };
+   unsigned rp, xs = 0, ks = 0;
+
+   *waited = false;
+   if (!(c->fs->blend.tex_depth >> tex->texture_index & 1)) {
+      emit(c, usse_smp2d(USSE_SMP_F16, cf, treg(c, 2 * tp), coords, state, USSE_SMP_NONE,
+                         treg(c, 0)));
+      return true;
+   }
+   rp = f16_temp(g);
+   emit(c, usse_smp2d(USSE_SMP_RAW, cf, treg(c, 2 * rp), coords, state, USSE_SMP_NONE,
+                      treg(c, 0)));
+   emit(c, USSE_WDF0);
+   *waited = true;
+   emit(c, usse_pack_f16(treg(c, 2 * tp), treg(c, 2 * rp), 0x3));
+   for (unsigned i = 0; i < 4; i++) {
+      if (swz[i] == PIPE_SWIZZLE_X) {
+         xs |= 1u << i;
+         k.sw[i] = 0;
+      } else {
+         ks |= 1u << i;
+         k.sw[i] = swz[i] == PIPE_SWIZZLE_W || swz[i] == PIPE_SWIZZLE_1 ? F16_SEL_1 : F16_SEL_0;
+      }
+   }
+   /* (x has the depth; another lane that reads it, then the constants) */
+   if (xs & ~1u) {
+      struct f16o d = { .reg = treg(c, 2 * tp) };
+
+      memset(d.sw, 0, 4);
+      if (!f16_move(g, &d, xs & ~1u, tp))
+         return false;
+   }
+   if (ks && !f16_move(g, &k, ks, tp))
+      return false;
+   return !g->failed;
 }
 
 /* the varyings a coordinate of such a lookup reads, marked to be iterated
@@ -6598,7 +6652,7 @@ static bool
 f16_share(struct f16g *g, nir_tex_instr *const *lookups, unsigned nlookups, unsigned done)
 {
    for (;;) {
-      nir_scalar cand[128], v[4];
+      nir_scalar cand[256], v[4];
       unsigned ncand = 0, mask = 0, n = 0;
       struct f16o op;
 
@@ -6948,10 +7002,14 @@ f16_coords:
             f16_no(__LINE__);
             goto fail;
          }
-         emit(c, usse_smp2d(USSE_SMP_F16, USSE_SMP_COORD_F16, f16_reg(&g, tp), f16_reg(&g, cp),
-                            usse_reg(USSE_SA, c->sampler_sa + 4 * c->slot_of_unit[tex->texture_index]),
-                            USSE_SMP_NONE, treg(c, 0)));
-         emit(c, USSE_WDF0);
+         {
+            bool waited;
+
+            if (!f16_smp(&g, tex, tp, f16_reg(&g, cp), USSE_SMP_COORD_F16, &waited))
+               { f16_no(__LINE__); goto fail; }
+            if (!waited)
+               emit(c, USSE_WDF0);
+         }
          f16co = true;
          /* (v2) the coordinates' pair dead once SMP has them, and what was
           * made above the floor for them */
@@ -6996,18 +7054,25 @@ f16_coords:
       }
       held_cp = cp;
       g.chain = false;
-      emit(c, usse_smp2d(USSE_SMP_F16, USSE_SMP_COORD_F32, f16_reg(&g, tp), treg(c, 2 * cp),
-                         usse_reg(USSE_SA, c->sampler_sa + 4 * c->slot_of_unit[tex->texture_index]),
-                         USSE_SMP_NONE, treg(c, 0)));
-      if (pass == 0)
-         outstanding++;
-      else
-         emit(c, USSE_WDF0);
+      {
+         bool waited;
+
+         if (!f16_smp(&g, tex, tp, treg(c, 2 * cp), USSE_SMP_COORD_F32, &waited))
+            { f16_no(__LINE__); goto fail; }
+         if (waited)
+            outstanding = 0;
+         else if (pass == 0)
+            outstanding++;
+         else
+            emit(c, USSE_WDF0);
+      }
 texel:
       /* (0..1: the texture's state word 3 bit 31, as the PDS's F16 lookups
        * have it (smp_norm, the draw's) -- without it the sampler hands an
-       * 8-bit channel back as its integer value, as for F32 (texture())) */
-      c->smp_norm |= 1u << c->slot_of_unit[tex->texture_index];
+       * 8-bit channel back as its integer value, as for F32 (texture());
+       * (v2) a depth texture's F32 word has no 8-bit channels) */
+      if (!(c->fs->blend.tex_depth >> tex->texture_index & 1))
+         c->smp_norm |= 1u << c->slot_of_unit[tex->texture_index];
       for (unsigned i = 0; i < 4; i++) {
          if (g.nmade == F16_MAX_MADE)
             { f16_no(__LINE__); goto fail; }
