@@ -942,6 +942,12 @@ void pvr_rogue_CmdCopyImage2(VkCommandBuffer commandBuffer,
        pvr_arch_g9p_meta_copy(cmd_buffer, pCopyImageInfo))
       return;
 
+   /* G5P (A9): opt-in GPU copy (PVR_G5P_META_COPY=1) */
+   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g5p) &&
+       !PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3) &&
+       pvr_arch_g5p_meta_copy(cmd_buffer, pCopyImageInfo))
+      return;
+
    PVR_TRACE_BEGIN_TRANSFER(cmd_buffer, PVR_TRANSFER_OP_COPY_IMAGE);
 
    for (uint32_t i = 0U; i < pCopyImageInfo->regionCount; i++) {
