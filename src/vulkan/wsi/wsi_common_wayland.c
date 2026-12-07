@@ -2267,8 +2267,8 @@ wsi_wl_surface_get_capabilities(VkIcdSurfaceBase *icd_surface,
    if (!wsi_wl_surface->display)
       wsi_wl_display_finish(&temp_display);
 
-   /* There is no real maximum */
-   caps->surfaceCapabilities.maxImageCount = 0;
+   caps->surfaceCapabilities.maxImageCount =
+      wsi_device->wayland.override_min_image_count;
 
    caps->surfaceCapabilities.currentExtent = (VkExtent2D) { UINT32_MAX, UINT32_MAX };
    caps->surfaceCapabilities.minImageExtent = (VkExtent2D) { 1, 1 };
