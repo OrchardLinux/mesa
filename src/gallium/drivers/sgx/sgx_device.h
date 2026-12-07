@@ -118,7 +118,8 @@ extern int64_t sgx_fence_waited;
 /* SGX_DEBUG=trace: a line with the time since the last mark */
 void sgx_trace_mark(const char *what);
 /* SGX_DEBUG, a list of what to log (frame, state, cmd, copies, fps,
- * flushes, sync, each, trace, waits, shader, nir, vsnir, draw, texclamp):
+ * flushes, sync, each, trace, waits, shader, nir, vsnir, draw, texclamp,
+ * f16):
  * whether it names WHAT */
 static inline bool
 sgx_debug(const char *what)

@@ -5035,8 +5035,12 @@ f16_pool(struct comp *c, const uint16_t h[4])
    for (k = 0; k < c->nkconst; k++)
       if (!(c->kconst_derived >> k & 1) && c->kconst[2 * k] == lo && c->kconst[2 * k + 1] == hi)
          return c->kconst_sa + 2 * k;
-   if (k == SGX_FS_MAX_KCONST || c->kconst_sa + 2 * (k + 1) > 128)
+   if (k == SGX_FS_MAX_KCONST || c->kconst_sa + 2 * (k + 1) > 128) {
+      if (sgx_debug("f16"))
+         mesa_logi("sgx: not F16: the constant pool is full (%u pairs from sa%u)", k,
+                   c->kconst_sa);
       return -1;
+   }
    c->kconst[2 * k] = lo;
    c->kconst[2 * k + 1] = hi;
    c->nkconst++;
@@ -6062,6 +6066,20 @@ f16_cond(struct f16g *g, nir_scalar s, struct usse_reg *out, unsigned depth)
    return true;
 }
 
+/* SGX_DEBUG=f16: where f16_colour() gave a program up (the line of
+ * sgx_compiler.c), so a program that stays on the F32 way says why */
+static bool
+f16_no(int line)
+{
+   static int on = -1;
+
+   if (on < 0)
+      on = sgx_debug("f16");
+   if (on)
+      mesa_logi("sgx: not F16: sgx_compiler.c:%d", line);
+   return false;
+}
+
 static bool
 f16_colour(struct comp *c, nir_function_impl *impl)
 {
@@ -6079,7 +6097,7 @@ f16_colour(struct comp *c, nir_function_impl *impl)
    if (c->vs || c->kills || c->ncolours || c->logicop >= 0 ||
        c->fs->blend.rt_kind != SGX_RT_UNORM8 || c->fs->blend.rt_srgb ||
        c->fs->blend.rt_intensity || c->ubuf || exec_list_length(&impl->body) != 1)
-      return false;
+      return f16_no(__LINE__);
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type == nir_instr_type_intrinsic) {
@@ -6088,30 +6106,30 @@ f16_colour(struct comp *c, nir_function_impl *impl)
             if (in->intrinsic == nir_intrinsic_store_output) {
                if (out || nir_intrinsic_component(in) || nir_intrinsic_write_mask(in) != 0xf ||
                    in->src[0].ssa->num_components != 4)
-                  return false;
+                  return f16_no(__LINE__);
                out = in;
             } else if (in->intrinsic != nir_intrinsic_load_input &&
                        in->intrinsic != nir_intrinsic_load_uniform) {
-               return false;
+               return f16_no(__LINE__);
             }
          } else if (instr->type == nir_instr_type_tex) {
             /* (M46) or a lookup at coordinates the program works out */
             if (!is_fetch(c, instr) &&
                 (nlookups == ARRAY_SIZE(lookups) || !f16_lookup_ok(c, nir_instr_as_tex(instr))))
-               return false;
+               return f16_no(__LINE__);
             if (!is_fetch(c, instr))
                lookups[nlookups++] = nir_instr_as_tex(instr);
          } else if (instr->type != nir_instr_type_alu &&
                     instr->type != nir_instr_type_load_const) {
-            return false;
+            return f16_no(__LINE__);
          }
       }
    }
    if (!out)
-      return false;
+      return f16_no(__LINE__);
    for (unsigned i = 0; i < c->ninputs; i++)
       if (c->fs->input_slot[i] == VARYING_SLOT_POS)
-         return false;
+         return f16_no(__LINE__);
    /* (M46) the varyings the lookups' coordinates read iterated as F32 --
     * those only: the colour's leaves refuse them (f16_leaf()).  (M50) A
     * lookup at coordinates worked out from a texel (PPSSPP's alpha test's
@@ -6167,7 +6185,7 @@ f16_colour(struct comp *c, nir_function_impl *impl)
       memset(kill_one, F16_NO_SEL, sizeof(kill_one));
    else if (kill_one[0] == F16_SEL_1 && kill_one[1] == F16_SEL_1 && kill_one[2] == F16_SEL_1 &&
             kill_one[3] == F16_SEL_1)
-      return false;
+      return f16_no(__LINE__);
    /* (the varyings the colour reads: those a chain may take in F16 -- none
     * when the colour's tree is too deep to tell) */
    for (unsigned i = 0; i < 4; i++) {
@@ -6243,7 +6261,7 @@ f16_colour(struct comp *c, nir_function_impl *impl)
 
          if (!f16_coord(&g, nir_get_scalar(tex->src[ci].src.ssa, i), &d, &r)) {
             g.chain = false;
-            goto fail;
+            { f16_no(__LINE__); goto fail; }
          }
       }
       g.chain = false;
@@ -6260,7 +6278,7 @@ f16_colour(struct comp *c, nir_function_impl *impl)
       c->smp_norm |= 1u << c->slot_of_unit[tex->texture_index];
       for (unsigned i = 0; i < 4; i++) {
          if (g.nmade == F16_MAX_MADE)
-            goto fail;
+            { f16_no(__LINE__); goto fail; }
          g.made[g.nmade].def = &tex->def;
          g.made[g.nmade].comp = i;
          g.made[g.nmade].pair = tp;
@@ -6306,13 +6324,13 @@ f16_colour(struct comp *c, nir_function_impl *impl)
       s[i] = !has_kill ? nir_get_scalar(out->src[0].ssa, i) :
              kill_one[i] == F16_SEL_1 ? s[i] : nir_scalar_chase_alu_src(s[i], 2);
    if (!f16_operand(&g, s, has_kill ? kill_one : NULL, 0xf, &col))
-      goto fail;
+      { f16_no(__LINE__); goto fail; }
    if (col.neg || memcmp(col.sw, f16_xyzw, 4) || col.reg.bank == USSE_SA ||
        (has_kill && col.reg.bank != USSE_TEMP)) {
       unsigned p = f16_temp(&g);
 
       if (!f16_move(&g, &col, 0xf, p))
-         goto fail;
+         { f16_no(__LINE__); goto fail; }
       col.reg = f16_reg(&g, p);
    }
    /* (M50) 0 where the kill holds: the colour's two words and not its mask,
@@ -6321,13 +6339,20 @@ f16_colour(struct comp *c, nir_function_impl *impl)
       struct usse_reg m, lo = col.reg, hi = col.reg;
 
       if (!f16_cond(&g, kill, &m, 0))
-         goto fail;
+         { f16_no(__LINE__); goto fail; }
       hi.num++;
       emit(c, usse_vbw(USSE_VBW_AND, lo, lo, m, true));
       emit(c, usse_vbw(USSE_VBW_AND, hi, hi, m, true));
    }
-   if (g.failed || util_dynarray_num_elements(&c->code, uint64_t) > F16_MAX_CODE)
+   if (g.failed || util_dynarray_num_elements(&c->code, uint64_t) > F16_MAX_CODE) {
+      if (sgx_debug("f16"))
+         mesa_logi("sgx: not F16: failed %d, %u instructions, %u temporary pairs, %u made, "
+                   "%u pool pairs", g.failed,
+                   (unsigned)util_dynarray_num_elements(&c->code, uint64_t), g.ntemp, g.nmade,
+                   c->nkconst);
+      f16_no(__LINE__);
       goto fail;
+   }
    colour = col.reg;
    if (c->sop2) {
       struct usse_reg packed = f16_reg(&g, f16_temp(&g));
@@ -6342,7 +6367,7 @@ f16_colour(struct comp *c, nir_function_impl *impl)
       emit(c, usse_pack_unorm8_f16(o0, colour) | USSE_END);
    }
    if (g.failed)
-      goto fail;
+      { f16_no(__LINE__); goto fail; }
    /* a pixel's registers as compile_fs() counts them, checked
     * here: over 64 there the whole program failed and was drawn without
     * (a flat colour) -- glmark2's blur of 11 lookups, its texels' pairs
@@ -6351,8 +6376,13 @@ f16_colour(struct comp *c, nir_function_impl *impl)
       unsigned top = MAX2(c->top, 2 * MAX2(g.ntemp, high));
       unsigned regs = align(4 * c->ninputs + c->ncolours + c->nfetch, 4) + top;
 
+      if (sgx_debug("f16"))
+         mesa_logi("sgx: F16: %u lookups, %u instructions, %u temporary pairs (high %u), "
+                   "%u registers a pixel, %u pool pairs", nlookups,
+                   (unsigned)util_dynarray_num_elements(&c->code, uint64_t), g.ntemp, high,
+                   regs, c->nkconst);
       if (regs > 64)
-         goto fail;
+         { f16_no(__LINE__); goto fail; }
       c->top = top;
    }
    c->f16 = true;
