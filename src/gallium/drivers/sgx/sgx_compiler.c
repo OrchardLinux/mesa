@@ -6373,7 +6373,8 @@ f16_late_pair(struct f16g *g, const struct f16o *o, unsigned mask, unsigned base
  * operands over it, went a pair a link (glmark2 refract's normalize and
  * dot products: 9 deep) */
 static bool
-f16_late(struct f16g *g, const struct f16leaf *l, unsigned mask, struct f16o *o)
+f16_late_x(struct f16g *g, const struct f16leaf *l, unsigned mask, struct f16o *o,
+           const nir_scalar *as, bool negate)
 {
    nir_scalar a[4], b[4];
    struct f16o oa, ob;
@@ -6389,6 +6390,16 @@ f16_late(struct f16g *g, const struct f16leaf *l, unsigned mask, struct f16o *o)
       return false;
    if (op == nir_op_fsub)
       ob.neg = !ob.neg;
+   /* (a product negated: src1 negated, whichever that ends up) */
+   if (negate) {
+      if (f16_sw2_of(&ob, mask) < 0 && f16_sw2_of(&oa, mask) >= 0) {
+         struct f16o t = oa;
+
+         oa = ob;
+         ob = t;
+      }
+      oa.neg = !oa.neg;
+   }
    dest = f16_late_pair(g, &oa, mask, base);
    if (dest < 0)
       dest = f16_late_pair(g, &ob, mask, base);
@@ -6399,10 +6410,86 @@ f16_late(struct f16g *g, const struct f16leaf *l, unsigned mask, struct f16o *o)
       return false;
    f16_pop(g, dest + 1);
    u_foreach_bit(j, mask)
+      f16_remember(g, as ? as[j] : l[j].s, dest, j);
+   o->reg = f16_reg(g, dest);
+   memcpy(o->sw, f16_xyzw, 4);
+   o->neg = false;
+   return !g->failed;
+}
+
+static bool
+f16_late(struct f16g *g, const struct f16leaf *l, unsigned mask, struct f16o *o)
+{
+   return f16_late_x(g, l, mask, o, NULL, false);
+}
+
+/* (v2) s's lanes in mask one VCOMP (rsq, rcp, log2, exp2, sqrt)
+ * of one value: that value worked out first and the result written over it
+ * in its own pair where the pair is a new one (iOS's `rsq.f16.f16 pa4.z,
+ * pa4.z`) -- a chain of them (refract's pow: exp2 of a product of log2 of
+ * a max) one pair deep, not a pair a link.  False with nothing done when
+ * it does not apply */
+static bool
+f16_late_comp(struct f16g *g, const struct f16leaf *l, unsigned mask, struct f16o *o, bool *done)
+{
+   unsigned j0 = ffs(mask) - 1, base = g->ntemp;
+   nir_op op = l[j0].op;
+   nir_scalar a0, v[4];
+   struct f16o oa;
+   int dest;
+
+   *done = false;
+   if (!g->v2 ||
+       (op != nir_op_frsq && op != nir_op_frcp && op != nir_op_flog2 && op != nir_op_fexp2 &&
+        op != nir_op_fsqrt))
+      return true;
+   a0 = nir_scalar_chase_alu_src(l[j0].s, 0);
+   u_foreach_bit(j, mask) {
+      nir_scalar aj;
+
+      if (l[j].kind != F16K_ALU || l[j].op != op)
+         return true;
+      aj = nir_scalar_chase_alu_src(l[j].s, 0);
+      if (aj.def != a0.def || aj.comp != a0.comp)
+         return true;
+   }
+   v[0] = v[1] = v[2] = v[3] = a0;
+   if (!f16_operand(g, v, NULL, 1u << j0, &oa))
+      return false;
+   if (oa.sw[j0] > 3) {
+      unsigned t = f16_temp(g);
+
+      if (!f16_move(g, &oa, 1u << j0, t))
+         return false;
+      oa.reg = f16_reg(g, t);
+      memcpy(oa.sw, f16_xyzw, 4);
+      oa.neg = false;
+   }
+   /* (over itself only within the half its lane is in: a pair is two
+    * registers, written half by half, and the second half's write would
+    * read the first's result) */
+   dest = -1;
+   if (!(mask & ~(3u << (j0 & 2))))
+      for (unsigned k = base; k < g->ntemp; k++) {
+         struct usse_reg r = f16_reg(g, k);
+
+         if (oa.reg.bank == r.bank && oa.reg.num == r.num)
+            dest = k;
+      }
+   if (dest < 0)
+      dest = f16_temp(g);
+   f16_forget_lanes(g, dest, mask);
+   oa.reg.neg = oa.neg;
+   emit(g->c, usse_fcomp16(f16_comp_op(op), f16_reg(g, dest), mask, oa.reg, oa.sw[j0]));
+   if (op == nir_op_fsqrt)
+      emit(g->c, usse_fcomp16(USSE_COMP_RCP, f16_reg(g, dest), mask, f16_reg(g, dest), j0));
+   f16_pop(g, dest + 1);
+   u_foreach_bit(j, mask)
       f16_remember(g, l[j].s, dest, j);
    o->reg = f16_reg(g, dest);
    memcpy(o->sw, f16_xyzw, 4);
    o->neg = false;
+   *done = true;
    return !g->failed;
 }
 
@@ -6441,6 +6528,24 @@ f16_operand_x(struct f16g *g, const nir_scalar *s, const uint8_t *csel, unsigned
       for (unsigned i = 0; i < 4; i++)
          if (mask & 1u << i)
             t[i] = nir_scalar_chase_alu_src(l[i].s, 0);
+      /* (v2) a product read only negated: worked out negated
+       * (src1's negation), where its negation as an operand cost a move
+       * and a pair -- src2 takes none (refract's reflect and k: `mul r20,
+       * -r18, 1`, each the pixel's highest pair) */
+      if (into && !csel && g->v2) {
+         struct f16leaf l2[4];
+         nir_scalar as[4];
+         bool ok = true;
+
+         u_foreach_bit(i, mask) {
+            l2[i] = f16_leaf(g, t[i]);
+            as[i] = l[i].s;
+            ok &= l2[i].kind == F16K_ALU && l2[i].op == nir_op_fmul &&
+                  list_is_singular(&t[i].def->uses);
+         }
+         if (ok && f16_late_ok(g, l2, mask))
+            return f16_late_x(g, l2, mask, o, as, true);
+      }
       if (!f16_operand_x(g, t, NULL, mask, o, into))
          return false;
       o->neg = !o->neg;
@@ -6501,6 +6606,14 @@ f16_operand_x(struct f16g *g, const nir_scalar *s, const uint8_t *csel, unsigned
       return false;
    if (!csel && f16_late_ok(g, l, mask))
       return f16_late(g, l, mask, o);
+   if (!csel) {
+      bool done;
+
+      if (!f16_late_comp(g, l, mask, o, &done))
+         return false;
+      if (done)
+         return true;
+   }
    p = f16_temp(g);
    /* (a pair of its own: its other lanes hold nothing) */
    g->spare_pair = p;
