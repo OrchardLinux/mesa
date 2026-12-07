@@ -4943,7 +4943,9 @@ store_outputs_early(nir_shader *s)
 #define F16_SEL_H   7
 #define F16_NO_SEL  0xff
 #define F16_MAX_MADE 96
-#define F16_MAX_CODE 48
+/* 96: iOS's own blur of 11 taps is 47 instructions, ours a few
+ * more; the general way's was 138 */
+#define F16_MAX_CODE 96
 
 /* four F16: lane i is lane sw[i] (0..3) of the pair reg, or src1's
  * constant sw[i] (F16_SEL_*) */
@@ -6066,8 +6068,8 @@ f16_colour(struct comp *c, nir_function_impl *impl)
    nir_intrinsic_instr *out = NULL;
    struct usse_reg o0 = usse_reg(USSE_OUTPUT, 0), colour;
    struct f16g g = { .c = c, .f32_spare = -1 };
-   nir_tex_instr *lookups[4];
-   bool chained[4] = { false };
+   nir_tex_instr *lookups[12];   /* 12: glmark2's blur takes 11 */
+   bool chained[12] = { false };
    unsigned nlookups = 0, nplain = 0, pa = 0, high = 0;
    nir_scalar s[4], kill = { 0 };
    uint8_t kill_one[4];
@@ -6203,6 +6205,16 @@ f16_colour(struct comp *c, nir_function_impl *impl)
     * the plain ones' coordinates' pairs are the tree's again -- in the
     * order the program has them (a chained one's coordinates may read one
     * before it) */
+   /* the plain lookups issued back to back, one wait for them all
+    * before anything reads a texel, and the coordinates' registers free
+    * again as soon as an SMP has taken them -- iOS's way (its blur of 11
+    * taps, corpus b03: the SMPs one after another into r0's coordinates,
+    * a WDF before the MADs).  Waiting after each SMP left the USSE idle for
+    * every texel's round trip: the 11 taps of glmark2's blur took 20 times
+    * one tap's time.  The chained ones (pass 1) read texels: a wait before
+    * them, and after each. */
+   unsigned outstanding = 0;
+
    for (unsigned pass = 0, n = 0, m = nplain; pass < 2; pass++)
    for (unsigned k = 0; k < nlookups; k++) {
       nir_tex_instr *tex = lookups[k];
@@ -6212,6 +6224,10 @@ f16_colour(struct comp *c, nir_function_impl *impl)
 
       if (chained[k] != (pass == 1))
          continue;
+      if (pass == 1 && outstanding) {
+         emit(c, USSE_WDF0);
+         outstanding = 0;
+      }
       if (pass == 1 && m == nplain && nplain) {
          high = MAX2(high, g.ntemp);
          g.ntemp = nlookups;
@@ -6234,7 +6250,10 @@ f16_colour(struct comp *c, nir_function_impl *impl)
       emit(c, usse_smp2d(USSE_SMP_F16, USSE_SMP_COORD_F32, f16_reg(&g, tp), treg(c, 2 * cp),
                          usse_reg(USSE_SA, c->sampler_sa + 4 * c->slot_of_unit[tex->texture_index]),
                          USSE_SMP_NONE, treg(c, 0)));
-      emit(c, USSE_WDF0);
+      if (pass == 0)
+         outstanding++;
+      else
+         emit(c, USSE_WDF0);
       /* (0..1: the texture's state word 3 bit 31, as the PDS's F16 lookups
        * have it (smp_norm, the draw's) -- without it the sampler hands an
        * 8-bit channel back as its integer value, as for F32 (texture())) */
@@ -6248,7 +6267,24 @@ f16_colour(struct comp *c, nir_function_impl *impl)
          g.made[g.nmade++].lane = i;
       }
       c->smp = true;
+      /* (batched) the SMP has its coordinates: the pairs after the texels'
+       * are scratch again for the next lookup's */
+      if (pass == 0) {
+         high = MAX2(high, g.ntemp);
+         g.ntemp = nlookups;
+         g.f32_spare = -1;
+         g.nf32made = 0;
+         g.npacked = 0;
+         for (unsigned j = 0; j < g.nmade;) {
+            if (g.made[j].pair >= nlookups)
+               g.made[j] = g.made[--g.nmade];
+            else
+               j++;
+         }
+      }
    }
+   if (outstanding)
+      emit(c, USSE_WDF0);
    /* the coordinates' pairs the colour's tree's: what a chain made in them
     * forgotten (made again where the colour needs it) */
    if (nlookups) {
