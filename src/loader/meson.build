@@ -18,10 +18,17 @@ if with_platform_wayland
     wp_files += {name : mod_wl.scan_xml(xml, include_core_only : false)}
   endforeach
 
+  # wlroots' wlr-output-management (wlr-protocols, MIT): the output transforms for
+  # GL/Vulkan pre-rotation, on the application's own connection
+  wlr_output_management_files = mod_wl.scan_xml(
+    'wlr-output-management-unstable-v1.xml', include_core_only : false)
+
   libloader_wayland_helper = static_library(
     'loader_wayland_helper',
     'loader_wayland_helper.c',
+    'loader_wayland_output_heads.c',
     wp_files['presentation-time'],
+    wlr_output_management_files,
     gnu_symbol_visibility : 'hidden',
     include_directories : [inc_include, inc_src, inc_gallium],
     dependencies : [

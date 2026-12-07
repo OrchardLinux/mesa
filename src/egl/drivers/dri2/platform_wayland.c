@@ -61,6 +61,7 @@
 #include "dri_screen.h"
 #include "dri_util.h"
 #include <loader_wayland_helper.h>
+#include <loader_wayland_output_heads.h>
 
 #include "linux-dmabuf-v1-client-protocol.h"
 #ifdef HAVE_BIND_WL_DISPLAY
@@ -1048,13 +1049,33 @@ dri2_wl_query_rotation(struct dri2_egl_surface *dri2_surf)
    simple_mtx_lock(&output_watch_create_lock);
    if (!dri2_dpy->wl_output_watch_tried) {
       dri2_dpy->wl_output_watch = dri2_wl_output_watch_create(dri2_dpy->wl_dpy);
+      /* No private connection (a proxy or sandbox between the application
+       * and the compositor): read the heads through wlr-output-management
+       * on the application's own connection, which creates no wl_output
+       * resources and so no wl_surface.enter events. */
+      if (!dri2_dpy->wl_output_watch) {
+         dri2_dpy->wl_output_heads = loader_wayland_output_heads_create(dri2_dpy->wl_dpy);
+         dri2_dpy->wl_output_heads_logged = -2;
+         mesa_logi("egl/wayland: no private connection; wlr-output-management on the application's "
+                   "connection: %s", dri2_dpy->wl_output_heads ? "bound" : "not offered");
+      }
       dri2_dpy->wl_output_watch_tried = true;
    }
    struct dri2_wl_output_watch *watch = dri2_dpy->wl_output_watch;
    simple_mtx_unlock(&output_watch_create_lock);
 
-   return watch ? wl_transform_to_rotation(
-                     dri2_wl_output_watch_single_transform(watch)) : 0;
+   if (watch)
+      return wl_transform_to_rotation(dri2_wl_output_watch_single_transform(watch));
+   if (dri2_dpy->wl_output_heads) {
+      int enabled = 0;
+      const int32_t t = loader_wayland_output_heads_single_transform(dri2_dpy->wl_output_heads, &enabled);
+      if (t != dri2_dpy->wl_output_heads_logged) {
+         mesa_logi("egl/wayland: %d enabled head(s), single-head transform %d", enabled, t);
+         dri2_dpy->wl_output_heads_logged = t;
+      }
+      return wl_transform_to_rotation(t);
+   }
+   return 0;
 }
 
 /* Whether this window may be pre-rotated: a double-buffered, single-sampled
@@ -3850,6 +3871,8 @@ dri2_teardown_wayland(struct dri2_egl_display *dri2_dpy)
 {
    dri2_wl_output_watch_destroy(dri2_dpy->wl_output_watch);
    dri2_dpy->wl_output_watch = NULL;
+   loader_wayland_output_heads_destroy(dri2_dpy->wl_output_heads);
+   dri2_dpy->wl_output_heads = NULL;
    dri2_wl_formats_fini(&dri2_dpy->formats);
    if (dri2_dpy->wp_presentation)
       wp_presentation_destroy(dri2_dpy->wp_presentation);
