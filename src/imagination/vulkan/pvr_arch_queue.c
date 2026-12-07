@@ -922,13 +922,40 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
    }
    pvr_g5p_queue_stamp_issued(queue, sub_cmd->g5p_stamp);
 
-   /* G9P_SYNC: wait for each compute job too */
-   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) && getenv("G9P_SYNC") &&
-       vk_sync_wait(&device->vk, sync, 0, VK_SYNC_WAIT_COMPLETE,
-                    os_time_get_absolute_timeout(3000000000ull)) != VK_SUCCESS)
-      fprintf(stderr, "g9p: compute job timed out\n");
-   else if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) && getenv("G9P_SYNC"))
-      fprintf(stderr, "g9p: compute job done\n");
+   /* Match recorded dispatches to an accepted submission, without waiting. */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) &&
+       getenv("G9P_PIPELOG")) {
+      static uint32_t trace_submissions;
+      uint32_t ordinal = p_atomic_inc_return(&trace_submissions);
+      if (ordinal <= 32)
+         fprintf(stderr, "g9p: compute submit %u device %p batch %u dispatches %u\n",
+                 ordinal, (void *)device, sub_cmd->g9p_trace_id,
+                 sub_cmd->g9p_trace_dispatch_count);
+   }
+
+   /*
+    * Workaround for stock A10 powervr.ko write_compute_command() bug:
+    * the kernel writes raw seq (entryIdx=0) instead of sched_token(seq) into
+    * compute commands, so two in-flight compute jobs collide in the RTKit DAG
+    * ("DAG: Non Sequential Stamp Updates seen"). Waiting for each compute job
+    * to retire keeps at most one compute job live in the DAG at a time.
+    */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p)) {
+      const int64_t tw = os_time_get_nano();
+      VkResult wait_res = vk_sync_wait(&device->vk, sync, 0,
+                                       VK_SYNC_WAIT_COMPLETE,
+                                       os_time_get_absolute_timeout(5000000000ull));
+      if (getenv("G9P_WAITLOG"))
+         fprintf(stderr, "g9p: wait compute %" PRId64 " us\n", (os_time_get_nano() - tw) / 1000);
+      if (wait_res != VK_SUCCESS) {
+         fprintf(stderr, "g9p: compute job timed out (%d), %u dispatches, cs", wait_res,
+                 sub_cmd->g9p_trace_dispatch_count);
+         for (unsigned h = 0; h < sub_cmd->g9p_trace_num_hashes; h++)
+            fprintf(stderr, " %08x", sub_cmd->g9p_trace_hashes[h]);
+         fprintf(stderr, "\n");
+      } else if (getenv("G9P_SYNC"))
+         fprintf(stderr, "g9p: compute job done\n");
+   }
 
    pvr_update_job_syncs(device, queue, sync, PVR_JOB_TYPE_COMPUTE);
 

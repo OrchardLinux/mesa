@@ -302,6 +302,12 @@ struct pvr_sub_cmd_compute {
     * queue order (no compute shaders for them here)
     */
    struct pvr_query_info *g9p_query;
+   /* PIPELOG assigns the first dispatch's trace ordinal to its subcommand. */
+   uint32_t g9p_trace_id;
+   uint32_t g9p_trace_dispatch_count;
+   /* G9P_PIPELOG: distinct shader hashes dispatched, for a timed-out job */
+   uint32_t g9p_trace_hashes[16];
+   uint32_t g9p_trace_num_hashes;
    /* A kernel record was emitted since the last end of pass: the next one
     * starts with iOS's barrier task (pvr_arch_g5p_compute.c). */
    bool g5p_kernel_since_end;

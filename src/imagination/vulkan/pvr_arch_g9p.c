@@ -14,6 +14,11 @@
 #include "hwdef/pvr_hw_utils.h"
 
 #include "util/ralloc.h"
+#include "util/blob.h"
+#include "util/u_atomic.h"
+#include "util/os_time.h"
+#include "util/hash_table.h"
+#include "nir_serialize.h"
 
 #include "g9p_cdm.h"
 #include "g9p_compile.h"
@@ -250,6 +255,21 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
                          threads, shader.num_regs);
       goto out;
    }
+   /* G9P_CAPTURE_REGS (any value): compiled compute shaders too; G9P_PIPELOG: their hash */
+   if (capture && getenv("G9P_CAPTURE_REGS"))
+      g9p_capture_failure(capture, &(struct g9p_capture_args){ .stage = MESA_SHADER_COMPUTE });
+   if (getenv("G9P_PIPELOG")) {
+      struct blob blob;
+
+      blob_init(&blob);
+      nir_serialize(&blob, capture ? capture : nir, false);
+      state->g9p_hash = blob.out_of_memory ? 0 : _mesa_hash_data(blob.data, blob.size);
+      fprintf(stderr, "g9p: compute pipeline %p cs %08x%s regs %u buffers %u shared %u local %ux%ux%u\n",
+              (void *)state, state->g9p_hash,
+              capture ? "" : " (compiled nir)", shader.num_regs, shader.num_buffers,
+              shader.shared_size, shader.local_size[0], shader.local_size[1], shader.local_size[2]);
+      blob_finish(&blob);
+   }
 
    result = pvr_gpu_upload_usc(device, shader.code, shader.code_size, 64,
                                &state->shader_bo);
@@ -342,6 +362,9 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
    uint32_t uniforms[2 * G9P_MAX_BUFFERS + 4] = { 0 };
    uint32_t bind_data[4 * (G9P_MAX_BUFFERS + 2) + 4] = { 0 };
    uint32_t bind_code[G9P_MAX_BUFFERS + 3];
+   const unsigned common_dwords = state->num_textures
+      ? g9p_tex_sampler(G9P_CS_TEX_BASE, state->num_textures, state->num_textures)
+      : 2 * n + 1;
    uint32_t kernel_data[G9P_KERNEL_DATA_DWORDS] = { 0 }, kernel_code[8];
    bool from_uniforms[G9P_MAX_BUFFERS] = { false };
    struct pvr_pds_upload bind, kernel;
@@ -616,6 +639,32 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
             G9P_CDM_DATA_BLOCKS(G9P_KERNEL_DATA_DWORDS / 4),
          kernel.data_offset, kernel.code_offset, group_count[0], group_count[1],
          group_count[2], g9p_compute_hw_threads(threads), tg_alloc);
+
+      /* Bounded trace: shader identity above, exact first dispatch resources here. */
+      static uint32_t trace_dispatches;
+      if (getenv("G9P_PIPELOG")) {
+         uint32_t ordinal = p_atomic_inc_return(&trace_dispatches);
+         if (!sub_cmd->g9p_trace_dispatch_count)
+            sub_cmd->g9p_trace_id = ordinal;
+         sub_cmd->g9p_trace_dispatch_count++;
+         unsigned h = 0;
+         while (h < sub_cmd->g9p_trace_num_hashes && sub_cmd->g9p_trace_hashes[h] != state->g9p_hash)
+            h++;
+         if (h == sub_cmd->g9p_trace_num_hashes && h < ARRAY_SIZE(sub_cmd->g9p_trace_hashes))
+            sub_cmd->g9p_trace_hashes[sub_cmd->g9p_trace_num_hashes++] = state->g9p_hash;
+         if (ordinal <= 32)
+            fprintf(stderr,
+                    "g9p: compute dispatch device %p pipeline %p groups %ux%ux%u "
+                    "local %ux%ux%u regs %u bank1 %u buffers %u common_dwords %u "
+                    "shared %u tg_alloc %u bind_pds_dwords %u bind_k0 %08x "
+                    "kernel_k0 %08x kernel_temps %08x batch %u dispatch %u\n",
+                    (void *)device, (void *)state, group_count[0], group_count[1],
+                    group_count[2], state->local_size[0], state->local_size[1],
+                    state->local_size[2], state->num_regs, state->bank1_regs, n,
+                    common_dwords, state->shared_size, tg_alloc, bind_dwords,
+                    bind_rec.w[0], kernel_rec.w[0], kernel_data[1],
+                    sub_cmd->g9p_trace_id, sub_cmd->g9p_trace_dispatch_count);
+      }
 
       pvr_csb_set_relocation_mark(csb);
       emit_record(csb, &bind_rec);
