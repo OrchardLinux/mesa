@@ -4986,6 +4986,11 @@ struct f16g {
     * texture coordinate keeps F32's precision, or the program is not F16) */
    bool chain;
    unsigned colour_inputs;
+   /* the pair f16_into() is asked to fill next, and its lanes that
+    * hold nothing (written over freely: VMAD2 writes lanes by halves), or
+    * -1 */
+   int spare_pair;
+   unsigned spare_lanes;
 };
 
 /* src2's swizzles, Vita3K's table (usse-dis.py's VEC4_STD) but its last,
@@ -5345,6 +5350,106 @@ f16_remember(struct f16g *g, nir_scalar s, unsigned pair, unsigned lane)
    }
 }
 
+/* what was remembered in pair's lanes in mask, forgotten (written over) */
+static void
+f16_forget_lanes(struct f16g *g, unsigned pair, unsigned mask)
+{
+   for (unsigned k = 0; k < g->nmade;) {
+      if (g->made[k].pair == pair && (mask >> g->made[k].lane & 1))
+         g->made[k] = g->made[--g->nmade];
+      else
+         k++;
+   }
+}
+
+/* VMAD2's swizzles (usse_fmad_ex): src0's, src1's, src2's -- the
+ * first five, the ones iOS's F16 code is seen with (xxxx .. wwww, xyzw) */
+static const uint8_t f16_mad_sw[3][5][4] = {
+   { { 0, 0, 0, 0 }, { 1, 1, 1, 1 }, { 2, 2, 2, 2 }, { 3, 3, 3, 3 }, { 0, 1, 2, 3 } },
+   { { 0, 0, 0, 0 }, { 1, 1, 1, 1 }, { 2, 2, 2, 2 }, { 3, 3, 3, 3 }, { 0, 1, 2, 3 } },
+   { { 0, 0, 0, 0 }, { 1, 1, 1, 1 }, { 2, 2, 2, 2 }, { 3, 3, 3, 3 }, { 0, 1, 2, 3 } },
+};
+
+static int
+f16_mad_sw_of(const struct f16o *o, unsigned src, unsigned mask)
+{
+   for (unsigned k = 0; k < 5; k++) {
+      bool ok = true;
+
+      u_foreach_bit(i, mask)
+         ok &= o->sw[i] == f16_mad_sw[src][k][i];
+      if (ok)
+         return k;
+   }
+   return -1;
+}
+
+static bool
+f16_into(struct f16g *g, const nir_scalar *s, const uint8_t *csel, unsigned mask, unsigned pair);
+
+/* pair's lanes in group = x * y + d in one instruction, VMAD2 on
+ * F16 -- iOS's blur (corpus b03) is a texel times its weight plus the sum
+ * so far, `mad.f16 r0.xyzw, r10.xyzw, sa18.xxxx, r0.xyzw`, once a tap,
+ * where a product and a sum were two (and the product a pair of its own).
+ * x and y as they are (a texel, the pool's constant, a uniform); d as it
+ * is, or worked out into pair itself first -- the sum of the taps before,
+ * one pair however long the chain.  VMAD2 writes lanes by halves: those of
+ * the halves not in group must be free (lanes free: nothing in them, or
+ * written later).  *done false with nothing emitted when it does not
+ * apply. */
+static bool
+f16_mad(struct f16g *g, const nir_scalar *x, const nir_scalar *y, const nir_scalar *d,
+        unsigned group, unsigned pair, unsigned free, bool *done)
+{
+   unsigned halves = (group & 3 ? 3 : 0) | (group & 0xc ? 0xc : 0);
+   struct usse_reg dest = f16_reg(g, pair);
+   struct f16o ox, oy, od, t;
+   int s0, s1, s2;
+
+   *done = false;
+   if (halves & ~group & ~free)
+      return true;
+   if (!f16_operand_x(g, x, NULL, group, &ox, false) ||
+       !f16_operand_x(g, y, NULL, group, &oy, false))
+      return true;
+   /* src0 a temporary or primary attribute, not negated: the product's
+    * sign on src1 */
+   if ((ox.reg.bank != USSE_TEMP && ox.reg.bank != USSE_PA) || f16_mad_sw_of(&ox, 0, group) < 0) {
+      t = ox;
+      ox = oy;
+      oy = t;
+   }
+   oy.neg ^= ox.neg;
+   ox.neg = false;
+   s0 = f16_mad_sw_of(&ox, 0, group);
+   s1 = f16_mad_sw_of(&oy, 1, group);
+   if ((ox.reg.bank != USSE_TEMP && ox.reg.bank != USSE_PA) || s0 < 0 || s1 < 0 ||
+       (ox.reg.bank == dest.bank && ox.reg.num == dest.num) ||
+       (oy.reg.bank == dest.bank && oy.reg.num == dest.num))
+      return true;
+   if (f16_operand_x(g, d, NULL, group, &od, false)) {
+      s2 = f16_mad_sw_of(&od, 2, group);
+      if (s2 < 0)
+         return true;
+   } else {
+      g->spare_pair = pair;
+      g->spare_lanes = free;
+      if (!f16_into(g, d, NULL, group, pair))
+         return false;
+      od.reg = dest;
+      memcpy(od.sw, f16_xyzw, 4);
+      od.neg = false;
+      s2 = 4;
+   }
+   oy.reg.neg = oy.neg;
+   od.reg.neg = od.neg;
+   emit(g->c, usse_fmad16_ex(dest, (halves & 3 ? 1 : 0) | (halves & 0xc ? 4 : 0), ox.reg, s0,
+                             oy.reg, s1, od.reg, s2));
+   f16_forget_lanes(g, pair, halves);
+   *done = true;
+   return !g->failed;
+}
+
 /* pair's lanes in mask = s's (csel: lanes that are a constant of src1's
  * swizzle instead) */
 static bool
@@ -5352,6 +5457,10 @@ f16_into(struct f16g *g, const nir_scalar *s, const uint8_t *csel, unsigned mask
 {
    struct f16leaf l[4];
    unsigned todo = mask;
+   /* the pair's lanes that hold nothing, when the caller said */
+   unsigned spare = g->spare_pair == (int)pair ? g->spare_lanes & ~mask : 0;
+
+   g->spare_pair = -1;
 
    for (unsigned i = 0; i < 4; i++)
       if ((mask & 1u << i) && !(csel && csel[i] != F16_NO_SEL)) {
@@ -5481,6 +5590,35 @@ f16_into(struct f16g *g, const nir_scalar *s, const uint8_t *csel, unsigned mask
                memcpy(a, pa_, sizeof(a));
                memcpy(b, pb_, sizeof(b));
                promoted = true;
+            }
+         }
+         /* a sum with a product: one VMAD2 (f16_mad) */
+         if (!promoted && (key == nir_op_fadd || key == nir_op_ffma)) {
+            bool done = false;
+
+            if (key == nir_op_ffma && !f16_mad(g, a, b, d, group, pair, spare | todo, &done))
+               return false;
+            for (unsigned q = 0; q < 2 && !done && key == nir_op_fadd; q++) {
+               nir_scalar x[4], y[4], dd[4];
+               bool all = true;
+
+               u_foreach_bit(j, group) {
+                  struct f16leaf m = f16_leaf(g, q ? b[j] : a[j]);
+
+                  all &= m.kind == F16K_ALU && m.op == nir_op_fmul;
+                  if (all) {
+                     x[j] = nir_scalar_chase_alu_src(m.s, 0);
+                     y[j] = nir_scalar_chase_alu_src(m.s, 1);
+                     dd[j] = q ? a[j] : b[j];
+                  }
+               }
+               if (all && !f16_mad(g, x, y, dd, group, pair, spare | todo, &done))
+                  return false;
+            }
+            if (done) {
+               u_foreach_bit(j, group)
+                  f16_remember(g, l[j].s, pair, j);
+               continue;
             }
          }
          if (key == nir_op_ffma)
@@ -5633,6 +5771,9 @@ f16_operand_x(struct f16g *g, const nir_scalar *s, const uint8_t *csel, unsigned
    if (!into)
       return false;
    p = f16_temp(g);
+   /* (a pair of its own: its other lanes hold nothing) */
+   g->spare_pair = p;
+   g->spare_lanes = ~mask & 0xf;
    if (!f16_into(g, s, csel, mask, p))
       return false;
    /* (the value is in p: what its operands took is dead) */
@@ -6124,7 +6265,7 @@ f16_colour(struct comp *c, nir_function_impl *impl)
 {
    nir_intrinsic_instr *out = NULL;
    struct usse_reg o0 = usse_reg(USSE_OUTPUT, 0), colour;
-   struct f16g g = { .c = c, .f32_spare = -1 };
+   struct f16g g = { .c = c, .f32_spare = -1, .spare_pair = -1 };
    nir_tex_instr *lookups[12];   /* 12: glmark2's blur takes 11 */
    bool chained[12] = { false };
    unsigned nlookups = 0, nplain = 0, pa = 0, high = 0;

@@ -226,6 +226,17 @@ usse_fmad_ex(struct usse_reg dest, unsigned mask, struct usse_reg src0, unsigned
           bits(pair(src1), 11, 6) | bits(pair(src2), 5, 0);
 }
 
+/* VMAD2 on F16: bit 58 set, four F16 a 64-bit register, the mask
+ * by halves (bit 0: x and y, bit 2: z and w) -- iOS's blur (corpus b03:
+ * `mad.f16 r0.xyzw, r10.xyzw, sa18.xxxx, r0.xyzw`, 04a08280c0005240) */
+uint64_t
+usse_fmad16_ex(struct usse_reg dest, unsigned halves, struct usse_reg src0, unsigned sw0,
+               struct usse_reg src1, unsigned sw1, struct usse_reg src2, unsigned sw2)
+{
+   assert(!(halves & ~5u));
+   return usse_fmad_ex(dest, halves, src0, sw0, src1, sw1, src2, sw2) | bits(1, 58, 58);
+}
+
 uint64_t
 usse_fcomp(enum usse_comp_op op, struct usse_reg dest, struct usse_reg src)
 {
