@@ -2001,7 +2001,11 @@ g5p_area_partial(const VkRect2D *area, const struct pvr_image_view *iview)
  * for an area not tile aligned) and cleared by this draw. A full-area CLEAR
  * stays the background object (nothing is drawn). A resumed render clears
  * nothing (upstream's rule). Several colour targets in a partial area stay
- * refused by name (pvr_arch_g5p_mrt_pass_check()). */
+ * refused by name (pvr_arch_g5p_mrt_pass_check()). A 4x target stored and
+ * resolved in one pass (pvr_arch_g5p_msaa_store_resolve()) is one colour
+ * output: end-of-tile surface 0 is its store, so the quad clears its samples
+ * (a 4x quad) and the end of tile stores and resolves them, as Apple's
+ * clearBuffers draws into the open pass whatever its store action. */
 VkResult
 PVR_PER_ARCH(g5p_start_clears)(struct pvr_cmd_buffer *cmd_buffer, bool resume)
 {
@@ -2018,7 +2022,7 @@ PVR_PER_ARCH(g5p_start_clears)(struct pvr_cmd_buffer *cmd_buffer, bool resume)
    uint32_t n = 0;
    bool colour = false;
 
-   if (hw_render->color_init_count == 1 && hw_render->eot_surface_count == 1 &&
+   if (hw_render->color_init_count == 1 && pvr_arch_g5p_colour_outputs(hw_render) == 1 &&
        hw_render->color_init[0].op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
       const uint32_t idx = hw_render->color_init[0].index;
       if (idx == hw_render->eot_surfaces[0].attachment_idx && idx < info->clear_value_count &&
