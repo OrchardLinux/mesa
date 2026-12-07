@@ -2559,7 +2559,7 @@ static void plan_common(struct gctx *c)
                  c->tsize[i].element, c->tsize[i].lod, 4, c->tsize[i].common);
    }
    unsigned limit = c->vs ? PCO_G5P_VS_COMMON_DWORDS : PCO_G5P_FS_COMMON_DWORDS;
-   unsigned preloaded = next;
+   unsigned preloaded = next + a8_vlod;
    for (unsigned i = 0; i < c->nranges; i++)
       preloaded += (c->ranges[i].hi - c->ranges[i].lo) / 4;
 
@@ -2584,6 +2584,16 @@ static void plan_common(struct gctx *c)
          next += 2;
       }
    }
+   /* the A8 vertex sample's constant level 0.0 (Apple's form, g5p_tex.lod_common), before preloaded uniforms
+    * so large UBOs do not push it past the 63-dword operand bound */
+   c->vtx_lod_common = -1;
+   if (a8_vlod) {
+      if (next > 63)
+         refuse(c, "A8 vertex sample: its level constant past common dword 63");
+      c->vtx_lod_common = next;
+      add_upload(c, PCO_G5P_UPLOAD_ZERO, 0, 0, 0, 0, 1, next);
+      next++;
+   }
    for (unsigned i = 0; i < c->nranges; i++) {
       struct range *r = &c->ranges[i];
       if (r->memory)
@@ -2594,15 +2604,6 @@ static void plan_common(struct gctx *c)
          refuse(c, "uniforms exceed %u common-store dwords", limit);
       add_upload(c, r->kind, r->set, r->binding, r->element, r->lo,
                  (r->hi - r->lo) / 4, r->common);
-   }
-   /* the A8 vertex sample's constant level 0.0 (Apple's form, g5p_tex.lod_common), after the uniforms */
-   c->vtx_lod_common = -1;
-   if (a8_vlod) {
-      if (next > 63)
-         refuse(c, "A8 vertex sample: its level constant past common dword 63");
-      c->vtx_lod_common = next;
-      add_upload(c, PCO_G5P_UPLOAD_ZERO, 0, 0, 0, 0, 1, next);
-      next++;
    }
    if (planned)
       assert(next + ssbo_reserve == common_plan.end);
