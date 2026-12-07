@@ -170,6 +170,11 @@ struct pvr_sub_cmd_gfx {
    /* a render pass G5P refuses (pvr_arch_g5p_job_init(): a shape it cannot run yet, named on stderr):
     * not submitted, its draws lost, the command buffer valid (pvr_arch_queue.c) */
    bool g5p_refused;
+   /* its colour CLEAR in a render area smaller than the attachment was drawn as the clear quad at the
+    * render's start (pvr_arch_g5p_start_clears()): the background LOADs the target */
+   bool g5p_area_clear;
+   /* that clear quad was refused (its reason named then): pvr_arch_g5p_job_init() refuses the render */
+   bool g5p_area_clear_refused;
    struct pvr_dynamic_render_info *dr_info;
    struct pvr_renderpass_hwsetup_render *hw_render;
    uint32_t attachment_count;

@@ -5176,6 +5176,7 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
    pvr_perform_start_of_render_clears(cmd_buffer, false);
    pvr_stash_depth_format(&cmd_buffer->state,
                           &cmd_buffer->state.current_sub_cmd->gfx);
+   PVR_G5P_HOOK(start_clears, cmd_buffer, false)
 }
 
 static inline uint32_t
@@ -6139,6 +6140,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    }
 
    pvr_perform_start_of_render_clears(cmd_buffer, resume);
+   PVR_G5P_HOOK(start_clears, cmd_buffer, resume)
 
    return;
 
@@ -11820,6 +11822,8 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
       pass->subpasses[rp_info->subpass_idx].pipeline_bind_point;
 
    pvr_stash_depth_format(state, &state->current_sub_cmd->gfx);
+   if (current_map->render != next_map->render)
+      PVR_G5P_HOOK(start_clears, cmd_buffer, false)
 }
 
 static bool
