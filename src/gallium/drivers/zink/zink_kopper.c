@@ -278,6 +278,30 @@ zink_kopper_deinit_displaytarget(struct zink_screen *screen, struct kopper_displ
    cdt->surface = VK_NULL_HANDLE;
 }
 
+static const VkSurfaceTransformFlagBitsKHR kopper_rotations[4] = {
+   VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+   VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR,
+   VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR,
+   VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR,
+};
+
+/* The frontend pre-rotates GL rendering only by a rotation that
+ * zink_kopper_query_rotation() reported as supported (cdt->rotation); without
+ * one, GL rendering is not pre-rotated and identity is preferred.
+ */
+static VkSurfaceTransformFlagBitsKHR
+kopper_pick_pretransform(const struct kopper_displaytarget *cdt)
+{
+   VkSurfaceTransformFlagBitsKHR want = kopper_rotations[cdt->rotation & 3];
+   if (cdt->caps.supportedTransforms & want)
+      return want;
+   if (cdt->rotation)
+      mesa_loge("zink: pre-rotation %u not supported by the surface", cdt->rotation * 90);
+   return cdt->caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+          ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+          : cdt->caps.currentTransform;
+}
+
 static struct kopper_swapchain *
 kopper_CreateSwapchain(struct zink_screen *screen, struct kopper_displaytarget *cdt, unsigned w, unsigned h, VkResult *result)
 {
@@ -347,10 +371,8 @@ kopper_CreateSwapchain(struct zink_screen *screen, struct kopper_displaytarget *
          want = MIN2(want, cdt->caps.maxImageCount);
       cswap->scci.minImageCount = want;
    }
-   /* GL rendering is not pre-rotated. */
-   cswap->scci.preTransform = cdt->caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
-                            ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
-                            : cdt->caps.currentTransform;
+   /* The frontend sized the image physically (w/h swapped for 90/270). */
+   cswap->scci.preTransform = kopper_pick_pretransform(cdt);
    if (cdt->formats[1])
       cswap->scci.pNext = &cdt->format_list;
 
@@ -539,6 +561,7 @@ zink_kopper_displaytarget_create(struct zink_screen *screen, unsigned tex_usage,
    cdt->surface = kopper_CreateSurface(screen, cdt);
    if (!cdt->surface)
       goto out;
+   cdt->rotation = info->rotation & 3;
 
    if (update_swapchain(screen, cdt, width, height) != VK_SUCCESS)
       goto out;
@@ -764,7 +787,8 @@ zink_kopper_acquire(struct zink_context *ctx, struct zink_resource *res, uint64_
    }
    const struct kopper_swapchain *cswap = cdt->swapchain;
    res->obj->new_dt |= res->base.b.width0 != cswap->scci.imageExtent.width ||
-                       res->base.b.height0 != cswap->scci.imageExtent.height;
+                       res->base.b.height0 != cswap->scci.imageExtent.height ||
+                       cswap->scci.preTransform != kopper_pick_pretransform(cdt);
    struct zink_screen *zscreen = zink_screen(kopper_get_zink_screen(ctx->base.screen));
    VkResult ret = kopper_acquire(zscreen, res, timeout);
    if (ret == VK_SUCCESS || ret == VK_SUBOPTIMAL_KHR) {
@@ -1215,6 +1239,36 @@ zink_kopper_update(struct pipe_screen *pscreen, struct pipe_resource *pres, int 
    *w = cdt->caps.currentExtent.width;
    *h = cdt->caps.currentExtent.height;
    return true;
+}
+
+unsigned
+zink_kopper_query_rotation(struct pipe_screen *pscreen, struct pipe_resource *pres)
+{
+   struct zink_resource *res = zink_resource(pres);
+   struct zink_screen *screen = zink_screen(pscreen);
+   if (!res || !res->obj->dt)
+      return 0;
+   struct kopper_displaytarget *cdt = res->obj->dt;
+   if (cdt->type != KOPPER_WAYLAND || cdt->is_kill)
+      return 0;
+   /* a local copy: cdt->caps is read by the present path on the flush thread */
+   VkSurfaceCapabilitiesKHR caps;
+   if (VKSCR(GetPhysicalDeviceSurfaceCapabilitiesKHR)(screen->pdev, cdt->surface, &caps) != VK_SUCCESS)
+      return 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(kopper_rotations); i++) {
+      if (caps.currentTransform == kopper_rotations[i])
+         return caps.supportedTransforms & kopper_rotations[i] ? i : 0;
+   }
+   /* mirrored transforms are not pre-rendered */
+   return 0;
+}
+
+void
+zink_kopper_set_rotation(struct pipe_resource *pres, unsigned rotation)
+{
+   struct zink_resource *res = zink_resource(pres);
+   if (res && res->obj->dt)
+      res->obj->dt->rotation = rotation & 3;
 }
 
 bool
