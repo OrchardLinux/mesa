@@ -4991,6 +4991,8 @@ struct f16g {
     * -1 */
    int spare_pair;
    unsigned spare_lanes;
+   bool no_mad;                         /* f16_mad() not taken */
+   unsigned nmad;                       /* the VMAD2s it made */
 };
 
 /* src2's swizzles, Vita3K's table (usse-dis.py's VEC4_STD) but its last,
@@ -5407,7 +5409,7 @@ f16_mad(struct f16g *g, const nir_scalar *x, const nir_scalar *y, const nir_scal
    int s0, s1, s2;
 
    *done = false;
-   if (halves & ~group & ~free)
+   if (g->no_mad || (halves & ~group & ~free))
       return true;
    if (!f16_operand_x(g, x, NULL, group, &ox, false) ||
        !f16_operand_x(g, y, NULL, group, &oy, false))
@@ -5446,6 +5448,7 @@ f16_mad(struct f16g *g, const nir_scalar *x, const nir_scalar *y, const nir_scal
    emit(g->c, usse_fmad16_ex(dest, (halves & 3 ? 1 : 0) | (halves & 0xc ? 4 : 0), ox.reg, s0,
                              oy.reg, s1, od.reg, s2));
    f16_forget_lanes(g, pair, halves);
+   g->nmad++;
    *done = true;
    return !g->failed;
 }
@@ -6261,11 +6264,12 @@ f16_no(int line)
 }
 
 static bool
-f16_colour(struct comp *c, nir_function_impl *impl)
+f16_colour_try(struct comp *c, nir_function_impl *impl, bool no_mad, unsigned *nmad,
+               unsigned *nregs)
 {
    nir_intrinsic_instr *out = NULL;
    struct usse_reg o0 = usse_reg(USSE_OUTPUT, 0), colour;
-   struct f16g g = { .c = c, .f32_spare = -1, .spare_pair = -1 };
+   struct f16g g = { .c = c, .f32_spare = -1, .spare_pair = -1, .no_mad = no_mad };
    nir_tex_instr *lookups[12];   /* 12: glmark2's blur takes 11 */
    bool chained[12] = { false };
    unsigned nlookups = 0, nplain = 0, pa = 0, high = 0;
@@ -6579,6 +6583,8 @@ f16_colour(struct comp *c, nir_function_impl *impl)
       if (regs > 64)
          { f16_no(__LINE__); goto fail; }
       c->top = top;
+      *nregs = regs;
+      *nmad = g.nmad;
    }
    c->f16 = true;
    return true;
@@ -6591,6 +6597,43 @@ fail:
    c->smp_norm = 0;
    c->smp = false;
    return false;
+}
+
+/* VMAD2's chain of taps, each on the one before, and many
+ * registers a pixel do not go together: glmark2's blur of 10 lookups
+ * took 30 registers and 11.4 ms at 640x1136 with VMAD2s against 10.2
+ * without (a product and a sum, the product independent of the chain),
+ * where 8 lookups at 26 took 0.62 ms a tap with them against 0.90 --
+ * fewer pixels in flight to cover each MAD's wait on the last.  A program
+ * whose VMAD2 way comes to more than F16_MAD_MAX_REGS registers a pixel
+ * is made again without. */
+#define F16_MAD_MAX_REGS 28
+
+static bool
+f16_colour(struct comp *c, nir_function_impl *impl)
+{
+   unsigned top = c->top, nmad = 0, regs = 0;
+
+   if (!f16_colour_try(c, impl, false, &nmad, &regs))
+      return false;
+   if (!nmad || regs <= F16_MAD_MAX_REGS)
+      return true;
+   util_dynarray_fini(&c->code);
+   c->nkconst = 0;
+   c->nderived = 0;
+   c->kconst_derived = 0;
+   c->in_f32 = 0;
+   c->smp_norm = 0;
+   c->smp = false;
+   c->f16 = false;
+   c->top = top;
+   if (sgx_debug("f16"))
+      mesa_logi("sgx: F16: %u VMAD2s at %u registers a pixel (over %u): made again without",
+                nmad, regs, F16_MAD_MAX_REGS);
+   if (f16_colour_try(c, impl, true, &nmad, &regs))
+      return true;
+   c->top = top;
+   return f16_colour_try(c, impl, false, &nmad, &regs);
 }
 
 /* where a fragment program's sa words end: the uniforms, the textures'
