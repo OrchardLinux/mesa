@@ -81,5 +81,10 @@ extern bool pvr_g5p_image_a9_pot_twiddle;
 /* On the A8, a linear colour image's memory runs to whole 32-row tiles (pvr_g5p_image_a8_tile_pad_image()) */
 extern bool pvr_g5p_image_a8_tile_pad;
 void pvr_g5p_image_a8_tile_pad_image(struct pvr_image *image, const VkImageCreateInfo *create_info);
+/* On the A8 and A7 (apple_g4p), whether a one-level view of twiddled 2D level `level` can address that level alone:
+ * padding the level's size to powers of two gives the image's padded size minified (pvr_g5p_image.c) */
+bool pvr_g5p_image_level_own_surface(const struct pvr_image *image, uint32_t level);
+/* On the A8, PVR_A8_CPU_BLIT=1 keeps every vkCmdBlitImage a CPU transfer (g5p_meta_blit_eligible()) */
+extern bool pvr_g5p_a8_cpu_blit;
 
 #endif /* PVR_G5P_TEX_H */

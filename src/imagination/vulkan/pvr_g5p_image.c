@@ -53,6 +53,21 @@
 bool pvr_g5p_image_a8_linear;
 bool pvr_g5p_image_a9_pot_twiddle;
 bool pvr_g5p_image_a8_tile_pad;
+bool pvr_g5p_a8_cpu_blit;
+
+/*
+ * A twiddled level is a power-of-two padded surface of the image's padded size minified (pvr_g5p_image_layout()).
+ * It is the same surface as a one-level image of the level's own size only when padding the level's size gives
+ * that size; for sides just above a power of two (1025 at level 1, say) it is not.
+ */
+bool
+pvr_g5p_image_level_own_surface(const struct pvr_image *image, uint32_t level)
+{
+   const uint32_t w = image->vk.extent.width, h = image->vk.extent.height;
+
+   return util_next_power_of_two(u_minify(w, level)) == u_minify(util_next_power_of_two(w), level) &&
+          util_next_power_of_two(u_minify(h, level)) == u_minify(util_next_power_of_two(h), level);
+}
 
 /*
  * The A8: a linear colour image's memory runs to whole 32-row tiles, and to the end of the last tile's columns.

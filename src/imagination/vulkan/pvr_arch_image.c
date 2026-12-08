@@ -15,6 +15,7 @@
 
 #include "pvr_buffer.h"
 #include "pvr_csb.h"
+#include "pvr_g5p_tex.h"
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
 #include "pvr_macros.h"
@@ -56,9 +57,8 @@ static void pvr_adjust_non_compressed_view(const struct pvr_image *image,
  * state, pvr_arch_tex_state.c), and without it the TPU reads the surface at texaddr as the image's only level:
  * baselevel is not applied. So a one-level view of level n > 0 read level 0 (on the A8X every level of Zink's
  * glGenerateMipmap, rendered through vk_meta, was filtered from level 0). Give such a view level n alone: its
- * address and size, base level 0, as pvr_adjust_non_compressed_view() does. A twiddled level is a power-of-two
- * padded surface of the image's padded size minified (pvr_g5p_image.c), the same surface as a one-level image
- * of the level's size only when padding the level's size gives that size, so other views keep their state. */
+ * address and size, base level 0, as pvr_adjust_non_compressed_view() does, where the level is the surface a
+ * one-level image of its size would be (pvr_g5p_image_level_own_surface()); other views keep their state. */
 static void pvr_g4p_one_level_view(const struct pvr_device *device, const struct pvr_image *image,
                                    const struct pvr_image_plane *plane, struct pvr_texture_state_info *info)
 {
@@ -68,12 +68,10 @@ static void pvr_g4p_one_level_view(const struct pvr_device *device, const struct
        image->memlayout != PVR_MEMLAYOUT_TWIDDLED || image->vk.image_type != VK_IMAGE_TYPE_2D ||
        vk_format_is_compressed(image->vk.format) || vk_format_is_compressed(info->format))
       return;
-   const uint32_t w = u_minify(image->vk.extent.width, l), h = u_minify(image->vk.extent.height, l);
-   if (util_next_power_of_two(w) != u_minify(util_next_power_of_two(image->vk.extent.width), l) ||
-       util_next_power_of_two(h) != u_minify(util_next_power_of_two(image->vk.extent.height), l))
+   if (!pvr_g5p_image_level_own_surface(image, l))
       return;
-   info->extent.width = w;
-   info->extent.height = h;
+   info->extent.width = u_minify(image->vk.extent.width, l);
+   info->extent.height = u_minify(image->vk.extent.height, l);
    info->offset += plane->mip_levels[l].offset;
    info->base_level = 0;
 }
