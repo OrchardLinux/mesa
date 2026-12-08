@@ -148,11 +148,12 @@ pvr_g5p_ds_zls(const struct pvr_g5p_ds_target *t, struct pvr_g5p_zls_words *out)
     * and stencil: ZLSCTL 0xe2004 / 0xaa006 / 0x26002 and ZLS_PIXELS 0x1f803f at 64x64, as at one sample; the
     * stencil plane at depth + 0x10000, four times the one-sample plane) */
 
+   const uint32_t zfmt = (g5p_usc_g4p && !zload && !zstore) ? ROGUE_CR_ZLS_FORMAT_TYPE_F32Z : f->zls_type;
    struct ROGUE_CR_ISP_ZLSCTL ctl = {
       .loadtwiddled = true,
       .storetwiddled = true,
-      .zloadformat = f->zls_type,
-      .zstoreformat = f->zls_type,
+      .zloadformat = zfmt,
+      .zstoreformat = zfmt,
       .zloaden = zload,
       .zstoreen = zstore,
       .sloaden = sload,
@@ -207,8 +208,8 @@ pvr_g5p_ds_zls(const struct pvr_g5p_ds_target *t, struct pvr_g5p_zls_words *out)
 
    /* the depth clear in the plane's format: D16 as its 16-bit integer */
    float dc = t->depth_clear < 0.0f ? 0.0f : t->depth_clear > 1.0f ? 1.0f : t->depth_clear;
-   out->bgobj_depth = f->zls_type == ROGUE_CR_ZLS_FORMAT_TYPE_16BITINT ? (uint32_t)lroundf(dc * 65535.0f)
-                                                                        : g5p_fui(dc);
+   out->bgobj_depth = (!g5p_usc_g4p && f->zls_type == ROGUE_CR_ZLS_FORMAT_TYPE_16BITINT) ? (uint32_t)lroundf(dc * 65535.0f)
+                                                                                    : g5p_fui(dc);
    const struct ROGUE_CR_ISP_BGOBJVALS v = { .enablebgtag = true, .mask = true, .stencil = s ? t->stencil_clear : 0 };
    ROGUE_CR_ISP_BGOBJVALS_pack(&out->bgobj_vals, &v);
    return NULL;
@@ -362,7 +363,7 @@ pvr_g5p_ds_texture_plane(VkFormat format, VkImageAspectFlags aspect, uint32_t wi
 bool
 pvr_g5p_ds_a8_attachment(VkFormat format)
 {
-   return format == VK_FORMAT_D32_SFLOAT || format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+   return format == VK_FORMAT_D16_UNORM || format == VK_FORMAT_D32_SFLOAT || format == VK_FORMAT_D32_SFLOAT_S8_UINT;
 }
 
 VkFormatFeatureFlags2
