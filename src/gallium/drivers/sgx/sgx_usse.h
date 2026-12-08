@@ -113,6 +113,10 @@ uint64_t usse_fmad(struct usse_reg dest, struct usse_reg src0, struct usse_reg s
  * xyzw xzww xxyz xyzz (indices 0..7) */
 uint64_t usse_fmad_ex(struct usse_reg dest, unsigned mask, struct usse_reg src0, unsigned sw0,
                       struct usse_reg src1, unsigned sw1, struct usse_reg src2, unsigned sw2);
+/* the same on four F16 a register (a pair), the lanes written by
+ * halves: bit 0 x and y, bit 2 z and w */
+uint64_t usse_fmad16_ex(struct usse_reg dest, unsigned halves, struct usse_reg src0, unsigned sw0,
+                        struct usse_reg src1, unsigned sw1, struct usse_reg src2, unsigned sw2);
 /* (M47) VDP: dest = dot(src1, i<gpi0>) of three (dp3) or four (dp4)
  * channels, into the lanes of mask (an internal register's, or x or y of a
  * 64-bit register) -- src1 through sw1 (usse_fop_sw's channels, the
