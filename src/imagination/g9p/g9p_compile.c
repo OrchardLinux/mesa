@@ -58,6 +58,16 @@ const char *g9p_a9_last_refusal(void)
    return a9_last_refusal[0] ? a9_last_refusal : "A9 backend failed without a diagnostic";
 }
 
+/*
+ * An attempt a later one may still succeed (g9p_compile_vertex_attempts(), the fragment
+ * attempts): its refusal is not printed. Only the last attempt's reason is, when every one
+ * failed: "out of registers above r31" from the attempt limited to 32 homes looked like a
+ * refused pipeline in Omaweb's logs (YouTube, Maps) though the 92-home attempt compiled.
+ */
+static thread_local bool g9p_quiet;
+/* a whole run of attempts another run follows (g9p_compile_vertex()'s first): quiet too */
+static thread_local bool g9p_quiet_run;
+
 static bool
 g9p_fail(struct g9p_shader *out, const char *fmt, ...)
 {
@@ -80,7 +90,8 @@ g9p_fail(struct g9p_shader *out, const char *fmt, ...)
       char *suffix = strstr(why, " (no parking victim)");
       if (!suffix) suffix = strstr(why, " (bank-0 homes exhausted)");
       if (suffix) *suffix = 0;
-      fprintf(stderr, "g9p: %s\n", why);
+      if (!g9p_quiet)
+         fprintf(stderr, "g9p: %s\n", why);
    }
    return false;
 }
@@ -9337,7 +9348,9 @@ g9p_compile_vertex(nir_shader *nir, const struct g9p_vertex_attrib *attribs,
       bool together_ok;
 
       g9p_move_inputs = false;
+      g9p_quiet_run = true;
       together_ok = g9p_compile_vertex_attempts(nir, attribs, point_size, &together_out, mem_ctx);
+      g9p_quiet_run = false;
       g9p_move_inputs = true;
       const bool moved_ok = g9p_compile_vertex_attempts(moved, attribs, point_size, out, mem_ctx);
 
@@ -9383,15 +9396,17 @@ g9p_compile_vertex_attempts(nir_shader *nir, const struct g9p_vertex_attrib *att
             nir_shader *n = nir_shader_clone(mem_ctx, attempt[i]);
 
             g9p_no_schedule = i == 2;
+            /* only the last attempt (homes 2, its pressure pass, i 2) may print its refusal */
+            g9p_quiet = g9p_quiet_run || homes < 2 || pass + 1 < max_pass || i < 2;
             if (compile_back(n, out, MESA_SHADER_VERTEX, attribs, 0, i > 0, point_size, mem_ctx, pressure, false)) {
-               g9p_no_schedule = g9p_no_homes = false;
+               g9p_no_schedule = g9p_no_homes = g9p_quiet = false;
                g9p_max_homes = 92;
                return true;
             }
          }
       }
    }
-   g9p_no_schedule = g9p_no_homes = false;
+   g9p_no_schedule = g9p_no_homes = g9p_quiet = false;
    g9p_max_homes = 92;
    return false;
 }
@@ -9884,14 +9899,16 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
          nir_shader *n = nir_shader_clone(mem_ctx, attempt[i]);
 
          g9p_no_schedule = i == 2;
+         /* the copy3 attempt below follows these unless the shader writes memory */
+         g9p_quiet = g9p_quiet_run || homes < 2 || i < 2 || !nir->info.writes_memory;
          if (compile_back(n, out, MESA_SHADER_FRAGMENT, NULL, frag_coord_slot, i > 0, false, mem_ctx, false, false)) {
-            g9p_no_schedule = g9p_no_homes = false;
+            g9p_no_schedule = g9p_no_homes = g9p_quiet = false;
             g9p_max_homes = 92;
             return true;
          }
       }
    }
-   g9p_no_schedule = g9p_no_homes = false;
+   g9p_no_schedule = g9p_no_homes = g9p_quiet = false;
    g9p_max_homes = 92;
    if (!nir->info.writes_memory) {
       if (compile_back(copy3, out, MESA_SHADER_FRAGMENT, NULL, frag_coord_slot,
