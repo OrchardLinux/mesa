@@ -520,6 +520,8 @@ g5p_check_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo *c
       return G5P_REFUSE(device, "line rasterization mode %d, stipple %d", s->rs->line.mode,
                         s->rs->line.stipple.enable);
    const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+   /* A9 only: the coverage-feedback encodings are A9 compiler witnesses; the A8's USC differs (emit_isub). An A8
+    * capture lifts this. */
    const bool a9 = PVR_HAS_FEATURE(dev_info, apple_g5p) && !PVR_HAS_FEATURE(dev_info, apple_g4p) &&
                    !PVR_HAS_FEATURE(dev_info, apple_g3);
    /* These states select a compiled fragment program on A9. */
