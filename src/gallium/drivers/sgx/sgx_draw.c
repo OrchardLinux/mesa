@@ -1660,6 +1660,7 @@ batch_start(struct sgx_context *ctx, const struct sgx_frame_target *t)
     * linear content made current) */
    sgx_resource_tw_prepare(ctx, t->res, t->level);
    pipe_resource_reference(&b->rt, &t->res->base);
+   b->rt_bo = t->res->bo;
    b->rt_level = t->level;
    b->rt_layer = t->layer;
    b->w = t->w;
@@ -2225,7 +2226,12 @@ submit(struct sgx_context *ctx)
       ctx->nverts = 0;
       return;
    }
-   if (!fb_target(ctx, &target) || !sgx_frame_can_render(screen->frame, &target)) {
+   /* (lane C) a draw into the gathered render's own target, its buffer
+    * object the same, was found renderable at the render's first draw: not
+    * asked again (glmark2 ideas: 350 draws a frame into one target) */
+   if (!fb_target(ctx, &target) ||
+       ((!b->ndraws || batch_elsewhere(b, &target) || b->rt_bo != target.res->bo) &&
+        !sgx_frame_can_render(screen->frame, &target))) {
       mesa_logw_once("sgx: draws only go into the B8G8R8A8 targets the template frame "
                      "can fill (up to 4096 x 4096); others are dropped");
       ctx->nverts = 0;
