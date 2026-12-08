@@ -157,7 +157,18 @@ static inline bool handle_transfer(struct pipe_resource *prsc)
    if (helper->vtbl->get_internal_format) {
       enum pipe_format internal_format =
             helper->vtbl->get_internal_format(prsc);
-      if (internal_format != prsc->format)
+      /* The staging conversions in this file exist for depth/stencil
+       * formats only. A colour resource can still report a different
+       * internal format: zink keeps the dma-buf format (e.g. NV12) as the
+       * internal format of each plane of a lowered multi-planar import
+       * (R8, R8G8). Taking the helper path for such a plane reaches the
+       * unreachable branch of u_transfer_helper_transfer_map(); a release
+       * build then runs the Z24X8 pack, which writes 4 bytes per texel into
+       * a staging buffer sized for the plane format and so writes past its
+       * end. Map those resources directly.
+       */
+      if (internal_format != prsc->format &&
+          util_format_is_depth_or_stencil(prsc->format))
          return true;
    }
 
