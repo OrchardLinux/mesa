@@ -504,9 +504,9 @@ PVR_PER_ARCH(g5p_add_query_program)(struct pvr_cmd_buffer *cmd_buffer,
    unsigned buffer_count;
    VkResult result;
 
+   /* the raw refusal, as the A9's below: PVR_G5P_HOOK_query_program() skips it under skip_refused_work */
    if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3))
-      return pvr_refusal_to_api(
-         vk_errorf(cmd_buffer, VK_ERROR_FEATURE_NOT_PRESENT, "A7: query pools (no A7 query program yet)"));
+      return vk_errorf(cmd_buffer, VK_ERROR_FEATURE_NOT_PRESENT, "A7: query pools (no A7 query program yet)");
 
    result =
       pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_QUERY);
