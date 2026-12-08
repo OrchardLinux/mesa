@@ -810,7 +810,9 @@ g9p_sample_w1(unsigned dst, unsigned state)
  * (W2 0x8000), then the sample with the texture state at common-store dword
  * @state and the sampler at @sampler into f32 r[@dst]..r[@dst + 3] (W0
  * f51a; f518 writes the colour halves). Follow with g9p_wait(). Computed
- * coordinates: g9p_sample_regs().
+ * coordinates: g9p_sample_regs(). The iterate is perspective-correct (W0 0x0308, index
+ * 1 + @first: g9p_iterate()), so only for varyings with W; noperspective coordinates go
+ * through g9p_iterate(..., false) and g9p_sample_regs() (emit_tex()).
  */
 static inline void
 g9p_sample_varying(struct g9p_code *c, unsigned dst, unsigned first, unsigned comps,
