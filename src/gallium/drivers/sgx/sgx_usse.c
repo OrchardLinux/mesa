@@ -251,6 +251,58 @@ usse_fcomp(enum usse_comp_op op, struct usse_reg dest, struct usse_reg src)
           bits(pair7(src), 13, 7) | bits(1u << lane(dest), 3, 0);
 }
 
+/* VCOMP on F16: types 1 for dest (54:53) and source (40:39), the
+ * source's lane any of a pair's four (36:35), dest's lanes a mask of four
+ * -- iOS's refract (corpus r01): `rsq.f16.f16 pa4.z, pa4.z`,
+ * 3020029280400104 */
+uint64_t
+usse_fcomp16(enum usse_comp_op op, struct usse_reg dest, unsigned mask, struct usse_reg src,
+             unsigned src_lane)
+{
+   unsigned dext, dbank, ext, bank;
+
+   dest_bank(dest, &dext, &dbank);
+   src_bank(src, &ext, &bank);
+   return bits(0x06, 63, 59) | SKIPINV | bits(1, 53, 53) | bits(dext, 51, 51) |
+          bits(ext, 49, 49) | bits(op, 42, 41) | bits(1, 39, 39) | bits(modifier(src), 38, 37) |
+          bits(src_lane, 36, 35) | bits(dbank, 33, 32) | bits(bank, 31, 30) |
+          bits(pair7(dest), 27, 21) | bits(pair7(src), 13, 7) | bits(mask, 3, 0);
+}
+
+/* VTST on F16 into a predicate: p<pred> = src1 - src2 CMP 0 for the
+ * lane chan of a pair (src1 may be negated), nothing written back -- iOS's
+ * refract: `tst p0.x = sub.f16(r2, c0) ge 0`, 4809090110038080 (the test
+ * fields as VTSTMSK's, usse_vtstmsk_f32) */
+uint64_t
+usse_vtst16(unsigned pred, unsigned chan, struct usse_reg src1, struct usse_reg src2,
+            enum usse_cmp cmp)
+{
+   static const uint8_t sign[] = { 1, 1, 0, 0, 2, 2 }, zero[] = { 2, 1, 1, 2, 1, 2 };
+   static const uint8_t both[] = { 1, 0, 1, 1, 0, 1 };
+   unsigned ext1, bank1, ext2, bank2;
+
+   assert(!src1.abs && !src2.neg && !src2.abs && pred < 4 && chan < 4);
+   src_bank(src1, &ext1, &bank1);
+   src_bank(src2, &ext2, &bank2);
+   return bits(0x09, 63, 59) | bits(1, 51, 51) | bits(src1.neg, 50, 50) | bits(ext1, 49, 49) |
+          bits(ext2, 48, 48) | bits(sign[cmp], 43, 42) | bits(zero[cmp], 41, 40) |
+          bits(both[cmp], 39, 39) | bits(chan, 38, 36) | bits(pred, 35, 34) | bits(1, 33, 32) |
+          bits(bank1, 31, 30) | bits(bank2, 29, 28) | bits(14, 17, 14) |
+          bits(pair7(src1), 13, 7) | bits(pair7(src2), 6, 0);
+}
+
+/* w done only where p0 holds: the predicate field's first value
+ * (bit 56) of V16NMAD, V32NMAD, VCOMP and VMAD2 -- iOS's `p0? rcp.f16`
+ * (3120008080200081), `p0? mad.f16` (05000086e0641241), `p0? mul.f16`
+ * (1100438000400042) */
+uint64_t
+usse_if_p0(uint64_t w)
+{
+   assert((w >> 59) <= 0x02 || (w >> 59) == 0x06);
+   assert(!(w & (7ull << 56)));
+   return w | 1ull << 56;
+}
+
 /* VMOV: kind 0 a move, 1 a conditional move; type 5 F32 */
 static uint64_t
 vmov(unsigned kind, unsigned test, struct usse_reg dest, struct usse_reg src0,
