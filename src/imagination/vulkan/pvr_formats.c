@@ -389,6 +389,22 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
                     VK_FORMAT_FEATURE_2_BLIT_DST_BIT);
    }
    if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p) && vk_format_is_color(vk_format)) {
+      /*
+       * Rogue's format table omits sampler/render binds for formats whose
+       * swizzle only G9P's image-state key decodes (such as A2R10G10B10_UNORM,
+       * native XRGB2101010 scanout on 10-bit Apple panels).
+       */
+      if (g9p_image_format(vk_format) && g9p_format_renderable(vk_format)) {
+         flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
+                  VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+                  VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+                  VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
+         if (g9p_format_filterable(vk_format)) {
+            flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+            if (vk_tiling == VK_IMAGE_TILING_LINEAR)
+               flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_2D_BIT_IMG;
+         }
+      }
       if (g9p_format_renderable(vk_format))
          flags |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
       else
@@ -778,7 +794,9 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       if (usage & (VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
           !vk_format_is_depth_or_stencil(info->format) &&
-          !(pvr_format->bind & PVR_BIND_RENDER_TARGET)) {
+          !(pvr_format->bind & PVR_BIND_RENDER_TARGET) &&
+          !(PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p) &&
+            g9p_format_renderable(info->format))) {
 
          result = vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
          goto err_unsupported_format;
