@@ -1319,7 +1319,7 @@ buffer_map_direct(struct sgx_context *ctx, struct sgx_resource *res, unsigned us
    uint32_t lo = box->x, hi = box->x + box->width;
    struct sgx_bo *bo;
 
-   if ((usage & want) != want ||
+   if (!(usage & PIPE_MAP_WRITE) ||
        (usage & (PIPE_MAP_READ | PIPE_MAP_THREAD_SAFE | PIPE_MAP_PERSISTENT)) || !res->data ||
        (res->base.bind & PIPE_BIND_CONSTANT_BUFFER) || hi > res->base.width0 || hi - lo < 4096)
       return NULL;
@@ -1329,6 +1329,28 @@ buffer_map_direct(struct sgx_context *ctx, struct sgx_resource *res, unsigned us
       return NULL;
    }
    bo = res->bo;
+   /* A write that keeps the rest of the buffer (glMapBufferOES with
+    * GL_WRITE_ONLY: glmark2's buffer scene, 562 KB a frame written into the
+    * CPU copy, then copied on into the GPU's by the next draw): into the GPU
+    * copy itself when it holds the content (the CPU copy is not ahead of it)
+    * and nothing reads it -- no render gathered or running.  The CPU copy is
+    * behind by the box as well then.  Else the CPU copy, as before. */
+   if ((usage & want) != want) {
+      if (!bo || res->dirty_lo < res->dirty_hi || sgx_batch_reads(ctx, bo) || !sgx_bo_idle(bo) ||
+          !(bo->map || sgx_bo_map(bo))) {
+         simple_mtx_unlock(&res->dirty_lock);
+         return NULL;
+      }
+      if (res->stale_lo < res->stale_hi) {
+         lo = MIN2(lo, res->stale_lo);
+         hi = MAX2(hi, res->stale_hi);
+      }
+      res->stale_lo = lo;
+      res->stale_hi = hi;
+      sgx_stat_up[SGX_UP_MAPPED] += box->width;
+      simple_mtx_unlock(&res->dirty_lock);
+      return bo->map;
+   }
    if (!bo || sgx_batch_reads(ctx, bo) || !sgx_bo_idle(bo)) {
       /* (four bytes more, as sgx_buffer_bo's: a fetch reads whole words) */
       if (!(bo = sgx_bo_cache_get(&screen->dev, res->base.width0 + 4))) {
