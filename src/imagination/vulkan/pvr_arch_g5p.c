@@ -1201,7 +1201,13 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
       g->width = info->rstate->width;
       g->height = info->rstate->height;
    }
-   uint64_t target0_addr = 0; /* the A8's end of tile takes the target's address (below) */
+   uint64_t target0_addr = null_target && g->samples == 1 ? p->null_rt->dev_addr.addr : 0; /* the A8's end of tile takes the target's address (below) */
+   if (null_target && g->samples == 1 && PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p)) {
+      g->a8_eot_format = ROGUE_PBESTATE_PACKMODE_U8 << 16 | 2;
+      g->a8_narrow_halves = 1;
+      g5p_pbe_a8_reg_words(g->a8_pbe, G5P_NULL_RT_SIDE, G5P_NULL_RT_SIDE, 04550u, false,
+                           G5P_NULL_RT_PITCH / 4);
+   }
    bool a8_load_twiddled = false; /* the A8's LOAD samples a twiddled target only (Apple's capture) */
    if (g->samples == 4 && !null_target) {
       /* 4x pass (1..4 logical targets): build PBE entries in Apple's order
@@ -1627,7 +1633,7 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
        * the A8 3D record's +0x118 block carries them (the kernel
        * fills it). Only that pass shape is captured.
        */
-      if ((nt != 1 && nt != 2) || raw || compact || null_target || g->samples != 1 || (nt == 2 && g->a8_narrow_halves))
+      if ((nt != 1 && nt != 2) || raw || compact || g->samples != 1 || (nt == 2 && g->a8_narrow_halves))
          return G5P_REFUSE(cmd_buffer, "A8 end of tile for %u targets, %u samples%s: one or two single-sample "
                            "colour targets are captured", nt, g->samples, raw ? ", integer" : "");
       pbe_words[0] = (uint32_t)target0_addr;
