@@ -319,8 +319,12 @@ pvr_g5p_msaa_limits(struct pvr_physical_device *pdevice, struct vk_properties *p
 {
    /* the A7 (G3): no multisampled renders yet (they are refused and skipped), so one sample:
     * GL then exposes no MSAA and no client asks for samples it would lose */
-   const VkSampleCountFlags fb = PVR_HAS_FEATURE(&pdevice->dev_info, apple_g3) ? VK_SAMPLE_COUNT_1_BIT
-                                                                               : pvr_g5p_msaa_sample_counts();
+   /* the A8 (apple_g4p): no 4-sample end of tile or depth/stencil either (pvr_arch_g5p.c refuses both), so one:
+    * Chromium took the advertised 4x and drew nothing */
+   const VkSampleCountFlags fb = PVR_HAS_FEATURE(&pdevice->dev_info, apple_g3) ||
+                                       PVR_HAS_FEATURE(&pdevice->dev_info, apple_g4p)
+                                    ? VK_SAMPLE_COUNT_1_BIT
+                                    : pvr_g5p_msaa_sample_counts();
 
    p->framebufferColorSampleCounts = fb;
    p->framebufferDepthSampleCounts = fb;
