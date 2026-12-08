@@ -1492,9 +1492,6 @@ sgx_batch_flush_at(struct sgx_context *ctx, const char *file, int line)
          r->tw_seq = r->seq;
          r->tw_writes = 0;
          r->tw_gpu = true;
-         if (!ctx->in_genmip)
-            r->tw_pad = !util_is_power_of_two_nonzero(r->base.width0) ||
-                        !util_is_power_of_two_nonzero(r->base.height0);
       }
       if (zls.store) {
          zt->valid = true;

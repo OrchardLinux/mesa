@@ -272,9 +272,6 @@ struct sgx_context {
    /* the GPU vertex side's draw in hand is lines of this width (submit()'s
     * state), 0 triangles */
    uint8_t gpu_vs_line;
-   /* glGenerateMipmap's renders (sgx_generate_mipmap): their twiddled
-    * targets' padding is made the edge's once at the end, not after each */
-   bool in_genmip;
    /* SGX_DEBUG=fps: frames (swaps), renders and draws counted, and said
     * every two seconds */
    bool debug_fps, debug_sync, debug_flushes;
