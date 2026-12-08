@@ -1431,11 +1431,24 @@ sgx_batch_flush_at(struct sgx_context *ctx, const char *file, int line)
    if (!ret) {
       ctx->stat_renders++;
       sgx_fence_reference(&ctx->last, fence);
-      sgx_resource(b->rt)->seq++;
-      sgx_resource(b->rt)->gpu_written = true;
+      struct sgx_resource *r = sgx_resource(b->rt);
+
+      r->seq++;
+      r->gpu_written = true;
       /* (M45: a target's buffer from the cache goes back to it busy, as a
        * texture's does) */
-      sgx_bo_set_busy(sgx_resource(b->rt)->bo, ctx->last);
+      sgx_bo_set_busy(r->bo, ctx->last);
+      /* (twiddled render-to-texture) the copy is what the render wrote:
+       * current, newer than the linear content */
+      if (r->tw_rt && sgx_resource_tw_target(r, b->rt_level)) {
+         sgx_bo_set_busy(r->tw, ctx->last);
+         r->tw_seq = r->seq;
+         r->tw_writes = 0;
+         r->tw_gpu = true;
+         if (!ctx->in_genmip)
+            r->tw_pad = !util_is_power_of_two_nonzero(r->base.width0) ||
+                        !util_is_power_of_two_nonzero(r->base.height0);
+      }
       if (zls.store) {
          zt->valid = true;
          zs->seq++;           /* (a depth texture's copy made again, M37) */
@@ -1588,6 +1601,9 @@ batch_start(struct sgx_context *ctx, const struct sgx_frame_target *t)
 {
    struct sgx_batch *b = &ctx->batch;
 
+   /* (twiddled render-to-texture: into the copy, made ready; else the
+    * linear content made current) */
+   sgx_resource_tw_prepare(ctx, t->res, t->level);
    pipe_resource_reference(&b->rt, &t->res->base);
    b->rt_level = t->level;
    b->rt_layer = t->layer;
