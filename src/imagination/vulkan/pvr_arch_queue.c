@@ -66,6 +66,7 @@
 #include "util/log.h"
 #include "util/macros.h"
 #include "util/u_atomic.h"
+#include "util/u_call_once.h"
 #include "vk_alloc.h"
 #include "vk_common_entrypoints.h"
 #include "vk_enum_to_str.h"
@@ -77,6 +78,45 @@
 #include "vk_sync.h"
 #include "vk_sync_dummy.h"
 #include "vk_util.h"
+
+struct pvr_queue_debug_env {
+   bool time;
+   bool waitlog;
+   bool debug;
+   bool sync;
+   bool pmdump;
+   bool trace;
+   bool probe;
+   bool grab;
+   bool dump;
+   bool serial_submits;
+};
+
+static struct pvr_queue_debug_env pvr_qenv;
+
+static void
+pvr_queue_debug_env_init(void)
+{
+   pvr_qenv.time = getenv("G9P_TIME") != NULL;
+   pvr_qenv.waitlog = getenv("G9P_WAITLOG") != NULL;
+   pvr_qenv.debug = getenv("G9P_DEBUG") != NULL;
+   pvr_qenv.sync = getenv("G9P_SYNC") != NULL;
+   pvr_qenv.pmdump = getenv("G9P_PMDUMP") != NULL;
+   pvr_qenv.trace = getenv("G9P_TRACE") != NULL;
+   pvr_qenv.probe = getenv("G9P_PROBE") != NULL;
+   pvr_qenv.grab = getenv("G9P_GRAB") != NULL;
+   pvr_qenv.dump = getenv("G9P_DUMP") != NULL;
+   pvr_qenv.serial_submits = getenv("G9P_SERIAL_SUBMITS") != NULL;
+}
+
+static inline const struct pvr_queue_debug_env *
+pvr_queue_env(void)
+{
+   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
+
+   util_call_once(&once, pvr_queue_debug_env_init);
+   return &pvr_qenv;
+}
 
 static inline enum pvr_winsys_ctx_priority
 pvr_winsys_from_vk_queue_priority(const VkQueueGlobalPriority priority)
@@ -407,7 +447,7 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
       assert(sub_cmd->terminate_ctrl_stream);
       job->ctrl_stream_addr = sub_cmd->terminate_ctrl_stream->vma->dev_addr;
    } else if (job->g9p.enabled) {
-      if (getenv("G9P_DEBUG"))
+      if (unlikely(pvr_queue_env()->debug))
          fprintf(stderr, "g9p: render view %u of mask %#x, end of tile data 0x%x, stream 0x%" PRIx64 "\n",
                  view_index, sub_cmd->view_mask,
                  job->view_state.view[view_index].pds_pixel_event_data_offset,
@@ -425,7 +465,7 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
    }
 
    /* G9P_SYNC: is what the render waits for done? */
-   if (job->g9p.enabled && getenv("G9P_SYNC")) {
+   if (job->g9p.enabled && unlikely(pvr_queue_env()->sync)) {
       for (unsigned t = 0; t < 2; t++) {
          struct vk_sync *w = queue->next_job_wait_sync[t ? PVR_JOB_TYPE_FRAG : PVR_JOB_TYPE_GEOM];
 
@@ -479,7 +519,7 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
     * the data set in use) as the previous scene left it: what grows from
     * scene to scene shows where parameter memory is lost
     */
-   if (job->g9p.enabled && getenv("G9P_PMDUMP")) {
+   if (job->g9p.enabled && unlikely(pvr_queue_env()->pmdump)) {
       static unsigned n;
       struct pvr_rt_dataset *rt = job->view_state.rt_datasets[job->view_state.view_index];
       const unsigned every = MAX2(atoi(getenv("G9P_PMDUMP")), 1);
@@ -512,7 +552,7 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
    }
 
    /* G9P_TRACE: each render as submitted, to find the one a hang stops at */
-   if (job->g9p.enabled && getenv("G9P_TRACE")) {
+   if (job->g9p.enabled && unlikely(pvr_queue_env()->trace)) {
       static unsigned n;
 
       const VkRect2D *ra = &job->g9p_draws.render_area;
@@ -533,7 +573,7 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
     * (0.5 s: renders take milliseconds, and the kernel's own timeout signals
     * the fence of a hung job before a longer wait would notice)
     */
-   if (job->g9p.enabled && getenv("G9P_SYNC")) {
+   if (job->g9p.enabled && unlikely(pvr_queue_env()->sync)) {
       fprintf(stderr, "g9p: device %p: render %ux%u submitted, %u draws\n", (void *)device,
               job->g9p.width, job->g9p.height, job->g9p_draws.num_draws);
       const int64_t t0 = os_time_get_nano();
@@ -550,7 +590,7 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
          for (unsigned i = 0; i < MIN2(job->g9p_draws.num_draws, 16); i++)
             fprintf(stderr, " %u", job->g9p_draws.pipelines[i]);
          fprintf(stderr, "\n");
-      } else if (getenv("G9P_TIME")) {
+      } else if (pvr_queue_env()->time) {
          /* G9P_TIME=1: each render's geometry and fragment time (waited for in turn) */
          const int64_t t2 = os_time_get_nano();
 
@@ -561,7 +601,7 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
          for (unsigned i = 0; i < MIN2(job->g9p_draws.num_draws, 12); i++)
             fprintf(stderr, " %u", job->g9p_draws.pipelines[i]);
          fprintf(stderr, "\n");
-      } else if (getenv("G9P_PROBE")) {
+      } else if (pvr_queue_env()->probe) {
          /* G9P_PROBE=1: eight pixels down the target's diagonal after each render */
          const uint8_t *px = PVR_PER_ARCH(g9p_cpu_addr)(device, job->g9p.target_addr);
          const unsigned pw = util_next_power_of_two(job->g9p.width);
@@ -589,7 +629,7 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
             fprintf(stderr, " %08x", ((const uint32_t *)px)[m]);
          }
          fprintf(stderr, "\n");
-      } else if (getenv("G9P_GRAB")) {
+      } else if (pvr_queue_env()->grab) {
          /* G9P_GRAB=N: the first N renders' targets to /tmp/g9p-grab-K.raw */
          static unsigned grabbed;
          const uint8_t *px = PVR_PER_ARCH(g9p_cpu_addr)(device, job->g9p.target_addr);
@@ -753,10 +793,10 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
       struct vk_sync *wait = queue->next_job_wait_sync[PVR_JOB_TYPE_GEOM];
 
       if (wait && PVR_PER_ARCH(g9p_realign_needs_wait)(sub_cmd)) {
-         const int64_t tw = os_time_get_nano();
+         const int64_t tw = unlikely(pvr_queue_env()->waitlog) ? os_time_get_nano() : 0;
          VkResult result = vk_sync_wait(&device->vk, wait, 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
 
-         if (getenv("G9P_WAITLOG"))
+         if (unlikely(tw))
             fprintf(stderr, "g9p: wait realign %" PRId64 " us\n", (os_time_get_nano() - tw) / 1000);
          if (result != VK_SUCCESS)
             return result;
@@ -765,7 +805,7 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
    }
 
    if (util_dynarray_num_elements(&sub_cmd->g9p_fills, char)) {
-      const int64_t tw = os_time_get_nano();
+      const int64_t tw = unlikely(pvr_queue_env()->waitlog) ? os_time_get_nano() : 0;
 
       for (unsigned i = 0; i < ARRAY_SIZE(queue->last_job_signal_sync); i++) {
          struct vk_sync *s = queue->last_job_signal_sync[i];
@@ -777,7 +817,7 @@ static VkResult pvr_process_graphics_cmd(struct pvr_device *device,
                return result;
          }
       }
-      if (getenv("G9P_WAITLOG"))
+      if (unlikely(tw))
          fprintf(stderr, "g9p: wait fills %" PRId64 " us\n", (os_time_get_nano() - tw) / 1000);
       PVR_PER_ARCH(g9p_run_fills)(device, sub_cmd);
    }
@@ -945,7 +985,7 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
       VkResult wait_res = vk_sync_wait(&device->vk, sync, 0,
                                        VK_SYNC_WAIT_COMPLETE,
                                        os_time_get_absolute_timeout(5000000000ull));
-      if (getenv("G9P_WAITLOG"))
+      if (unlikely(pvr_queue_env()->waitlog))
          fprintf(stderr, "g9p: wait compute %" PRId64 " us\n", (os_time_get_nano() - tw) / 1000);
       if (wait_res != VK_SUCCESS) {
          fprintf(stderr, "g9p: compute job timed out (%d), %u dispatches, cs", wait_res,
@@ -953,7 +993,7 @@ static VkResult pvr_process_compute_cmd(struct pvr_device *device,
          for (unsigned h = 0; h < sub_cmd->g9p_trace_num_hashes; h++)
             fprintf(stderr, " %08x", sub_cmd->g9p_trace_hashes[h]);
          fprintf(stderr, "\n");
-      } else if (getenv("G9P_SYNC"))
+      } else if (unlikely(pvr_queue_env()->sync))
          fprintf(stderr, "g9p: compute job done\n");
    }
 
@@ -1695,7 +1735,7 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
                              sub_cmd,
                              &cmd_buffer->sub_cmds,
                              link) {
-      const int64_t g9p_t0 = getenv("G9P_TIME") ? os_time_get_nano() : 0;
+      const int64_t g9p_t0 = unlikely(pvr_queue_env()->time) ? os_time_get_nano() : 0;
       switch (sub_cmd->type) {
       case PVR_SUB_CMD_TYPE_GRAPHICS: {
          /* a clear-only render a later render of this batch overwrites (pvr_clear_fold.h): not submitted,
@@ -1865,7 +1905,7 @@ static VkResult pvr_clear_last_submits_syncs(struct pvr_queue *queue)
     * G9P_SERIAL_SUBMITS gives the old behaviour.
     */
    if (PVR_HAS_FEATURE(&queue->device->pdevice->dev_info, apple_g9p) &&
-       !getenv("G9P_SERIAL_SUBMITS"))
+       !pvr_queue_env()->serial_submits)
       return VK_SUCCESS;
 
    for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
@@ -1887,7 +1927,7 @@ static VkResult pvr_clear_last_submits_syncs(struct pvr_queue *queue)
    }
 
    /* G9P_DUMP: which of the last submit's syncs are still pending */
-   if (getenv("G9P_DUMP")) {
+   if (unlikely(pvr_queue_env()->dump)) {
       for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
          struct vk_sync *s[2] = { queue->next_job_wait_sync[i],
                                   queue->last_job_signal_sync[i] };
@@ -2151,7 +2191,8 @@ static VkResult pvr_driver_queue_submit_jobs(struct vk_queue *queue,
    struct pvr_device *device = driver_queue->device;
    VkResult result;
 
-   const int64_t g9p_tc = os_time_get_nano();
+   const struct pvr_queue_debug_env *qenv = pvr_queue_env();
+   const int64_t g9p_tc = unlikely(qenv->waitlog) ? os_time_get_nano() : 0;
    if (pvr_pass_log_enabled())
       pvr_pass_log_printf("Q t=%" PRIu64 " cmdbufs=%u waits=%u signals=%u", pvr_pass_log_now_ns(),
                           submit->command_buffer_count, submit->wait_count, submit->signal_count);
@@ -2159,12 +2200,12 @@ static VkResult pvr_driver_queue_submit_jobs(struct vk_queue *queue,
     * without command buffers orders only its signals */
    const bool waitonly_local = PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p) && !submit->command_buffer_count && submit->wait_count;
    result = pvr_clear_last_submits_syncs(driver_queue);
-   if (getenv("G9P_WAITLOG"))
+   if (unlikely(qenv->waitlog))
       fprintf(stderr, "g9p: wait last submit %" PRId64 " us\n", (os_time_get_nano() - g9p_tc) / 1000);
    if (result != VK_SUCCESS)
       return result;
 
-   const int64_t g9p_tw = os_time_get_nano();
+   const int64_t g9p_tw = unlikely(qenv->time) ? os_time_get_nano() : 0;
 
    if (submit->wait_count && !waitonly_local) {
       result = pvr_process_queue_waits(driver_queue,
@@ -2173,7 +2214,7 @@ static VkResult pvr_driver_queue_submit_jobs(struct vk_queue *queue,
       if (result != VK_SUCCESS)
          return result;
    }
-   if (getenv("G9P_TIME") && os_time_get_nano() - g9p_tw > 1000000)
+   if (unlikely(qenv->time) && os_time_get_nano() - g9p_tw > 1000000)
       fprintf(stderr, "g9p: %u queue waits took %" PRId64 " us\n", submit->wait_count,
               (os_time_get_nano() - g9p_tw) / 1000);
 
@@ -2257,10 +2298,11 @@ static VkResult pvr_driver_queue_submit(struct vk_queue *queue,
       return VK_SUCCESS;
    }
 
-   const int64_t g9p_t0 = os_time_get_nano();
+   const bool g9p_time = unlikely(pvr_queue_env()->time);
+   const int64_t g9p_t0 = g9p_time ? os_time_get_nano() : 0;
    VkResult result = pvr_driver_queue_submit_jobs(queue, submit);
 
-   if (getenv("G9P_TIME"))
+   if (g9p_time)
       fprintf(stderr, "g9p: submit of %u command buffers took %" PRId64 " us\n",
               submit->command_buffer_count, (os_time_get_nano() - g9p_t0) / 1000);
 
