@@ -1384,7 +1384,7 @@ sgx_batch_flush_at(struct sgx_context *ctx, const char *file, int line)
     * the render's, zeroed, for the query to read */
    if (b->counted && ctx->query && (vis = sgx_bo_cache_get(&screen->dev, SGX_VIS_SIZE)))
       memset(vis->map, 0, SGX_VIS_SIZE);
-   if ((fence = sgx_fence_create(&screen->dev, false))) {
+   if ((fence = sgx_fence_create_for_submit(&screen->dev))) {
       simple_mtx_lock(&screen->frame_lock);
       const struct sgx_frame_target t = { sgx_resource(b->rt), b->rt_level, b->rt_layer,
                                           b->w, b->h };

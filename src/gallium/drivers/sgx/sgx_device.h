@@ -46,6 +46,16 @@ struct sgx_device {
    simple_mtx_t cache_lock;
    struct list_head cache;
    uint64_t cache_size;
+   /* (lane C) the clock at the last submit: the cache's buffers' ages
+    * (one clock read a render, a syscall on the A6) */
+   int64_t now_ns;
+
+   /* (lane C) fences a render handed out and no one holds any more, their
+    * syncobjs kept: a render's fence is a syncobj created and destroyed
+    * otherwise, two ioctls (sgx_fence_create_for_submit()) */
+   simple_mtx_t fence_lock;
+   struct sgx_fence *fence_pool[16];
+   unsigned nfence_pool;
 };
 
 struct sgx_bo {
@@ -77,6 +87,8 @@ struct sgx_fence {
    /* (lane C) seen signalled: waited for again without an ioctl (until
     * a submit hands it out again, sgx_submit()) */
    bool signalled;
+   /* (lane C) from the pool: given back to it, not destroyed */
+   bool pooled;
 };
 
 /* (lane C) the time-taking statistics (SGX_DEBUG=fps, SGX_TRACE_WAITS) on:
@@ -117,6 +129,10 @@ void *sgx_bo_map(struct sgx_bo *bo);
 bool sgx_bo_wait(struct sgx_bo *bo, int64_t timeout_ns);
 
 struct sgx_fence *sgx_fence_create(struct sgx_device *dev, bool signalled);
+/* (lane C) a fence for a render about to be submitted -- only for that:
+ * one from the pool still holds an older render's signalled fence until the
+ * submit puts this render's in, so nothing may wait for it before */
+struct sgx_fence *sgx_fence_create_for_submit(struct sgx_device *dev);
 void sgx_fence_reference(struct sgx_fence **ptr, struct sgx_fence *f);
 bool sgx_fence_wait(struct sgx_fence *f, uint64_t timeout_ns);
 /* a sync file of the fence (-1: none), and a fence from one */
