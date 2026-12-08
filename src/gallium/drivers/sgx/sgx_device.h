@@ -74,7 +74,15 @@ struct sgx_fence {
    struct pipe_reference reference;
    struct sgx_device *dev;
    uint32_t syncobj;
+   /* (lane C) seen signalled: waited for again without an ioctl (until
+    * a submit hands it out again, sgx_submit()) */
+   bool signalled;
 };
+
+/* (lane C) the time-taking statistics (SGX_DEBUG=fps, SGX_TRACE_WAITS) on:
+ * else a fence wait and a submit read no clock (a syscall each on the A6,
+ * which has no timer a vDSO reads) */
+bool sgx_stats_on(void);
 
 /* (M43) when f was signalled, CLOCK_MONOTONIC ns (the kernel's dma-fence
  * timestamp, through a sync file); 0 if not yet or not known */
