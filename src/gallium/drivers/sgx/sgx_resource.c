@@ -1012,29 +1012,29 @@ sgx_resource_zls(struct sgx_resource *res, unsigned level, unsigned layer)
    return &res->zls[level * res->base.array_size + layer];
 }
 
+/* (map: the tiles -- the buffer's, or a cached copy of one row of them,
+ * y then within it) */
 static uint32_t *
-zls_texel(const struct sgx_zls *zls, unsigned w, unsigned x, unsigned y)
+zls_texel(uint8_t *map, unsigned w, unsigned x, unsigned y)
 {
    unsigned s = 2 * DIV_ROUND_UP(w, 64);
 
-   return (uint32_t *)((uint8_t *)zls->bo->map + (x / 32 + y / 32 * s) * 4096) +
-          (y % 32) * 32 + x % 32;
+   return (uint32_t *)(map + (x / 32 + y / 32 * s) * 4096) + (y % 32) * 32 + x % 32;
 }
 
 /* (M43) an SGX_ZLS_F32S8 pixel's byte i (0 the stencil, 1..4 the key) */
 static uint8_t *
-zls_f32s8_byte(const struct sgx_zls *zls, unsigned w, unsigned x, unsigned y, unsigned i)
+zls_f32s8_byte(uint8_t *map, unsigned w, unsigned x, unsigned y, unsigned i)
 {
    unsigned s = 2 * DIV_ROUND_UP(w, 64), at = 5 * (x % 32) + i;
 
-   return zls->bo->map + (x / 32 + y / 32 * s) * 5120 + (y % 32) * 160 + (at & ~15u) +
-          15 - at % 16;
+   return map + (x / 32 + y / 32 * s) * 5120 + (y % 32) * 160 + (at & ~15u) + 15 - at % 16;
 }
 
 /* pixel (x, y)'s depth and stencil as the ISP stored them in format f */
 static void
-zls_get(const struct sgx_zls *zls, enum sgx_zls_format f, unsigned w, unsigned x, unsigned y,
-        float *z, uint8_t *st)
+zls_get(uint8_t *map, enum sgx_zls_format f, unsigned w, unsigned x, unsigned y, float *z,
+        uint8_t *st)
 {
    uint32_t wd;
 
@@ -1042,13 +1042,13 @@ zls_get(const struct sgx_zls *zls, enum sgx_zls_format f, unsigned w, unsigned x
       uint32_t key = 0;
 
       for (unsigned i = 1; i <= 4; i++)
-         key = key << 8 | *zls_f32s8_byte(zls, w, x, y, i);
+         key = key << 8 | *zls_f32s8_byte(map, w, x, y, i);
       wd = key & 0x80000000u ? key ^ 0x80000000u : ~key;
       memcpy(z, &wd, 4);
-      *st = *zls_f32s8_byte(zls, w, x, y, 0);
+      *st = *zls_f32s8_byte(map, w, x, y, 0);
       return;
    }
-   wd = *zls_texel(zls, w, x, y);
+   wd = *zls_texel(map, w, x, y);
    if (f == SGX_ZLS_D24S8) {
       *z = (wd & 0xffffff) / 16777215.0f;
       *st = wd >> 24;
@@ -1059,8 +1059,8 @@ zls_get(const struct sgx_zls *zls, enum sgx_zls_format f, unsigned w, unsigned x
 }
 
 static void
-zls_put(const struct sgx_zls *zls, enum sgx_zls_format f, unsigned w, unsigned x, unsigned y,
-        float z, uint8_t st)
+zls_put(uint8_t *map, enum sgx_zls_format f, unsigned w, unsigned x, unsigned y, float z,
+        uint8_t st)
 {
    uint32_t wd;
 
@@ -1069,9 +1069,9 @@ zls_put(const struct sgx_zls *zls, enum sgx_zls_format f, unsigned w, unsigned x
 
       memcpy(&wd, &z, 4);
       key = wd & 0x80000000u ? ~wd : wd ^ 0x80000000u;
-      *zls_f32s8_byte(zls, w, x, y, 0) = st;
+      *zls_f32s8_byte(map, w, x, y, 0) = st;
       for (unsigned i = 1; i <= 4; i++)
-         *zls_f32s8_byte(zls, w, x, y, i) = key >> (32 - 8 * i);
+         *zls_f32s8_byte(map, w, x, y, i) = key >> (32 - 8 * i);
       return;
    }
    if (f == SGX_ZLS_D24S8) {
@@ -1081,7 +1081,19 @@ zls_put(const struct sgx_zls *zls, enum sgx_zls_format f, unsigned w, unsigned x
    } else {
       memcpy(&wd, &z, 4);
    }
-   *zls_texel(zls, w, x, y) = wd;
+   *zls_texel(map, w, x, y) = wd;
+}
+
+/* One row of tiles (32 rows of pixels) of a level's ZLS buffer: its bytes
+ * and where row r of them starts.  The buffer is write-combined, so the CPU
+ * never reads or writes it a texel at a time: a texel-by-texel read of
+ * uncached memory is a bus round trip each (a 640 x 1136 shadow map was
+ * seconds a frame, glmark2 shadow and refract) -- a row of tiles is moved
+ * in one memcpy, into or out of a cached copy, and decoded there. */
+static uint32_t
+zls_band_bytes(unsigned w, enum sgx_zls_format f)
+{
+   return 2 * DIV_ROUND_UP(w, 64) * (f == SGX_ZLS_F32S8 ? 5120 : 4096);
 }
 
 static bool
@@ -1095,8 +1107,10 @@ zs_to_linear(struct sgx_resource *res, unsigned level, unsigned layer)
    bool tiles = zls && zls->bo && zls->valid && sgx_bo_map(zls->bo);
    enum sgx_zls_format f = sgx_zls_format(p->format);
    uint8_t *map = sgx_bo_map(res->bo);
+   uint32_t bb = zls_band_bytes(w, f);
    float *z = MALLOC(w * sizeof(float));
    uint8_t *st = MALLOC(w);
+   uint8_t *band = NULL;
 
    if (!map || !z || !st || !zls) {
       FREE(z);
@@ -1109,17 +1123,31 @@ zs_to_linear(struct sgx_resource *res, unsigned level, unsigned layer)
       FREE(st);
       return true;
    }
+   /* (a clear's depth replaces the stored one: the tiles are read for the
+    * stencil alone then) */
+   if (tiles && zls->cleared && !stencil)
+      tiles = false;
+   if (tiles && !(band = MALLOC(bb))) {
+      FREE(z);
+      FREE(st);
+      return false;
+   }
    if (tiles)
       sgx_bo_wait(zls->bo, -1);
    for (unsigned y = 0; y < h; y++) {
       uint8_t *row = map + res->offset[level] + layer * res->layer_size[level] +
                      y * res->stride[level];
 
+      if (tiles && y % 32 == 0) {
+         uint32_t at = y / 32 * bb;
+
+         memcpy(band, zls->bo->map + at, MIN2(bb, zls->bo->size - MIN2(at, zls->bo->size)));
+      }
       for (unsigned x = 0; x < w; x++) {
          z[x] = 0;
          st[x] = 0;
          if (tiles)
-            zls_get(zls, f, w, x, y, &z[x], &st[x]);
+            zls_get(band, f, w, x, y % 32, &z[x], &st[x]);
          if (zls->cleared)
             z[x] = zls->clear;
       }
@@ -1128,6 +1156,7 @@ zs_to_linear(struct sgx_resource *res, unsigned level, unsigned layer)
       if (stencil)
          util_format_pack_s_8uint(p->format, row, st, w);
    }
+   FREE(band);
    FREE(z);
    FREE(st);
    return true;
@@ -1144,14 +1173,16 @@ linear_to_zs(struct sgx_screen *screen, struct sgx_resource *res, unsigned level
    bool depth = util_format_has_depth(util_format_description(p->format));
    enum sgx_zls_format f = sgx_zls_format(p->format);
    uint8_t *map = sgx_bo_map(res->bo);
+   uint32_t bb = zls_band_bytes(lw, f);
    float *z = MALLOC(lw * sizeof(float));
    uint8_t *st = MALLOC(lw);
+   uint8_t *band = CALLOC(1, bb);
 
    if (zls && !zls->bo) {
       zls->bo = sgx_bo_create(&screen->dev, sgx_frame_zls_size(lw, lh, f), 0, 0);
       zls->valid = false;
    }
-   if (map && z && st && zls && zls->bo && sgx_bo_map(zls->bo)) {
+   if (map && z && st && band && zls && zls->bo && sgx_bo_map(zls->bo)) {
       sgx_bo_wait(zls->bo, -1);
       for (unsigned y = 0; y < lh; y++) {
          const uint8_t *row = map + res->offset[level] + layer * res->layer_size[level] +
@@ -1162,11 +1193,18 @@ linear_to_zs(struct sgx_screen *screen, struct sgx_resource *res, unsigned level
          if (stencil)
             util_format_unpack_s_8uint(p->format, st, row, lw);
          for (unsigned x = 0; x < lw; x++)
-            zls_put(zls, f, lw, x, y, depth ? z[x] : 0, stencil ? st[x] : 0);
+            zls_put(band, f, lw, x, y % 32, depth ? z[x] : 0, stencil ? st[x] : 0);
+         /* a row of tiles done (or the last rows): out in one go */
+         if (y % 32 == 31 || y == lh - 1) {
+            uint32_t at = y / 32 * bb;
+
+            memcpy(zls->bo->map + at, band, MIN2(bb, zls->bo->size - MIN2(at, zls->bo->size)));
+         }
       }
       zls->valid = true;
       zls->cleared = false;
    }
+   FREE(band);
    FREE(z);
    FREE(st);
 }
