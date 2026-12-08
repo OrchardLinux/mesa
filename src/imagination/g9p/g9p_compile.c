@@ -369,7 +369,8 @@ struct g9p_ctx {
    unsigned tex_total;  /* textures the shader samples (count_textures()) */
    /* fragment shaders: each buffer's dwords in the previous pass: its place in the common store */
    unsigned prev_dwords[G9P_MAX_BUFFERS];
-   BITSET_DECLARE(fs_used[G9P_MAX_BUFFERS], G9P_FS_BUF_DWORDS);
+   /* fragment shaders: the dwords of each buffer read (any of G9P_FS_SRC_DWORDS) */
+   BITSET_DECLARE(fs_used[G9P_MAX_BUFFERS], G9P_FS_SRC_DWORDS);
    uint16_t *fs_map;
    bool flush_outputs;  /* vertex outputs written as they come */
    bool fragment_pressure_retry;
@@ -1799,7 +1800,7 @@ static unsigned
 fs_dword(struct g9p_ctx *ctx, unsigned slot, unsigned dword)
 {
    BITSET_SET(ctx->fs_used[slot], dword);
-   return ctx->fs_map ? ctx->fs_map[slot * G9P_FS_BUF_DWORDS + dword]
+   return ctx->fs_map ? ctx->fs_map[slot * G9P_FS_SRC_DWORDS + dword]
                       : fs_buffer_base(ctx, slot) + dword;
 }
 
@@ -2204,9 +2205,9 @@ emit_mem(struct g9p_ctx *ctx, nir_intrinsic_instr *intr, int slot, nir_scalar of
          return true;
       }
       if (value || !nir_scalar_is_const(offset) || byte % 4 ||
-          byte / 4 >= G9P_FS_BUF_DWORDS) {
+          byte / 4 >= G9P_FS_SRC_DWORDS) {
          fprintf(stderr, "g9p: %s in a fragment shader: only constant offsets below %u\n",
-                 nir_intrinsic_infos[intr->intrinsic].name, 4 * G9P_FS_BUF_DWORDS);
+                 nir_intrinsic_infos[intr->intrinsic].name, 4 * G9P_FS_SRC_DWORDS);
          return false;
       }
       ctx->out->buffers[slot].dwords = MAX2(ctx->out->buffers[slot].dwords, byte / 4 + 1);
@@ -8370,12 +8371,17 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
       if (total > 512) {
          struct { uint16_t slot, at, size; } gaps[G9P_FS_BUF_DWORDS];
          unsigned num_gaps = 0, span = g9p_fs_buf_base(out->num_textures), runs = 0;
-         BITSET_DECLARE(split, G9P_MAX_BUFFERS * G9P_FS_BUF_DWORDS) = { 0 };
+         /* a run starts at this buffer dword (slot * G9P_FS_SRC_DWORDS + dword) */
+         BITSET_WORD *split = rzalloc_array(mem_ctx, BITSET_WORD,
+                                            BITSET_WORDS(out->num_buffers * G9P_FS_SRC_DWORDS));
+
+         if (!split)
+            return g9p_fail(out, "allocation failure splitting fragment buffer runs");
 
          for (unsigned k = 0; k < out->num_buffers; k++) {
             unsigned d, last = ~0u;
 
-            BITSET_FOREACH_SET (d, ctx.fs_used[k], G9P_FS_BUF_DWORDS) {
+            BITSET_FOREACH_SET (d, ctx.fs_used[k], G9P_FS_SRC_DWORDS) {
                if (last == ~0u) {
                   runs++;
                } else if (d != last + 1 && num_gaps < ARRAY_SIZE(gaps)) {
@@ -8397,7 +8403,7 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
             }
             if (widest == ~0u)
                break;
-            BITSET_SET(split, gaps[widest].slot * G9P_FS_BUF_DWORDS + gaps[widest].at);
+            BITSET_SET(split, gaps[widest].slot * G9P_FS_SRC_DWORDS + gaps[widest].at);
             span -= gaps[widest].size;
             gaps[widest].size = 0;
             runs++;
@@ -8409,14 +8415,16 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
 
          unsigned next = g9p_fs_buf_base(out->num_textures);
 
-         ctx.fs_map = rzalloc_array(mem_ctx, uint16_t, G9P_MAX_BUFFERS * G9P_FS_BUF_DWORDS);
+         ctx.fs_map = rzalloc_array(mem_ctx, uint16_t, out->num_buffers * G9P_FS_SRC_DWORDS);
+         if (!ctx.fs_map)
+            return g9p_fail(out, "allocation failure mapping fragment buffer dwords");
          out->num_fs_runs = 0;
          for (unsigned k = 0; k < out->num_buffers; k++) {
             unsigned d;
             bool first = true;
 
-            BITSET_FOREACH_SET (d, ctx.fs_used[k], G9P_FS_BUF_DWORDS) {
-               if (first || BITSET_TEST(split, k * G9P_FS_BUF_DWORDS + d)) {
+            BITSET_FOREACH_SET (d, ctx.fs_used[k], G9P_FS_SRC_DWORDS) {
+               if (first || BITSET_TEST(split, k * G9P_FS_SRC_DWORDS + d)) {
                   out->fs_runs[out->num_fs_runs].slot = k;
                   out->fs_runs[out->num_fs_runs].first = d;
                   out->fs_runs[out->num_fs_runs].count = 1;
@@ -8429,7 +8437,7 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
                   next += d - end;
                }
                first = false;
-               ctx.fs_map[k * G9P_FS_BUF_DWORDS + d] = next++;
+               ctx.fs_map[k * G9P_FS_SRC_DWORDS + d] = next++;
             }
          }
          if (!generate(&ctx, impl, st))
