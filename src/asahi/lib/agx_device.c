@@ -16,6 +16,7 @@
 #include "agx_abi.h"
 #include "agx_bo.h"
 #include "agx_compile.h"
+#include "agx_device_pvr.h"
 #include "agx_device_virtio.h"
 #include "agx_scratch.h"
 #include "decode.h"
@@ -89,9 +90,11 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
    if (bo->_map)
       munmap(bo->_map, bo->size);
 
-   /* Free the VA. No need to unmap the BO or unbind the VA, as the kernel will
-    * take care of that when we close it.
+   /* Free the VA. On Asahi the kernel unmaps when closing the handle; on
+    * powervr the VM holds a reference until explicitly unmapped.
     */
+   if (dev->is_pvr && bo->va)
+      agx_bo_bind(dev, NULL, bo->va->addr, bo->size, 0, DRM_ASAHI_BIND_UNBIND);
    agx_va_free(dev, bo->va, false);
 
    if (bo->prime_fd != -1)
@@ -524,15 +527,23 @@ agx_open_device(void *memctx, struct agx_device *dev)
       if (!strcmp(version->name, "asahi")) {
          dev->is_virtio = false;
          dev->ops = agx_device_drm_ops;
+      } else if (!strcmp(version->name, "powervr")) {
+         dev->is_virtio = false;
+         if (!agx_pvr_open_device(dev)) {
+            drmFreeVersion(version);
+            return false;
+         }
       } else if (!strcmp(version->name, "virtio_gpu")) {
          dev->is_virtio = true;
          if (!agx_virtio_open_device(dev)) {
             fprintf(
                stderr,
                "Error opening virtio-gpu device for Asahi native context\n");
+            drmFreeVersion(version);
             return false;
          }
       } else {
+         drmFreeVersion(version);
          return false;
       }
 
@@ -546,7 +557,8 @@ agx_open_device(void *memctx, struct agx_device *dev)
    }
    assert(params_size >= sizeof(dev->params));
 
-   assert(dev->params.gpu_generation >= (AGX_G11 ? 11 : 13));
+   assert(dev->params.gpu_generation >= (AGX_G11 ? 11 : 13) ||
+          agx_is_g10p(dev));
    const char *variant = " Unknown";
    switch (dev->params.gpu_variant) {
    case 'G':
@@ -562,7 +574,10 @@ agx_open_device(void *memctx, struct agx_device *dev)
       variant = " Ultra";
       break;
    }
-   if (dev->params.gpu_generation == 11) {
+   if (agx_is_g10p(dev)) {
+      snprintf(dev->name, sizeof(dev->name), "Apple A11 (G10%c %02X)",
+               dev->params.gpu_variant, dev->params.gpu_revision);
+   } else if (dev->params.gpu_generation == 11) {
       snprintf(dev->name, sizeof(dev->name), "Apple A12 (G11%c %02X)",
                dev->params.gpu_variant, dev->params.gpu_revision);
    } else {
@@ -589,23 +604,31 @@ agx_open_device(void *memctx, struct agx_device *dev)
    reservation += LIBAGX_PRINTF_BUFFER_SIZE;
 
    dev->guard_size = AIL_PAGESIZE;
-   // Put the USC heap at the bottom of the user address space, 4GiB aligned
-   dev->shader_base =
-      ALIGN_POT(MAX2(dev->params.vm_start, reservation), 0x100000000ull);
-
-   if (dev->shader_base < reservation) {
-      /* Our robustness implementation requires the bottom unmapped */
-      fprintf(stderr, "Unexpected address layout, can't cope\n");
-      assert(0);
-      return false;
-   }
 
    uint64_t shader_size = 0x100000000ull;
-   // Put the user heap after the USC heap
-   uint64_t user_start = dev->shader_base + shader_size;
+   uint64_t user_start, user_size;
 
-   assert(dev->shader_base >= dev->params.vm_start);
-   assert(user_start < dev->params.vm_end);
+   if (dev->is_pvr) {
+      agx_pvr_get_va_layout(dev, &dev->shader_base, &shader_size, &user_start,
+                            &user_size);
+   } else {
+      // Put the USC heap at the bottom of the user address space, 4GiB aligned
+      dev->shader_base =
+         ALIGN_POT(MAX2(dev->params.vm_start, reservation), 0x100000000ull);
+
+      if (dev->shader_base < reservation) {
+         /* Our robustness implementation requires the bottom unmapped */
+         fprintf(stderr, "Unexpected address layout, can't cope\n");
+         assert(0);
+         return false;
+      }
+
+      // Put the user heap after the USC heap
+      user_start = dev->shader_base + shader_size;
+
+      assert(dev->shader_base >= dev->params.vm_start);
+      assert(user_start < dev->params.vm_end);
+   }
 
    dev->agxdecode = agxdecode_new_context(dev->shader_base);
 
@@ -620,34 +643,38 @@ agx_open_device(void *memctx, struct agx_device *dev)
    for (unsigned i = 0; i < ARRAY_SIZE(dev->bo_cache.buckets); ++i)
       list_inithead(&dev->bo_cache.buckets[i]);
 
-   // Put the kernel heap at the top of the address space.
-   // Give it 32GB of address space, should be more than enough for any
-   // reasonable use case.
-   uint64_t kernel_size = MAX2(dev->params.vm_kernel_min_size, 32ull << 30);
-   struct drm_asahi_vm_create vm_create = {
-      .kernel_start = dev->params.vm_end - kernel_size,
-      .kernel_end = dev->params.vm_end,
-   };
+   if (!dev->is_pvr) {
+      // Put the kernel heap at the top of the address space.
+      // Give it 32GB of address space, should be more than enough for any
+      // reasonable use case.
+      uint64_t kernel_size = MAX2(dev->params.vm_kernel_min_size, 32ull << 30);
+      struct drm_asahi_vm_create vm_create = {
+         .kernel_start = dev->params.vm_end - kernel_size,
+         .kernel_end = dev->params.vm_end,
+      };
 
-   uint64_t user_size = vm_create.kernel_start - user_start;
+      user_size = vm_create.kernel_start - user_start;
 
-   int ret = asahi_simple_ioctl(dev, DRM_IOCTL_ASAHI_VM_CREATE, &vm_create);
-   if (ret) {
-      fprintf(stderr, "DRM_IOCTL_ASAHI_VM_CREATE failed: %m\n");
-      assert(0);
-      return false;
-   }
+      int ret = asahi_simple_ioctl(dev, DRM_IOCTL_ASAHI_VM_CREATE, &vm_create);
+      if (ret) {
+         fprintf(stderr, "DRM_IOCTL_ASAHI_VM_CREATE failed: %m\n");
+         assert(0);
+         return false;
+      }
 
-   /* Round the user VA window to powers-of-two... */
-   user_start = util_next_power_of_two64(user_start);
-   user_size = util_next_power_of_two64(user_size + 1) >> 1;
+      /* Round the user VA window to powers-of-two... */
+      user_start = util_next_power_of_two64(user_start);
+      user_size = util_next_power_of_two64(user_size + 1) >> 1;
 
-   /* ...so when we cut user size in half to emulate sparse buffers... */
-   user_size /= 2;
-
-   /* ...or maybe in quarters if necessary to disambiguate */
-   if (user_size == user_start) {
+      /* ...so when we cut user size in half to emulate sparse buffers... */
       user_size /= 2;
+
+      /* ...or maybe in quarters if necessary to disambiguate */
+      if (user_size == user_start) {
+         user_size /= 2;
+      }
+
+      dev->vm_id = vm_create.vm_id;
    }
 
    /* ...we can distinguish the top/bottom half by an address bit */
@@ -666,17 +693,21 @@ agx_open_device(void *memctx, struct agx_device *dev)
    util_vma_heap_init(&dev->capture_heap, user_start, user_size);
    dev->capture_heap.alloc_high = false;
 
-   dev->vm_id = vm_create.vm_id;
-
    glsl_type_singleton_init_or_ref();
 
-   if (agx_gather_device_key(dev).needs_g13x_coherency == U_TRISTATE_YES) {
+   if (agx_is_g10p(dev)) {
+      dev->libagx_programs = libagx_g10p;
+   } else if (agx_gather_device_key(dev).needs_g13x_coherency ==
+              U_TRISTATE_YES) {
       dev->libagx_programs = libagx_g13x;
    } else {
       dev->libagx_programs = libagx_g13g;
    }
 
-   if (dev->params.gpu_generation >= 14 && dev->params.num_clusters_total > 1) {
+   if (agx_is_g10p(dev)) {
+      dev->chip = AGX_CHIP_G10P;
+   } else if (dev->params.gpu_generation >= 14 &&
+              dev->params.num_clusters_total > 1) {
       dev->chip = AGX_CHIP_G14X;
    } else if (dev->params.gpu_generation >= 14) {
       dev->chip = AGX_CHIP_G14G;
@@ -687,13 +718,14 @@ agx_open_device(void *memctx, struct agx_device *dev)
       dev->chip = AGX_CHIP_G13G;
    }
 
-   /* Bind read-only zero page at 2^32. This is in our reservation, and can be
-    * addressed with only small integers in the low/high. That lets us do some
-    * robustness optimization even without soft fault.
+   /* Bind read-only zero page at 2^32 (2^35 on the A11). This is in our
+    * reservation, and can be addressed with only small integers in the
+    * low/high. That lets us do some robustness optimization even without soft
+    * fault.
     */
    {
       void *bo = agx_bo_create(dev, 16384, 0, 0, "Zero page");
-      int ret = agx_bo_bind(dev, bo, AGX_ZERO_PAGE_ADDRESS, 16384, 0,
+      int ret = agx_bo_bind(dev, bo, agx_zero_page_address(dev), 16384, 0,
                             DRM_ASAHI_BIND_READ);
       if (ret) {
          fprintf(stderr, "Failed to bind zero page");
@@ -705,8 +737,9 @@ agx_open_device(void *memctx, struct agx_device *dev)
 
    {
       void *bo = agx_bo_create(dev, AIL_PAGESIZE, 0, 0, "Scratch page");
-      int ret = agx_bo_bind(dev, bo, AGX_SCRATCH_PAGE_ADDRESS, AIL_PAGESIZE, 0,
-                            DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE);
+      int ret =
+         agx_bo_bind(dev, bo, agx_scratch_page_address(dev), AIL_PAGESIZE, 0,
+                     DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE);
       if (ret) {
          fprintf(stderr, "Failed to bind zero page");
          return false;
@@ -723,9 +756,9 @@ agx_open_device(void *memctx, struct agx_device *dev)
    void *bo = agx_bo_create(dev, LIBAGX_PRINTF_BUFFER_SIZE, 0, AGX_BO_WRITEBACK,
                             "Printf/abort");
 
-   ret = agx_bo_bind(dev, bo, LIBAGX_PRINTF_BUFFER_ADDRESS,
-                     LIBAGX_PRINTF_BUFFER_SIZE, 0,
-                     DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE);
+   int ret = agx_bo_bind(dev, bo, LIBAGX_PRINTF_BUFFER_ADDRESS,
+                         LIBAGX_PRINTF_BUFFER_SIZE, 0,
+                         DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE);
    if (ret) {
       fprintf(stderr, "Failed to bind printf buffer");
       return false;
@@ -750,6 +783,9 @@ agx_close_device(struct agx_device *dev)
    util_vma_heap_finish(&dev->usc_heap);
    glsl_type_singleton_decref();
 
+   if (dev->is_pvr)
+      agx_pvr_close_device(dev);
+
    close(dev->fd);
 }
 
@@ -757,7 +793,6 @@ uint32_t
 agx_create_command_queue(struct agx_device *dev,
                          enum drm_asahi_priority priority)
 {
-
    if (dev->debug & AGX_DBG_1QUEUE) {
       // Abuse this lock for this, it's debug only anyway
       simple_mtx_lock(&dev->vma_lock);
@@ -767,25 +802,35 @@ agx_create_command_queue(struct agx_device *dev,
       }
    }
 
-   struct drm_asahi_queue_create queue_create = {
-      .vm_id = dev->vm_id,
-      .priority = priority,
-      .usc_exec_base = dev->shader_base,
-   };
+   uint32_t queue_id;
+   if (dev->is_pvr) {
+      queue_id = agx_pvr_create_command_queue(dev, priority);
+      if (!queue_id) {
+         fprintf(stderr, "agx_pvr_create_command_queue failed\n");
+         assert(0);
+      }
+   } else {
+      struct drm_asahi_queue_create queue_create = {
+         .vm_id = dev->vm_id,
+         .priority = priority,
+         .usc_exec_base = dev->shader_base,
+      };
 
-   int ret =
-      asahi_simple_ioctl(dev, DRM_IOCTL_ASAHI_QUEUE_CREATE, &queue_create);
-   if (ret) {
-      fprintf(stderr, "DRM_IOCTL_ASAHI_QUEUE_CREATE failed: %m\n");
-      assert(0);
+      int ret =
+         asahi_simple_ioctl(dev, DRM_IOCTL_ASAHI_QUEUE_CREATE, &queue_create);
+      if (ret) {
+         fprintf(stderr, "DRM_IOCTL_ASAHI_QUEUE_CREATE failed: %m\n");
+         assert(0);
+      }
+      queue_id = queue_create.queue_id;
    }
 
    if (dev->debug & AGX_DBG_1QUEUE) {
-      dev->queue_id = queue_create.queue_id;
+      dev->queue_id = queue_id;
       simple_mtx_unlock(&dev->vma_lock);
    }
 
-   return queue_create.queue_id;
+   return queue_id;
 }
 
 int
@@ -793,6 +838,9 @@ agx_destroy_command_queue(struct agx_device *dev, uint32_t queue_id)
 {
    if (dev->debug & AGX_DBG_1QUEUE)
       return 0;
+
+   if (dev->is_pvr)
+      return agx_pvr_destroy_command_queue(dev, queue_id);
 
    struct drm_asahi_queue_destroy queue_destroy = {
       .queue_id = queue_id,
@@ -888,6 +936,9 @@ agx_debug_fault(struct agx_device *dev, uint64_t addr)
 uint64_t
 agx_get_gpu_timestamp(struct agx_device *dev)
 {
+   if (dev->is_pvr)
+      return agx_pvr_get_gpu_timestamp(dev);
+
    struct drm_asahi_get_time get_time = {.flags = 0};
 
    int ret = asahi_simple_ioctl(dev, DRM_IOCTL_ASAHI_GET_TIME, &get_time);
@@ -973,5 +1024,6 @@ agx_gather_device_key(struct agx_device *dev)
    return (struct agx_device_key){
       .needs_g13x_coherency = u_tristate_make(g13x_coh),
       .soft_fault = agx_has_soft_fault(dev),
+      .g10p = agx_is_g10p(dev),
    };
 }

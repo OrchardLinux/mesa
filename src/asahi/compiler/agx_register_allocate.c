@@ -128,7 +128,7 @@ reserved_size(agx_context *ctx)
    else if (ctx->any_quad_divergent_shuffle)
       return 2;
    else if (ctx->any_cf)
-      return 1;
+      return ctx->key->dev.g10p ? 2 : 1;
    else
       return 0;
 }
@@ -1250,8 +1250,11 @@ agx_ra_assign_local(struct ra_ctx *rctx)
    /* Force the nesting counter r0l live throughout shaders using control flow.
     * This could be optimized (sync with agx_calc_register_demand).
     */
-   if (rctx->shader->any_cf)
+   if (rctx->shader->any_cf) {
       BITSET_SET(used_regs_gpr, 0);
+      if (rctx->shader->key->dev.g10p)
+         BITSET_SET(used_regs_gpr, 1);
+   }
 
    /* Force the zero r0h live throughout shaders using divergent shuffles. */
    if (rctx->shader->any_quad_divergent_shuffle) {

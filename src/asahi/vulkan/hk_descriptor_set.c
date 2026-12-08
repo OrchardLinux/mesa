@@ -52,6 +52,16 @@ write_desc(struct hk_descriptor_set *set, uint32_t binding, uint32_t elem,
    memcpy(dst, desc_data, desc_size);
 }
 
+/* The A11 keeps its zero page elsewhere, see agx_abi.h */
+static bool
+hk_set_is_g10p(const struct hk_descriptor_set *set)
+{
+   struct hk_device *dev =
+      container_of(set->layout->vk.base.device, struct hk_device, vk);
+
+   return agx_is_g10p(&dev->dev);
+}
+
 static void
 write_sampled_image_view_desc(struct hk_descriptor_set *set,
                               const VkDescriptorImageInfo *const info,
@@ -62,7 +72,7 @@ write_sampled_image_view_desc(struct hk_descriptor_set *set,
 
    /* "Zero" initialize */
    for (unsigned i = 0; i < 3; ++i) {
-      agx_set_null_texture(&desc[i].tex);
+      agx_set_null_texture(&desc[i].tex, hk_set_is_g10p(set));
    }
 
    uint8_t plane_count = 1;
@@ -160,19 +170,20 @@ write_storage_image_view_desc(struct hk_descriptor_set *set,
       desc.tex = view->planes[plane].ro_storage;
       desc.pbe = view->planes[plane].storage;
    } else {
-      agx_set_null_texture(&desc.tex);
-      agx_set_null_pbe(&desc.pbe);
+      agx_set_null_texture(&desc.tex, hk_set_is_g10p(set));
+      agx_set_null_pbe(&desc.pbe, hk_set_is_g10p(set));
    }
 
    write_desc(set, binding, elem, &desc, sizeof(desc));
 }
 
 static struct hk_buffer_address
-get_buffer_address(const VkDescriptorBufferInfo *const info, bool read_only)
+get_buffer_address(const struct hk_descriptor_set *set,
+                   const VkDescriptorBufferInfo *const info, bool read_only)
 {
    VK_FROM_HANDLE(hk_buffer, buffer, info->buffer);
-   const struct hk_addr_range addr_range =
-      hk_buffer_addr_range(buffer, info->offset, info->range, read_only);
+   const struct hk_addr_range addr_range = hk_buffer_addr_range(
+      hk_set_is_g10p(set), buffer, info->offset, info->range, read_only);
    assert(addr_range.range <= UINT32_MAX);
 
    return (struct hk_buffer_address){
@@ -186,7 +197,8 @@ write_buffer_desc(struct hk_descriptor_set *set,
                   const VkDescriptorBufferInfo *const info, uint32_t binding,
                   uint32_t elem, bool read_only)
 {
-   const struct hk_buffer_address desc = get_buffer_address(info, read_only);
+   const struct hk_buffer_address desc =
+      get_buffer_address(set, info, read_only);
 
    write_desc(set, binding, elem, &desc, sizeof(desc));
 }
@@ -202,7 +214,7 @@ write_dynamic_buffer_desc(struct hk_descriptor_set *set,
    struct hk_buffer_address *desc =
       &set->dynamic_buffers[binding_layout->dynamic_buffer_index + elem];
 
-   *desc = get_buffer_address(info, read_only);
+   *desc = get_buffer_address(set, info, read_only);
 }
 
 static void
@@ -217,8 +229,8 @@ write_buffer_view_desc(struct hk_descriptor_set *set,
       desc.tex = view->tex;
       desc.pbe = view->pbe;
    } else {
-      agx_set_null_texture(&desc.tex);
-      agx_set_null_pbe(&desc.pbe);
+      agx_set_null_texture(&desc.tex, hk_set_is_g10p(set));
+      agx_set_null_pbe(&desc.pbe, hk_set_is_g10p(set));
    }
 
    write_desc(set, binding, elem, &desc, sizeof(desc));

@@ -575,8 +575,14 @@ agx_g11_array(enum agx_dim dim)
 
 static void
 agx_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
-               agx_instr *I, enum u_tristate needs_g13x_coherency)
+               agx_instr *I, const struct agx_device_key *dev_key,
+               mesa_shader_stage stage)
 {
+   enum u_tristate needs_g13x_coherency = dev_key->needs_g13x_coherency;
+
+   if (dev_key->g10p && agx_pack_instr_g10p(emission, I, stage))
+      return;
+
    switch (I->op) {
    case AGX_OPCODE_LD_TILE:
    case AGX_OPCODE_ST_TILE: {
@@ -846,9 +852,11 @@ agx_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
       unsigned A =
          has_base ? agx_pack_memory_base(I, I->src[is_store ? 1 : 0], &At) : 0;
       unsigned O = agx_pack_memory_index(I, I->src[offset_src], &Ot);
-      unsigned u1 = is_uniform_store ? 0 : 1; // XXX
+      unsigned u1 = (is_uniform_store || (dev_key->g10p && is_device_store)) ? 0 : 1; // XXX
       unsigned u3 = 0;
-      unsigned u4 = is_uniform_store ? 0 : I->coherent ? 7 : 4;
+      unsigned u4 = is_uniform_store ? 0
+                    : (dev_key->g10p && is_device_store) ? 5
+                    : I->coherent ? 7 : 4;
       unsigned u5 = 0;
       bool L = true; /* TODO: when would you want short? */
 
@@ -859,7 +867,8 @@ agx_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
          agx_opcodes_info[I->op].encoding.exact |
          ((format & BITFIELD_MASK(3)) << 7) | ((R & BITFIELD_MASK(6)) << 10) |
          ((A & BITFIELD_MASK(4)) << 16) | ((O & BITFIELD_MASK(4)) << 20) |
-         (Ot ? (1 << 24) : 0) | (I->src[offset_src].abs ? (1 << 25) : 0) |
+         (Ot ? (1 << 24) : 0) |
+         ((!dev_key->g10p && I->src[offset_src].abs) ? (1 << 25) : 0) |
          (is_uniform_store ? (2 << 25) : 0) | (u1 << 26) | (At << 27) |
          (u3 << 28) | (I->scoreboard << 30) |
          (((uint64_t)((O >> 4) & BITFIELD_MASK(4))) << 32) |
@@ -1454,8 +1463,7 @@ agx_pack_binary(agx_context *ctx, struct util_dynarray *emission)
 
       agx_foreach_instr_in_block(block, ins) {
          block->last_offset = emission->size;
-         agx_pack_instr(emission, &fixups, ins,
-                        ctx->key->dev.needs_g13x_coherency);
+         agx_pack_instr(emission, &fixups, ins, &ctx->key->dev, ctx->stage);
       }
    }
 

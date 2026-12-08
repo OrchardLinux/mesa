@@ -25,6 +25,7 @@ libasahi_agx_files = files(
   'agx_lower_spill.c',
   'agx_lower_uniform_sources.c',
   'agx_pack.c',
+  'agx_pack_g10p.c',
   'agx_performance.c',
   'agx_print.c',
   'agx_pressure_schedule.c',

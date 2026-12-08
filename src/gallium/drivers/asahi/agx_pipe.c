@@ -1618,6 +1618,23 @@ agx_flush_render(struct agx_context *ctx, struct agx_batch *batch,
 
    assert(batch->initialized);
 
+   /* G10P requires an explicit PPP terminate block before VDM stream terminate */
+   if (agx_is_g10p(dev)) {
+      unsigned tw = batch->tilebuffer_layout.tile_size >= 32 * 16 ? 32 : 16;
+      unsigned th = batch->tilebuffer_layout.tile_size <= 32 * 16 ? 16 : 32;
+      unsigned tx = DIV_ROUND_UP(MAX2(batch->key.width, 1u), tw);
+      unsigned ty = DIV_ROUND_UP(MAX2(batch->key.height, 1u), th);
+      uint32_t term_words[3] = {
+         0x02000000u,
+         ((tx - 1) << 18) | (ty - 1),
+         0,
+      };
+      agx_g11_ppp_emit(&batch->vdm.current,
+                       agx_pool_alloc_aligned(&batch->pool,
+                                              sizeof(term_words), 64),
+                       term_words, ARRAY_SIZE(term_words));
+   }
+
    /* Finalize the encoder */
    uint8_t stop[5 + 64] = {0x00, 0x00, 0x00, 0xc0, 0x00};
    memcpy(batch->vdm.current, stop, sizeof(stop));

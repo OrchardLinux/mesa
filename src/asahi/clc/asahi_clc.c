@@ -24,7 +24,7 @@
 #include "util/macros.h"
 #include <sys/mman.h>
 
-const char *targets[] = {"g13g", "g13x"};
+const char *targets[] = {"g13g", "g13x", "g10p"};
 
 #define foreach_target(target)                                                 \
    for (const char **target = &targets[0];                                     \
@@ -239,11 +239,73 @@ load_kernel_input(nir_builder *b, unsigned num_components, unsigned bit_size,
    return nir_load_preamble(b, num_components, bit_size, .base = offset_B / 2);
 }
 
+static const void *
+map_spirv(const char *infile, off_t *spirv_len)
+{
+   int fd = open(infile, O_RDONLY);
+   if (fd < 0) {
+      fprintf(stderr, "Failed to open %s\n", infile);
+      return NULL;
+   }
+
+   *spirv_len = lseek(fd, 0, SEEK_END);
+   const void *spirv_map =
+      mmap(NULL, *spirv_len, PROT_READ, MAP_PRIVATE, fd, 0);
+   close(fd);
+   if (spirv_map == MAP_FAILED) {
+      fprintf(stderr, "Failed to mmap the file: errno=%d, %s\n", errno,
+              strerror(errno));
+      return NULL;
+   }
+
+   return spirv_map;
+}
+
+static nir_shader *
+build_variant(nir_function *libfunc, unsigned v, nir_shader *nir,
+              const struct nir_precomp_opts *opt)
+{
+   nir_shader *s = nir_precompiled_build_variant(
+      libfunc, MESA_SHADER_COMPUTE, v, &agx_nir_options, opt,
+      load_kernel_input);
+
+   nir_link_shader_functions(s, nir);
+   NIR_PASS(_, s, nir_inline_functions);
+   nir_remove_non_entrypoints(s);
+   NIR_PASS(_, s, nir_opt_deref);
+   NIR_PASS(_, s, nir_lower_vars_to_ssa);
+   NIR_PASS(_, s, nir_remove_dead_derefs);
+   NIR_PASS(_, s, nir_remove_dead_variables,
+            nir_var_function_temp | nir_var_shader_temp, NULL);
+   NIR_PASS(_, s, nir_lower_vars_to_explicit_types,
+            nir_var_shader_temp | nir_var_function_temp,
+            glsl_get_cl_type_size_align);
+
+   NIR_PASS(_, s, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
+            glsl_get_cl_type_size_align);
+
+   NIR_PASS(_, s, nir_lower_explicit_io, nir_var_mem_shared,
+            nir_address_format_62bit_generic);
+
+   agx_preprocess_nir(s);
+
+   NIR_PASS(_, s, nir_opt_deref);
+   NIR_PASS(_, s, nir_lower_vars_to_ssa);
+   NIR_PASS(_, s, nir_lower_explicit_io,
+            nir_var_shader_temp | nir_var_function_temp |
+               nir_var_mem_shared | nir_var_mem_global,
+            nir_address_format_62bit_generic);
+
+   return s;
+}
+
 int
 main(int argc, char **argv)
 {
-   if (argc != 4) {
-      fprintf(stderr, "Usage: %s [input spir-v] [output header] [output C]\n",
+   if (argc != 4 && argc != 5) {
+      fprintf(stderr,
+              "Usage: %s [input spir-v] [output header] [output C] "
+              "[input spir-v for g10p]\n",
               argv[0]);
       return 1;
    }
@@ -252,21 +314,16 @@ main(int argc, char **argv)
    const char *outh_file = argv[2];
    const char *outc_file = argv[3];
 
+   /* The A11 (G10P) programs come from libagx compiled with AGX_G10P_ABI */
+   const char *infile_g10p = argc == 5 ? argv[4] : NULL;
+
    void *mem_ctx = ralloc_context(NULL);
 
-   int fd = open(infile, O_RDONLY);
-   if (fd < 0) {
-      fprintf(stderr, "Failed to open %s\n", infile);
-      ralloc_free(mem_ctx);
-      return 1;
-   }
-
-   off_t spirv_len = lseek(fd, 0, SEEK_END);
-   const void *spirv_map = mmap(NULL, spirv_len, PROT_READ, MAP_PRIVATE, fd, 0);
-   close(fd);
-   if (spirv_map == MAP_FAILED) {
-      fprintf(stderr, "Failed to mmap the file: errno=%d, %s\n", errno,
-              strerror(errno));
+   off_t spirv_len, spirv_g10p_len = 0;
+   const void *spirv_map = map_spirv(infile, &spirv_len);
+   const void *spirv_g10p_map =
+      infile_g10p ? map_spirv(infile_g10p, &spirv_g10p_len) : NULL;
+   if (!spirv_map || (infile_g10p && !spirv_g10p_map)) {
       ralloc_free(mem_ctx);
       return 1;
    }
@@ -279,6 +336,8 @@ main(int argc, char **argv)
                             "libagx_shaders.h");
 
    nir_shader *nir = compile(mem_ctx, spirv_map, spirv_len);
+   nir_shader *nir_g10p =
+      spirv_g10p_map ? compile(mem_ctx, spirv_g10p_map, spirv_g10p_len) : nir;
 
    /* load_preamble works at 16-bit granularity */
    struct nir_precomp_opts opt = {.arg_align_B = 2};
@@ -292,36 +351,7 @@ main(int argc, char **argv)
       nir_precomp_print_layout_struct(fp_h, &opt, libfunc);
 
       for (unsigned v = 0; v < nr_vars; ++v) {
-         nir_shader *s = nir_precompiled_build_variant(
-            libfunc, MESA_SHADER_COMPUTE, v, &agx_nir_options, &opt,
-            load_kernel_input);
-
-         nir_link_shader_functions(s, nir);
-         NIR_PASS(_, s, nir_inline_functions);
-         nir_remove_non_entrypoints(s);
-         NIR_PASS(_, s, nir_opt_deref);
-         NIR_PASS(_, s, nir_lower_vars_to_ssa);
-         NIR_PASS(_, s, nir_remove_dead_derefs);
-         NIR_PASS(_, s, nir_remove_dead_variables,
-                  nir_var_function_temp | nir_var_shader_temp, NULL);
-         NIR_PASS(_, s, nir_lower_vars_to_explicit_types,
-                  nir_var_shader_temp | nir_var_function_temp,
-                  glsl_get_cl_type_size_align);
-
-         NIR_PASS(_, s, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
-                  glsl_get_cl_type_size_align);
-
-         NIR_PASS(_, s, nir_lower_explicit_io, nir_var_mem_shared,
-                  nir_address_format_62bit_generic);
-
-         agx_preprocess_nir(s);
-
-         NIR_PASS(_, s, nir_opt_deref);
-         NIR_PASS(_, s, nir_lower_vars_to_ssa);
-         NIR_PASS(_, s, nir_lower_explicit_io,
-                  nir_var_shader_temp | nir_var_function_temp |
-                     nir_var_mem_shared | nir_var_mem_global,
-                  nir_address_format_62bit_generic);
+         nir_shader *s = build_variant(libfunc, v, nir, &opt);
 
          bool has_atomic = false;
          nir_shader_intrinsics_pass(s, gather_atomic_info, nir_metadata_all,
@@ -339,6 +369,7 @@ main(int argc, char **argv)
             struct agx_shader_part compiled;
             bool is_helper = !strcmp(libfunc->name, "libagx_helper");
             struct agx_shader_key key = {
+               .dev.g10p = !strcmp(*target, "g10p"),
                .promote_constants = !is_helper,
 
                /* Most of the internal programs don't use textures at all, but
@@ -356,7 +387,16 @@ main(int argc, char **argv)
                   u_tristate_make(!strcmp(*target, "g13x"));
             }
 
-            nir_shader *clone = nir_shader_clone(NULL, s);
+            nir_shader *clone;
+            if (key.dev.g10p && nir_g10p != nir) {
+               nir_function *libfunc_g10p =
+                  nir_shader_get_function_for_name(nir_g10p, libfunc->name);
+               assert(libfunc_g10p && "same sources");
+               clone = build_variant(libfunc_g10p, v, nir_g10p, &opt);
+            } else {
+               clone = nir_shader_clone(NULL, s);
+            }
+
             agx_compile_shader_nir(clone, &key, &compiled);
             print_shader(fp_c, libfunc->name, *target, v, &compiled);
             free(compiled.binary);

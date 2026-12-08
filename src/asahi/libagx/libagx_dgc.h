@@ -218,6 +218,9 @@ enum agx_chip {
    AGX_CHIP_G13X,
    AGX_CHIP_G14G,
    AGX_CHIP_G14X,
+
+   /* Apple A11 on powervr, see agx_device_pvr.c */
+   AGX_CHIP_G10P,
 };
 
 static inline GLOBAL uint32_t *
@@ -245,8 +248,13 @@ agx_cdm_launch(GLOBAL uint32_t *out, enum agx_chip chip, struct agx_grid grid,
 
    agx_push_packed(out, launch, CDM_LAUNCH_WORD_0);
 
-   agx_push(out, CDM_LAUNCH_WORD_1, cfg) {
-      cfg.pipeline = usc;
+   if (chip == AGX_CHIP_G10P) {
+      /* G10P carries agx_g11_regs(nr_gprs) in bits 5:2 of CDM Launch Word 1 */
+      *(out++) = usc;
+   } else {
+      agx_push(out, CDM_LAUNCH_WORD_1, cfg) {
+         cfg.pipeline = usc;
+      }
    }
 
    if (chip == AGX_CHIP_G14X) {
@@ -589,6 +597,9 @@ agx_vdm_call(GLOBAL uint32_t *out, uint64_t target)
 struct agx_shader {
    struct agx_cdm_launch_word_0_packed launch;
    struct agx_workgroup workgroup;
+
+   /* G10P only: agx_g11_regs() for the CDM pipeline word, else 0 */
+   uint32_t g11_regs;
 
    struct {
       uint32_t size;

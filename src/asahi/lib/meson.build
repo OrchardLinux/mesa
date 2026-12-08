@@ -7,6 +7,7 @@ libasahi_lib_files = files(
   'agx_bo.c',
   'agx_border.c',
   'agx_device.c',
+  'agx_device_pvr.c',
   'agx_device_virtio.c',
   'agx_linker.c',
   'agx_bg_eot.c',
@@ -47,9 +48,10 @@ libasahi_decode_shared = shared_library(
 )
 
 libagx_shaders = custom_target(
-  input : libagx_spv,
+  input : [libagx_spv, libagx_g10p_spv],
   output : ['libagx_shaders.h', 'libagx_shaders.c'],
-  command : [prog_asahi_clc, libagx_spv, '@OUTPUT0@', '@OUTPUT1@'],
+  command : [prog_asahi_clc, libagx_spv, '@OUTPUT0@', '@OUTPUT1@',
+             libagx_g10p_spv],
 )
 
 idep_libagx_shaders_h = declare_dependency(

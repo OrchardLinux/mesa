@@ -392,6 +392,7 @@ translate_pipeline_stat_bit(enum pipe_statistics_query_index pipe)
 struct lower_uvs_args {
    mesa_shader_stage sw_stage;
    unsigned nr_vbos;
+   uint64_t scratch_page;
 };
 
 static bool
@@ -527,8 +528,7 @@ lower_uvs_index(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
          present = nir_iand(b, present, nir_ine_imm(b, api_gs, 0));
       }
 
-      addr = nir_bcsel(b, present, addr,
-                       nir_imm_int64(b, AGX_SCRATCH_PAGE_ADDRESS));
+      addr = nir_bcsel(b, present, addr, nir_imm_int64(b, args->scratch_page));
 
       nir_def_rewrite_uses(&intrin->def, addr);
       return true;
@@ -540,11 +540,13 @@ lower_uvs_index(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
 }
 
 bool
-hk_lower_uvs_index(nir_shader *s, mesa_shader_stage sw_stage, unsigned nr_vbos)
+hk_lower_uvs_index(nir_shader *s, mesa_shader_stage sw_stage, unsigned nr_vbos,
+                   uint64_t scratch_page)
 {
    struct lower_uvs_args args = {
       .sw_stage = sw_stage,
       .nr_vbos = nr_vbos,
+      .scratch_page = scratch_page,
    };
    return nir_shader_intrinsics_pass(s, lower_uvs_index,
                                      nir_metadata_control_flow, &args);
