@@ -324,7 +324,8 @@ pvr_g5p_msaa_limits(struct pvr_physical_device *pdevice, struct vk_properties *p
 /*
  * An image format's sample counts: 4 as well only for what a 4x pass
  * renders (our ICD's rule): a 2D optimal colour attachment of a format built
- * at 4x (pvr_g5p_msaa_format_ok()), or one of the depth/stencil formats the ZLS keeps on chip, not
+ * at 4x (pvr_g5p_msaa_format_ok()), a sampled 2D optimal 4-byte colour image of such a format
+ * (the 4x view), or one of the depth/stencil formats the ZLS keeps on chip, not
  * used as a storage image, nor as a sampled depth/stencil image. Upstream's Rogue answer is every count up to 8.
  */
 void
@@ -340,9 +341,18 @@ pvr_g5p_msaa_image_samples(struct pvr_physical_device *pdevice, const VkPhysical
    /* a 4-sample colour attachment may also be sampled (its view is the 2Wx2H twiddled texture of
     * its samples, pvr_arch_g5p_tex.c); sampled depth/stencil and storage images stay 1x */
    const VkImageUsageFlags colour_read = vk_format_is_color(info->format) ? VK_IMAGE_USAGE_SAMPLED_BIT : 0;
+   /* SAMPLED alone also takes 4x, as sampledImageColorSampleCounts (pvr_g5p_msaa_limits()) says:
+    * the 4x layout does not depend on the usage (pvr_g5p_image.c's layout hook), and a query for
+    * sampling only must not answer less than the attachment query of the same image. Zink asks
+    * that way (zink_is_format_supported(), PIPE_BIND_SAMPLER_VIEW) before it resolves a 4x
+    * renderbuffer into a different format with u_blitter's sampler2DMS shader (WebKit's WebGL
+    * RGBA8 -> BGRA8 drawing-buffer resolve). Only the 4-byte formats the 4x view builds
+    * (g5p_view_state()) qualify that way. */
+   const bool sampled_four = colour_read && (info->usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
+                             vk_format_get_blocksize(info->format) == 4;
    const bool four = tiling == VK_IMAGE_TILING_OPTIMAL &&
                      info->type == VK_IMAGE_TYPE_2D && !(info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
-                     (info->usage & attach) && !(info->usage & read & ~colour_read) && format_ok;
+                     ((info->usage & attach) || sampled_four) && !(info->usage & read & ~colour_read) && format_ok;
 
    props->sampleCounts &= four && !PVR_HAS_FEATURE(&pdevice->dev_info, apple_g3)
                              ? VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT
