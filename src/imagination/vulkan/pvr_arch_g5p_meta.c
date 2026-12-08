@@ -148,12 +148,14 @@ g5p_meta_blit_eligible(const struct pvr_cmd_buffer *cmd_buffer, const VkBlitImag
       return false;
    if (!g5p_meta_image(src, VK_IMAGE_USAGE_SAMPLED_BIT) || !g5p_meta_image(dst, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
       return false;
-   /* The A8 keeps every blit a CPU transfer: vk_meta's blit shader samples with an explicit LOD, a form the A8
-    * compiler refuses (the LOD operand is not decoded), so the
-    * command buffer failed (Zink's glGenerateMipmap lost the GL context). The A8 renders no sRGB target either. */
-   /* The A7 (apple_g3, which carries apple_g4p too) compiles it through pco, which takes the explicit LOD */
+   /* The A8 renders blits too: vk_meta's explicit level-0 sample becomes an implicit-level one of the one-level
+    * view (meta_tex_2d(), pvr_g5p_nir.c), as the A8 fragment program has no explicit-level form. On the CPU a
+    * 1600x1200 RGBA8 mip chain (Zink's glGenerateMipmap) took ~150 ms on the A8X. The A8 renders no sRGB target,
+    * so sRGB images keep the CPU transfer, as every A8 blit does with PVR_A8_CPU_BLIT set. The A7 (apple_g3, which
+    * carries apple_g4p too) is unchanged. */
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g4p) &&
-       !PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3))
+       !PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3) &&
+       (vk_format_is_srgb(src->vk.format) || vk_format_is_srgb(dst->vk.format) || getenv("PVR_A8_CPU_BLIT")))
       return false;
    for (uint32_t i = 0; i < info->regionCount; i++) {
       const VkImageBlit2 *r = &info->pRegions[i];
