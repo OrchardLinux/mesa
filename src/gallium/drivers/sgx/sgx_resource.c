@@ -1666,7 +1666,7 @@ sgx_generate_mipmap(struct pipe_context *pctx, struct pipe_resource *prsc,
    struct sgx_resource *res = sgx_resource(prsc);
    unsigned w = prsc->width0;
    float *buf;
-   uint8_t *map;
+   uint8_t *map, *line;
 
    if (prsc->target == PIPE_BUFFER || prsc->target == PIPE_TEXTURE_3D || !res->bo ||
        util_format_is_compressed(format) || util_format_is_depth_or_stencil(format) ||
@@ -1682,6 +1682,14 @@ sgx_generate_mipmap(struct pipe_context *pctx, struct pipe_resource *prsc,
    if (!sgx_bo_wait(res->bo, -1) || !(map = sgx_bo_map(res->bo)) ||
        !(buf = MALLOC(3 * 4 * MAX2(w, 1) * sizeof(float))))
       return false;
+   /* (the level above's two rows into cached memory first, each in one
+    * memcpy: the map is write-combined, and util_format's unpackers read it
+    * element by element, an uncached bus round trip each -- glmark2
+    * refract's 1280 x 2272 target, mipmapped every frame) */
+   if (!(line = MALLOC(2 * MAX2(res->stride[base_level], 1)))) {
+      FREE(buf);
+      return false;
+   }
    for (unsigned layer = first_layer; layer <= last_layer; layer++) {
       for (unsigned l = base_level + 1; l <= last_level; l++) {
          unsigned sw = u_minify(prsc->width0, l - 1), sh = u_minify(prsc->height0, l - 1);
@@ -1689,12 +1697,15 @@ sgx_generate_mipmap(struct pipe_context *pctx, struct pipe_resource *prsc,
          const uint8_t *src = map + res->offset[l - 1] + layer * res->layer_size[l - 1];
          uint8_t *dst = map + res->offset[l] + layer * res->layer_size[l];
          float *r0 = buf, *r1 = buf + 4 * w, *out = buf + 8 * w;
+         unsigned bytes = util_format_get_stride(format, sw);
 
          for (unsigned y = 0; y < dh; y++) {
             unsigned y0 = MIN2(2 * y, sh - 1), y1 = MIN2(2 * y + 1, sh - 1);
 
-            util_format_unpack_rgba(format, r0, src + y0 * res->stride[l - 1], sw);
-            util_format_unpack_rgba(format, r1, src + y1 * res->stride[l - 1], sw);
+            memcpy(line, src + y0 * res->stride[l - 1], bytes);
+            memcpy(line + bytes, src + y1 * res->stride[l - 1], bytes);
+            util_format_unpack_rgba(format, r0, line, sw);
+            util_format_unpack_rgba(format, r1, line + bytes, sw);
             for (unsigned x = 0; x < dw; x++) {
                unsigned x0 = MIN2(2 * x, sw - 1), x1 = MIN2(2 * x + 1, sw - 1);
 
@@ -1706,6 +1717,7 @@ sgx_generate_mipmap(struct pipe_context *pctx, struct pipe_resource *prsc,
          }
       }
    }
+   FREE(line);
    FREE(buf);
    res->seq++;
    return true;
