@@ -1783,6 +1783,16 @@ unsigned g5p_usc_discard_test(uint8_t *out, enum g5p_cmp op, unsigned dst_half, 
    return finish(out, raw, n);
 }
 
+/* g3b-samplemask and independent mask0/1/2/5/15/dynamic compiler witnesses:
+ * the feedback operand is a half register; bit3 selects the constant bank.
+ * No program array is embedded. */
+unsigned g5p_usc_coverage_const(uint8_t *out, unsigned mask)
+{
+   CHECK(mask > 0 && mask <= 15, "coverage constant must be 1..15");
+   uint8_t raw[4] = {4, 0x69, 2 * mask, 0};
+   return finish(out, raw, sizeof(raw));
+}
+
 /* The 4x discard test is a packed ternary of g5p_usc_literal_ternary()'s layout: the 16-bit-result class,
  * A a long literal (literal_prefix()), B the tested value, C a short literal, then the opcode, the operation
  * control and a last parcel of routing and relation. Its values:

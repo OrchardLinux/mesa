@@ -440,11 +440,18 @@ static void pvr_physical_device_get_supported_features(
       .extendedDynamicState3TessellationDomainOrigin = false,
       .extendedDynamicState3DepthClampEnable = false,
       .extendedDynamicState3PolygonMode = false,
-      /* G9P: whether the fragment program writes its coverage is the pipeline's */
-      .extendedDynamicState3RasterizationSamples = !PVR_HAS_FEATURE(dev_info, apple_g9p),
-      .extendedDynamicState3SampleMask = !PVR_HAS_FEATURE(dev_info, apple_g9p),
-      .extendedDynamicState3AlphaToCoverageEnable = !PVR_HAS_FEATURE(dev_info, apple_g9p),
-      .extendedDynamicState3AlphaToOneEnable = true,
+      /* G9P: whether the fragment program writes its coverage is the pipeline's; the A9: these states
+       * select a compiled fragment program (g5p_check_state() refuses them dynamic) */
+      .extendedDynamicState3RasterizationSamples =
+         !PVR_HAS_FEATURE(dev_info, apple_g9p) &&
+         !(PVR_HAS_FEATURE(dev_info, apple_g5p) && !PVR_HAS_FEATURE(dev_info, apple_g4p)),
+      .extendedDynamicState3SampleMask =
+         !PVR_HAS_FEATURE(dev_info, apple_g9p) &&
+         !(PVR_HAS_FEATURE(dev_info, apple_g5p) && !PVR_HAS_FEATURE(dev_info, apple_g4p)),
+      .extendedDynamicState3AlphaToCoverageEnable =
+         !PVR_HAS_FEATURE(dev_info, apple_g9p) &&
+         !(PVR_HAS_FEATURE(dev_info, apple_g5p) && !PVR_HAS_FEATURE(dev_info, apple_g4p)),
+      .extendedDynamicState3AlphaToOneEnable = !(PVR_HAS_FEATURE(dev_info, apple_g5p) && !PVR_HAS_FEATURE(dev_info, apple_g4p)),
       .extendedDynamicState3LogicOpEnable = false,
       .extendedDynamicState3ColorBlendEnable = false,
       .extendedDynamicState3ColorBlendEquation = false,
