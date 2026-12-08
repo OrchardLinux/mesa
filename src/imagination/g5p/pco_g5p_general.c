@@ -7024,13 +7024,47 @@ static bool lower_iabs_instr(nir_builder *b, nir_alu_instr *a, void *data)
  * bank 1). sqrt(x) = rcp(rsqrt(x)) is two vertex recipes the stage already
  * emits in Apple's forms (v_rcp, v_rsq), and is exact where x * rsqrt(x) is
  * not: 0 -> rcp(inf) = 0, inf -> rcp(0) = inf, x < 0 -> NaN (NIR's own
- * lower_fsqrt rule). */
-static bool lower_vs_fsqrt_instr(nir_builder *b, nir_alu_instr *a, void *data)
+ * lower_fsqrt rule).
+ * The A8's fragment sqrt takes the same form: the A9's f_math_sqrt_0 recipe
+ * (rsqrt core, 0x80800000 fixup, multiply) returns about 0 for every positive
+ * input on the iPad Air 2 (J81, T7001), while rsqrt, rcp and x * rsqrt(x)
+ * read right there; GLSL's refract() and length() went with it. */
+static bool lower_fsqrt_instr(nir_builder *b, nir_alu_instr *a, void *data)
 {
    if (a->op != nir_op_fsqrt || a->def.bit_size != 32)
       return false;
    b->cursor = nir_before_instr(&a->instr);
    nir_def_replace(&a->def, nir_frcp(b, nir_frsq(b, nir_ssa_for_alu_src(b, a, 0))));
+   return true;
+}
+
+/* The A8's sin and cos. The A9's f_math_sin_0/f_math_cos_0 recipes and their
+ * vertex forms (range reduction, SIN/COS cores, product) return values that do
+ * not follow the input on the iPad Air 2 (J81, T7001), in both stages. No A8
+ * capture of Apple's forms exists yet, so build them from operations that read
+ * right there (multiply, floor, compare, select, FMA): the angle in turns
+ * reduced to [-1/2, 1/2) (cos: a quarter turn ahead), folded by
+ * sin(pi - y) = sin(y) into [-1/4, 1/4], then the odd Taylor polynomial to y^9
+ * on [-pi/2, pi/2] (|error| < 4e-6). */
+static bool lower_a8_sincos_instr(nir_builder *b, nir_alu_instr *a, void *data)
+{
+   if ((a->op != nir_op_fsin && a->op != nir_op_fcos) || a->def.bit_size != 32)
+      return false;
+   b->cursor = nir_before_instr(&a->instr);
+   nir_def *t = nir_fmul_imm(b, nir_ssa_for_alu_src(b, a, 0), 0.5 / M_PI);
+   if (a->op == nir_op_fcos)
+      t = nir_fadd_imm(b, t, 0.25);
+   t = nir_fsub(b, t, nir_ffloor(b, nir_fadd_imm(b, t, 0.5)));
+   nir_def *half = nir_bcsel(b, nir_flt(b, t, nir_imm_float(b, 0.0)), nir_imm_float(b, -0.5),
+                             nir_imm_float(b, 0.5));
+   t = nir_bcsel(b, nir_flt(b, nir_imm_float(b, 0.25), nir_fabs(b, t)), nir_fsub(b, half, t), t);
+   nir_def *y = nir_fmul_imm(b, t, 2.0 * M_PI);
+   nir_def *y2 = nir_fmul(b, y, y);
+   nir_def *p = nir_ffma(b, nir_imm_float(b, 1.0 / 362880.0), y2, nir_imm_float(b, -1.0 / 5040.0));
+   p = nir_ffma(b, p, y2, nir_imm_float(b, 1.0 / 120.0));
+   p = nir_ffma(b, p, y2, nir_imm_float(b, -1.0 / 6.0));
+   p = nir_ffma(b, p, y2, nir_imm_float(b, 1.0));
+   nir_def_replace(&a->def, nir_fmul(b, p, y));
    return true;
 }
 
@@ -7597,8 +7631,10 @@ static bool lower(nir_shader *nir, bool preserve_cf)
       NIR_PASS(progress, nir, nir_opt_dead_cf);
    } while (progress);
    /* after the last nir_opt_algebraic, which folds rcp(rsqrt(a)) back into sqrt(a) */
-   if (nir->info.stage == MESA_SHADER_VERTEX)
-      NIR_PASS(_, nir, nir_shader_alu_pass, lower_vs_fsqrt_instr, nir_metadata_control_flow, NULL);
+   if (nir->info.stage == MESA_SHADER_VERTEX || g5p_usc_g4p)
+      NIR_PASS(_, nir, nir_shader_alu_pass, lower_fsqrt_instr, nir_metadata_control_flow, NULL);
+   if (g5p_usc_g4p)
+      NIR_PASS(_, nir, nir_shader_alu_pass, lower_a8_sincos_instr, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_opt_shrink_vectors, true);
    NIR_PASS(_, nir, nir_opt_dce);
    if (nir->info.stage == MESA_SHADER_VERTEX)
