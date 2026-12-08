@@ -252,6 +252,20 @@ struct sgx_context {
    /* the rest of a draw split for the GPU's vertex side that a piece of it
     * could not take: the draw module's (gpu_vs_pieces) */
    bool cpu_vs_only;
+   /* (lane C) what a draw works out from state bound for many draws, kept
+    * until a hook that binds or sets that state says otherwise
+    * (sgx_state_dirty()): the pixel program's variant for the shader (and
+    * whether it draws opaque), the framebuffer's target, the rasterizer's
+    * ISP offset word -- glmark2 ideas asked them 350 times a frame
+    * (fs_for_draw's key and search, fb_target, isp_offset, opaque_draw:
+    * ~9 % of its CPU, round 34).  SGX_STATE_CACHE=0: worked out each draw */
+   bool fs_cache_ok, opaque_ok, fb_cache_ok, rast_offset_ok;
+   struct sgx_shader *fs_cache_sh;
+   struct sgx_fs *fs_cache;
+   const struct sgx_fs *opaque_for;
+   bool opaque;
+   uint32_t rast_offset;
+   struct sgx_frame_target fb_cache_t;
    /* the GPU vertex side's draw in hand is lines of this width (submit()'s
     * state), 0 triangles */
    uint8_t gpu_vs_line;
@@ -273,6 +287,13 @@ struct sgx_context {
    unsigned stat_clamp_free, stat_clamp_kept;
    int64_t stat_clamp_ns;
 };
+
+/* Bound state changed; draws must recompute derived state. */
+static inline void
+sgx_state_dirty(struct sgx_context *ctx)
+{
+   ctx->fs_cache_ok = ctx->opaque_ok = ctx->fb_cache_ok = ctx->rast_offset_ok = false;
+}
 
 static inline struct sgx_context *
 sgx_context(struct pipe_context *p)

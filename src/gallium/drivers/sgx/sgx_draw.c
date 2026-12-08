@@ -454,6 +454,18 @@ render_triangle(struct sgx_render *sr, unsigned i0, unsigned i1, unsigned i2)
 
 static uint32_t isp_offset(const struct pipe_rasterizer_state *r);
 
+/* (lane C) the bound rasterizer's ISP offset word, kept while it stays
+ * bound (sgx_state_dirty()) */
+static uint32_t
+rast_offset(struct sgx_context *ctx)
+{
+   if (!ctx->rast_offset_ok) {
+      ctx->rast_offset = isp_offset(ctx->rast);
+      ctx->rast_offset_ok = debug_get_bool_option("SGX_STATE_CACHE", true);
+   }
+   return ctx->rast_offset;
+}
+
 /* (M37) flat colours from a triangle's first vertex (ARB_provoking_vertex):
  * the TSP takes its last one's whatever state word 18 says (gldesk), so
  * each triangle is turned round to end with it -- the winding the same */
@@ -682,9 +694,44 @@ static bool texclamp_does_nothing(struct sgx_context *ctx, const struct pipe_dra
 /* The fragment shader as this draw runs it: compiled with the bound blend
  * state folded in (a variant made at the first draw that needs it), or
  * NULL for M13a's way. */
+static bool
+state_cache_on(void)
+{
+   static int on = -1;
+
+   if (on < 0)
+      on = debug_get_bool_option("SGX_STATE_CACHE", true);
+   return on;
+}
+
+static struct sgx_fs *fs_for_draw_key(struct sgx_context *ctx, const struct pipe_draw_info *info,
+                                      const struct pipe_draw_start_count_bias *draws,
+                                      unsigned num_draws);
+
+/* (lane C) the variant for the bound shader and state, kept while they
+ * stay bound (sgx_state_dirty()); a shader whose texture-clamp check
+ * reads the draw's vertices asks each draw */
 static struct sgx_fs *
 fs_for_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
             const struct pipe_draw_start_count_bias *draws, unsigned num_draws)
+{
+   struct sgx_shader *sh = ctx->fs;
+   struct sgx_fs *fs;
+
+   if (sh && ctx->fs_cache_ok && ctx->fs_cache_sh == sh && !sh->has_texclamp)
+      return ctx->fs_cache;
+   fs = fs_for_draw_key(ctx, info, draws, num_draws);
+   /* (a search may have compiled a variant and buried another) */
+   ctx->opaque_ok = false;
+   ctx->fs_cache_ok = sh && sh->compiled && !sh->has_texclamp && state_cache_on();
+   ctx->fs_cache_sh = sh;
+   ctx->fs_cache = fs;
+   return fs;
+}
+
+static struct sgx_fs *
+fs_for_draw_key(struct sgx_context *ctx, const struct pipe_draw_info *info,
+                const struct pipe_draw_start_count_bias *draws, unsigned num_draws)
 {
    struct sgx_shader *sh = ctx->fs;
    const struct pipe_rt_blend_state *rt = ctx->blend ? &ctx->blend->rt[0] : NULL;
@@ -1558,9 +1605,17 @@ fb_target(struct sgx_context *ctx, struct sgx_frame_target *t)
    struct pipe_surface *surf = &ctx->fb.cbufs[0];
    struct pipe_resource *zs = ctx->fb.zsbuf.texture;
 
+   /* (lane C) a colour buffer's target, kept while the framebuffer
+    * stays (sgx_state_dirty()) */
+   if (ctx->fb_cache_ok) {
+      *t = ctx->fb_cache_t;
+      return true;
+   }
    if (ctx->fb.nr_cbufs >= 1 && surf->texture) {
       *t = (struct sgx_frame_target){ sgx_resource(surf->texture), surf->level,
                                       surf->first_layer, ctx->fb.width, ctx->fb.height };
+      ctx->fb_cache_t = *t;
+      ctx->fb_cache_ok = debug_get_bool_option("SGX_STATE_CACHE", true);
       return true;
    }
    /* depth and stencil alone (a shadow map, M35): the render still ends
@@ -2032,8 +2087,23 @@ ubo_words(struct sgx_context *ctx, unsigned stage, uint16_t mask, const uint8_t 
  * written, no logic op, no discard (M19's keeps the tile's colour), no
  * framebuffer fetch.  The ISP then removes what is hidden and shades each
  * pixel once, where a translucent draw is shaded wherever it covers. */
+static bool opaque_draw_work(const struct sgx_context *ctx, const struct sgx_fs *fs);
+
+/* (lane C) kept for the variant it was worked out for (sgx_state_dirty(),
+ * and fs_for_draw()'s searches, forget it) */
 static bool
-opaque_draw(const struct sgx_context *ctx, const struct sgx_fs *fs)
+opaque_draw(struct sgx_context *ctx, const struct sgx_fs *fs)
+{
+   if (ctx->opaque_ok && ctx->opaque_for == fs)
+      return ctx->opaque;
+   ctx->opaque = opaque_draw_work(ctx, fs);
+   ctx->opaque_for = fs;
+   ctx->opaque_ok = state_cache_on();
+   return ctx->opaque;
+}
+
+static bool
+opaque_draw_work(const struct sgx_context *ctx, const struct sgx_fs *fs)
 {
    const struct sgx_shader *sh = ctx->fs;
 
@@ -2126,8 +2196,8 @@ submit(struct sgx_context *ctx)
    }
    /* polygon offset (M37): the ISP's on the GPU's vertex path (the draw
     * module offsets its vertices itself) */
-   if (vs && isp_offset(ctx->rast) != ~0u)
-      st.offset = isp_offset(ctx->rast);
+   if (vs && rast_offset(ctx) != ~0u)
+      st.offset = rast_offset(ctx);
    /* lines: the VDM's, their width; no faces to cull, no polygon
     * offset (GL's is for polygons) */
    if (vs && ctx->gpu_vs_line) {
@@ -2646,7 +2716,7 @@ gpu_vs_can_draw(struct sgx_context *ctx, const struct pipe_draw_info *info)
        r->fill_front != PIPE_POLYGON_MODE_FILL || r->fill_back != PIPE_POLYGON_MODE_FILL ||
        r->clip_plane_enable ||
        /* polygon offset the ISP has not: the draw module's */
-       isp_offset(r) == ~0u)
+       rast_offset(ctx) == ~0u)
       return false;
    return true;
 }
