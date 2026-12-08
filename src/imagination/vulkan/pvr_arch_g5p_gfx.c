@@ -568,6 +568,12 @@ g5p_check_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo *c
       const char *why = pvr_arch_g5p_blend_fs_key(s, colors, key);
       if (why)
          return G5P_REFUSE(device, "colour blend state: %s", why);
+      /* logic ops: one single-sample UNORM8 RGBA/BGRA target, the qualified shape (pco_g5p_general.c
+       * lower_logic_store(); pc-vk's logic set, 16 ops and a masked XOR, exact on the A9) */
+      if (key->logic_op_enable &&
+          (colors != 1 || (cf != VK_FORMAT_R8G8B8A8_UNORM && cf != VK_FORMAT_B8G8R8A8_UNORM) ||
+           (s->ms && s->ms->rasterization_samples != 1)))
+         return G5P_REFUSE(device, "a logic op on other than one single-sample RGBA8/BGRA8 UNORM target");
    } else {
       /* Vertex-only pipeline (depth/stencil-only shadow pass or rasterizer
        * discard): blend state is ignored and no colour is written. */
