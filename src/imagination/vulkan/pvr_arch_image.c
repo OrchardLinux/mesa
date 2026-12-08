@@ -15,6 +15,7 @@
 
 #include "pvr_buffer.h"
 #include "pvr_csb.h"
+#include "pvr_g5p_tex.h"
 #include "pvr_device.h"
 #include "pvr_entrypoints.h"
 #include "pvr_macros.h"
@@ -49,6 +50,29 @@ static void pvr_adjust_non_compressed_view(const struct pvr_image *image,
    info->extent.depth = u_minify(info->extent.depth, base_level);
    info->extent = vk_image_extent_to_elements(&image->vk, info->extent);
    info->offset += plane->mip_levels[base_level].offset;
+   info->base_level = 0;
+}
+
+/* The A8 (and the A7, which carries apple_g4p): a one-level view's state has no mipmaps_present (Apple's one-level
+ * state, pvr_arch_tex_state.c), and without it the TPU reads the surface at texaddr as the image's only level:
+ * baselevel is not applied. So a one-level view of level n > 0 read level 0 (on the A8X every level of Zink's
+ * glGenerateMipmap, rendered through vk_meta, was filtered from level 0). Give such a view level n alone: its
+ * address and size, base level 0, as pvr_adjust_non_compressed_view() does, where the level is the surface a
+ * one-level image of its size would be (pvr_g5p_image_level_own_surface()); other views keep their state. */
+static void pvr_g4p_one_level_view(const struct pvr_device *device, const struct pvr_image *image,
+                                   const struct pvr_image_plane *plane, struct pvr_texture_state_info *info)
+{
+   const uint32_t l = info->base_level;
+
+   if (!PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p) || !l || info->mip_levels != 1 ||
+       image->memlayout != PVR_MEMLAYOUT_TWIDDLED || image->vk.image_type != VK_IMAGE_TYPE_2D ||
+       vk_format_is_compressed(image->vk.format) || vk_format_is_compressed(info->format))
+      return;
+   if (!pvr_g5p_image_level_own_surface(image, l))
+      return;
+   info->extent.width = u_minify(image->vk.extent.width, l);
+   info->extent.height = u_minify(image->vk.extent.height, l);
+   info->offset += plane->mip_levels[l].offset;
    info->base_level = 0;
 }
 
@@ -158,6 +182,7 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    }
 
    pvr_adjust_non_compressed_view(image, plane, &info);
+   pvr_g4p_one_level_view(device, image, plane, &info);
 
    if (ycbcr_iview) {
       const VkSamplerYcbcrConversionInfo *pConversion =

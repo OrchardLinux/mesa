@@ -31,6 +31,7 @@
 #include "pvr_image.h"
 #include "pvr_physical_device.h"
 #include "pvr_g5p_meta.h"
+#include "pvr_g5p_tex.h"
 
 
 
@@ -148,12 +149,14 @@ g5p_meta_blit_eligible(const struct pvr_cmd_buffer *cmd_buffer, const VkBlitImag
       return false;
    if (!g5p_meta_image(src, VK_IMAGE_USAGE_SAMPLED_BIT) || !g5p_meta_image(dst, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
       return false;
-   /* The A8 keeps every blit a CPU transfer: vk_meta's blit shader samples with an explicit LOD, a form the A8
-    * compiler refuses (the LOD operand is not decoded), so the
-    * command buffer failed (Zink's glGenerateMipmap lost the GL context). The A8 renders no sRGB target either. */
-   /* The A7 (apple_g3, which carries apple_g4p too) compiles it through pco, which takes the explicit LOD */
-   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g4p) &&
-       !PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3))
+   /* The A8 renders blits too: vk_meta's explicit level-0 sample becomes an implicit-level one of the one-level
+    * view (meta_tex_2d(), pvr_g5p_nir.c), as the A8 fragment program has no explicit-level form. On the CPU a
+    * 1600x1200 RGBA8 mip chain (Zink's glGenerateMipmap) took ~150 ms on the A8X. The A8 renders no sRGB target,
+    * so sRGB images keep the CPU transfer, as every A8 blit does with PVR_A8_CPU_BLIT=1. The A7 (apple_g3, which
+    * carries apple_g4p too) is unchanged. */
+   const bool g4p = PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g4p);
+   if (g4p && !PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3) &&
+       (vk_format_is_srgb(src->vk.format) || vk_format_is_srgb(dst->vk.format) || pvr_g5p_a8_cpu_blit))
       return false;
    for (uint32_t i = 0; i < info->regionCount; i++) {
       const VkImageBlit2 *r = &info->pRegions[i];
@@ -164,6 +167,11 @@ g5p_meta_blit_eligible(const struct pvr_cmd_buffer *cmd_buffer, const VkBlitImag
           vk_image_subresource_layer_count(&dst->vk, &r->dstSubresource) != 1 ||
           r->srcOffsets[0].z != 0 || r->srcOffsets[1].z != 1 || r->dstOffsets[0].z != 0 ||
           r->dstOffsets[1].z != 1 || !g5p_meta_dst_level(dst, &r->dstSubresource))
+         return false;
+      /* On the A8 and A7 a one-level view of source level n > 0 reads that level only where it is the surface a
+       * one-level image of its size would be (pvr_g4p_one_level_view(), pvr_arch_image.c); elsewhere it would read
+       * level 0, so such a level keeps the exact CPU transfer (a 1025-wide chain's level 1, say). */
+      if (g4p && r->srcSubresource.mipLevel && !pvr_g5p_image_level_own_surface(src, r->srcSubresource.mipLevel))
          return false;
    }
    return true;

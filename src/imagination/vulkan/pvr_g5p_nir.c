@@ -1036,16 +1036,28 @@ lower_layer_0(nir_builder *b, nir_intrinsic_instr *in, void *data)
 
 /* vk_meta's blit samples a 2D-array view of one layer: sample it as 2D
  * (pvr_arch_g5p_tex.c gives that view 2D state; linear images have no array
- * state). The array index is always 0, since the view has one layer. */
+ * state). The array index is always 0, since the view has one layer.
+ * On the A8 its explicit level 0 becomes an implicit-level sample: the A8
+ * fragment program has no explicit-level sample form (emit_tex_ext() refuses
+ * it), and the view holds one level (vk_meta_blit_image2(): levelCount 1), so
+ * any level the sample computes clamps to that one, as level 0 does. */
 static bool
 meta_tex_2d(nir_builder *b, nir_instr *instr, void *data)
 {
    if (instr->type != nir_instr_type_tex)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
+   bool progress = false;
+   const int l = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   if (g5p_usc_g4p && b->shader->info.stage == MESA_SHADER_FRAGMENT && tex->op == nir_texop_txl && l >= 0 &&
+       nir_src_is_const(tex->src[l].src) && nir_src_as_float(tex->src[l].src) == 0.0f) {
+      nir_tex_instr_remove_src(tex, l);
+      tex->op = nir_texop_tex;
+      progress = true;
+   }
    const int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    if (!tex->is_array || tex->sampler_dim != GLSL_SAMPLER_DIM_2D || c < 0)
-      return false;
+      return progress;
    b->cursor = nir_before_instr(instr);
    nir_src_rewrite(&tex->src[c].src, nir_trim_vector(b, tex->src[c].src.ssa, 2));
    tex->is_array = false;
