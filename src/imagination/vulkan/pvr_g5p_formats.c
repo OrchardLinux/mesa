@@ -131,6 +131,13 @@ pvr_g5p_color_format_features(VkFormat format, VkImageTiling tiling, VkFormatFea
       case VK_FORMAT_R8G8B8A8_UINT:
       case VK_FORMAT_R32_SFLOAT:
          break;
+      case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+         /* RG11B10F renders, loads and stores exactly (pvr_arch_g5p.c), which OpenGL's EXT_packed_float, and so
+          * GL 3.0 and GLES 3.0, need. Not blended: the blend program saturates the source and reads the tile
+          * through tile_component, both UNORM's range (g5p_blend.c), and an additive blend kept 1 for a
+          * destination of 1.5 and 3. GLES 3.0 does not blend float targets without EXT_float_blend. */
+         r &= ~VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT;
+         break;
       default:
          r &= ~(VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
                 VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT |

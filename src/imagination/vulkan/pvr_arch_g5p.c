@@ -1336,6 +1336,12 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
          case VK_FORMAT_R16G16B16A16_SFLOAT:
             g->a8_eot_format = ROGUE_PBESTATE_PACKMODE_F16F16F16F16 << 16 | 0; /* Apple: 0x000a0000 */
             break;
+         case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+            /* RG11B10F: the same four-f16 program as RGBA16F, the PBE packing them (as on the A9, whose PBE packs
+             * RG11B10F from that program: pvr_g5p_format_table.h) with float conversion and Rogue's mode for this
+             * format (pvr_arch_formats.c). F11F11F10 is the other field order: red and green came back halved. */
+            g->a8_eot_format = ROGUE_PBESTATE_PACKMODE_F10F11F11 << 16 | 0;
+            break;
          case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
             g->a8_eot_format = ROGUE_PBESTATE_PACKMODE_A2R10B10G10 << 16 | 2; /* Apple: 0x000e0002 */
             break;
@@ -1354,7 +1360,7 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
             g->a8_eot_format = ROGUE_PBESTATE_PACKMODE_F32 << 16 | 0; /* Apple: 0x00360000 */
             break;
          default:
-            return G5P_REFUSE(cmd_buffer, "A8 colour target format %s (captured: BGRA8/RGBA8 UNORM, RGBA16F, RGB10A2)",
+            return G5P_REFUSE(cmd_buffer, "A8 colour target format %s (captured: BGRA8/RGBA8 UNORM, RGBA16F, RGB10A2; RG11B10F)",
                               vk_Format_to_str(f));
          }
          g5p_pbe_a8_reg_words(g->a8_pbe, iview->vk.extent.width, iview->vk.extent.height,
@@ -1689,9 +1695,14 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
       const bool rgba8 = f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB ||
                          f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_R8G8B8A8_SRGB ||
                          f == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
-      if (nt != 1 || raw || compact || g->samples != 1 || (g->a8_narrow_halves && !r8) || (!rgba8 && !r8))
+      /* the 16-bit float targets: BGRA8's program as it is. Its narrow sample returns four f16 and its emitpix writes
+       * them as the two words every four-channel target's tile holds (the fragment programs' output); RGBA16F and
+       * RG11B10F values are f16 or fit one exactly (an 11/10-bit float has f16's exponent), so the load is
+       * lossless. */
+      const bool f16 = f == VK_FORMAT_R16G16B16A16_SFLOAT || f == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+      if (nt != 1 || raw || compact || g->samples != 1 || (g->a8_narrow_halves && !r8) || (!rgba8 && !r8 && !f16))
          return G5P_REFUSE(cmd_buffer, "A8 LOAD of %s (%u targets, %u samples%s): one single-sample "
-                           "BGRA8/RGBA8 target or one twiddled R8 target is captured%s", vk_Format_to_str(f), nt,
+                           "BGRA8/RGBA8, RGBA16F or RG11B10F target or one twiddled R8 target%s", vk_Format_to_str(f), nt,
                            g->samples, a8_load_twiddled ? "" : ", linear",
                            f == VK_FORMAT_R8_UNORM && !g5p_usc_g4p_r8_load ? " (PVR_A8_R8_LOAD=0)" : "");
       if (r8) {

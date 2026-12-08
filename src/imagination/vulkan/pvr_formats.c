@@ -888,6 +888,9 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p) && vk_format_is_color(info->format) &&
           g9p_format_output(info->format) == G9P_OUTPUT_RAW4)
          pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+      /* the A8 renders one sample a pixel (pvr_physical_device.c: its limits offer one) */
+      if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g4p) && !PVR_HAS_FEATURE(&pdevice->dev_info, apple_g3))
+         pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
    }
 
    if (!(tiling_features2 & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT ||
