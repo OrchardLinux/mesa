@@ -59,6 +59,15 @@
 #include "vk_pipeline_layout.h"
 #include "vk_ycbcr_conversion.h"
 
+/*
+ * The sampler word of a texture read without a sampler (WGSL textureLoad, GLSL texelFetch
+ * of a separate image: lower_txf() samples at the level): g9p_pack_sampler() of nearest
+ * filtering, nearest mips, levels 0-14, clamp to edge. A sampled image's descriptor has no
+ * sampler after it, and the word read there was the next descriptor's: the level clamp of
+ * textureLoad(t, c, level) came from that (particles read level 0 at every level).
+ */
+#define G9P_FETCH_SAMPLER_WORD (0x00c0078000000000ull | 896ull << 10 | 1ull << 27)
+
 static_assert(ARRAY_SIZE(((struct pvr_g9p_graphics_state *)0)->buffers) == G9P_MAX_BUFFERS &&
                  ARRAY_SIZE(((struct pvr_g9p_graphics_state *)0)->fs_buffers) == G9P_MAX_BUFFERS,
               "pvr_pipeline.h sizes the shaders' buffer slots by G9P_MAX_BUFFERS");
@@ -575,6 +584,12 @@ PVR_PER_ARCH(g9p_gfx_device_init)(struct pvr_device *device)
                               64, &p->ctx_state);
    if (result == VK_SUCCESS)
       result = pvr_gpu_upload(device, device->heaps.general_heap, zeros, 64, 64, &p->zeros);
+   if (result == VK_SUCCESS) {
+      const uint64_t fetch = G9P_FETCH_SAMPLER_WORD;
+
+      result = pvr_gpu_upload(device, device->heaps.general_heap, &fetch, sizeof(fetch), 64,
+                              &p->fetch_sampler);
+   }
 
 out:
    free(c);
@@ -587,6 +602,7 @@ PVR_PER_ARCH(g9p_gfx_device_finish)(struct pvr_device *device)
    struct pvr_g9p_gfx_programs *p = &device->g9p.gfx;
 
    pvr_bo_suballoc_free(p->zeros);
+   pvr_bo_suballoc_free(p->fetch_sampler);
    pvr_bo_suballoc_free(p->ctx_state);
    if (p->stream_out.pvr_bo)
       pvr_bo_suballoc_free(p->stream_out.pvr_bo);
@@ -2066,6 +2082,18 @@ tex_sampler_at(const struct pvr_descriptor_state *desc, unsigned set_idx, unsign
    return set;
 }
 
+static bool
+tex_fetch_only(const struct pvr_descriptor_state *desc, unsigned set_idx, unsigned binding,
+               int sampler_binding)
+{
+   const struct pvr_descriptor_set *set = desc->sets[set_idx];
+
+   return sampler_binding < 0 && set &&
+          set->layout->bindings[binding].type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+}
+
+#define TEX_FETCH_ONLY(desc, tex) tex_fetch_only(desc, (tex).set, (tex).binding, (tex).sampler_binding)
+
 /*
  * A texture slot's words for a common store: the image's state and its sampler word, from the
  * bound descriptor sets (as the vertex shader's block takes them); zero when unbound. Compute
@@ -2091,6 +2119,12 @@ PVR_PER_ARCH(g9p_texture_words)(const struct pvr_descriptor_state *desc, unsigne
    /* texel fetches: the caller supplies the sampler (no sampler descriptor to read) */
    if (sampler_binding == G9P_FETCH_SAMPLER)
       return;
+   if (tex_fetch_only(desc, set_idx, binding, sampler_binding)) {
+      const uint64_t fetch = G9P_FETCH_SAMPLER_WORD;
+
+      memcpy(sampler, &fetch, 8);
+      return;
+   }
    ss = tex_sampler_at(desc, set_idx, binding, index, sampler_set, sampler_binding, sampler_index,
                        &so);
    if (ss && ss->mapping)
@@ -2149,14 +2183,17 @@ draw_state(const struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphic
       return state;
    for (unsigned t = 0; t < state->num_textures; t++) {
       unsigned so = 0;
-      const struct pvr_descriptor_set *ss = TEX_SAMPLER_AT(desc, state->textures[t], &so);
+      const struct pvr_descriptor_set *ss =
+         TEX_FETCH_ONLY(desc, state->textures[t]) ? NULL : TEX_SAMPLER_AT(desc, state->textures[t], &so);
 
       seamful |= tex_wants_seamful(desc, state->textures[t].set, state->textures[t].binding,
                                    state->textures[t].index, ss, so, NULL);
    }
    for (unsigned t = 0; t < state->vs_num_textures; t++) {
       unsigned so = 0;
-      const struct pvr_descriptor_set *ss = TEX_SAMPLER_AT(desc, state->vs_textures[t], &so);
+      const struct pvr_descriptor_set *ss =
+         TEX_FETCH_ONLY(desc, state->vs_textures[t]) ? NULL
+                                                     : TEX_SAMPLER_AT(desc, state->vs_textures[t], &so);
 
       seamful |= tex_wants_seamful(desc, state->vs_textures[t].set, state->vs_textures[t].binding,
                                    state->vs_textures[t].index, ss, so, &mag);
@@ -2269,9 +2306,14 @@ upload_textures(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics
             const struct pvr_descriptor_set *ss = TEX_SAMPLER_AT(desc, state->textures[t], &so);
 
             memcpy(&table[g9p_tex_state(0, t)], d, 4 * 4);
-            if (ss && ss->mapping)
+            if (TEX_FETCH_ONLY(desc, state->textures[t])) {
+               const uint64_t fetch = G9P_FETCH_SAMPLER_WORD;
+
+               memcpy(&table[g9p_tex_sampler(0, state->num_textures, t)], &fetch, 2 * 4);
+            } else if (ss && ss->mapping) {
                memcpy(&table[g9p_tex_sampler(0, state->num_textures, t)],
                       (const uint8_t *)ss->mapping + so, 2 * 4);
+            }
             /* a seamful draw's cube state: a 2D array of six layers (seamful_tex_state()) */
             if (state_addr != addr) {
                table[g9p_tex_state(0, t)] = (table[g9p_tex_state(0, t)] & ~7u) | 3;
@@ -2284,8 +2326,11 @@ upload_textures(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics
       const struct pvr_descriptor_set *sampler_set =
          TEX_SAMPLER_AT(desc, state->textures[t], &sampler_offset);
       /* no set bound: the zeros, as the image's state comes from address 0 then */
-      const uint64_t sampler_addr = sampler_set ? sampler_set->dev_addr.addr + sampler_offset
-                                                : p->zeros->dev_addr.addr;
+      uint64_t sampler_addr = sampler_set ? sampler_set->dev_addr.addr + sampler_offset
+                                          : p->zeros->dev_addr.addr;
+
+      if (TEX_FETCH_ONLY(desc, state->textures[t]))
+         sampler_addr = p->fetch_sampler->dev_addr.addr;
 
       for (unsigned k = 0; k < 3; k++) {
          src[n] = k == 0 ? state_addr : k == 1 ? p->zeros->dev_addr.addr : sampler_addr;
@@ -2832,9 +2877,14 @@ upload_vs_uniforms(struct pvr_cmd_buffer *cmd_buffer,
             unsigned so = 0;
             const struct pvr_descriptor_set *ss = TEX_SAMPLER_AT(desc, state->vs_textures[t], &so);
 
-            if (ss && ss->mapping)
+            if (TEX_FETCH_ONLY(desc, state->vs_textures[t])) {
+               const uint64_t fetch = G9P_FETCH_SAMPLER_WORD;
+
+               memcpy(&block[g9p_tex_sampler(G9P_VS_TEX_BASE, state->vs_num_textures, t)], &fetch, 8);
+            } else if (ss && ss->mapping) {
                memcpy(&block[g9p_tex_sampler(G9P_VS_TEX_BASE, state->vs_num_textures, t)],
                       (const uint8_t *)ss->mapping + so, 8);
+            }
          }
       }
       result = pvr_arch_cmd_buffer_upload_general(cmd_buffer, block,
