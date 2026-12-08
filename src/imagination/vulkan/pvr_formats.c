@@ -243,9 +243,12 @@ pvr_get_format(struct pvr_physical_device *pdevice, VkFormat vk_format)
    /* G5P: ASTC LDR and the 16-bit packed forms Rogue lacks (A1R5G5B5,
     * B5G6R5, R4G4B4A4, ...) exist only in the A9's own table (Rogue's table,
     * which G9P shares, has none); the G5P hooks take their features and
-    * texture state from that row (pvr_g5p_format_table.h) */
+    * texture state from that row (pvr_g5p_format_table.h). No ASTC on the A8
+    * and A7: their views keep Rogue's texture words (pvr_arch_image.c), and
+    * Rogue's table has no ASTC texture format (ROGUE_TEXSTATE_FORMAT_INVALID) */
    if (((PVR_HAS_FEATURE(&pdevice->dev_info, apple_g5p) &&
-         (vk_format_description(vk_format)->layout == UTIL_FORMAT_LAYOUT_ASTC ||
+         ((vk_format_description(vk_format)->layout == UTIL_FORMAT_LAYOUT_ASTC &&
+           !PVR_HAS_FEATURE(&pdevice->dev_info, apple_g4p)) ||
           vk_format_get_blocksize(vk_format) == 2)) ||
         (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p) &&
          vk_format_description(vk_format)->layout == UTIL_FORMAT_LAYOUT_ASTC &&
