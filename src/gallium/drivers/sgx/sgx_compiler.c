@@ -4016,6 +4016,126 @@ sgx_fs_texclamp(const nir_shader *fs, struct sgx_texclamp *tc)
    return found && on_unit[tc->unit] == 1;
 }
 
+/* ---- uniforms that only choose (M47) ---------------------------------- */
+
+/* (integers and booleans only: a float compared with a constant is a
+ * threshold or a time more often than a choice -- new values every frame) */
+static bool
+is_int_compare(nir_op op)
+{
+   switch (op) {
+   case nir_op_ieq: case nir_op_ine: case nir_op_ilt: case nir_op_ige:
+   case nir_op_ult: case nir_op_uge:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* the uniform word of a load_uniform at a constant offset, channel 0 */
+static int
+load_uniform_word(const nir_intrinsic_instr *in)
+{
+   if (in->intrinsic != nir_intrinsic_load_uniform || !nir_src_is_const(in->src[0]) ||
+       in->def.bit_size != 32)
+      return -1;
+   return (nir_intrinsic_base(in) + nir_src_as_uint(in->src[0])) * 4;
+}
+
+unsigned
+sgx_fs_selectors(const nir_shader *fs, uint16_t *word, unsigned max)
+{
+   nir_shader *s;
+   nir_function_impl *impl;
+   unsigned n = 0;
+   bool ints = false;
+
+   /* (no integer or boolean uniform, nothing to look for) */
+   nir_foreach_uniform_variable(var, fs) {
+      enum glsl_base_type t = glsl_get_base_type(glsl_without_array(var->type));
+
+      ints |= t == GLSL_TYPE_INT || t == GLSL_TYPE_UINT || t == GLSL_TYPE_BOOL;
+   }
+   if (!ints)
+      return 0;
+   /* (scalar, folded: as translate() sees it) */
+   s = nir_shader_clone(NULL, fs);
+   optimize(s);
+   impl = nir_shader_get_entrypoint(s);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         nir_intrinsic_instr *in;
+         unsigned ok = 0, bad = 0;
+         int w0;
+
+         if (instr->type != nir_instr_type_intrinsic ||
+             (w0 = load_uniform_word(in = nir_instr_as_intrinsic(instr))) < 0)
+            continue;
+         /* each channel: every use an integer comparison with a constant
+          * (a boolean uniform's too: its i2b is ine x, 0) */
+         nir_foreach_use_including_if(src, &in->def) {
+            nir_alu_instr *alu;
+            nir_alu_src *as;
+            unsigned i, read = 0;
+
+            if (nir_src_is_if(src) || nir_src_use_instr(src)->type != nir_instr_type_alu) {
+               bad = ~0u;
+               continue;
+            }
+            alu = nir_instr_as_alu(nir_src_use_instr(src));
+            as = container_of(src, nir_alu_src, src);
+            i = as - alu->src;
+            for (unsigned k = 0; k < nir_ssa_alu_instr_src_components(alu, i); k++)
+               read |= 1u << as->swizzle[k];
+            if (alu->def.num_components == 1 && is_int_compare(alu->op) &&
+                nir_src_is_const(alu->src[!i].src))
+               ok |= read;
+            else
+               bad |= read;
+         }
+         u_foreach_bit(k, ok & ~bad) {
+            unsigned w = w0 + k, j;
+
+            for (j = 0; j < n && word[j] != w; j++)
+               ;
+            if (j == n && n < max)
+               word[n++] = w;
+         }
+      }
+   }
+   ralloc_free(s);
+   return n;
+}
+
+/* a variant's: the selector words as the draw has them, constants */
+static bool
+inline_selectors(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   const struct sgx_blend_key *k = data;
+   nir_def *ch[NIR_MAX_VEC_COMPONENTS], *v;
+   int w0 = load_uniform_word(in);
+   bool any = false;
+   int at[NIR_MAX_VEC_COMPONENTS];
+
+   if (w0 < 0)
+      return false;
+   for (unsigned c = 0; c < in->def.num_components; c++) {
+      at[c] = -1;
+      for (unsigned i = 0; i < k->nsel && at[c] < 0; i++)
+         if (k->sel_word[i] == w0 + c)
+            at[c] = i;
+      any |= at[c] >= 0;
+   }
+   if (!any)
+      return false;
+   b->cursor = nir_after_instr(&in->instr);
+   for (unsigned c = 0; c < in->def.num_components; c++)
+      ch[c] = at[c] >= 0 ? nir_imm_int(b, k->sel_value[at[c]]) : nir_channel(b, &in->def, c);
+   v = nir_vec(b, ch, in->def.num_components);
+   nir_def_rewrite_uses_after(&in->def, v);
+   return true;
+}
+
 /* (M46) the vertex shader's varying slot, component comp, as it writes it:
  * one store, in a shader of one block, of an attribute's component copied
  * (PPSSPP's through-mode texture coordinates).  Its value at each vertex
@@ -8553,6 +8673,11 @@ compile_fs(const nir_shader *fs, const struct sgx_blend_key *blend, char *why,
    }
 
    s = nir_shader_clone(NULL, fs);
+   /* (M47) the uniforms that only choose, as the draw has them: the choice
+    * folded away (translate()'s optimize()) */
+   if (blend && blend->nsel)
+      NIR_PASS(_, s, nir_shader_intrinsics_pass, inline_selectors, nir_metadata_control_flow,
+               (void *)blend);
    /* (M46) a clamp the draw found does nothing: the lookup at the varying,
     * the PDS's (the clamp's arithmetic dead after) */
    if (blend && blend->texclamp_free && lower_texclamp_free(s, blend->texclamp_free)) {

@@ -29,6 +29,8 @@ struct nir_shader;
  * are sRGB, decoded after the lookup (GL 2.1's EXT_texture_sRGB: no gamma
  * of the sampler's found, M35).  All zero but colormask 0xf: nothing
  * done. */
+#define SGX_FS_MAX_SEL 16
+
 struct sgx_blend_key {
    uint8_t enable;
    uint8_t rgb_func, rgb_src, rgb_dst;
@@ -59,7 +61,24 @@ struct sgx_blend_key {
    /* (M46) the units whose lookup's clamp (sgx_texclamp) the draw found to
     * do nothing: the lookup at the varying itself */
    uint8_t texclamp_free;
+   /* (M47) the uniforms that only choose (sgx_fs_selectors) as this draw
+    * has them: word sel_word[i] of constant buffer 0 is sel_value[i], a
+    * constant in the variant.  (fs_for_draw zeroes the key first: these
+    * leave padding before them.) */
+   uint8_t nsel;
+   uint16_t sel_word[SGX_FS_MAX_SEL];
+   uint32_t sel_value[SGX_FS_MAX_SEL];
 };
+
+/* (M47) Uniforms that only choose: integer (and boolean) words of
+ * constant buffer 0 a fragment shader only compares with constants --
+ * GStreamer glcolorconvert's input_swizzle and output_swizzle, whose vec4s
+ * indexed by them NIR makes trees of ilt and bcsel (nir_vector_extract).
+ * Its NV12 -> RGBA program is 140 F32 instructions with them (the F16 way
+ * refuses the selects), 14 F16 ones with their values folded in, for a
+ * choice that is the same in every draw.  Up to max of them into word[];
+ * how many. */
+unsigned sgx_fs_selectors(const struct nir_shader *fs, uint16_t *word, unsigned max);
 
 /* (M46) A lookup at coordinates clamped to a rectangle of its texture and
  * moved -- PPSSPP's TClampST: clamp(v, u_texclamp.zw, u_texclamp.xy -

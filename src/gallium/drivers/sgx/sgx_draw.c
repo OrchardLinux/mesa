@@ -688,12 +688,15 @@ fs_for_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
 {
    struct sgx_shader *sh = ctx->fs;
    const struct pipe_rt_blend_state *rt = ctx->blend ? &ctx->blend->rt[0] : NULL;
-   struct sgx_blend_key key = { .colormask = 0xf };
+   struct sgx_blend_key key;
    struct sgx_fs *fs;
    char why[128];
 
    if (!sh || !sh->compiled)
       return NULL;
+   /* (the key is compared as bytes: its padding zero too) */
+   memset(&key, 0, sizeof(key));
+   key.colormask = 0xf;
    if (rt) {
       key.colormask = rt->colormask;
       if (rt->blend_enable) {
@@ -790,15 +793,39 @@ fs_for_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
       }
       ctx->stat_clamp_ns += os_time_get_nano() - t0;
    }
+   /* (M47) the uniforms that only choose, as this draw has them */
+   if (sh->nsel && ctx->fs_constants) {
+      const uint32_t *u = (const uint32_t *)ctx->fs_constants;
+
+      for (unsigned i = 0; i < sh->nsel; i++) {
+         if (sh->sel_word[i] >= ctx->fs_constants_size / 4)
+            continue;
+         key.sel_word[key.nsel] = sh->sel_word[i];
+         key.sel_value[key.nsel++] = u[sh->sel_word[i]];
+      }
+   }
    if (!key.enable && key.colormask == 0xf && !key.tex_swap && !key.tex_x8 && !key.tex_srgb &&
        !key.front_ccw && !key.logicop && !key.tex_depth && !key.tex_swz && !key.tex_f16 &&
-       !key.rt_kind && !key.rt_srgb && !key.rt_intensity && !key.texclamp_free)
+       !key.rt_kind && !key.rt_srgb && !key.rt_intensity && !key.texclamp_free && !key.nsel)
       return sh->compiled;
-   /* (the key is bytes, no padding) */
    for (unsigned i = 0; i < sh->nvariants; i++)
       if (!memcmp(&sh->variant[i]->blend, &key, sizeof(key)))
          return sh->variant[i];
-   if (!(fs = sgx_compile_fs(sh->nir, &key, why, sizeof(why)))) {
+   /* (M47) values that keep changing: the uniforms left uniforms from now
+    * on (the variants for other states made without them) */
+   if (key.nsel && ++sh->sel_variants > SGX_SEL_MAX_VARIANTS) {
+      if (sgx_debug("shader"))
+         mesa_logi("sgx: a fragment shader's choosing uniforms changed %u times: "
+                   "left uniforms", SGX_SEL_MAX_VARIANTS);
+      sh->nsel = 0;
+      return fs_for_draw(ctx, info, draws, num_draws);
+   }
+   if (!(fs = sgx_compile_fs(sh->nir, &key, why, sizeof(why))) && key.nsel) {
+      /* (not with them: not again) */
+      sh->nsel = 0;
+      return fs_for_draw(ctx, info, draws, num_draws);
+   }
+   if (!fs) {
       mesa_logw_once("sgx: a variant of a fragment shader (blending, texture orders) "
                      "not compiled (%s): drawn without it", why);
       return sh->compiled;

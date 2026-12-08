@@ -917,6 +917,12 @@ sgx_create_shader_state(struct pipe_context *pctx, const struct pipe_shader_stat
 
       sgx_fs_colour_analyse(sh->nir, &sh->colour);
       sh->has_texclamp = sgx_fs_texclamp(sh->nir, &sh->texclamp);
+      /* (M47) its uniforms that only choose: each draw's variant has them
+       * as constants (fs_for_draw) */
+      sh->nsel = sgx_fs_selectors(sh->nir, sh->sel_word, SGX_FS_MAX_SEL);
+      if (sh->nsel && sgx_debug("shader"))
+         mesa_logi("sgx: a fragment shader's %u uniform words that only choose: "
+                   "a variant for their values", sh->nsel);
       /* SGX_DEBUG=each (M46): the shader as it comes, named as the draws
        * name it */
       if (ctx->debug_each) {
