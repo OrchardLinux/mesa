@@ -1454,10 +1454,15 @@ zink_bo_init(struct zink_screen *screen)
    uint64_t total_mem = 0;
    for (uint32_t i = 0; i < screen->info.mem_props.memoryHeapCount; ++i)
       total_mem += screen->info.mem_props.memoryHeaps[i].size;
+   uint64_t max_cache = total_mem / 8;
+   const int max_cache_mib = debug_get_num_option("ZINK_BO_CACHE_MAX_MIB", 0);
+   if (max_cache_mib > 0)
+      max_cache = MIN2(max_cache, (uint64_t)max_cache_mib * 1024 * 1024);
+
    /* Create managers. */
    pb_cache_init(&screen->pb.bo_cache, screen->info.mem_props.memoryTypeCount,
                  500000, 1.5f, 0,
-                 total_mem / 8, offsetof(struct zink_bo, cache_entry), screen,
+                 max_cache, offsetof(struct zink_bo, cache_entry), screen,
                  (void*)bo_destroy, (void*)bo_can_reclaim);
 
    if (!pb_slabs_init(&screen->pb.bo_slabs,
