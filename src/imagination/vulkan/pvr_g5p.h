@@ -425,6 +425,9 @@ struct pvr_g5p_pipeline {
     * program's draws bound the shaded pixels with the ISP scissor; a vertex
     * program's draws run even when no pixel is left (pvr_arch_g5p_gfx.c) */
    bool fs_side_effects, vs_side_effects;
+   /* the fragment program asks for early depth/stencil tests (pco_g5p_program::early_tests) */
+   bool fs_early_tests;
+   bool fs_store_order; /* G5P (A7–A9) fragment stores require submission order. */
    bool fs_depth_feedback;
    bool bresenham_line_probe;
    /* a point pipeline: the vertex program writes the point size after the

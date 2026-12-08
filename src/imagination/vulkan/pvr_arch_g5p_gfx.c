@@ -968,6 +968,8 @@ g5p_pipeline_build(struct pvr_device *device, const VkGraphicsPipelineCreateInfo
       return G5P_REFUSE(device, "punch-through variant needs exactly one real discard token");
    g->fs_side_effects = fs->side_effects;
    g->vs_side_effects = vs->side_effects;
+   g->fs_early_tests = fs->early_tests;
+   g->fs_store_order = g->fs_side_effects;
    g->fs_depth_feedback = fs->depth_feedback;
    g->fs_position_z = fs->z_set;
    if (g->fs_depth_feedback && g->samples != 1)
@@ -2835,6 +2837,11 @@ PVR_PER_ARCH(g5p_cmd_draw)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g
          return G5P_REFUSE(cmd_buffer, "%s", why);
    }
    uint32_t dbias_index = 0;
+   /* Late tests must preserve stores even for fragments that fail depth or stencil. */
+   if (ds_aspects && g->fs_side_effects && !g->fs_early_tests &&
+       (dyn->ds.depth.test_enable || dyn->ds.stencil.test_enable))
+      return G5P_REFUSE(cmd_buffer, "fragment memory stores under a depth/stencil test without "
+                                    "early_fragment_tests (late-test side effects need the depth-feedback pass)");
    /* Real single-token feedback defers depth/stencil writes until the kill
     * result is known (g5p-punch-ds@8150a8195df); preserve all DS test/ops. */
    if ((ds_aspects & VK_IMAGE_ASPECT_DEPTH_BIT) && dyn->ds.depth.bounds_test.enable)
@@ -2969,13 +2976,18 @@ PVR_PER_ARCH(g5p_cmd_draw)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g
    PPP_BLOCK(w, 2);
    /* 6. ISP: the colour-only form (no depth/stencil attachment); Apple's
     * pass rule (pvr_g5p_blend.h): a program that reads the tile runs
-    * TRANSLUCENT, a discarding one punch-through, else OPAQUE */
+    * TRANSLUCENT, a discarding one punch-through, else OPAQUE. On G5P (A7–A9) a program
+    * with memory side effects is never OPAQUE: the OPAQUE pass removes
+    * hidden surfaces before shading, so a fragment a later object covers
+    * would never run its stores. TRANSLUCENT shades every fragment that
+    * passes the ISP's tests, in submission order. */
    {
       struct pvr_g5p_blend_isp isp;
-      pvr_arch_g5p_blend_isp(g->fs_blend_mode, g->fs_discard, g->fs_write_mask, discard, &isp);
+      const unsigned pass_blend = g->fs_blend_mode ? g->fs_blend_mode : g->fs_store_order;
+      pvr_arch_g5p_blend_isp(pass_blend, g->fs_discard, g->fs_write_mask, discard, &isp);
       /* Apple's masked form (pco_g5p_fs_key::mask_upass): no destination term in the colour math, so OPAQUE, or
        * FAST_PUNCH_THROUGH with a discard, and output mask 7 */
-      if (g->fs_mask_upass && !discard)
+      if (g->fs_mask_upass && !discard && !g->fs_store_order)
          isp.pass_type = !g->fs_discard ? ROGUE_TA_PASSTYPE_OPAQUE
                                         : ROGUE_TA_PASSTYPE_FAST_PUNCH_THROUGH;
       const unsigned upass = g->fs_mask_upass && !discard ? 7 : pvr_g5p_msaa_upass(g->samples);
