@@ -133,6 +133,12 @@ g9p_fs_buf_base(unsigned n)
 
 /* Compute: where shared variables start in threadgroup memory (the workgroup IDs before) */
 #define G9P_SHARED_BASE 16
+/*
+ * Compute: the most threadgroup memory the kernel record's allocation gives, workgroup IDs
+ * included (511 units of 16 bytes; 513 read back wrong, g9p_compile_compute()). How Apple
+ * allocates more (A10 Metal allows 16 KiB) is not decoded.
+ */
+#define G9P_MAX_TG_BYTES (511 * 16)
 /* Compute: gl_NumWorkGroups, x and y in binding 0's slot, z in binding 1's (filled per dispatch) */
 #define G9P_NUM_WORKGROUPS (~22u)
 /* Device-backed workgroup memory, binding 0. */

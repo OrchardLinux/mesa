@@ -8901,7 +8901,14 @@ g9p_compile_compute(nir_shader *nir, struct g9p_shader *out, bool robust, void *
                    (nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_shared_atomic ||
                     nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_shared_atomic_swap))
                   shared_atomics = true;
-      if (shared_atomics && nir->info.shared_size) {
+      /*
+       * Past what the kernel record allocates (G9P_MAX_TG_BYTES): measured with one workgroup
+       * of 64 threads, an array of 8064 bytes read back right and one of 8192 did not (from
+       * word 12 on), as if the allocation (16-byte units) were 9 bits. WebGPU's limit is
+       * 16 KiB: shaders past 511 units keep their shared variables in memory too.
+       */
+      if ((shared_atomics || G9P_SHARED_BASE + nir->info.shared_size > G9P_MAX_TG_BYTES) &&
+          nir->info.shared_size) {
          out->shared_spill_stride = ALIGN_POT(nir->info.shared_size, 64);
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, a9_spill_shared, nir_metadata_control_flow,
                   &out->shared_spill_stride);
