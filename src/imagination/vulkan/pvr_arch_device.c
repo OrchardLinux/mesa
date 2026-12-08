@@ -783,6 +783,26 @@ static void pvr_device_dummy_rt_finish(struct pvr_device *device)
    pvr_render_target_dataset_destroy(device->dummy_rt.rt_dataset);
 }
 
+static void pvr_device_init_mem_cut(struct pvr_device *device)
+{
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+
+   simple_mtx_init(&device->mem_cut.lazy_lock, mtx_plain);
+   device->mem_cut.lazy_zls =
+      debug_get_bool_option("PVR_MEM_LAZY_ZLS",
+                            PVR_HAS_FEATURE(dev_info, lazy_zls_default));
+   device->mem_cut.rt_trim =
+      debug_get_bool_option("PVR_MEM_RT_TRIM",
+                            PVR_HAS_FEATURE(dev_info, rt_dataset_trim_default));
+   device->mem_cut.rt_trim_ms =
+      (uint32_t)debug_get_num_option("PVR_MEM_RT_TRIM_MS", 2000);
+   device->mem_cut.rt_cache_max =
+      (uint32_t)CLAMP(debug_get_num_option("PVR_RT_CACHE_MAX",
+                                           dev_info->features.rt_dataset_cache_max),
+                      0, 1024);
+   device->mem_cut.rt_cache_bytes = dev_info->features.rt_dataset_cache_bytes;
+}
+
 VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                                      const VkDeviceCreateInfo *pCreateInfo,
                                      const VkAllocationCallbacks *pAllocator,
@@ -845,6 +865,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    /* Before anything that creates a render target dataset. */
    simple_mtx_init(&device->rt_cache_mtx, mtx_plain);
    list_inithead(&device->rt_dataset_cache);
+   pvr_device_init_mem_cut(device);
 
    vk_device_set_drm_fd(&device->vk, ws->render_fd);
 
@@ -859,7 +880,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
 
    result = pvr_bo_store_create(device);
    if (result != VK_SUCCESS)
-      goto err_vk_device_finish;
+      goto err_mem_cut_finish;
 
    pvr_bo_log_device_init(device);
    pvr_bo_cache_init(device);
@@ -1098,6 +1119,9 @@ err_dec_device_count:
    pvr_bo_cache_finish(device);
    pvr_bo_store_destroy(device);
 
+err_mem_cut_finish:
+   simple_mtx_destroy(&device->mem_cut.lazy_lock);
+
 err_vk_device_finish:
    vk_free(&device->vk.alloc, device->errlog_orig);
    vk_device_finish(&device->vk);
@@ -1166,6 +1190,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
       pvr_bo_log_summary(device, "destroy");
       pvr_bo_log_device_finish(device);
    }
+   simple_mtx_destroy(&device->mem_cut.lazy_lock);
    pvr_g5p_reuse_finish(device);
    pvr_bo_suballocator_fini(&device->suballoc_cmd_usc);
    pvr_bo_suballocator_fini(&device->suballoc_cmd_pds);

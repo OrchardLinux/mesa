@@ -37,7 +37,6 @@
 #include "pdsc_internal.h"
 #include "pdsc_isa_pack.h"
 #include "pdsc_ops.h"
-#include "pvr_bo_log.h"
 #include "pvr_bo.h"
 #include "pvr_cmd_buffer.h"
 #include "pvr_csb.h"
@@ -648,24 +647,6 @@ PVR_PER_ARCH(g5p_device_init)(struct pvr_device *device)
    simple_mtx_init(&device->g9p_vmas.lock, mtx_plain);
    util_dynarray_init(&device->g9p_vmas.vmas, NULL);
 
-   /* Memory cuts (pvr_device.h mem_cut), on every G5P-path chip: A7, A8,
-    * A8X and A9. They share this dataset cache, and the 1 GiB A7/A8
-    * devices gain the most.
-    */
-   device->mem_cut.rt_trim = debug_get_bool_option("PVR_MEM_RT_TRIM", true);
-   device->mem_cut.rt_trim_ms = (uint32_t)debug_get_num_option("PVR_MEM_RT_TRIM_MS", 2000);
-   /* Every render takes its own dataset until its command buffer is
-    * reset, so a client with frames in flight returns more than 64 at
-    * once and builds the evicted ones again (five BOs, six GPU maps and
-    * unmaps each). Keep 256 (0: the built-in 64); the byte limit (8 MiB
-    * on the A7/A8) still applies and PVR_MEM_RT_TRIM bounds what an idle
-    * size keeps. */
-   device->mem_cut.rt_cache_max =
-      (uint32_t)CLAMP(debug_get_num_option("PVR_RT_CACHE_MAX", 256), 0, 1024);
-   /* PVR_MEM_LAZY_ZLS (pvr_image.c) */
-   simple_mtx_init(&device->mem_cut.lazy_lock, mtx_plain);
-   device->mem_cut.lazy_zls = debug_get_bool_option("PVR_MEM_LAZY_ZLS", true);
-
    /* vkCmdClearAttachments' clear quad: its pipelines are made at first use (pvr_arch_g5p_gfx.c) */
    simple_mtx_init(&device->g5p->clear_lock, mtx_plain);
 
@@ -714,7 +695,6 @@ PVR_PER_ARCH(g5p_device_finish)(struct pvr_device *device)
    g5p_free_programs(device, &device->g5p->programs);
    util_dynarray_fini(&device->g9p_vmas.vmas);
    simple_mtx_destroy(&device->g9p_vmas.lock);
-   simple_mtx_destroy(&device->mem_cut.lazy_lock);
    vk_free(&device->vk.alloc, device->g5p);
    device->g5p = NULL;
 }
@@ -1927,11 +1907,6 @@ PVR_PER_ARCH(g5p_frag_stream)(const struct pvr_device *device, const struct pvr_
    bool zls_g4p = PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p) &&
                   !PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_isp_zls_pixels);
    pvr_arch_g5p_ds_pass(job, zls_g4p, &zls);
-   /* bo_log: how often a depth/stencil attachment is loaded or stored (what lazily allocated memory would save) */
-   if (unlikely(device->bo_log) && job->ds.iview && (job->has_depth_attachment || job->has_stencil_attachment))
-      pvr_bo_log_zls((struct pvr_device *)device, job->ds.iview->vk.extent.width, job->ds.iview->vk.extent.height,
-                     job->ds.load.d || job->ds.load.s,
-                     job->ds.store.d || job->ds.store.s);
 
    g5p_put64(&s, scissor);
    g5p_put64(&s, dbias);

@@ -97,8 +97,8 @@ struct pvr_device {
       bool ready;
    } g9p_vmas;
 
-   /* G5P memory cuts, read once at device creation (pvr_arch_g5p.c). Each is
-    * on by default; its PVR_MEM_<NAME>=0 switch turns it off.
+   /* pvr_arch_device.c reads the per-chip memory defaults from
+    * pvr_device_info and applies environment overrides at device creation.
     */
    struct {
       /* PVR_MEM_LAZY_ZLS: depth/stencil memory gets its GPU mapping (and
@@ -112,9 +112,9 @@ struct pvr_device {
        * rt_trim_ms are freed (pvr_rt_dataset.c) */
       bool rt_trim;
       uint32_t rt_trim_ms;
-      /* PVR_RT_CACHE_MAX: released datasets the cache keeps (G5P default
-       * 256; 0: the built-in 64, pvr_rt_dataset.c) */
+      /* PVR_RT_CACHE_MAX: 0 selects the built-in 64-entry limit. */
       uint32_t rt_cache_max;
+      uint64_t rt_cache_bytes; /* 0 selects the built-in 32 MiB limit. */
    } mem_cut;
 
    /* Running count of the number of job submissions across all queue. */

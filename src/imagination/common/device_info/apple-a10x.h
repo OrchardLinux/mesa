@@ -72,6 +72,9 @@ static const struct pvr_device_features pvr_device_features_13_V_12_2 = {
    .uvs_pba_entries = 320U,
    .uvs_vtx_entries = 288U,
    .vdm_cam_size = 256U,
+   .has_lazy_zls_default = true,
+   .has_rt_dataset_trim_default = true,
+   .rt_dataset_cache_max = 256U,
 };
 
 static const struct pvr_device_enhancements pvr_device_enhancements_13_7_12_2 = { 0 };
