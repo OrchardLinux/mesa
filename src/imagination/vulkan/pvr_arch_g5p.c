@@ -1206,7 +1206,7 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
       g->a8_eot_format = ROGUE_PBESTATE_PACKMODE_U8 << 16 | 2;
       g->a8_narrow_halves = 1;
       g5p_pbe_a8_reg_words(g->a8_pbe, G5P_NULL_RT_SIDE, G5P_NULL_RT_SIDE, 04550u, false,
-                           G5P_NULL_RT_PITCH / 4);
+                           G5P_NULL_RT_PITCH / 4, false);
    }
    bool a8_load_twiddled = false; /* the A8's LOAD samples a twiddled target only (Apple's capture) */
    if (g->samples == 4 && !null_target) {
