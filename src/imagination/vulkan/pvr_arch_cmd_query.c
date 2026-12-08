@@ -14,6 +14,9 @@
 #include "pvr_physical_device.h"
 #include "pvr_query.h"
 #include "pvr_xfb.h"
+#include "util/log.h"
+#include "util/u_atomic.h"
+#include "vk_enum_to_str.h"
 
 void PVR_PER_ARCH(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
                                      VkQueryPool queryPool,
@@ -50,6 +53,14 @@ void PVR_PER_ARCH(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
    }
 
    if (queryCount == 0)
+      return;
+
+   /* A timestamp pool without timestamps: availability and results are zero
+    * from creation and nothing writes them (pvr_query.h), so there is
+    * nothing to reset: no barriers, no reset program.
+    */
+   if (pvr_query_pool_never_available(&cmd_buffer->device->pdevice->dev_info,
+                                      pvr_query_pool_from_handle(queryPool)))
       return;
 
    query_info.type = PVR_QUERY_TYPE_RESET_QUERY_POOL;
@@ -140,6 +151,17 @@ void PVR_PER_ARCH(CmdCopyQueryPoolResults)(VkCommandBuffer commandBuffer,
    }
 
    if (queryCount == 0)
+      return;
+
+   /* A timestamp pool without timestamps never has an available query: the
+    * copy writes a value only with PARTIAL and only availability (0) with
+    * WITH_AVAILABILITY. Without either it writes nothing, so record nothing
+    * (wgpu's resolveQuerySet every frame).
+    */
+   if (pvr_query_pool_never_available(&cmd_buffer->device->pdevice->dev_info,
+                                      pvr_query_pool_from_handle(queryPool)) &&
+       !(flags & (VK_QUERY_RESULT_PARTIAL_BIT |
+                  VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)))
       return;
 
    query_info.type = PVR_QUERY_TYPE_COPY_QUERY_RESULTS;
@@ -273,6 +295,19 @@ static void pvr_occlusion_query_end(struct pvr_cmd_buffer *cmd_buffer)
    cmd_buffer->state.dirty.vis_test = true;
 }
 
+/* Begin/End on a pool that cannot take them (a timestamp pool, or a type
+ * without its feature) is invalid usage: say so, at occurrences 1, 2, 4, ...
+ */
+static void pvr_query_refuse(const char *api, const struct pvr_query_pool *pool)
+{
+   static uint32_t refusals;
+   const uint32_t n = p_atomic_inc_return(&refusals);
+
+   if (n && !(n & (n - 1)))
+      mesa_loge("pvr refuses: %s of a %s query pool (%u times)", api,
+                vk_QueryType_to_str(pool->query_type), n);
+}
+
 void PVR_PER_ARCH(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
                                            VkQueryPool queryPool,
                                            uint32_t query,
@@ -303,7 +338,9 @@ void PVR_PER_ARCH(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
       break;
 
    default:
-      UNREACHABLE("unsupported query type");
+      /* a timestamp pool (or a type without its feature): invalid usage */
+      pvr_query_refuse("vkCmdBeginQuery", pool);
+      break;
    }
 }
 
@@ -336,6 +373,8 @@ void PVR_PER_ARCH(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
       break;
 
    default:
-      UNREACHABLE("unsupported query type");
+      /* a timestamp pool (or a type without its feature): invalid usage */
+      pvr_query_refuse("vkCmdEndQuery", pool);
+      break;
    }
 }

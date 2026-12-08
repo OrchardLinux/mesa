@@ -60,7 +60,16 @@
       pvr_arch_g5p_query_programs_destroy(device); \
       return; \
    }
+/* A refused or failed query program fails the recording (vk_errorf() alone
+ * does not), as a refused dispatch does: callers such as
+ * vkCmdCopyQueryPoolResults() ignore the result, and vkCmdResetQueryPool()
+ * leaves its barrier sub-command open. */
 #define PVR_G5P_HOOK_query_program(cmd_buffer, query_info) \
-   if (PVR_HAS_FEATURE(&(cmd_buffer)->device->pdevice->dev_info, apple_g5p)) \
-      return pvr_arch_g5p_add_query_program(cmd_buffer, query_info);
+   if (PVR_HAS_FEATURE(&(cmd_buffer)->device->pdevice->dev_info, apple_g5p)) { \
+      VkResult r_ = pvr_arch_g5p_add_query_program(cmd_buffer, query_info); \
+      if (r_ != VK_SUCCESS && \
+          !(r_ == VK_ERROR_FEATURE_NOT_PRESENT && (cmd_buffer)->device->pdevice->skip_refused_work)) \
+         return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, pvr_refusal_to_api(r_)); \
+      return r_; \
+   }
 #endif
