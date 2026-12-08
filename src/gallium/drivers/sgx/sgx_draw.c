@@ -2371,7 +2371,10 @@ quad(struct sgx_context *ctx, const struct pipe_scissor_state *sc, float d,
      const struct sgx_frame_state *st, struct sgx_pixel_program *prog, const uint32_t *sa,
      unsigned nsa, bool flush)
 {
-   static const struct sgx_frame_layout l = { .nvaryings = 1, .f32 = 1, .colour = 0 };
+   /* (a program that iterates nothing: no varying at all, x y z w only) */
+   static const struct sgx_frame_layout l1 = { .nvaryings = 1, .f32 = 1, .colour = 0 };
+   static const struct sgx_frame_layout l0 = { .nvaryings = 0 };
+   const struct sgx_frame_layout l = prog->nvaryings ? l1 : l0;
    struct sgx_screen *screen = sgx_screen(ctx->base.screen);
    struct sgx_batch *b = &ctx->batch;
    unsigned vf = sgx_frame_vertex_floats(&l);
@@ -2430,7 +2433,8 @@ quad(struct sgx_context *ctx, const struct pipe_scissor_state *sc, float d,
    bd->idx = b->nidx;
    bd->st = *st;
    b->zs_written |= st->depth_write || (st->stencil_on && (st->stencil & 0xff));
-   memcpy(b->verts + b->nfloats, quad, sizeof(quad));
+   for (unsigned v = 0; v < 6; v++)
+      memcpy(b->verts + b->nfloats + v * vf, quad[v], MIN2(vf, 8) * sizeof(float));
    b->nfloats += 6 * vf;
    return true;
 }
@@ -2454,22 +2458,34 @@ zs_quad(struct sgx_context *ctx, const struct pipe_scissor_state *sc, float d,
 /* A colour clear (all four channels) in the render, a quad over the
  * rectangle whose program puts the colour, packed, in o0 (`or o0, sa0,
  * #0`) -- not a render of its own, which waited for the last one to be
- * done and ended the gathered draws (M25) */
+ * done and ended the gathered draws (M25).
+ *
+ * The quad of 8-bit targets is opaque to the ISP and iterates nothing
+ * (lane C, 2026-12-04): its program writes every channel and reads nothing
+ * of the tile, as opaque_draw() asks of any draw, so the ISP removes it
+ * wherever a later opaque draw covers it.  As a translucent quad with an
+ * F32 varying nobody reads, a clear of 640x1136 took 1.47 ms of the GPU
+ * against 0.81 for a full-screen opaque draw; iOS's clear costs what its
+ * full-screen draw does.  SGX_CLEAR_OLD=1: the translucent quad with its
+ * varying, as before. */
 bool
 sgx_colour_clear(struct sgx_context *ctx, const union pipe_color_union *color,
                  const struct pipe_scissor_state *sc)
 {
-   const struct sgx_frame_state st = { .depth_func = PIPE_FUNC_ALWAYS };
+   static int old = -1;
+   struct sgx_frame_state st = { .depth_func = PIPE_FUNC_ALWAYS };
    uint32_t packed = 0;
 
+   if (old < 0)
+      old = debug_get_bool_option("SGX_CLEAR_OLD", false);
    if (!ctx->colour_prog.code) {
       ctx->colour_code[0] = USSE_PHAS;
       ctx->colour_code[1] = usse_vbw_or(usse_reg(USSE_OUTPUT, 0), usse_reg(USSE_SA, 0), 0) |
                             USSE_END;
       ctx->colour_prog.code = ctx->colour_code;
       ctx->colour_prog.ncode = 2;
-      ctx->colour_prog.ninputs = 1;
-      ctx->colour_prog.nvaryings = 1;
+      ctx->colour_prog.ninputs = old ? 1 : 0;
+      ctx->colour_prog.nvaryings = old ? 1 : 0;
       ctx->colour_prog.nsa = 1;
    }
    /* (M43) a target of floats: the colour's four F32 from sa, packed as
@@ -2502,6 +2518,11 @@ sgx_colour_clear(struct sgx_context *ctx, const union pipe_color_union *color,
                                  util_format_is_srgb(ctx->fb.cbufs[0].format) ?
                            util_format_linear_float_to_srgb_8unorm(color->f[i]) :
                            float_to_ubyte(color->f[i])) << 8 * i;
+   /* (what opaque_draw() leaves translucent, so is the clear: sRGB and
+    * intensity targets) */
+   st.opaque = !old && !(ctx->fb.nr_cbufs && ctx->fb.cbufs[0].texture &&
+                         (util_format_is_srgb(ctx->fb.cbufs[0].format) ||
+                          util_format_is_intensity(ctx->fb.cbufs[0].format)));
    return quad(ctx, sc, 0.5f, &st, &ctx->colour_prog, &packed, 1, true);
 }
 
