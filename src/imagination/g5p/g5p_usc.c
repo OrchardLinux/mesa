@@ -1598,6 +1598,64 @@ unsigned g5p_usc_address_load(uint8_t *out, unsigned dst_half, unsigned byte_cou
  * the same fields as the A10 port's g9p_addr (dst, 0x81 | 4 * base,
  * 1 | index << 2 | kill << 7, shift in b11[7:5]). The shift field is
  * corpus-verified 0-4 (isa-g5p.md); kill marks the index's last read. */
+static unsigned put_words_u16(uint8_t *out, const uint16_t *w, unsigned n)
+{
+   uint8_t raw[G5P_USC_MAX];
+   CHECK(2 * n <= G5P_USC_MAX, "too many words");
+   for (unsigned i = 0; i < n; i++) {
+      raw[2 * i] = w[i] & 0xff;
+      raw[2 * i + 1] = w[i] >> 8;
+   }
+   return finish(out, raw, 2 * n);
+}
+
+unsigned g5p_usc_a8_addr_carry(uint8_t *out, unsigned dst_half, unsigned base_common_dword,
+                               unsigned index_half, bool vs)
+{
+   CHECK(half_register(dst_half, "dst_half requires a measured 32-bit register"), g5p_usc_error);
+   CHECK(half_register(index_half, "index_half requires a measured 32-bit register"), g5p_usc_error);
+   CHECK(base_common_dword < 256 && !(base_common_dword & 1), "pointer base must be an even common dword below 256");
+   const unsigned idx = index_half >> 1;
+   const uint16_t w[5] = {
+      vs ? 0x119du : 0x019du,
+      (uint16_t)((vs ? 0x0300u : 0x0100u) | dst_half),
+      (uint16_t)(0x0101u | ((base_common_dword & 31u) << 2) | (idx << 10)),
+      (uint16_t)(0x4100u | (((base_common_dword >> 5) & 7u) << 1)),
+      0x00a5u,
+   };
+   return put_words_u16(out, w, 5);
+}
+
+unsigned g5p_usc_a8_addr_hi_add(uint8_t *out, unsigned hi_half, unsigned lo_half, bool vs)
+{
+   CHECK(half_register(hi_half, "hi_half requires a measured 32-bit register"), g5p_usc_error);
+   CHECK(half_register(lo_half, "lo_half requires a measured 32-bit register"), g5p_usc_error);
+   const uint16_t w[4] = {
+      vs ? 0x3199u : 0x0199u,
+      (uint16_t)((vs ? 0x0300u : 0x0100u) | hi_half),
+      (uint16_t)(((0x81u | ((hi_half + 1u) << 1)) << 8) | (0x80u | (lo_half << 1))),
+      0x08a1u,
+   };
+   return put_words_u16(out, w, 4);
+}
+
+unsigned g5p_usc_a8_addr_lo_add(uint8_t *out, unsigned lo_half, unsigned base_common_dword,
+                                unsigned index_half, bool kill, bool vs)
+{
+   CHECK(half_register(lo_half, "lo_half requires a measured 32-bit register"), g5p_usc_error);
+   CHECK(half_register(index_half, "index_half requires a measured 32-bit register"), g5p_usc_error);
+   CHECK(base_common_dword < 256 && !(base_common_dword & 1), "pointer base must be an even common dword below 256");
+   const unsigned idx = index_half >> 1;
+   const uint16_t w[5] = {
+      vs ? 0x1199u : 0x0199u,
+      (uint16_t)((vs ? 0x0300u : 0x0100u) | lo_half),
+      (uint16_t)(0x0181u | ((base_common_dword & 31u) << 2) | (idx << 10) | (kill ? 0x8000u : 0u)),
+      (uint16_t)(0x4100u | (((base_common_dword >> 5) & 7u) << 1)),
+      0x00a1u,
+   };
+   return put_words_u16(out, w, 5);
+}
+
 unsigned g5p_usc_address_add_shift(uint8_t *out, unsigned pair_half, unsigned base_common_dword,
                                    unsigned index_half, unsigned shift, bool kill, bool vs)
 {
@@ -1637,6 +1695,13 @@ unsigned g5p_usc_vertex_address_load(uint8_t *out, unsigned dst_half, unsigned b
    CHECK(half_register(address_half, "address_half requires a measured 32-bit aligned half index") &&
          !(address_half & 2), "address_half requires a 64-bit aligned register pair");
    CHECK(byte_count == 4 || byte_count == 16, "only 4/16-byte vertex loads are witnessed");
+   if (g5p_usc_g4p) {
+      /* A8 bank-1 addressed load (g9p_mem_at()): W0 size<<11|0x0510, W1 0x0500|dst_half, W2 0x0100|addr_half, W3 0x0020 */
+      CHECK(byte_count == 4, "A8 vertex addressed load supports 4-byte loads (split 16-byte loads in compiler)");
+      uint8_t raw[8] = {0x10, 0x25, (uint8_t)dst_half, 0x05,
+                        (uint8_t)address_half, 0x01, 0x20, 0x00};
+      return finish(out, raw, 8);
+   }
    uint8_t raw[6] = {0x10, mem_code(byte_count) | 1, dst_half, address_half << 1 | 1, 0x00, 0x88};
    return finish(out, raw, 6);
 }
