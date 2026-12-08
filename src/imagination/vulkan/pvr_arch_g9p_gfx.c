@@ -1470,9 +1470,20 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
       else if (create_info->pStages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT)
          fs_info = &create_info->pStages[i];
    }
-   if (!vs_info || !fs_info) {
-      result = g9p_error(device,
-                         "G9P: pipelines need a vertex and a fragment shader so far");
+   /*
+    * No fragment stage (WebGPU's depth-only shadow passes): an empty fragment program, as
+    * the A9 compiles one (pvr_arch_g5p_gfx.c), which writes no colour.
+    */
+   static const VkPipelineShaderStageCreateInfo empty_fs_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+      .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+   };
+   const bool empty_fs = vs_info && !fs_info;
+
+   if (empty_fs)
+      fs_info = &empty_fs_info;
+   if (!vs_info) {
+      result = g9p_error(device, "G9P: pipelines need a vertex shader");
       goto out;
    }
    const bool robust = PVR_PER_ARCH(g9p_buffers_robust)(device, create_info->pNext, vs_info->pNext);
@@ -1509,8 +1520,15 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
       unsigned slot;
 
       result = stage_nir(device, pipeline, vs_info, mem_ctx, &vs_nir);
-      if (result == VK_SUCCESS)
+      if (result == VK_SUCCESS && empty_fs) {
+         nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, g9p_nir_options(),
+                                                        "g9p depth-only");
+
+         fs_nir = b.shader;
+         ralloc_steal(mem_ctx, fs_nir);
+      } else if (result == VK_SUCCESS) {
          result = stage_nir(device, pipeline, fs_info, mem_ctx, &fs_nir);
+      }
          /* G9P_NIRLOG=id (debug): that pipeline's fragment shader as it arrives */
          if (result == VK_SUCCESS && getenv("G9P_NIRLOG") &&
              (unsigned)atoi(getenv("G9P_NIRLOG")) == state->id)
