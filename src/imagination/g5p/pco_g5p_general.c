@@ -206,6 +206,8 @@ struct gctx {
    nir_def *discards[16]; /* demote_if/terminate_if conditions, emitted before the output */
    unsigned ndiscards;
    bool discard_always;
+   bool has_smask;
+   struct ref smask; /* deferred coverage feedback, after ordinary discards */
    /* the kill held for the destination-reading epilogue (fs_output(): Apple's order, the tile read
     * issued before the kill): -2 none, -1 unconditional, else the condition register */
    int deferred_kill;
@@ -1975,6 +1977,11 @@ static void liveness(struct gctx *c)
                   refuse(c, "fragment depth export source modifiers are not qualified");
                c->has_depth = true;
                mark(c, c->depth, LAST_END);
+            } else if (loc == FRAG_RESULT_SAMPLE_MASK && comp + k == 0 &&
+                       c->key->ms4_kill && c->key->alpha_to_coverage) {
+               c->smask = resolve_value(c, in->src[0].ssa, k);
+               c->has_smask = true;
+               mark(c, c->smask, DISCARD_AT);
             } else if (loc < FRAG_RESULT_DATA0 || !g5p_mrt_slot_is_attached(loc - FRAG_RESULT_DATA0, c->mrt.targets) ||
                        comp + k >= 4) {
                refuse(c, "store_output to %s", gl_frag_result_name(loc));
@@ -6531,6 +6538,22 @@ static void fs_output(struct gctx *c)
    if(c->key->logic_op_enable && (c->ndiscards || c->discard_always))
       refuse(c,"discard with logic framebuffer fetch is not qualified");
    fs_discards(c, defer);
+   if (c->has_smask) {
+      if (c->blend != BLEND_NONE || c->key->logic_op_enable)
+         refuse(c, "sample-mask feedback with framebuffer reads is not qualified");
+      struct val *v = V(c, c->smask.def, c->smask.comp);
+      if (v->state == VAL_CONST) {
+         unsigned mask = v->imm & 15;
+         if (!mask)
+            put(c, raw, g5p_usc_discard(raw, -1), "coverage zero");
+         else if (mask != 15)
+            put(c, raw, g5p_usc_coverage_const(raw, mask), "coverage constant");
+      } else {
+         put(c, raw, g5p_usc_discard(raw, 2 * reg_of(c, c->smask, "sample mask")), "coverage register");
+      }
+      free_scratch(c);
+      c->p->evidence |= PCO_G5P_EV_COVERAGE;
+   }
    c->now = LAST_END;
    if (compact_output(c->key)) {
       /* target t's packed dword: output word t (c->out[4t], lower_compact_store()) */

@@ -406,6 +406,7 @@ unsigned g5p_usc_sfu_core(uint8_t *out, enum g5p_sfu op, unsigned dst_half, stru
 unsigned g5p_usc_square(uint8_t *out, unsigned dst_half, struct g5p_src s, struct g5p_ctl k);
 unsigned g5p_usc_discard_test(uint8_t *out, enum g5p_cmp op, unsigned dst_half, struct g5p_src a,
                               struct g5p_src b, unsigned relation_control);
+unsigned g5p_usc_coverage_const(uint8_t *out, unsigned mask);
 /* The discard test at 4 raster samples: A != 0.0 writes the kill's sample mask 15 (all four samples) into the
  * destination, where the one-sample test writes 1 (our one-sample g5p_usc_discard_test() kills where A != 0.0
  * too). Apple's compiler, the same fragment program under raster_sample_count 4 (if (v != 0.0f)
