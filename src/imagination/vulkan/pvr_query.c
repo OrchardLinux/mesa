@@ -48,6 +48,7 @@
 #include "util/macros.h"
 #include "util/os_time.h"
 #include "util/u_atomic.h"
+#include "vk_enum_to_str.h"
 #include "vk_log.h"
 #include "vk_object.h"
 
@@ -63,29 +64,39 @@ static uint32_t pvr_reports_per_query(const struct pvr_query_pool *pool)
       return 2u;
 
    default:
-      break;
+      /* refused in pvr_query_pool_setup() */
+      return 0u;
    }
-
-   UNREACHABLE("Unsupported query type");
 }
+
+/* Every buffer of a query pool comes from pvr_bo_suballoc(), whose size is
+ * 32-bit and which aligns it to at least a cache line: sizes are computed in
+ * 64-bit and bounded well below where that alignment would wrap to a small
+ * buffer (a huge queryCount), before they are aligned or allocated.
+ */
+#define PVR_QUERY_MAX_ALLOC_SIZE (UINT32_MAX / 2)
 
 static VkResult pvr_occlusion_query_pool_setup(struct pvr_device *device,
                                                struct pvr_query_pool *pool)
 {
    const uint32_t core_count = device->pdevice->dev_runtime_info.core_count;
    uint64_t alloc_size;
-   uint32_t result_size;
+   uint64_t result_size;
 
    /* Occlusion queries return 1 result per query. */
    pool->result_elem_stride = sizeof(uint32_t);
 
-   result_size = pool->query_count * pool->result_elem_stride;
+   result_size = (uint64_t)pool->query_count * pool->result_elem_stride;
+   if (result_size > PVR_QUERY_MAX_ALLOC_SIZE)
+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    pool->result_stride = ALIGN_POT(result_size, ROGUE_OQUERY_ALIGN);
 
    /* Each Phantom writes to a separate offset within the vis test heap so
     * allocate space for the total number of Phantoms.
     */
    alloc_size = (uint64_t)pool->result_stride * core_count;
+   if (alloc_size > PVR_QUERY_MAX_ALLOC_SIZE)
+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
    return pvr_bo_suballoc(&device->suballoc_vis_test,
                           alloc_size,
@@ -114,7 +125,7 @@ static VkResult pvr_xfb_query_pool_setup(struct pvr_device *device,
 
    pool->result_elem_stride = elem_size;
 
-   if (result_buffer_alloc_size > UINT32_MAX)
+   if (result_buffer_alloc_size > PVR_QUERY_MAX_ALLOC_SIZE)
       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
    return pvr_bo_suballoc(&device->suballoc_general,
@@ -141,12 +152,12 @@ pvr_timestamp_query_pool_setup_no_timestamps(struct pvr_device *device,
    uint64_t alloc_size;
 
    pool->result_elem_stride = sizeof(uint32_t);
-   if (result_size > UINT32_MAX)
+   if (result_size > PVR_QUERY_MAX_ALLOC_SIZE)
       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    pool->result_stride = ALIGN_POT(result_size, ROGUE_OQUERY_ALIGN);
 
    alloc_size = (uint64_t)pool->result_stride * core_count;
-   if (alloc_size > UINT32_MAX)
+   if (alloc_size > PVR_QUERY_MAX_ALLOC_SIZE)
       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
    return pvr_bo_suballoc(&device->suballoc_general,
@@ -168,7 +179,7 @@ static VkResult pvr_timestamp_query_pool_setup(struct pvr_device *device,
 
    pool->result_elem_stride = sizeof(uint64_t);
 
-   if (alloc_size > UINT32_MAX)
+   if (alloc_size > PVR_QUERY_MAX_ALLOC_SIZE)
       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
    return pvr_bo_suballoc(&device->suballoc_general,
@@ -203,7 +214,17 @@ static VkResult pvr_query_pool_setup(struct pvr_device *device,
       return pvr_timestamp_query_pool_setup(device, pool);
 
    default:
-      UNREACHABLE("Unsupported query type");
+      /* Only reachable without the feature or extension that defines the
+       * type (pipeline statistics, performance, video, ...): refuse it by
+       * name instead of UNREACHABLE(), with a code vkCreateQueryPool() may
+       * return.
+       */
+      mesa_loge("pvr refuses: vkCreateQueryPool: query type %s is not supported",
+                vk_QueryType_to_str(pool->query_type));
+      return vk_errorf(device,
+                       VK_ERROR_OUT_OF_HOST_MEMORY,
+                       "query type %s is not supported",
+                       vk_QueryType_to_str(pool->query_type));
    }
 }
 
@@ -249,7 +270,7 @@ VkResult pvr_CreateQueryPool(VkDevice _device,
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
    struct pvr_query_pool *pool;
-   uint32_t query_size;
+   uint64_t query_size;
    VkResult result;
 
    pool = vk_object_alloc(&device->vk,
@@ -261,7 +282,11 @@ VkResult pvr_CreateQueryPool(VkDevice _device,
 
    pool->query_count = pCreateInfo->queryCount;
    pool->query_type = pCreateInfo->queryType;
-   query_size = pCreateInfo->queryCount * sizeof(uint32_t);
+   query_size = (uint64_t)pCreateInfo->queryCount * sizeof(uint32_t);
+   if (query_size > PVR_QUERY_MAX_ALLOC_SIZE) {
+      result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      goto err_free_pool;
+   }
 
    result = pvr_query_pool_setup(device, pool);
    if (result != VK_SUCCESS)
