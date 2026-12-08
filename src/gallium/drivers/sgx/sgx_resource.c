@@ -401,6 +401,7 @@ copy_level(const struct sgx_resource *res, unsigned level, unsigned face_layer, 
    /* the columns of content the box reads (padding: the last one) */
    unsigned cx0 = scale ? 0 : MIN2(x0, lw - 1), cx1 = scale ? lw : MAX2(MIN2(x1, lw), cx0 + 1);
    unsigned bytes = util_format_get_blocksize(p->format);
+   uint8_t *lin = native ? NULL : MALLOC(MAX2(cx1 - cx0, 1) * bytes);
 
    for (unsigned y = y0; y < y1; y++) {
       unsigned sy = scale ? (2 * y + 1) * lh / (2 * dh) : MIN2(y, lh - 1);
@@ -412,12 +413,24 @@ copy_level(const struct sgx_resource *res, unsigned level, unsigned face_layer, 
       /* (the row read in one go: the linear content is mapped
        * write-combined, word by word reads of it were slower than the
        * unpacking) */
-      if (native)
+      if (native) {
          memcpy(row, line + cx0 * bytes, (cx1 - cx0) * bytes);
-      else if (f16)
-         unpack_row_f16(p->format, line + cx0 * bytes, cx1 - cx0, row);
-      else
-         unpack_row(p->format, line + cx0 * bytes, cx1 - cx0, row);
+      } else {
+         /* (converted formats too: the row into cached memory first, then
+          * unpacked there -- util_format's unpackers read element by
+          * element, an uncached bus round trip each from this map; a
+          * depth texture is this way every time a render wrote it) */
+         const uint8_t *in = line + cx0 * bytes;
+
+         if (lin) {
+            memcpy(lin, in, (cx1 - cx0) * bytes);
+            in = lin;
+         }
+         if (f16)
+            unpack_row_f16(p->format, in, cx1 - cx0, row);
+         else
+            unpack_row(p->format, in, cx1 - cx0, row);
+      }
       switch (out) {
       case 1:
          for (unsigned x = x0; x < x1; x++)
@@ -438,6 +451,7 @@ copy_level(const struct sgx_resource *res, unsigned level, unsigned face_layer, 
       }
 #undef SX
    }
+   FREE(lin);
 }
 
 static bool zs_to_linear(struct sgx_resource *res, unsigned level, unsigned layer);
