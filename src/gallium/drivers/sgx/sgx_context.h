@@ -249,6 +249,12 @@ struct sgx_context {
    const float *fs_constants;
    unsigned fs_constants_size;  /* bytes */
    bool warned_fs, debug_draw;
+   /* the rest of a draw split for the GPU's vertex side that a piece of it
+    * could not take: the draw module's (gpu_vs_pieces) */
+   bool cpu_vs_only;
+   /* the GPU vertex side's draw in hand is lines of this width (submit()'s
+    * state), 0 triangles */
+   uint8_t gpu_vs_line;
    /* glGenerateMipmap's renders (sgx_generate_mipmap): their twiddled
     * targets' padding is made the edge's once at the end, not after each */
    bool in_genmip;
