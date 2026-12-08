@@ -3418,6 +3418,10 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
                ctx->dynamic_fb.attachments[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
             else
                ctx->dynamic_fb.attachments[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+         } else {
+            /* no renderpass info (e.g. a clear-only renderpass begun while blitting): nothing shows the
+             * contents may be discarded, so store them rather than keep the previous renderpass's op */
+            ctx->dynamic_fb.attachments[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
          }
          if (ctx->dynamic_fb.attachments[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) {
             attachment_shadow_mask |= BITFIELD_BIT(i);
@@ -3449,6 +3453,10 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
                ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
             else
                ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+         } else {
+            /* as for the color buffers above: the previous renderpass's DONT_CARE (its zsbuf invalidated at
+             * a swap) would otherwise drop the depth this renderpass clears */
+            ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
          }
 
          if (res->base.b.nr_samples > 1 && zink_debug & ZINK_DEBUG_PERFINFO) {
