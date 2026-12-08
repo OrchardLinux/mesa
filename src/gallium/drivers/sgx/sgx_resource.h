@@ -55,6 +55,10 @@ struct sgx_resource {
     * of the copy (tw_cpu, cached memory) and from there into the copy --
     * a new one when a render may read the old (copy on write) */
    unsigned tw_writes;
+   /* of those, the ones sgx_texture_subdata also wrote into tw_cpu (from
+    * the application's cached memory): all of them, and the box needs no
+    * read of the write-combined linear content */
+   unsigned tw_cpu_writes;
    unsigned tw_x0, tw_y0, tw_x1, tw_y1;
    uint8_t *tw_cpu;
    struct sgx_bo *sampled;                        /* what the last state words point at */
