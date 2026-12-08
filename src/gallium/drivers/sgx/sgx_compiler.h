@@ -117,7 +117,9 @@ bool sgx_vs_varying_attr(const struct nir_shader *vs, unsigned slot, unsigned co
  * width, 0.5 / height -- then (blend_sa, if the blending reads it) the
  * blend colour. */
 #define SGX_FS_SIZE_WORDS 8
-#define SGX_FS_MAX_KCONST 16
+/* 32: glmark2's blur needs more than 16 pairs (kconst_derived is a 32-bit
+ * mask) */
+#define SGX_FS_MAX_KCONST 32
 
 /* (M46) A pair of the constant pool that the draw works out from the sa
  * words before it (the uniforms, the pool's pairs before it): what the

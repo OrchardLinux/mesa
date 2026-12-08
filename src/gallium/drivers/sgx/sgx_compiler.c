@@ -4943,7 +4943,9 @@ store_outputs_early(nir_shader *s)
 #define F16_SEL_H   7
 #define F16_NO_SEL  0xff
 #define F16_MAX_MADE 96
-#define F16_MAX_CODE 48
+/* 96: iOS's own blur of 11 taps is 47 instructions, ours a few
+ * more; the general way's was 138 */
+#define F16_MAX_CODE 96
 
 /* four F16: lane i is lane sw[i] (0..3) of the pair reg, or src1's
  * constant sw[i] (F16_SEL_*) */
@@ -4976,6 +4978,7 @@ struct f16g {
    unsigned nf32made;
    int f32_spare;
    bool failed;
+   unsigned hw;                         /* the most pairs ever taken at once */
    /* (M50) a lookup's coordinates or a kill's comparison being worked out:
     * what F32 cannot make (a texel, a varying iterated as F16, the colour's
     * arithmetic of them) the colour's tree makes in F16, then unpacked --
@@ -5002,7 +5005,43 @@ f16_temp(struct f16g *g)
 {
    if (2 * (g->ntemp + 1) > MAX_TEMPS)
       g->failed = true;
-   return g->ntemp++;
+   g->ntemp++;
+   g->hw = MAX2(g->hw, g->ntemp);
+   return g->ntemp - 1;
+}
+
+/* the pairs from level on free again: what was worked out in them
+ * forgotten (made again where it is needed).  An operand of the colour's
+ * tree is worked out into its own pair, and the pairs its operands took
+ * on the way are dead once it is there -- a stack, as deep as the tree:
+ * glmark2's blur of 10 lookups took 70 registers a pixel, a pair for every
+ * product and sum, where 64 is all a pixel has */
+static void
+f16_pop(struct f16g *g, unsigned level)
+{
+   if (g->ntemp <= level)
+      return;
+   g->ntemp = level;
+   for (unsigned k = 0; k < g->nmade;) {
+      if (g->made[k].pair >= level)
+         g->made[k] = g->made[--g->nmade];
+      else
+         k++;
+   }
+   for (unsigned k = 0; k < g->npacked;) {
+      if (g->packed[k].reg.bank == USSE_TEMP && g->packed[k].reg.num >= 2 * level)
+         g->packed[k] = g->packed[--g->npacked];
+      else
+         k++;
+   }
+   for (unsigned k = 0; k < g->nf32made;) {
+      if (g->f32made[k].reg.bank == USSE_TEMP && g->f32made[k].reg.num >= 2 * level)
+         g->f32made[k] = g->f32made[--g->nf32made];
+      else
+         k++;
+   }
+   if (g->f32_spare >= (int)(2 * level))
+      g->f32_spare = -1;
 }
 
 static struct usse_reg
@@ -5033,8 +5072,12 @@ f16_pool(struct comp *c, const uint16_t h[4])
    for (k = 0; k < c->nkconst; k++)
       if (!(c->kconst_derived >> k & 1) && c->kconst[2 * k] == lo && c->kconst[2 * k + 1] == hi)
          return c->kconst_sa + 2 * k;
-   if (k == SGX_FS_MAX_KCONST || c->kconst_sa + 2 * (k + 1) > 128)
+   if (k == SGX_FS_MAX_KCONST || c->kconst_sa + 2 * (k + 1) > 128) {
+      if (sgx_debug("f16"))
+         mesa_logi("sgx: not F16: the constant pool is full (%u pairs from sa%u)", k,
+                   c->kconst_sa);
       return -1;
+   }
    c->kconst[2 * k] = lo;
    c->kconst[2 * k + 1] = hi;
    c->nkconst++;
@@ -5592,6 +5635,8 @@ f16_operand_x(struct f16g *g, const nir_scalar *s, const uint8_t *csel, unsigned
    p = f16_temp(g);
    if (!f16_into(g, s, csel, mask, p))
       return false;
+   /* (the value is in p: what its operands took is dead) */
+   f16_pop(g, p + 1);
    o->reg = f16_reg(g, p);
    memcpy(o->sw, f16_xyzw, 4);
    o->neg = false;
@@ -6060,14 +6105,28 @@ f16_cond(struct f16g *g, nir_scalar s, struct usse_reg *out, unsigned depth)
    return true;
 }
 
+/* SGX_DEBUG=f16: where f16_colour() gave a program up (the line of
+ * sgx_compiler.c), so a program that stays on the F32 way says why */
+static bool
+f16_no(int line)
+{
+   static int on = -1;
+
+   if (on < 0)
+      on = sgx_debug("f16");
+   if (on)
+      mesa_logi("sgx: not F16: sgx_compiler.c:%d", line);
+   return false;
+}
+
 static bool
 f16_colour(struct comp *c, nir_function_impl *impl)
 {
    nir_intrinsic_instr *out = NULL;
    struct usse_reg o0 = usse_reg(USSE_OUTPUT, 0), colour;
    struct f16g g = { .c = c, .f32_spare = -1 };
-   nir_tex_instr *lookups[4];
-   bool chained[4] = { false };
+   nir_tex_instr *lookups[12];   /* 12: glmark2's blur takes 11 */
+   bool chained[12] = { false };
    unsigned nlookups = 0, nplain = 0, pa = 0, high = 0;
    nir_scalar s[4], kill = { 0 };
    uint8_t kill_one[4];
@@ -6077,7 +6136,7 @@ f16_colour(struct comp *c, nir_function_impl *impl)
    if (c->vs || c->kills || c->ncolours || c->logicop >= 0 ||
        c->fs->blend.rt_kind != SGX_RT_UNORM8 || c->fs->blend.rt_srgb ||
        c->fs->blend.rt_intensity || c->ubuf || exec_list_length(&impl->body) != 1)
-      return false;
+      return f16_no(__LINE__);
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type == nir_instr_type_intrinsic) {
@@ -6086,30 +6145,30 @@ f16_colour(struct comp *c, nir_function_impl *impl)
             if (in->intrinsic == nir_intrinsic_store_output) {
                if (out || nir_intrinsic_component(in) || nir_intrinsic_write_mask(in) != 0xf ||
                    in->src[0].ssa->num_components != 4)
-                  return false;
+                  return f16_no(__LINE__);
                out = in;
             } else if (in->intrinsic != nir_intrinsic_load_input &&
                        in->intrinsic != nir_intrinsic_load_uniform) {
-               return false;
+               return f16_no(__LINE__);
             }
          } else if (instr->type == nir_instr_type_tex) {
             /* (M46) or a lookup at coordinates the program works out */
             if (!is_fetch(c, instr) &&
                 (nlookups == ARRAY_SIZE(lookups) || !f16_lookup_ok(c, nir_instr_as_tex(instr))))
-               return false;
+               return f16_no(__LINE__);
             if (!is_fetch(c, instr))
                lookups[nlookups++] = nir_instr_as_tex(instr);
          } else if (instr->type != nir_instr_type_alu &&
                     instr->type != nir_instr_type_load_const) {
-            return false;
+            return f16_no(__LINE__);
          }
       }
    }
    if (!out)
-      return false;
+      return f16_no(__LINE__);
    for (unsigned i = 0; i < c->ninputs; i++)
       if (c->fs->input_slot[i] == VARYING_SLOT_POS)
-         return false;
+         return f16_no(__LINE__);
    /* (M46) the varyings the lookups' coordinates read iterated as F32 --
     * those only: the colour's leaves refuse them (f16_leaf()).  (M50) A
     * lookup at coordinates worked out from a texel (PPSSPP's alpha test's
@@ -6165,7 +6224,7 @@ f16_colour(struct comp *c, nir_function_impl *impl)
       memset(kill_one, F16_NO_SEL, sizeof(kill_one));
    else if (kill_one[0] == F16_SEL_1 && kill_one[1] == F16_SEL_1 && kill_one[2] == F16_SEL_1 &&
             kill_one[3] == F16_SEL_1)
-      return false;
+      return f16_no(__LINE__);
    /* (the varyings the colour reads: those a chain may take in F16 -- none
     * when the colour's tree is too deep to tell) */
    for (unsigned i = 0; i < 4; i++) {
@@ -6203,6 +6262,23 @@ f16_colour(struct comp *c, nir_function_impl *impl)
     * the plain ones' coordinates' pairs are the tree's again -- in the
     * order the program has them (a chained one's coordinates may read one
     * before it) */
+   /* the plain lookups issued back to back, one wait for them all
+    * before anything reads a texel, and the coordinates' registers free
+    * again as soon as an SMP has taken them -- iOS's way (its blur of 11
+    * taps, corpus b03: the SMPs one after another into r0's coordinates,
+    * a WDF before the MADs).  Waiting after each SMP left the USSE idle for
+    * every texel's round trip: the 11 taps of glmark2's blur took 20 times
+    * one tap's time.  The chained ones (pass 1) read texels: a wait before
+    * them, and after each. */
+   unsigned outstanding = 0;
+   /* what the batched lookups' coordinate pair holds: a lookup
+    * whose coordinate is the same leaves it there -- glmark2's blur moves
+    * the varying's y in for each tap, where iOS keeps r0's (corpus b03).
+    * Nothing else writes the pair between two plain lookups. */
+   nir_def *held_def[2] = { NULL, NULL };
+   unsigned held_comp[2] = { 0, 0 };
+   int held_cp = -1;
+
    for (unsigned pass = 0, n = 0, m = nplain; pass < 2; pass++)
    for (unsigned k = 0; k < nlookups; k++) {
       nir_tex_instr *tex = lookups[k];
@@ -6212,6 +6288,10 @@ f16_colour(struct comp *c, nir_function_impl *impl)
 
       if (chained[k] != (pass == 1))
          continue;
+      if (pass == 1 && outstanding) {
+         emit(c, USSE_WDF0);
+         outstanding = 0;
+      }
       if (pass == 1 && m == nplain && nplain) {
          high = MAX2(high, g.ntemp);
          g.ntemp = nlookups;
@@ -6222,33 +6302,61 @@ f16_colour(struct comp *c, nir_function_impl *impl)
       tp = pass ? m++ : n++;
       cp = f16_temp(&g);
       g.chain = pass == 1;
+      if (pass == 1 || (int)cp != held_cp)
+         held_def[0] = held_def[1] = NULL;
       for (unsigned i = 0; i < 2; i++) {
          struct usse_reg d = treg(c, 2 * cp + i);
+         nir_scalar cs = nir_scalar_chase_movs(nir_get_scalar(tex->src[ci].src.ssa, i));
 
+         if (pass == 0 && held_def[i] == cs.def && held_comp[i] == cs.comp)
+            continue;
          if (!f16_coord(&g, nir_get_scalar(tex->src[ci].src.ssa, i), &d, &r)) {
             g.chain = false;
-            goto fail;
+            { f16_no(__LINE__); goto fail; }
          }
+         held_def[i] = cs.def;
+         held_comp[i] = cs.comp;
       }
+      held_cp = cp;
       g.chain = false;
       emit(c, usse_smp2d(USSE_SMP_F16, USSE_SMP_COORD_F32, f16_reg(&g, tp), treg(c, 2 * cp),
                          usse_reg(USSE_SA, c->sampler_sa + 4 * c->slot_of_unit[tex->texture_index]),
                          USSE_SMP_NONE, treg(c, 0)));
-      emit(c, USSE_WDF0);
+      if (pass == 0)
+         outstanding++;
+      else
+         emit(c, USSE_WDF0);
       /* (0..1: the texture's state word 3 bit 31, as the PDS's F16 lookups
        * have it (smp_norm, the draw's) -- without it the sampler hands an
        * 8-bit channel back as its integer value, as for F32 (texture())) */
       c->smp_norm |= 1u << c->slot_of_unit[tex->texture_index];
       for (unsigned i = 0; i < 4; i++) {
          if (g.nmade == F16_MAX_MADE)
-            goto fail;
+            { f16_no(__LINE__); goto fail; }
          g.made[g.nmade].def = &tex->def;
          g.made[g.nmade].comp = i;
          g.made[g.nmade].pair = tp;
          g.made[g.nmade++].lane = i;
       }
       c->smp = true;
+      /* (batched) the SMP has its coordinates: the pairs after the texels'
+       * are scratch again for the next lookup's */
+      if (pass == 0) {
+         high = MAX2(high, g.ntemp);
+         g.ntemp = nlookups;
+         g.f32_spare = -1;
+         g.nf32made = 0;
+         g.npacked = 0;
+         for (unsigned j = 0; j < g.nmade;) {
+            if (g.made[j].pair >= nlookups)
+               g.made[j] = g.made[--g.nmade];
+            else
+               j++;
+         }
+      }
    }
+   if (outstanding)
+      emit(c, USSE_WDF0);
    /* the coordinates' pairs the colour's tree's: what a chain made in them
     * forgotten (made again where the colour needs it) */
    if (nlookups) {
@@ -6270,13 +6378,13 @@ f16_colour(struct comp *c, nir_function_impl *impl)
       s[i] = !has_kill ? nir_get_scalar(out->src[0].ssa, i) :
              kill_one[i] == F16_SEL_1 ? s[i] : nir_scalar_chase_alu_src(s[i], 2);
    if (!f16_operand(&g, s, has_kill ? kill_one : NULL, 0xf, &col))
-      goto fail;
+      { f16_no(__LINE__); goto fail; }
    if (col.neg || memcmp(col.sw, f16_xyzw, 4) || col.reg.bank == USSE_SA ||
        (has_kill && col.reg.bank != USSE_TEMP)) {
       unsigned p = f16_temp(&g);
 
       if (!f16_move(&g, &col, 0xf, p))
-         goto fail;
+         { f16_no(__LINE__); goto fail; }
       col.reg = f16_reg(&g, p);
    }
    /* (M50) 0 where the kill holds: the colour's two words and not its mask,
@@ -6285,13 +6393,20 @@ f16_colour(struct comp *c, nir_function_impl *impl)
       struct usse_reg m, lo = col.reg, hi = col.reg;
 
       if (!f16_cond(&g, kill, &m, 0))
-         goto fail;
+         { f16_no(__LINE__); goto fail; }
       hi.num++;
       emit(c, usse_vbw(USSE_VBW_AND, lo, lo, m, true));
       emit(c, usse_vbw(USSE_VBW_AND, hi, hi, m, true));
    }
-   if (g.failed || util_dynarray_num_elements(&c->code, uint64_t) > F16_MAX_CODE)
+   if (g.failed || util_dynarray_num_elements(&c->code, uint64_t) > F16_MAX_CODE) {
+      if (sgx_debug("f16"))
+         mesa_logi("sgx: not F16: failed %d, %u instructions, %u temporary pairs, %u made, "
+                   "%u pool pairs", g.failed,
+                   (unsigned)util_dynarray_num_elements(&c->code, uint64_t), g.ntemp, g.nmade,
+                   c->nkconst);
+      f16_no(__LINE__);
       goto fail;
+   }
    colour = col.reg;
    if (c->sop2) {
       struct usse_reg packed = f16_reg(&g, f16_temp(&g));
@@ -6306,8 +6421,24 @@ f16_colour(struct comp *c, nir_function_impl *impl)
       emit(c, usse_pack_unorm8_f16(o0, colour) | USSE_END);
    }
    if (g.failed)
-      goto fail;
-   c->top = MAX2(c->top, 2 * MAX2(g.ntemp, high));
+      { f16_no(__LINE__); goto fail; }
+   /* a pixel's registers as compile_fs() counts them, checked
+    * here: over 64 there the whole program failed and was drawn without
+    * (a flat colour) -- glmark2's blur of 11 lookups, its texels' pairs
+    * and the tree's, did; the F32 way then takes it */
+   {
+      unsigned top = MAX2(c->top, 2 * MAX3(g.ntemp, g.hw, high));
+      unsigned regs = align(4 * c->ninputs + c->ncolours + c->nfetch, 4) + top;
+
+      if (sgx_debug("f16"))
+         mesa_logi("sgx: F16: %u lookups, %u instructions, %u temporary pairs (high %u), "
+                   "%u registers a pixel, %u pool pairs", nlookups,
+                   (unsigned)util_dynarray_num_elements(&c->code, uint64_t), g.ntemp, high,
+                   regs, c->nkconst);
+      if (regs > 64)
+         { f16_no(__LINE__); goto fail; }
+      c->top = top;
+   }
    c->f16 = true;
    return true;
 fail:
