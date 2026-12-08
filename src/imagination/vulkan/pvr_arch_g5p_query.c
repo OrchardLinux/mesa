@@ -535,11 +535,14 @@ PVR_PER_ARCH(g5p_add_query_program)(struct pvr_cmd_buffer *cmd_buffer,
                      dst,
                      query_info->copy_query_results.dst_buffer);
 
-      if (pool->query_type != VK_QUERY_TYPE_OCCLUSION ||
-          pool->query_report_count != 1)
+      /* timestamp pools share the occlusion layout (pvr_query.c) */
+      if ((pool->query_type != VK_QUERY_TYPE_OCCLUSION &&
+           pool->query_type != VK_QUERY_TYPE_TIMESTAMP) ||
+          pool->query_report_count != 1 ||
+          pool->result_elem_stride != sizeof(uint32_t))
          return vk_errorf(cmd_buffer,
                           VK_ERROR_FEATURE_NOT_PRESENT,
-                          "G5P native query copy only supports occlusion");
+                          "G5P native query copy only supports occlusion and timestamp pools");
 
       const uint64_t result_offset =
          (uint64_t)query_info->copy_query_results.first_query *
@@ -569,12 +572,13 @@ PVR_PER_ARCH(g5p_add_query_program)(struct pvr_cmd_buffer *cmd_buffer,
                      pool,
                      query_info->reset_query_pool.query_pool);
 
-      if (pool->query_type != VK_QUERY_TYPE_OCCLUSION ||
+      if ((pool->query_type != VK_QUERY_TYPE_OCCLUSION &&
+           pool->query_type != VK_QUERY_TYPE_TIMESTAMP) ||
           pool->query_report_count != 1 ||
           pool->result_elem_stride != sizeof(uint32_t))
          return vk_errorf(cmd_buffer,
                           VK_ERROR_FEATURE_NOT_PRESENT,
-                          "G5P native query reset only supports occlusion");
+                          "G5P native query reset only supports occlusion and timestamp pools");
 
       const uint64_t result_offset =
          (uint64_t)query_info->reset_query_pool.first_query *

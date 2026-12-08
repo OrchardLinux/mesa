@@ -44,8 +44,10 @@
 #include "pvr_physical_device.h"
 #include "pvr_g9p_xfb_core.h"
 #include "pvr_xfb.h"
+#include "util/log.h"
 #include "util/macros.h"
 #include "util/os_time.h"
+#include "util/u_atomic.h"
 #include "vk_log.h"
 #include "vk_object.h"
 
@@ -122,9 +124,44 @@ static VkResult pvr_xfb_query_pool_setup(struct pvr_device *device,
                           &pool->result_buffer);
 }
 
+/* Without G9P the queue family reports timestampValidBits 0:
+ * vkCmdWriteTimestamp*() on a timestamp pool is invalid usage and records
+ * nothing (pvr_arch_cmd_buffer.c), so none of its queries ever becomes
+ * available. Creating, resetting, reading and copying the pool are still
+ * valid API (wgpu's WebGPU timestamp-query, PPSSPP). The pool has the
+ * occlusion pool's layout (one 32-bit result per query and core, zeroed) so
+ * the reset and copy programs of every architecture serve it unchanged.
+ */
+static VkResult
+pvr_timestamp_query_pool_setup_no_timestamps(struct pvr_device *device,
+                                             struct pvr_query_pool *pool)
+{
+   const uint32_t core_count = device->pdevice->dev_runtime_info.core_count;
+   const uint64_t result_size = (uint64_t)pool->query_count * sizeof(uint32_t);
+   uint64_t alloc_size;
+
+   pool->result_elem_stride = sizeof(uint32_t);
+   if (result_size > UINT32_MAX)
+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   pool->result_stride = ALIGN_POT(result_size, ROGUE_OQUERY_ALIGN);
+
+   alloc_size = (uint64_t)pool->result_stride * core_count;
+   if (alloc_size > UINT32_MAX)
+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+   return pvr_bo_suballoc(&device->suballoc_general,
+                          alloc_size,
+                          ROGUE_OQUERY_ALIGN,
+                          true,
+                          &pool->result_buffer);
+}
+
 static VkResult pvr_timestamp_query_pool_setup(struct pvr_device *device,
                                                struct pvr_query_pool *pool)
 {
+   if (!PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p))
+      return pvr_timestamp_query_pool_setup_no_timestamps(device, pool);
+
    const uint32_t cache_line_size =
       pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
    const uint64_t alloc_size = (uint64_t)pool->query_count * sizeof(uint64_t);
@@ -230,10 +267,11 @@ VkResult pvr_CreateQueryPool(VkDevice _device,
    if (result != VK_SUCCESS)
       goto err_free_pool;
 
+   /* Without G9P a timestamp pool's queries start (and stay) unavailable. */
    result = pvr_bo_suballoc(&device->suballoc_general,
                             query_size,
                             sizeof(uint32_t),
-                            false,
+                            pvr_query_pool_never_available(&device->pdevice->dev_info, pool),
                             &pool->availability_buffer);
    if (result != VK_SUCCESS)
       goto err_query_pool_cleanup;
@@ -390,6 +428,7 @@ VkResult pvr_GetQueryPoolResults(VkDevice _device,
       pvr_bo_suballoc_get_map_addr(pool->result_buffer));
    const uint32_t core_count = device->pdevice->dev_runtime_info.core_count;
    uint8_t *data = (uint8_t *)pData;
+   const bool never_available = pvr_query_pool_never_available(&device->pdevice->dev_info, pool);
    VkResult result = VK_SUCCESS;
    PVR_G5P_HOOK(xfb_query_results, device, pool, firstQuery, queryCount, pData, stride, flags)
 
@@ -437,9 +476,21 @@ VkResult pvr_GetQueryPoolResults(VkDevice _device,
    for (uint32_t i = 0; i < queryCount; i++) {
       const uint32_t query_idx = firstQuery + i;
       bool is_available = pvr_query_is_available(pool, query_idx);
-      uint64_t count;
+      uint64_t count = 0;
 
-      if (flags & VK_QUERY_RESULT_WAIT_BIT && !is_available) {
+      /* Without G9P no timestamp can have been written (timestampValidBits
+       * is 0), so waiting for one would only end in a false device loss.
+       */
+      if (flags & VK_QUERY_RESULT_WAIT_BIT && !is_available && never_available) {
+         static uint32_t skipped_waits;
+         const uint32_t n = p_atomic_inc_return(&skipped_waits);
+
+         if (n && !(n & (n - 1)))
+            mesa_logw("pvr: vkGetQueryPoolResults: WAIT on a timestamp pool "
+                      "that timestampValidBits 0 leaves unavailable, "
+                      "VK_NOT_READY instead (%u times)",
+                      n);
+      } else if (flags & VK_QUERY_RESULT_WAIT_BIT && !is_available) {
          result = pvr_wait_for_available(device, pool, query_idx);
          if (result != VK_SUCCESS)
             return result;
@@ -457,6 +508,10 @@ VkResult pvr_GetQueryPoolResults(VkDevice _device,
          break;
 
       case VK_QUERY_TYPE_TIMESTAMP: {
+         /* without G9P: 32-bit occlusion layout, never written, value 0 */
+         if (never_available)
+            break;
+
          const volatile uint64_t *timestamps =
             pvr_bo_suballoc_get_map_addr(pool->result_buffer);
          count = timestamps[query_idx];
@@ -496,11 +551,14 @@ void pvr_ResetQueryPool(VkDevice _device,
                         uint32_t queryCount)
 {
    VK_FROM_HANDLE(pvr_query_pool, pool, queryPool);
+   VK_FROM_HANDLE(pvr_device, device, _device);
    uint32_t *availability =
       pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
 
    memset(availability + firstQuery, 0, sizeof(uint32_t) * queryCount);
-   if (pool->query_type == VK_QUERY_TYPE_TIMESTAMP) {
+   /* G9P's 64-bit timestamps; without G9P the 32-bit results stay zero */
+   if (pool->query_type == VK_QUERY_TYPE_TIMESTAMP &&
+       !pvr_query_pool_never_available(&device->pdevice->dev_info, pool)) {
       uint64_t *timestamps = pvr_bo_suballoc_get_map_addr(pool->result_buffer);
       memset(timestamps + firstQuery, 0, sizeof(uint64_t) * queryCount);
    }

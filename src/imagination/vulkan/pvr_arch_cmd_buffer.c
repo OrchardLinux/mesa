@@ -12342,10 +12342,27 @@ void PVR_PER_ARCH(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
 
-   if (!PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p))
-      UNREACHABLE("Timestamp queries are not supported.");
-
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   if (!PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
+      /* Only G9P has timestamps: elsewhere the queue family reports
+       * timestampValidBits 0, so this is invalid usage
+       * (VUID-vkCmdWriteTimestamp2-timestampValidBits-03863). wgpu calls it
+       * for WebGPU's timestamp-query (webgpu-samples computeBoids), PPSSPP's
+       * frame profiler too. Record nothing: the query stays unavailable, and
+       * no clock value stands in for a GPU timestamp. This used to be
+       * UNREACHABLE(), which without asserts ran into whatever followed and
+       * crashed the process.
+       */
+      static uint32_t refusals;
+      const uint32_t n = p_atomic_inc_return(&refusals);
+
+      if (n && !(n & (n - 1)))
+         mesa_logw("pvr refuses: vkCmdWriteTimestamp2: the queue family's "
+                   "timestampValidBits is 0 (%u times)",
+                   n);
+      return;
+   }
 
    if (cmd_buffer->state.current_sub_cmd &&
        cmd_buffer->state.current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {

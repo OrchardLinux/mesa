@@ -17,6 +17,7 @@
 #include "vk_object.h"
 
 #include "pvr_common.h"
+#include "pvr_device_info.h"
 
 struct pvr_device;
 
@@ -38,6 +39,18 @@ struct pvr_query_pool {
    struct pvr_suballoc_bo *result_buffer;
    struct pvr_suballoc_bo *availability_buffer;
 };
+
+/* A timestamp pool on a chip without timestamps (all but G9P, whose queue
+ * family reports timestampValidBits 0): nothing can write its queries, so
+ * they never become available and its results stay zero (pvr_query.c).
+ */
+static inline bool
+pvr_query_pool_never_available(const struct pvr_device_info *dev_info,
+                               const struct pvr_query_pool *pool)
+{
+   return pool->query_type == VK_QUERY_TYPE_TIMESTAMP &&
+          !PVR_HAS_FEATURE(dev_info, apple_g9p);
+}
 
 struct pvr_query_info {
    enum pvr_query_type type;
