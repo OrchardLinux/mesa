@@ -1977,6 +1977,81 @@ PVR_PER_ARCH(g5p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer, uint32_t 
    return result;
 }
 
+/* Is the render area smaller than the attachment (pvr_arch_g5p_job_init()'s test for the colour target)? */
+static bool
+g5p_area_partial(const VkRect2D *area, const struct pvr_image_view *iview)
+{
+   return area->offset.x || area->offset.y || area->extent.width != iview->vk.extent.width ||
+          area->extent.height != iview->vk.extent.height;
+}
+
+/* A render's CLEARs in a render area smaller than the attachment, at the
+ * render's start: Apple's GL clear on the A9 (AppleMetalGLRenderer
+ * _gldClearFramebufferData 0x207b2cf34) turns a clear into the pass's load
+ * action CLEAR only while no pass is open and the scissor is off or the whole
+ * framebuffer; any other clear is GLDContextRec::clearBuffers 0x207b37914,
+ * a clear quad drawn in the open pass under the scissor
+ * (setRenderScissor 0x207b36fcc) with the colour and the depth/stencil clear
+ * in one draw, and the pass loads (load action 1). So here: the background
+ * LOADs every tile (pvr_arch_g5p_job_init(), as for any partial area) and
+ * the clear quad (pvr_arch_g5p_clear_attachments()) clears the area, the
+ * render's first draw: colour target 0 and the depth/stencil aspects whose
+ * load op is CLEAR, one rectangle, the render area. A depth/stencil CLEAR in
+ * a partial area is loaded with the stored plane (upstream's d_load/s_load
+ * for an area not tile aligned) and cleared by this draw. A full-area CLEAR
+ * stays the background object (nothing is drawn). A resumed render clears
+ * nothing (upstream's rule). Several colour targets in a partial area stay
+ * refused by name (pvr_arch_g5p_mrt_pass_check()). A 4x target stored and
+ * resolved in one pass (pvr_arch_g5p_msaa_store_resolve()) is one colour
+ * output: end-of-tile surface 0 is its store, so the quad clears its samples
+ * (a 4x quad) and the end of tile stores and resolves them, as Apple's
+ * clearBuffers draws into the open pass whatever its store action. */
+VkResult
+PVR_PER_ARCH(g5p_start_clears)(struct pvr_cmd_buffer *cmd_buffer, bool resume)
+{
+   struct pvr_cmd_buffer_state *cs = &cmd_buffer->state;
+   const struct pvr_render_pass_info *info = &cs->render_pass_info;
+
+   if (resume || !info->rstate || (!info->pass && !info->dr_info) || !cs->current_sub_cmd ||
+       cs->current_sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS)
+      return VK_SUCCESS;
+   const struct pvr_renderpass_hwsetup_render *hw_render =
+      pvr_arch_pass_info_get_hw_render(info, info->current_hw_subpass);
+   const VkRect2D *area = &info->render_area;
+   VkClearAttachment clears[2];
+   uint32_t n = 0;
+   bool colour = false;
+
+   if (hw_render->color_init_count == 1 && pvr_arch_g5p_colour_outputs(hw_render) == 1 &&
+       hw_render->color_init[0].op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+      const uint32_t idx = hw_render->color_init[0].index;
+      if (idx == hw_render->eot_surfaces[0].attachment_idx && idx < info->clear_value_count &&
+          g5p_area_partial(area, info->attachments[idx])) {
+         clears[n++] = (VkClearAttachment){ .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0,
+                                            .clearValue = info->clear_values[idx] };
+         colour = true;
+      }
+   }
+   if (hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED && hw_render->ds_attach_idx < info->clear_value_count) {
+      const struct pvr_image_view *ds = info->attachments[hw_render->ds_attach_idx];
+      VkImageAspectFlags aspects = 0;
+      if (vk_format_has_depth(ds->vk.format) && hw_render->depth_init == VK_ATTACHMENT_LOAD_OP_CLEAR)
+         aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+      if (vk_format_has_stencil(ds->vk.format) && hw_render->stencil_init == VK_ATTACHMENT_LOAD_OP_CLEAR)
+         aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+      if (aspects && g5p_area_partial(area, ds))
+         clears[n++] = (VkClearAttachment){ .aspectMask = aspects,
+                                            .clearValue = info->clear_values[hw_render->ds_attach_idx] };
+   }
+   if (!n)
+      return VK_SUCCESS;
+   const VkClearRect rect = { .rect = *area, .baseArrayLayer = 0, .layerCount = info->rstate->layers };
+   const VkResult result = pvr_arch_g5p_clear_attachments(cmd_buffer, n, clears, 1, &rect);
+   if (result == VK_SUCCESS && colour)
+      cs->current_sub_cmd->gfx.g5p_area_clear = true;
+   return result;
+}
+
 /* ---- draws ---- */
 
 /* The draw's ISP scissor entry: the clip [x0, x1) x [y0, y1) as IPF words

@@ -1479,9 +1479,11 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
    /* A render area smaller than the attachment: every tile runs the
     * background and is stored, so the tiles outside the area must load what
     * they hold (the A9 ICD's rule: the LOAD background whatever the load op;
-    * the draws are clipped to the area, pvr_arch_g5p_gfx.c). A CLEAR there
-    * would need a clear of the area alone. Several targets in a partial area
-    * are refused before (pvr_arch_g5p_mrt_pass_check()). */
+    * the draws are clipped to the area, pvr_arch_g5p_gfx.c). A CLEAR there is
+    * the clear quad scissored to the area, the render's first draw
+    * (pvr_arch_g5p_start_clears(), Apple's GL clear under a scissor), over
+    * that LOAD. Several targets in a partial area are refused before
+    * (pvr_arch_g5p_mrt_pass_check()). */
    const VkRect2D *area = &info->render_area;
    /* the null target holds nothing to keep: no colour LOAD whatever the area */
    const bool partial = !null_target && (area->offset.x || area->offset.y || area->extent.width != g->width ||
@@ -1489,6 +1491,9 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
    /* A size-limited continuation stores then loads the previous pass,
     * including its original CLEAR. Never clear the continuation again. */
    bool load = partial || (!null_target && sub_cmd->barrier_load);
+   if (sub_cmd->g5p_area_clear_refused)
+      return G5P_REFUSE(cmd_buffer, "a CLEAR in a partial render area (%d,%d %ux%u): its clear quad was refused",
+                        area->offset.x, area->offset.y, area->extent.width, area->extent.height);
    if (sub_cmd->barrier_load && !null_target && n != 1)
       return G5P_REFUSE(cmd_buffer, "VDM continuation needs one loadable colour target");
    /* A render without colour targets stores no colour: a colour attachment's LOAD or CLEAR there (one that
@@ -1507,7 +1512,8 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
          if (t >= n)
             continue;
       }
-      if (partial && !sub_cmd->barrier_load && hw_render->color_init[i].op == VK_ATTACHMENT_LOAD_OP_CLEAR)
+      if (partial && !sub_cmd->barrier_load && !sub_cmd->g5p_area_clear &&
+          hw_render->color_init[i].op == VK_ATTACHMENT_LOAD_OP_CLEAR)
          return G5P_REFUSE(cmd_buffer, "a CLEAR of colour attachment %u in a partial render area (%d,%d %ux%u of "
                            "%ux%u): no clear of the area alone", t, area->offset.x, area->offset.y,
                            area->extent.width, area->extent.height, g->width, g->height);

@@ -15,6 +15,7 @@
 #include "vk_sampler.h"
 #include "vk_enum_to_str.h"
 #include "vk_format.h"
+#include "pvr_g5p_msaa.h"
 #include "pvr_g5p_shader_dump.h"
 #include "vk_internal_exts.h"
 #include "vk_log.h"
@@ -116,8 +117,8 @@ g5p_view_state(const struct pvr_image_view *iview, bool storage, uint64_t q[3])
    if (image->vk.samples == VK_SAMPLE_COUNT_4_BIT) {
       if (image->vk.image_type != VK_IMAGE_TYPE_2D || iview->vk.base_mip_level || iview->vk.layer_count != 1 ||
           (view_type != VK_IMAGE_VIEW_TYPE_2D && view_type != VK_IMAGE_VIEW_TYPE_2D_ARRAY) ||
-          vk_format_get_blocksize(iview->vk.format) != 4)
-         return "a 4-sample view other than one layer of a 2D 4-byte colour image";
+          !pvr_g5p_msaa_format_ok(iview->vk.format))
+         return "a 4-sample view other than one layer of a 2D colour image built at 4x (pvr_g5p_msaa_format_ok())";
       const struct pvr_g5p_tex_twiddled_view v = {
          .key = key, .layout = PVR_G5P_TEX_LAYOUT_2D,
          .width = 2 * image->vk.extent.width, .height = 2 * image->vk.extent.height, .depth = 1,

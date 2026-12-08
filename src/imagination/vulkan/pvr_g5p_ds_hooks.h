@@ -49,7 +49,7 @@
       pvr_g5p_msaa_image_samples((pdevice), (info), (tiling), (props));
 
 /* pvr_arch_cmd_buffer.c, the dynamic render's colour attachments: a 4x
- * AVERAGE resolve of 4-byte colour samples is the PBE's at the end of tile
+ * AVERAGE resolve of a format built at 4x is the PBE's at the end of tile
  * (pvr_g5p_msaa_pbe_resolvable()). Upstream answers with gs_rta_support,
  * which the A9 lacks, and stores the samples for a transfer resolve. */
 #define PVR_G5P_HOOK_msaa_pbe_resolve(dev_info, attachment, format, samples, mode) \

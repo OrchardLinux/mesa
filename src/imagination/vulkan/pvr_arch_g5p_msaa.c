@@ -79,7 +79,7 @@ PVR_PER_ARCH(g5p_colour_outputs)(const struct pvr_renderpass_hwsetup_render *hw_
 }
 
 /*
- * 4x multisampled pass: 1 to 4 colour targets of 4-byte non-integer samples,
+ * 4x multisampled pass: 1 to 4 colour targets of formats built at 4x (pvr_g5p_msaa_format_ok()),
  * each stored with its samples, resolved by the PBE into a one-sample target
  * (linear mip 0 or twiddled 2D single-layer, matching Apple's msaa4-resolve),
  * or both stored and resolved in one end of tile (AGXMetalA9
@@ -110,10 +110,8 @@ PVR_PER_ARCH(g5p_msaa_admit)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr
          return G5P_REFUSE(cmd_buffer, "4x colour target %u of %u has no image view", t, plan.outputs);
       const struct pvr_image_view *iview = info->attachments[plan.color_att[t]];
       const struct pvr_image *image = pvr_image_view_get_image(iview);
-      if (image->vk.samples != VK_SAMPLE_COUNT_4_BIT || vk_format_get_blocksize(iview->vk.format) != 4 ||
-          vk_format_is_int(iview->vk.format) || vk_format_is_compressed(iview->vk.format) ||
-          vk_format_is_depth_or_stencil(iview->vk.format))
-         return G5P_REFUSE(cmd_buffer, "a 4x colour target %s of %u samples (4-byte non-integer samples are built)",
+      if (image->vk.samples != VK_SAMPLE_COUNT_4_BIT || !pvr_g5p_msaa_format_ok(iview->vk.format))
+         return G5P_REFUSE(cmd_buffer, "a 4x colour target %s of %u samples (pvr_g5p_msaa_format_ok() formats are built)",
                            vk_Format_to_str(iview->vk.format), image->vk.samples);
       if (iview->vk.base_mip_level || iview->vk.base_array_layer || iview->vk.layer_count != 1)
          return G5P_REFUSE(cmd_buffer, "a 4-sample view of level %u layer %u (%u layers)", iview->vk.base_mip_level,

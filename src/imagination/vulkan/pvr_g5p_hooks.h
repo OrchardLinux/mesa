@@ -314,6 +314,22 @@
       return;                                                                                         \
    }
 
+/* pvr_arch_cmd_buffer.c, after a render begins (vkCmdBeginRenderPass2,
+ * vkCmdBeginRendering, vkCmdNextSubpass2 into a new hardware render): a
+ * CLEAR in a render area smaller than its attachment is the clear quad
+ * scissored to the area, drawn first (pvr_arch_g5p_start_clears()). Upstream
+ * does the same with Rogue's clear (pvr_perform_start_of_render_clears());
+ * a full-area CLEAR stays the background object.
+ */
+#define PVR_G5P_HOOK_start_clears(cmd_buffer, resume)                                                 \
+   if (PVR_HAS_FEATURE(&(cmd_buffer)->device->pdevice->dev_info, apple_g5p)) {                        \
+      VkResult r_ = pvr_arch_g5p_start_clears(cmd_buffer, resume);                                    \
+      if (r_ == VK_ERROR_FEATURE_NOT_PRESENT)  /* a refusal: the render is refused at its end */       \
+         (cmd_buffer)->state.current_sub_cmd->gfx.g5p_area_clear_refused = true;                     \
+      else if (r_ != VK_SUCCESS)                                                                      \
+         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, r_);                                           \
+   }
+
 /* pvr_formats.c, pvr_get_image_format_features2(): a colour format's
  * features are the A9's (pvr_g5p_color_format_features(): its format table,
  * not Rogue's), before the G9P and depth/stencil gates.
@@ -345,5 +361,7 @@ VkResult PVR_PER_ARCH(g5p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer, 
                                              const VkClearAttachment *attachments, uint32_t rect_count,
                                              const VkClearRect *rects);
 #   define pvr_arch_g5p_clear_attachments PVR_PER_ARCH(g5p_clear_attachments)
+VkResult PVR_PER_ARCH(g5p_start_clears)(struct pvr_cmd_buffer *cmd_buffer, bool resume);
+#   define pvr_arch_g5p_start_clears PVR_PER_ARCH(g5p_start_clears)
 
 #endif /* PVR_G5P_HOOKS_ARCH_H */
