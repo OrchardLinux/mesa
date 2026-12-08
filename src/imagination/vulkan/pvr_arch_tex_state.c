@@ -111,12 +111,15 @@ static uint32_t setup_pck_info(VkFormat vk_format)
    return pck_info;
 }
 
-/* The A8 (AGXMetalA8, every texture state of the a8-passcap tex_* and load passes: BGRA8 and RGBA8, one level and
- * mipmapped) leaves alpha_msb clear for 8-bit-per-channel formats, where upstream sets it for any alpha-in-W format */
+/* The A8 (AGXMetalA8, every texture state of the a8-passcap tex_* and load passes: BGRA8 and RGBA8 UNORM, one level
+ * and mipmapped) leaves alpha_msb clear for non-sRGB 8-bit-per-channel formats. For sRGB formats, alpha_msb tells the
+ * TPU that channel 3 (MSB) is linear alpha and channels 0..2 are gamma-encoded; leaving it clear decodes alpha as sRGB
+ * and leaves channel 0 linear. */
 static bool pvr_tex_state_a8_no_alpha_msb(const struct pvr_device_info *dev_info, VkFormat format)
 {
    const struct util_format_description *desc = vk_format_description(format);
-   return PVR_HAS_FEATURE(dev_info, apple_g4p) && desc->nr_channels == 4 && desc->block.bits == 32 &&
+   return PVR_HAS_FEATURE(dev_info, apple_g4p) && !vk_format_is_srgb(format) &&
+          desc->nr_channels == 4 && desc->block.bits == 32 &&
           desc->channel[0].size == 8 && desc->channel[3].size == 8;
 }
 

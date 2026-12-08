@@ -39,9 +39,9 @@ static inline unsigned g5p_pbe_a8_log2_ceil(uint32_t n)
 }
 
 static inline void g5p_pbe_a8_reg_words(uint64_t w[2], uint32_t width, uint32_t height, unsigned swizzle,
-                                        bool twiddled, uint32_t stride_px)
+                                        bool twiddled, uint32_t stride_px, bool srgb)
 {
-   w[0] = 1ull << 57 | (uint64_t)(swizzle & 07777) << 20;
+   w[0] = 1ull << 57 | (uint64_t)(swizzle & 07777) << 20 | (srgb ? 1ull << 4 : 0);
    if (twiddled)
       w[0] |= 1ull << 32;
    else

@@ -994,8 +994,9 @@ g5p_a7_clear(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwse
       const struct pvr_image_plane *plane = pvr_single_plane_const(image);
       const struct pvr_mip_level *level = &plane->mip_levels[iview->vk.base_mip_level];
       g5p_pbe_a8_reg_words(g->a8_pbe, iview->vk.extent.width, iview->vk.extent.height,
-                           f == VK_FORMAT_B8G8R8A8_UNORM ? G5P_PBE_A8_SWIZZLE_BGRA : G5P_PBE_A8_SWIZZLE_RGBA,
-                           image->memlayout != PVR_MEMLAYOUT_LINEAR, level->pitch / 4);
+                           f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB ? G5P_PBE_A8_SWIZZLE_BGRA
+                                                                                         : G5P_PBE_A8_SWIZZLE_RGBA,
+                           image->memlayout != PVR_MEMLAYOUT_LINEAR, level->pitch / 4, vk_format_is_srgb(f));
       g->a7_pbe_a8 = true;
    }
    g->targets = 1;
@@ -1323,7 +1324,7 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
          g->a8_t1_addr = addr;
          g5p_pbe_a8_reg_words(g->a8_pbe_t1, iview->vk.extent.width, iview->vk.extent.height,
                               f == VK_FORMAT_B8G8R8A8_UNORM ? G5P_PBE_A8_SWIZZLE_BGRA : G5P_PBE_A8_SWIZZLE_RGBA,
-                              twiddled, level->pitch / 4);
+                              twiddled, level->pitch / 4, srgb);
       }
       if (!t && PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p)) {
          /* The A8's PBE words for target 0 (the kernel's 3D record W+0x118): the formats captured on the A8 */
@@ -1337,7 +1338,10 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
          g->a8_narrow_halves = 0;
          switch (f) {
          case VK_FORMAT_B8G8R8A8_UNORM:
+         case VK_FORMAT_B8G8R8A8_SRGB:
          case VK_FORMAT_R8G8B8A8_UNORM:
+         case VK_FORMAT_R8G8B8A8_SRGB:
+         case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
             g->a8_eot_format = ROGUE_PBESTATE_PACKMODE_U8U8U8U8 << 16 | 2;
             break;
          case VK_FORMAT_R16G16B16A16_SFLOAT:
@@ -1365,12 +1369,12 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
                               vk_Format_to_str(f));
          }
          g5p_pbe_a8_reg_words(g->a8_pbe, iview->vk.extent.width, iview->vk.extent.height,
-                              f == VK_FORMAT_B8G8R8A8_UNORM ? G5P_PBE_A8_SWIZZLE_BGRA
+                              f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB ? G5P_PBE_A8_SWIZZLE_BGRA
                               : f == VK_FORMAT_R8G8_UNORM  ? 04510u /* Apple's RG8 swizzle 0x948 */
                               : f == VK_FORMAT_R8_UNORM || f == VK_FORMAT_R32_SFLOAT ? 04550u /* Apple's R8 and R32F
                                                                                               * swizzle 0x968 */
                                                            : G5P_PBE_A8_SWIZZLE_RGBA,
-                              twiddled, level->pitch / 4);
+                              twiddled, level->pitch / 4, srgb);
       }
       /* A small twiddled level (levels sit back to back, so one below 64 bytes is off the PBE's 64-byte
        * base): store into an aligned scratch copy of the level, which the queue copies into the level, render
@@ -1687,8 +1691,10 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
       /* one twiddled R8 target: Apple's R8 load program (a8-passcap r8_load), the same three uploads. A linear R8
        * target and RG8 are not captured. */
       const bool r8 = f == VK_FORMAT_R8_UNORM && g->a8_narrow_halves == 1 && a8_load_twiddled && g5p_usc_g4p_r8_load;
-      if (nt != 1 || raw || compact || g->samples != 1 || (g->a8_narrow_halves && !r8) ||
-          (f != VK_FORMAT_B8G8R8A8_UNORM && f != VK_FORMAT_R8G8B8A8_UNORM && !r8))
+      const bool rgba8 = f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB ||
+                         f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_R8G8B8A8_SRGB ||
+                         f == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
+      if (nt != 1 || raw || compact || g->samples != 1 || (g->a8_narrow_halves && !r8) || (!rgba8 && !r8))
          return G5P_REFUSE(cmd_buffer, "A8 LOAD of %s (%u targets, %u samples%s): one single-sample "
                            "BGRA8/RGBA8 target or one twiddled R8 target is captured%s", vk_Format_to_str(f), nt,
                            g->samples, a8_load_twiddled ? "" : ", linear",
