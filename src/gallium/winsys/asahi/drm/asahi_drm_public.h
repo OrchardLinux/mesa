@@ -19,4 +19,7 @@ struct pipe_screen *
 asahi_drm_screen_create_renderonly(int fd, struct renderonly *ro,
                                    const struct pipe_screen_config *config);
 
+/* Whether a powervr render node is the Apple A11 (G10P), which asahi drives */
+bool asahi_drm_is_powervr_g10p(int fd);
+
 #endif /* __ASAHI_DRM_PUBLIC_H__ */

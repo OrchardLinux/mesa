@@ -2928,6 +2928,7 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
                     mesa_shader_stage stage)
 {
    struct agx_context *ctx = batch->ctx;
+   bool g10p = agx_is_g10p(agx_device(ctx->base.screen));
 
    /* This can occur for meta shaders */
    if (!cs->so) {
@@ -2951,7 +2952,7 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
       struct agx_sampler_view *tex = ctx->stage[stage].textures[i];
 
       if (tex == NULL) {
-         agx_set_null_texture(&textures[i]);
+         agx_set_null_texture(&textures[i], g10p);
          continue;
       }
 
@@ -2967,7 +2968,7 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
    }
 
    for (unsigned i = nr_active_textures; i < nr_textures; ++i)
-      agx_set_null_texture(&textures[i]);
+      agx_set_null_texture(&textures[i], g10p);
 
    for (unsigned i = 0; i < nr_images; ++i) {
       /* Image descriptors come in pairs after the textures */
@@ -2977,8 +2978,8 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
       struct agx_pbe_packed *pbe = (struct agx_pbe_packed *)(texture + 1);
 
       if (!(ctx->stage[stage].image_mask & BITFIELD_BIT(i))) {
-         agx_set_null_texture(texture);
-         agx_set_null_pbe(pbe);
+         agx_set_null_texture(texture, g10p);
+         agx_set_null_pbe(pbe, g10p);
          continue;
       }
 
@@ -3336,7 +3337,10 @@ agx_launch_precomp(struct agx_batch *batch, struct agx_grid grid,
    uint64_t uploaded_data =
       agx_pool_upload_aligned(&batch->pool, args, arg_size, 4);
 
-   uint32_t usc = agx_usc_addr(dev, t.gpu) | (AGX_G11 ? cs->b.g11_regs : 0);
+   uint32_t usc = agx_usc_addr(dev, t.gpu);
+   if (agx_is_g10p(dev))
+      usc |= cs->b.g11_regs;
+
    agx_usc_words_precomp(t.cpu, &cs->b, uploaded_data, arg_size);
 
    agx_batch_add_bo(batch, cs->bo);
@@ -3784,7 +3788,7 @@ agx_g11_encode_ppp(struct agx_batch *batch, uint8_t **out,
        * varyings (ProgramVaryingTable iteration counts)
        */
       struct agx_device *dev = agx_device(ctx->base.screen);
-      uint32_t fs_hdr = (dev->params.gpu_generation == 10)
+      uint32_t fs_hdr = agx_is_g10p(dev)
                            ? (BITFIELD_BIT(6) | BITFIELD_BIT(7))
                            : (BITFIELD_BIT(7) | BITFIELD_BIT(8));
       uint32_t words[] = {
@@ -4404,8 +4408,8 @@ agx_ia_update(struct agx_batch *batch, const struct pipe_draw_info *info,
    if (ctx->stage[MESA_SHADER_GEOMETRY].shader ||
        ctx->stage[MESA_SHADER_TESS_EVAL].shader) {
 
-      c_prims = AGX_SCRATCH_PAGE_ADDRESS;
-      c_invs = AGX_SCRATCH_PAGE_ADDRESS;
+      c_prims = agx_scratch_page_address(dev);
+      c_invs = agx_scratch_page_address(dev);
    }
 
    if (info->primitive_restart) {
@@ -4459,6 +4463,7 @@ agx_batch_geometry_params(struct agx_batch *batch, uint64_t input_index_buffer,
                           const struct pipe_draw_start_count_bias *draw,
                           const struct pipe_draw_indirect_info *indirect)
 {
+   struct agx_device *dev = agx_device(batch->ctx->base.screen);
    const uint32_t wg_size[3] = {64, 1, 1};
 
    struct poly_vertex_params vp;
@@ -4476,10 +4481,10 @@ agx_batch_geometry_params(struct agx_batch *batch, uint64_t input_index_buffer,
    params.flat_outputs =
       batch->ctx->stage[MESA_SHADER_FRAGMENT].shader->info.inputs_flat_shaded;
 
-   params.xfb_offs_ptrs[0] = AGX_ZERO_PAGE_ADDRESS;
-   params.xfb_offs_ptrs[1] = AGX_ZERO_PAGE_ADDRESS;
-   params.xfb_offs_ptrs[2] = AGX_ZERO_PAGE_ADDRESS;
-   params.xfb_offs_ptrs[3] = AGX_ZERO_PAGE_ADDRESS;
+   params.xfb_offs_ptrs[0] = agx_zero_page_address(dev);
+   params.xfb_offs_ptrs[1] = agx_zero_page_address(dev);
+   params.xfb_offs_ptrs[2] = agx_zero_page_address(dev);
+   params.xfb_offs_ptrs[3] = agx_zero_page_address(dev);
 
    for (unsigned i = 0; i < ARRAY_SIZE(batch->ctx->streamout.targets); ++i) {
       struct agx_streamout_target *so =
@@ -4517,10 +4522,10 @@ agx_batch_geometry_params(struct agx_batch *batch, uint64_t input_index_buffer,
          agx_get_query_address(batch, batch->ctx->tf_any_overflow);
    } else {
       for (unsigned i = 0; i < ARRAY_SIZE(batch->ctx->tf_overflow); ++i) {
-         params.xfb_overflow[i] = AGX_SCRATCH_PAGE_ADDRESS;
+         params.xfb_overflow[i] = agx_scratch_page_address(dev);
       }
 
-      params.xfb_any_overflow = AGX_SCRATCH_PAGE_ADDRESS;
+      params.xfb_any_overflow = agx_scratch_page_address(dev);
    }
 
    /* Calculate input primitive count for direct draws, and allocate the vertex
@@ -5231,8 +5236,8 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
     * Otherwise, we do when tessellating.
     */
    if (ctx->stage[MESA_SHADER_GEOMETRY].shader) {
-      c_prims = AGX_SCRATCH_PAGE_ADDRESS;
-      c_invs = AGX_SCRATCH_PAGE_ADDRESS;
+      c_prims = agx_scratch_page_address(dev);
+      c_invs = agx_scratch_page_address(dev);
    }
 
    /* Generate counts, then prefix sum them, then finally tessellate. */
@@ -5525,7 +5530,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
          util_framebuffer_get_num_layers(&batch->key) > 1);
 
       unsigned copied = 0;
-      if (agx_device(ctx->base.screen)->params.gpu_generation != 10) {
+      if (!agx_is_g10p(agx_device(ctx->base.screen))) {
          u_foreach_bit(rt, reads) {
             if (tib.g11_tib[rt])
                copied |= BITFIELD_BIT(rt);
@@ -5961,6 +5966,7 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
            unsigned variable_shared_mem)
 {
    struct agx_context *ctx = batch->ctx;
+   struct agx_device *dev = agx_device(ctx->base.screen);
    if (!linked && agx_is_shader_empty(&cs->b))
       return;
 
@@ -6021,7 +6027,7 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
 
    uint32_t usc = agx_build_pipeline(batch, cs, linked, MESA_SHADER_COMPUTE,
                                      variable_shared_mem, subgroups_per_core);
-   if (AGX_G11)
+   if (agx_is_g10p(dev))
       usc |= agx_g11_regs(linked ? linked->nr_gprs : cs->b.info.nr_gprs);
 
    if (cs)
@@ -6041,7 +6047,7 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
                       !cs->b.info.sampler_state_count))
          cfg.sampler_state_register_count = 0;
    }
-   if (AGX_G11) {
+   if (agx_is_g10p(dev)) {
       agx_g11_clear_counts(&launch.opaque[0], nr_tex,
                            nr_tex && cs->b.info.sampler_state_count);
    }

@@ -8,6 +8,7 @@
 
 #include "asahi/compiler/agx_nir_texture.h"
 #include "asahi/lib/agx_device.h"
+#include "asahi/lib/agx_device_pvr.h"
 #include "asahi/lib/agx_nir_lower_vbo.h"
 #include "util/disk_cache.h"
 #include "util/mesa-blake3.h"
@@ -1259,7 +1260,9 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
 
    bool is_asahi = (strcmp(version->name, "asahi") == 0);
    is_asahi |= strcmp(version->name, "virtio_gpu") == 0;
-   is_asahi |= strcmp(version->name, "powervr") == 0;
+   /* Of the powervr GPUs, only the A11 (G10P) */
+   is_asahi |=
+      strcmp(version->name, "powervr") == 0 && agx_pvr_is_g10p(fd);
    drmFreeVersion(version);
 
    if (!is_asahi) {

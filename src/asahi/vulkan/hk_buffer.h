@@ -41,14 +41,15 @@ hk_buffer_address_ro(const struct hk_buffer *buffer, uint64_t offset)
 }
 
 static inline struct hk_addr_range
-hk_buffer_addr_range(const struct hk_buffer *buffer, uint64_t offset,
+hk_buffer_addr_range(bool g10p, const struct hk_buffer *buffer, uint64_t offset,
                      uint64_t range, bool read_only)
 {
    /* If range == 0, return a pointer to the zero page. That allows
     * eliding robustness2 bounds checks for index = 0, even without soft fault.
     */
    if (buffer == NULL || range == 0) {
-      return (struct hk_addr_range){.addr = AGX_ZERO_PAGE_ADDRESS, .range = 0};
+      return (struct hk_addr_range){.addr = AGX_ZERO_PAGE_ADDRESS_FOR(g10p),
+                                    .range = 0};
    }
 
    return (struct hk_addr_range){

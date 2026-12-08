@@ -14,6 +14,7 @@
 #include "util/timespec.h"
 #include "util/u_printf.h"
 #include "util/vma.h"
+#include "agx_abi.h"
 #include "agx_bo.h"
 #include "agx_pack.h"
 #include "decode.h"
@@ -183,6 +184,25 @@ struct agx_device {
 
    struct u_printf_ctx printf;
 };
+
+/* Apple A11 (G10P, BVNC 14.10.6.2) on powervr, see agx_device_pvr.c */
+static inline bool
+agx_is_g10p(const struct agx_device *dev)
+{
+   return dev->params.gpu_generation == 10;
+}
+
+static inline uint64_t
+agx_zero_page_address(const struct agx_device *dev)
+{
+   return AGX_ZERO_PAGE_ADDRESS_FOR(agx_is_g10p(dev));
+}
+
+static inline uint64_t
+agx_scratch_page_address(const struct agx_device *dev)
+{
+   return AGX_SCRATCH_PAGE_ADDRESS_FOR(agx_is_g10p(dev));
+}
 
 /*
  * Determine if an address is in the read-only section. See the documentation

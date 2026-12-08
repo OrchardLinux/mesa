@@ -749,6 +749,7 @@ hk_g11_bind_state(struct hk_cmd_buffer *cmd, struct agx_usc_builder *b,
                   struct hk_shader *s, struct hk_descriptor_state *desc,
                   bool spilled)
 {
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    struct hk_g11_counts n = hk_g11_counts(cmd, s, spilled);
 
@@ -770,7 +771,7 @@ hk_g11_bind_state(struct hk_cmd_buffer *cmd, struct agx_usc_builder *b,
          if (d && memcmp(d, &zero, AGX_TEXTURE_LENGTH))
             memcpy(&out[i], d, AGX_TEXTURE_LENGTH);
          else
-            agx_set_null_texture(&out[i]);
+            agx_set_null_texture(&out[i], agx_is_g10p(&dev->dev));
       }
 
       for (unsigned rt = 0; spilled && rt < render->color_att_count; ++rt) {
@@ -780,8 +781,9 @@ hk_g11_bind_state(struct hk_cmd_buffer *cmd, struct agx_usc_builder *b,
          if (iview) {
             hk_rt_descs(cmd, rt, o);
          } else {
-            agx_set_null_texture(o);
-            agx_set_null_pbe((struct agx_pbe_packed *)(o + 1));
+            agx_set_null_texture(o, agx_is_g10p(&dev->dev));
+            agx_set_null_pbe((struct agx_pbe_packed *)(o + 1),
+                             agx_is_g10p(&dev->dev));
          }
       }
 
@@ -905,9 +907,17 @@ hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
        *
        * TODO: We probably could with some refactor.
        */
-      /* G11 has it in the shader word, emitted below after uniforms/textures */
+      /* G11 has it in the shader word, which depends on the render. The A11
+       * takes it after the uniforms and textures, below.
+       */
       struct agx_tilebuffer_layout *tib = &cmd->state.gfx.render.tilebuffer;
-      if (!AGX_G11) {
+      if (AGX_G11) {
+         if (!agx_is_g10p(&dev->dev)) {
+            agx_usc_shader_g11_frag(
+               &b, agx_usc_addr(&dev->dev, linked->b.bo->va->addr),
+               linked->b.nr_gprs, agx_g11_tib_size_B(tib), tib->tile_size);
+         }
+      } else {
          agx_usc_push_packed(&b, SHARED, &tib->usc);
       }
       root_unif = AGX_ABI_FUNI_ROOT;
@@ -925,7 +935,7 @@ hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       sw_stage == MESA_SHADER_FRAGMENT &&
          agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer));
 
-   if (sw_stage == MESA_SHADER_FRAGMENT) {
+   if (sw_stage == MESA_SHADER_FRAGMENT && agx_is_g10p(&dev->dev)) {
       struct agx_tilebuffer_layout *tib = &cmd->state.gfx.render.tilebuffer;
       agx_usc_shader_g11_frag(
          &b, agx_usc_addr(&dev->dev, linked->b.bo->va->addr),
@@ -959,7 +969,7 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    agx_usc_words_precomp(t.cpu, &prog->b, uploaded_data, data_size);
 
    uint32_t usc = agx_usc_addr(&dev->dev, t.gpu);
-   if (AGX_G11)
+   if (agx_is_g10p(&dev->dev))
       usc |= prog->b.g11_regs;
 
    hk_dispatch_with_usc_launch(dev, cs, prog->b.launch, usc, grid,

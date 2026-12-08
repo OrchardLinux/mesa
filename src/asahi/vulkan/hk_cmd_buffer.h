@@ -758,7 +758,7 @@ hk_cmd_buffer_end_graphics_cs(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          hk_pool_upload(cmd, cs->depth_bias.data, cs->depth_bias.size, 64);
 
       /* G10P requires an explicit PPP terminate block before VDM terminate */
-      if (hk_cmd_buffer_device(cmd)->dev.params.gpu_generation == 10) {
+      if (agx_is_g10p(&hk_cmd_buffer_device(cmd)->dev)) {
          unsigned tw = cs->tib.tile_size >= 32 * 16 ? 32 : 16;
          unsigned th = cs->tib.tile_size <= 32 * 16 ? 16 : 32;
          unsigned tx = DIV_ROUND_UP(MAX2(cs->cr.width, 1u), tw);
@@ -829,14 +829,14 @@ hk_pipeline_stat_addr(struct hk_cmd_buffer *cmd,
       return root->draw.pipeline_stats + (sizeof(uint64_t) * index);
    } else {
       /* Query disabled */
-      return AGX_SCRATCH_PAGE_ADDRESS;
+      return agx_scratch_page_address(&hk_cmd_buffer_device(cmd)->dev);
    }
 }
 
 static inline bool
-hk_stat_enabled(uint64_t addr)
+hk_stat_enabled(struct hk_cmd_buffer *cmd, uint64_t addr)
 {
-   return addr != AGX_SCRATCH_PAGE_ADDRESS;
+   return addr != agx_scratch_page_address(&hk_cmd_buffer_device(cmd)->dev);
 }
 
 void hk_cmd_buffer_begin_graphics(struct hk_cmd_buffer *cmd,
@@ -929,7 +929,7 @@ hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    uint32_t usc = hk_upload_usc_words(cmd, s, s->only_linked);
-   if (AGX_G11)
+   if (agx_is_g10p(&dev->dev))
       usc |= agx_g11_regs(s->only_linked->b.nr_gprs);
 
    hk_reserve_scratch(cmd, cs, s);

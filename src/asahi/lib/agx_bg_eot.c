@@ -105,6 +105,16 @@ build_background_op(nir_builder *b, enum agx_bg_eot_op op, unsigned rt,
    }
 }
 
+/* Only the A11 compiles background and end of tile programs for its device;
+ * the others keep the default key.
+ */
+static struct agx_device_key
+agx_bg_eot_device_key(struct agx_device *dev)
+{
+   return agx_is_g10p(dev) ? agx_gather_device_key(dev)
+                           : (struct agx_device_key){0};
+}
+
 static struct agx_bg_eot_shader *
 agx_build_background_shader(struct agx_bg_eot_cache *cache,
                             struct agx_bg_eot_key *key)
@@ -114,7 +124,7 @@ agx_build_background_shader(struct agx_bg_eot_cache *cache,
    b.shader->info.fs.untyped_color_outputs = true;
 
    struct agx_shader_key compiler_key = {
-      .dev = agx_gather_device_key(cache->dev),
+      .dev = agx_bg_eot_device_key(cache->dev),
       .fs.ignore_tib_dependencies = true,
       .reserved_preamble = key->reserved_preamble,
    };
@@ -179,7 +189,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
    }
 
    struct agx_shader_key compiler_key = {
-      .dev = agx_gather_device_key(cache->dev),
+      .dev = agx_bg_eot_device_key(cache->dev),
       .reserved_preamble = key->reserved_preamble,
    };
 
@@ -272,7 +282,10 @@ agx_get_precompiled_locked(struct agx_bg_eot_cache *cache, unsigned program)
       cfg.uniform_register_count = info->push_count;
       cfg.preshader_register_count = info->nr_preamble_gprs;
    }
-   if (AGX_G11) {
+
+   /* The A11 takes the register count with the pipeline, and no counts */
+   p->b.g11_regs = 0;
+   if (agx_is_g10p(cache->dev)) {
       agx_g11_clear_counts(&p->b.launch.opaque[0], false, false);
       p->b.g11_regs = agx_g11_regs(info->nr_gprs);
    }

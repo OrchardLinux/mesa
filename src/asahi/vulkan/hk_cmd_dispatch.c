@@ -84,7 +84,7 @@ hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
       if (AGX_G11 && !info->texture_state_count)
          cfg.sampler_state_register_count = 0;
    }
-   if (AGX_G11) {
+   if (agx_is_g10p(&dev->dev)) {
       agx_g11_clear_counts(&launch.opaque[0], info->texture_state_count,
                            info->texture_state_count &&
                               info->sampler_state_count);
@@ -111,7 +111,7 @@ dispatch(struct hk_cmd_buffer *cmd, struct agx_grid grid)
    uint64_t stat = hk_pipeline_stat_addr(
       cmd, VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT);
 
-   if (hk_stat_enabled(stat)) {
+   if (hk_stat_enabled(cmd, stat)) {
       perf_debug(cmd, "CS invocation statistic");
       uint64_t grid = cmd->state.cs.descriptors.root.cs.group_count_addr;
 

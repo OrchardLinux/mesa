@@ -53,10 +53,27 @@
 
 /* This address is in our reservation, and can be
  * addressed with only small integers in the low/high. That lets us do some
- * robustness optimization even without soft fault. Placed at 32 GiB so it
- * also lies inside powervr's Apple HEAP_GENERAL (0x08_0000_0000..0x28_0000_0000).
+ * robustness optimization even without soft fault.
+ *
+ * The A11 (G10P) runs on powervr, which only maps inside its Apple
+ * HEAP_GENERAL (0x08_0000_0000..0x28_0000_0000), so it puts the page at
+ * 32 GiB. Host code picks the address per device (agx_zero_page_address),
+ * the compiler per shader key, and libagx is compiled once more for the A11
+ * with AGX_G10P_ABI defined.
  */
-#define AGX_ZERO_PAGE_ADDRESS (((uint64_t)8) << 32)
+#define AGX_G10P_ZERO_PAGE_ADDRESS (((uint64_t)8) << 32)
+
+#ifdef AGX_G10P_ABI
+#define AGX_ZERO_PAGE_ADDRESS AGX_G10P_ZERO_PAGE_ADDRESS
+#else
+#define AGX_ZERO_PAGE_ADDRESS (((uint64_t)1) << 32)
+#endif
+
 #define AGX_ZERO_PAGE_SIZE    (16384)
 
 #define AGX_SCRATCH_PAGE_ADDRESS (AGX_ZERO_PAGE_ADDRESS + AGX_ZERO_PAGE_SIZE)
+
+#define AGX_ZERO_PAGE_ADDRESS_FOR(g10p)                                        \
+   ((g10p) ? AGX_G10P_ZERO_PAGE_ADDRESS : AGX_ZERO_PAGE_ADDRESS)
+#define AGX_SCRATCH_PAGE_ADDRESS_FOR(g10p)                                     \
+   (AGX_ZERO_PAGE_ADDRESS_FOR(g10p) + AGX_ZERO_PAGE_SIZE)

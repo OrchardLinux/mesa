@@ -90,11 +90,16 @@ struct pipe_screen *kmsro_drm_screen_create(int kms_fd,
           strcmp(render_dev_name, "powervr") == 0) {
 #if defined(GALLIUM_ASAHI)
          /* G10/G11's display pipe scans contiguous memory only, so the display
-          * allocates scanout buffers and the GPU imports them. For non-G10P
-          * powervr GPUs (A7-A10), asahi returns NULL and we fall through to zink.
+          * allocates scanout buffers and the GPU imports them. Of the powervr
+          * GPUs only the A11 (G10P) is asahi's: the others (A7-A10) go on to
+          * zink below.
           */
-         ro->create_for_resource = renderonly_create_kms_dumb_buffer_for_resource;
-         screen = asahi_drm_screen_create_renderonly(ro->gpu_fd, ro, config);
+         if (strcmp(render_dev_name, "asahi") == 0 ||
+             asahi_drm_is_powervr_g10p(ro->gpu_fd)) {
+            ro->create_for_resource =
+               renderonly_create_kms_dumb_buffer_for_resource;
+            screen = asahi_drm_screen_create_renderonly(ro->gpu_fd, ro, config);
+         }
 #endif
       }
       else if (strcmp(render_dev_name, "etnaviv") == 0) {

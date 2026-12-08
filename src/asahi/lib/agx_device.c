@@ -557,7 +557,8 @@ agx_open_device(void *memctx, struct agx_device *dev)
    }
    assert(params_size >= sizeof(dev->params));
 
-   assert(dev->params.gpu_generation >= (AGX_G11 ? 10 : 13));
+   assert(dev->params.gpu_generation >= (AGX_G11 ? 11 : 13) ||
+          agx_is_g10p(dev));
    const char *variant = " Unknown";
    switch (dev->params.gpu_variant) {
    case 'G':
@@ -573,7 +574,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
       variant = " Ultra";
       break;
    }
-   if (dev->params.gpu_generation == 10) {
+   if (agx_is_g10p(dev)) {
       snprintf(dev->name, sizeof(dev->name), "Apple A11 (G10%c %02X)",
                dev->params.gpu_variant, dev->params.gpu_revision);
    } else if (dev->params.gpu_generation == 11) {
@@ -694,7 +695,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
 
    glsl_type_singleton_init_or_ref();
 
-   if (dev->params.gpu_generation == 10) {
+   if (agx_is_g10p(dev)) {
       dev->libagx_programs = libagx_g10p;
    } else if (agx_gather_device_key(dev).needs_g13x_coherency ==
               U_TRISTATE_YES) {
@@ -703,7 +704,10 @@ agx_open_device(void *memctx, struct agx_device *dev)
       dev->libagx_programs = libagx_g13g;
    }
 
-   if (dev->params.gpu_generation >= 14 && dev->params.num_clusters_total > 1) {
+   if (agx_is_g10p(dev)) {
+      dev->chip = AGX_CHIP_G10P;
+   } else if (dev->params.gpu_generation >= 14 &&
+              dev->params.num_clusters_total > 1) {
       dev->chip = AGX_CHIP_G14X;
    } else if (dev->params.gpu_generation >= 14) {
       dev->chip = AGX_CHIP_G14G;
@@ -714,13 +718,14 @@ agx_open_device(void *memctx, struct agx_device *dev)
       dev->chip = AGX_CHIP_G13G;
    }
 
-   /* Bind read-only zero page at 2^32. This is in our reservation, and can be
-    * addressed with only small integers in the low/high. That lets us do some
-    * robustness optimization even without soft fault.
+   /* Bind read-only zero page at 2^32 (2^35 on the A11). This is in our
+    * reservation, and can be addressed with only small integers in the
+    * low/high. That lets us do some robustness optimization even without soft
+    * fault.
     */
    {
       void *bo = agx_bo_create(dev, 16384, 0, 0, "Zero page");
-      int ret = agx_bo_bind(dev, bo, AGX_ZERO_PAGE_ADDRESS, 16384, 0,
+      int ret = agx_bo_bind(dev, bo, agx_zero_page_address(dev), 16384, 0,
                             DRM_ASAHI_BIND_READ);
       if (ret) {
          fprintf(stderr, "Failed to bind zero page");
@@ -732,8 +737,9 @@ agx_open_device(void *memctx, struct agx_device *dev)
 
    {
       void *bo = agx_bo_create(dev, AIL_PAGESIZE, 0, 0, "Scratch page");
-      int ret = agx_bo_bind(dev, bo, AGX_SCRATCH_PAGE_ADDRESS, AIL_PAGESIZE, 0,
-                            DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE);
+      int ret =
+         agx_bo_bind(dev, bo, agx_scratch_page_address(dev), AIL_PAGESIZE, 0,
+                     DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE);
       if (ret) {
          fprintf(stderr, "Failed to bind zero page");
          return false;
@@ -1018,6 +1024,6 @@ agx_gather_device_key(struct agx_device *dev)
    return (struct agx_device_key){
       .needs_g13x_coherency = u_tristate_make(g13x_coh),
       .soft_fault = agx_has_soft_fault(dev),
-      .g10p = dev->params.gpu_generation == 10,
+      .g10p = agx_is_g10p(dev),
    };
 }

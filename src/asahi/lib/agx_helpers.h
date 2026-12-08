@@ -357,7 +357,7 @@ agx_pack_line_width(float line_width)
  * the texture descriptor itself.
  */
 static void
-agx_set_null_texture(struct agx_texture_packed *tex)
+agx_set_null_texture(struct agx_texture_packed *tex, bool g10p)
 {
    agx_pack(tex, TEXTURE, cfg) {
       cfg.layout = AGX_LAYOUT_TWIDDLED;
@@ -367,12 +367,12 @@ agx_set_null_texture(struct agx_texture_packed *tex)
       cfg.swizzle_g = AGX_CHANNEL_0;
       cfg.swizzle_b = AGX_CHANNEL_0;
       cfg.swizzle_a = AGX_CHANNEL_0;
-      cfg.address = AGX_ZERO_PAGE_ADDRESS;
+      cfg.address = AGX_ZERO_PAGE_ADDRESS_FOR(g10p);
    }
 }
 
 static void
-agx_set_null_pbe(struct agx_pbe_packed *pbe)
+agx_set_null_pbe(struct agx_pbe_packed *pbe, bool g10p)
 {
    agx_pack(pbe, PBE, cfg) {
       cfg.width = 1;
@@ -385,7 +385,7 @@ agx_set_null_pbe(struct agx_pbe_packed *pbe)
       cfg.swizzle_g = AGX_CHANNEL_R;
       cfg.swizzle_b = AGX_CHANNEL_R;
       cfg.swizzle_a = AGX_CHANNEL_R;
-      cfg.buffer = AGX_SCRATCH_PAGE_ADDRESS;
+      cfg.buffer = AGX_SCRATCH_PAGE_ADDRESS_FOR(g10p);
    }
 }
 
@@ -407,8 +407,8 @@ agx_set_null_pbe(struct agx_pbe_packed *pbe)
  *    i <= floor((size - src_offset - elsize_B) / stride)
  */
 static inline uint32_t
-agx_calculate_vbo_clamp(uint64_t vbuf, enum pipe_format format, uint32_t size_B,
-                        uint32_t stride_B, uint32_t offset_B,
+agx_calculate_vbo_clamp(bool g10p, uint64_t vbuf, enum pipe_format format,
+                        uint32_t size_B, uint32_t stride_B, uint32_t offset_B,
                         uint64_t *vbuf_out)
 {
    unsigned elsize_B = util_format_get_blocksize(format);
@@ -426,7 +426,7 @@ agx_calculate_vbo_clamp(uint64_t vbuf, enum pipe_format format, uint32_t size_B,
       else
          return UINT32_MAX;
    } else {
-      *vbuf_out = AGX_ZERO_PAGE_ADDRESS;
+      *vbuf_out = AGX_ZERO_PAGE_ADDRESS_FOR(g10p);
       return 0;
    }
 }

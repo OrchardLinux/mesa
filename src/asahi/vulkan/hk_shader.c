@@ -415,8 +415,14 @@ bound_offset(nir_builder *b, nir_def *valid, nir_scalar offset)
    return nir_bcsel(b, valid, def, nir_imm_int(b, 0));
 }
 
+struct lower_load_global_ctx {
+   bool soft_fault;
+   uint64_t zero_page;
+};
+
 static void
-lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr)
+lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr,
+                          uint64_t zero_page)
 {
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *base = intr->src[0].ssa;
@@ -424,7 +430,7 @@ lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr)
 
    /* Bounds check compatibly with the hardware address mode */
    nir_def *valid = check_in_bounds(b, intr);
-   base = nir_bcsel(b, valid, base, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
+   base = nir_bcsel(b, valid, base, nir_imm_int64(b, zero_page));
    offset = bound_offset(b, valid, nir_scalar_resolved(offset, 0));
 
    enum gl_access_qualifier access = nir_intrinsic_access(intr);
@@ -463,13 +469,13 @@ static bool
 lower_load_global_constant_offset_instr(nir_builder *b,
                                         nir_intrinsic_instr *intrin, void *data)
 {
-   bool *has_soft_fault = data;
+   const struct lower_load_global_ctx *ctx = data;
 
    if (intrin->intrinsic == nir_intrinsic_load_global_bounded ||
        (intrin->intrinsic == nir_intrinsic_load_global_constant_bounded &&
-        !(*has_soft_fault))) {
+        !ctx->soft_fault)) {
 
-      lower_load_global_bounded(b, intrin);
+      lower_load_global_bounded(b, intrin, ctx->zero_page);
       return true;
    }
 
@@ -1421,10 +1427,13 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    NIR_PASS(progress, nir, nir_opt_sink, opts);
    NIR_PASS(progress, nir, nir_opt_move, opts);
 
-   bool soft_fault = agx_has_soft_fault(&dev->dev);
+   struct lower_load_global_ctx load_global_ctx = {
+      .soft_fault = agx_has_soft_fault(&dev->dev),
+      .zero_page = agx_zero_page_address(&dev->dev),
+   };
    NIR_PASS(_, nir, nir_shader_intrinsics_pass,
             lower_load_global_constant_offset_instr, nir_metadata_none,
-            &soft_fault);
+            &load_global_ctx);
 
    assert(nir->info.shared_size == 0);
 
@@ -1844,7 +1853,8 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
 #endif
 
    /* XXX: rename */
-   NIR_PASS(_, nir, hk_lower_uvs_index, sw_stage, nr_vbos);
+   NIR_PASS(_, nir, hk_lower_uvs_index, sw_stage, nr_vbos,
+            agx_scratch_page_address(&dev->dev));
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_uniforms,
             nir_metadata_control_flow, &root);
 

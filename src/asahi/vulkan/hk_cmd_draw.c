@@ -693,7 +693,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     * so do renders that clear part of the image with draws.
     */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   render->g11_tib = (dev->dev.params.gpu_generation != 10) &&
+   render->g11_tib = !agx_is_g10p(&dev->dev) &&
                      (render->g11_layers != 0 || incomplete_render_area);
    if (!render->g11_tib)
       agx_tilebuffer_drop_g11_tib(&render->tilebuffer);
@@ -1163,13 +1163,13 @@ hk_heap(struct hk_cmd_buffer *cmd)
 }
 
 static uint64_t
-hk_index_buffer(uint64_t index_buffer, uint size_el, uint offset_el,
-                uint elsize_B)
+hk_index_buffer(struct hk_cmd_buffer *cmd, uint64_t index_buffer, uint size_el,
+                uint offset_el, uint elsize_B)
 {
    if (offset_el < size_el)
       return index_buffer + (offset_el * elsize_B);
    else
-      return AGX_ZERO_PAGE_ADDRESS;
+      return agx_zero_page_address(&hk_cmd_buffer_device(cmd)->dev);
 }
 
 static uint64_t
@@ -1193,7 +1193,7 @@ hk_upload_vertex_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       unsigned index_size_B = agx_index_size_to_B(draw.index_size);
       unsigned range_el = agx_draw_index_range_el(draw);
 
-      params.index_buffer = hk_index_buffer(agx_draw_index_buffer(draw),
+      params.index_buffer = hk_index_buffer(cmd, agx_draw_index_buffer(draw),
                                             range_el, 0, index_size_B);
 
       params.index_buffer_range_el = range_el;
@@ -1216,8 +1216,9 @@ hk_upload_vertex_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
           *
           *    dEQP-VK.pipeline.monolithic.no_position.explicit_declarations.basic.single_view.v0_g1
           */
-         params.output_buffer = vb_size ? hk_pool_alloc(cmd, vb_size, 4).gpu
-                                        : AGX_SCRATCH_PAGE_ADDRESS;
+         params.output_buffer =
+            vb_size ? hk_pool_alloc(cmd, vb_size, 4).gpu
+                    : agx_scratch_page_address(&hk_cmd_buffer_device(cmd)->dev);
       }
    }
 
@@ -1296,8 +1297,8 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       }
    } else {
       for (unsigned i = 0; i < ARRAY_SIZE(gfx->xfb); ++i) {
-         params.xfb_offs_ptrs[i] = AGX_ZERO_PAGE_ADDRESS;
-         params.xfb_base_original[i] = AGX_ZERO_PAGE_ADDRESS;
+         params.xfb_offs_ptrs[i] = agx_zero_page_address(&dev->dev);
+         params.xfb_base_original[i] = agx_zero_page_address(&dev->dev);
          params.xfb_size[i] = 0;
       }
    }
@@ -1309,16 +1310,18 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
          params.xfb_prims_generated_counter[i] = q;
          params.prims_generated_counter[i] = q + sizeof(uint64_t);
       } else {
-         params.xfb_prims_generated_counter[i] = AGX_SCRATCH_PAGE_ADDRESS;
-         params.prims_generated_counter[i] = AGX_SCRATCH_PAGE_ADDRESS;
+         params.xfb_prims_generated_counter[i] =
+            agx_scratch_page_address(&dev->dev);
+         params.prims_generated_counter[i] =
+            agx_scratch_page_address(&dev->dev);
       }
 
       /* TODO: Optimize out? */
-      params.xfb_overflow[i] = AGX_SCRATCH_PAGE_ADDRESS;
+      params.xfb_overflow[i] = agx_scratch_page_address(&dev->dev);
    }
 
    /* TODO: Optimize out? */
-   params.xfb_any_overflow = AGX_SCRATCH_PAGE_ADDRESS;
+   params.xfb_any_overflow = agx_scratch_page_address(&dev->dev);
 
    /* Calculate input primitive count for direct draws, and allocate the vertex
     * & count buffers. GPU calculates and allocates for indirect draws.
@@ -1771,7 +1774,7 @@ hk_launch_tess(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       grid_tess = agx_1d(patches * draw.b.count[1]);
 
       /* TCS invocation counter increments once per-patch */
-      if (hk_stat_enabled(tcs_stat)) {
+      if (hk_stat_enabled(cmd, tcs_stat)) {
          perf_debug(cmd, "Direct TCS statistic");
          libagx_increment_statistic(
             cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, tcs_stat, patches);
@@ -1976,14 +1979,28 @@ lower_fs_root(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
 }
 
 static void
-build_fs_prolog(nir_builder *b, const void *key)
+build_fs_prolog_for(nir_builder *b, const void *key, bool g10p)
 {
    agx_nir_fs_prolog(b, key);
 
    /* Lower load_stat_query_address_agx, needed for FS statistics */
-   NIR_PASS(_, b->shader, hk_lower_uvs_index, MESA_SHADER_FRAGMENT, 0);
+   NIR_PASS(_, b->shader, hk_lower_uvs_index, MESA_SHADER_FRAGMENT, 0,
+            AGX_SCRATCH_PAGE_ADDRESS_FOR(g10p));
    NIR_PASS(_, b->shader, nir_shader_intrinsics_pass, lower_fs_root,
             nir_metadata_control_flow, NULL);
+}
+
+static void
+build_fs_prolog(nir_builder *b, const void *key)
+{
+   build_fs_prolog_for(b, key, false);
+}
+
+/* The A11 keeps its scratch page elsewhere, see agx_abi.h */
+static void
+build_fs_prolog_g10p(nir_builder *b, const void *key)
+{
+   build_fs_prolog_for(b, key, true);
 }
 
 static struct hk_linked_shader *
@@ -1997,9 +2014,10 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
 
    struct agx_shader_part *prolog = NULL;
    if (needs_prolog) {
-      prolog = hk_get_prolog_epilog(dev, &key->prolog, sizeof(key->prolog),
-                                    build_fs_prolog, false, false,
-                                    key->prolog.cf_base);
+      prolog = hk_get_prolog_epilog(
+         dev, &key->prolog, sizeof(key->prolog),
+         agx_is_g10p(&dev->dev) ? build_fs_prolog_g10p : build_fs_prolog,
+         false, false, key->prolog.cf_base);
    }
 
    /* If sample shading is used, don't stop at the epilog, there's a
@@ -2879,7 +2897,7 @@ hk_g11_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          counts |= BITFIELD_MASK(17) << 15;
 
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
-      uint32_t fs_hdr = (dev->dev.params.gpu_generation == 10)
+      uint32_t fs_hdr = agx_is_g10p(&dev->dev)
                            ? (BITFIELD_BIT(6) | BITFIELD_BIT(7))
                            : (BITFIELD_BIT(7) | BITFIELD_BIT(8));
       uint32_t words[] = {
@@ -3155,13 +3173,15 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                util_format_get_blocksize(interchange_format);
 
             desc->root.draw.attrib_clamps[slot] = agx_calculate_vbo_clamp(
-               vb.addr, fmt, vb.range, dyn->vi_binding_strides[attr.binding],
-               attr.offset, &desc->root.draw.attrib_base[slot]);
+               agx_is_g10p(&dev->dev), vb.addr, fmt, vb.range,
+               dyn->vi_binding_strides[attr.binding], attr.offset,
+               &desc->root.draw.attrib_base[slot]);
 
             desc->root.draw.attrib_strides[slot] =
                dyn->vi_binding_strides[attr.binding] / interchange_align;
          } else {
-            desc->root.draw.attrib_base[slot] = AGX_ZERO_PAGE_ADDRESS;
+            desc->root.draw.attrib_base[slot] =
+               agx_zero_page_address(&dev->dev);
             desc->root.draw.attrib_clamps[slot] = 0;
             desc->root.draw.attrib_strides[slot] = 0;
          }
@@ -3200,7 +3220,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          samples_shaded = dyn->ms.rasterization_samples;
 
       struct hk_fast_link_key_fs key = {
-         .prolog.statistics = hk_stat_enabled(hk_pipeline_stat_addr(
+         .prolog.statistics = hk_stat_enabled(cmd, hk_pipeline_stat_addr(
             cmd, VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT)),
 
          .prolog.cull_distance_size = hw_vs->info.cull_distance_array_size,
@@ -3595,7 +3615,7 @@ hk_needs_index_robustness(struct hk_cmd_buffer *cmd, struct agx_draw *draw)
     * page instead.
     */
    if (draw->index_buffer_range_B == 0) {
-      draw->index_buffer = AGX_ZERO_PAGE_ADDRESS;
+      draw->index_buffer = agx_zero_page_address(&dev->dev);
       draw->index_buffer_range_B = 4;
       draw->start = 0;
       return false;
@@ -3791,7 +3811,9 @@ hk_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    vk_cmd_set_index_buffer_type(&cmd->vk, indexType);
 
    cmd->state.gfx.index = (struct hk_index_buffer_state){
-      .buffer = hk_buffer_addr_range(buffer, offset, size, true),
+      .buffer = hk_buffer_addr_range(
+         agx_is_g10p(&hk_cmd_buffer_device(cmd)->dev), buffer, offset, size,
+         true),
       .size = agx_translate_index_size(vk_index_type_to_bytes(indexType)),
    };
 }
@@ -3824,7 +3846,8 @@ hk_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
 
       uint64_t size = pSizes ? pSizes[i] : VK_WHOLE_SIZE;
       const struct hk_addr_range addr_range =
-         hk_buffer_addr_range(buffer, pOffsets[i], size, true);
+         hk_buffer_addr_range(agx_is_g10p(&hk_cmd_buffer_device(cmd)->dev),
+                              buffer, pOffsets[i], size, true);
 
       hk_cmd_bind_vertex_buffer(cmd, idx, addr_range);
    }
@@ -3998,7 +4021,7 @@ static void hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id,
 static bool
 hk_g11_tib_on(struct hk_cmd_buffer *cmd)
 {
-   if (hk_cmd_buffer_device(cmd)->dev.params.gpu_generation == 10)
+   if (agx_is_g10p(&hk_cmd_buffer_device(cmd)->dev))
       return false;
 
    struct hk_rendering_state *render = &cmd->state.gfx.render;
@@ -4123,10 +4146,11 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
    uint64_t stat_c_prims = hk_pipeline_stat_addr(
       cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT);
 
-   bool ia_stats = hk_stat_enabled(stat_ia_verts) ||
-                   hk_stat_enabled(stat_ia_prims) ||
-                   hk_stat_enabled(stat_vs_inv) ||
-                   hk_stat_enabled(stat_c_inv) || hk_stat_enabled(stat_c_prims);
+   bool ia_stats = hk_stat_enabled(cmd, stat_ia_verts) ||
+                   hk_stat_enabled(cmd, stat_ia_prims) ||
+                   hk_stat_enabled(cmd, stat_vs_inv) ||
+                   hk_stat_enabled(cmd, stat_c_inv) ||
+                   hk_stat_enabled(cmd, stat_c_prims);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    hk_foreach_view(cmd) {
@@ -4536,7 +4560,9 @@ hk_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer commandBuffer,
       uint32_t idx = firstBinding + i;
       uint64_t size = pSizes ? pSizes[i] : VK_WHOLE_SIZE;
 
-      gfx->xfb[idx] = hk_buffer_addr_range(buffer, pOffsets[i], size, false);
+      gfx->xfb[idx] =
+         hk_buffer_addr_range(agx_is_g10p(&hk_cmd_buffer_device(cmd)->dev),
+                              buffer, pOffsets[i], size, false);
    }
 }
 

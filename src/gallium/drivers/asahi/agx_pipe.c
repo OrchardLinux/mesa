@@ -1619,7 +1619,7 @@ agx_flush_render(struct agx_context *ctx, struct agx_batch *batch,
    assert(batch->initialized);
 
    /* G10P requires an explicit PPP terminate block before VDM stream terminate */
-   if (dev->params.gpu_generation == 10) {
+   if (agx_is_g10p(dev)) {
       unsigned tw = batch->tilebuffer_layout.tile_size >= 32 * 16 ? 32 : 16;
       unsigned th = batch->tilebuffer_layout.tile_size <= 32 * 16 ? 16 : 32;
       unsigned tx = DIV_ROUND_UP(MAX2(batch->key.width, 1u), tw);

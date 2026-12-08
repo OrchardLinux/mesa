@@ -559,7 +559,7 @@ agx_get_query_address(struct agx_batch *batch, struct agx_query *query)
       agx_add_query_to_batch(batch, query);
       return query->ptr.gpu;
    } else {
-      return AGX_SCRATCH_PAGE_ADDRESS;
+      return agx_scratch_page_address(agx_device(batch->ctx->base.screen));
    }
 }
 
