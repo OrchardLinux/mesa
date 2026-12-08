@@ -969,7 +969,7 @@ g5p_pipeline_build(struct pvr_device *device, const VkGraphicsPipelineCreateInfo
    g->fs_side_effects = fs->side_effects;
    g->vs_side_effects = vs->side_effects;
    g->fs_early_tests = fs->early_tests;
-   g->fs_store_order = g->fs_side_effects && !PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p);
+   g->fs_store_order = g->fs_side_effects;
    g->fs_depth_feedback = fs->depth_feedback;
    g->fs_position_z = fs->z_set;
    if (g->fs_depth_feedback && g->samples != 1)
@@ -2838,8 +2838,7 @@ PVR_PER_ARCH(g5p_cmd_draw)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g
    }
    uint32_t dbias_index = 0;
    /* Late tests must preserve stores even for fragments that fail depth or stencil. */
-   if (!PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p) &&
-       ds_aspects && g->fs_side_effects && !g->fs_early_tests &&
+   if (ds_aspects && g->fs_side_effects && !g->fs_early_tests &&
        (dyn->ds.depth.test_enable || dyn->ds.stencil.test_enable))
       return G5P_REFUSE(cmd_buffer, "fragment memory stores under a depth/stencil test without "
                                     "early_fragment_tests (late-test side effects need the depth-feedback pass)");
@@ -2977,7 +2976,7 @@ PVR_PER_ARCH(g5p_cmd_draw)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g
    PPP_BLOCK(w, 2);
    /* 6. ISP: the colour-only form (no depth/stencil attachment); Apple's
     * pass rule (pvr_g5p_blend.h): a program that reads the tile runs
-    * TRANSLUCENT, a discarding one punch-through, else OPAQUE. On A9 a program
+    * TRANSLUCENT, a discarding one punch-through, else OPAQUE. On G5P (A7–A9) a program
     * with memory side effects is never OPAQUE: the OPAQUE pass removes
     * hidden surfaces before shading, so a fragment a later object covers
     * would never run its stores. TRANSLUCENT shades every fragment that
