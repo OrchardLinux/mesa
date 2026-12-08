@@ -117,10 +117,11 @@ a9_pack_image_store(nir_builder *b, nir_intrinsic_instr *in, void *data)
    case PIPE_FORMAT_R32G32B32A32_UINT: case PIPE_FORMAT_R32G32B32A32_SINT:
    case PIPE_FORMAT_R32G32B32A32_FLOAT:
       return false;
+   /* The packed class carries four f16 lanes and the store converts each lane to the format's channel, for
+    * RGBA8 UNORM as for RGBA16F: so four halves, not the four bytes. Bytes from pack_unorm_4x8 were read as two
+    * halves (R from bytes 0-1, G from bytes 2-3, B = A = 0): measured on the iPad 5, a texel pattern stored through
+    * an rgba8unorm storage view came back as exactly that conversion at every level (mipstoreprobe). */
    case PIPE_FORMAT_R8G8B8A8_UNORM:
-      lo = nir_pack_unorm_4x8(b, value);
-      value = nir_vec2(b, lo, hi);
-      break;
    case PIPE_FORMAT_R16G16B16A16_FLOAT:
       hi = nir_pack_half_2x16(b, nir_channels(b, value, 0xc));
       FALLTHROUGH;
