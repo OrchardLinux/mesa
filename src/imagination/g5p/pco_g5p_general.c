@@ -4629,6 +4629,60 @@ static bool clamped_index(struct ref ix)
    return bound < 4096;
 }
 
+static void emit_vs_addr_load(struct gctx *c, unsigned dst, unsigned bytes, unsigned pair, const char *what)
+{
+   uint8_t raw[G5P_USC_MAX];
+   if (!g5p_usc_g4p || bytes == 4) {
+      put(c, raw, g5p_usc_vertex_address_load(raw, 2 * dst, bytes, 2 * pair), what);
+      return;
+   }
+   /* A8 bank-1 addressed load is 4 bytes at a time; split 16-byte loads into 4x4B.
+    * 16-byte aligned base+offset cannot carry out of lo within +12 bytes. */
+   for (unsigned k = 0; k < bytes / 4; k++) {
+      if (k) {
+         put(c, raw, g5p_usc_wait(raw, 0), "A8 split load wait");
+         put(c, raw, g5p_usc_binary_literal(raw, G5P_BIN_IADD, 2 * pair, 4, 2 * pair, 1, 1, 0x11, false, -1),
+             "A8 split load +4");
+      }
+      put(c, raw, g5p_usc_vertex_address_load(raw, 2 * (dst + k), 4, 2 * pair), what);
+   }
+}
+
+static void emit_addr_add_shift(struct gctx *c, unsigned pair, unsigned base, unsigned index,
+                                unsigned shift, bool kill, const char *what)
+{
+   uint8_t raw[G5P_USC_MAX];
+   if (!g5p_usc_g4p || !c->vs) {
+      put(c, raw, g5p_usc_address_add_shift(raw, 2 * pair, base, 2 * index, shift, kill, c->vs), what);
+      return;
+   }
+   if (index == pair || index == pair + 1)
+      refuse(c, "A8 address build: offset register aliases destination pair");
+   unsigned idx = index;
+   bool kill_idx = kill;
+   unsigned tmp = NUM_DWORDS;
+   if (shift) {
+      if (!kill) {
+         for (tmp = 0; tmp < NUM_DWORDS; tmp++)
+            if (!((c->busy | c->reserved | c->tex_coord_pending | c->tex_pending) & BITFIELD64_BIT(tmp)) &&
+                tmp != pair && tmp != pair + 1 && tmp != index)
+               break;
+         if (tmp >= NUM_DWORDS)
+            refuse(c, "A8 address build: register pressure for shifted offset");
+         c->max_dword = MAX2(c->max_dword, tmp + 1);
+         c->max_written = MAX2(c->max_written, tmp + 1);
+         idx = tmp;
+         kill_idx = true;
+      }
+      put(c, raw, g5p_usc_shift(raw, true, 2 * idx, 2 * index, shift, true, c->vs ? 1 : 0, kill ? 1 : 0, 1,
+                                c->vs ? 0x11 : 1), "A8 address offset shift");
+   }
+   put(c, raw, g5p_usc_a8_addr_carry(raw, 2 * (pair + 1), base, 2 * idx, c->vs), "A8 addr carry");
+   put(c, raw, g5p_usc_mov_shared(raw, 2 * pair, base + 1, c->vs ? 1 : 0), "A8 addr base hi");
+   put(c, raw, g5p_usc_a8_addr_hi_add(raw, 2 * (pair + 1), 2 * pair, c->vs), "A8 addr hi add");
+   put(c, raw, g5p_usc_a8_addr_lo_add(raw, 2 * pair, base, 2 * idx, kill_idx, c->vs), "A8 addr lo add");
+}
+
 static void emit_dyn_ubo(struct gctx *c, nir_intrinsic_instr *in)
 {
    uint8_t raw[G5P_USC_MAX];
@@ -4675,7 +4729,7 @@ static void emit_dyn_ubo(struct gctx *c, nir_intrinsic_instr *in)
    /* Registers are read at issue: like Apple's v_cexpr (index r0 -> pair
     * r0:r1 -> data r0..r3), the pair may take a dying index's register and
     * the data the pair's (the VS budget is 12 temps, G5P_VS_TEMPS_FLOWN). */
-   if (kill)
+   if (kill && !(g5p_usc_g4p && c->vs))
       drop(c, V(c, ix.def, ix.comp));
    unsigned pair = 0;
    for (pair = 0; pair + 2 <= NUM_DWORDS; pair += 2)
@@ -4689,18 +4743,25 @@ static void emit_dyn_ubo(struct gctx *c, nir_intrinsic_instr *in)
     * DOUTU temps (pvr_arch_g5p_gfx.c), so a column loaded past them was lost: Google Maps' tile-mask program
     * loaded its model matrix's fourth column into r16..r19 with 16 temps declared and drew nothing. */
    c->max_written = MAX2(c->max_written, pair + 2);
-   put(c, raw, g5p_usc_address_add_shift(raw, 2 * pair, common, 2 * index, shift, kill, c->vs), "addr.add_shift");
+   emit_addr_add_shift(c, pair, common, index, shift, kill, "addr.add_shift");
+   if (kill && g5p_usc_g4p && c->vs)
+      drop(c, V(c, ix.def, ix.comp));
+   const bool keep_pair = g5p_usc_g4p && c->vs && bytes > 4;
+   if (keep_pair)
+      c->busy |= BITFIELD64_RANGE(pair, 2);
    unsigned dst = 0;
    for (dst = 0; dst + loaded <= NUM_DWORDS; dst += loaded)
       if (!((c->busy | c->reserved | c->tex_coord_pending | c->tex_pending) & BITFIELD64_RANGE(dst, loaded)))
          break;
+   if (keep_pair)
+      c->busy &= ~BITFIELD64_RANGE(pair, 2);
    if (dst + loaded > NUM_DWORDS)
       refuse(c, "register pressure: load_ubo needs %u aligned dword(s)", loaded);
    c->busy |= BITFIELD64_RANGE(dst, loaded);
    c->max_dword = MAX2(c->max_dword, dst + loaded);
    c->max_written = MAX2(c->max_written, dst + loaded);
    if (c->vs)
-      put(c, raw, g5p_usc_vertex_address_load(raw, 2 * dst, bytes, 2 * pair), "vertex address load");
+      emit_vs_addr_load(c, dst, bytes, pair, "vertex address load");
    else
       put(c, raw, g5p_usc_address_load(raw, 2 * dst, bytes, 2 * pair, 0), "fragment address load");
    put(c, raw, g5p_usc_wait(raw, 0), "wait");
@@ -4785,15 +4846,9 @@ static void emit_memory_ubo(struct gctx *c, nir_intrinsic_instr *in,
       c->max_dword = MAX2(c->max_dword, pair + 2);
       c->max_written = MAX2(c->max_written, pair + 2);
 
-      put(c, raw,
-          g5p_usc_address_add_shift(raw, 2 * pair, r->common, 2 * index,
-                                    0, true, c->vs),
-          "constant UBO address");
+      emit_addr_add_shift(c, pair, r->common, index, 0, true, "constant UBO address");
       if (c->vs)
-         put(c, raw,
-             g5p_usc_vertex_address_load(raw, 2 * (dst + (vector ? 0 : i)),
-                                         bytes, 2 * pair),
-             "vertex constant UBO load");
+         emit_vs_addr_load(c, dst + (vector ? 0 : i), bytes, pair, "vertex constant UBO load");
       else
          put(c, raw,
              g5p_usc_address_load(raw, 2 * (dst + (vector ? 0 : i)), bytes,
@@ -4861,7 +4916,7 @@ static void stage_ssbo_store(struct gctx *c,nir_intrinsic_instr *in)
    c->busy|=BITFIELD64_RANGE(pair,2);
    c->max_dword=MAX2(c->max_dword,pair+2);c->max_written=MAX2(c->max_written,pair+2);
    uint8_t raw[G5P_USC_MAX];
-   put(c,raw,g5p_usc_address_add_shift(raw,2*pair,base,2*index,0,false,c->vs),"SSBO address");
+   emit_addr_add_shift(c, pair, base, index, 0, false, "SSBO address");
    if(c->vs)put(c,raw,g5p_usc_global_store(raw,4,2*data,2*pair,0),"vertex SSBO store");
    else {
       put(c,raw,g5p_usc_fs_store_predicate(raw),"fragment store predicate");
@@ -4938,14 +4993,13 @@ static void emit_address_ssbo_load(struct gctx *c, nir_intrinsic_instr *in, unsi
    c->busy |= BITFIELD64_RANGE(pair, 2);
    c->max_dword = MAX2(c->max_dword, pair + 2);
    c->max_written = MAX2(c->max_written, pair + 2);
-   put(c, raw, g5p_usc_address_add_shift(raw, 2 * pair, base, H(c, index), 0, kill, c->vs),
-       "storage-buffer address");
+   emit_addr_add_shift(c, pair, base, H(c, index) >> 1, 0, kill, "storage-buffer address");
    /* a vertex load writes bank 1 (the witnessed form), also when the program allocates in
     * bank 0: its results are ordinary bank-1 registers, as a vertex sample's are */
    const unsigned dst = c->vs ? alloc_bank1_run(c, n, "load_ssbo") : alloc_run(c, n, "load_ssbo");
    if (c->vs) {
       vs_bank1_only(c, "vertex storage-buffer load", dst, -1, -1, -1);
-      put(c, raw, g5p_usc_vertex_address_load(raw, 2 * dst, bytes, 2 * pair), "vertex storage-buffer load");
+      emit_vs_addr_load(c, dst, bytes, pair, "vertex storage-buffer load");
    } else {
       put(c, raw, g5p_usc_address_load(raw, 2 * dst, bytes, 2 * pair, 0), "fragment storage-buffer load");
    }

@@ -339,6 +339,11 @@ unsigned g5p_usc_address_load(uint8_t *out, unsigned dst_half, unsigned byte_cou
  * common dword base + (index << shift), then a class-10 load from the pair. */
 unsigned g5p_usc_address_add_shift(uint8_t *out, unsigned pair_half, unsigned base_common_dword,
                                    unsigned index_half, unsigned shift, bool kill, bool vs);
+unsigned g5p_usc_a8_addr_carry(uint8_t *out, unsigned dst_half, unsigned base_common_dword,
+                               unsigned index_half, bool vs);
+unsigned g5p_usc_a8_addr_hi_add(uint8_t *out, unsigned hi_half, unsigned lo_half, bool vs);
+unsigned g5p_usc_a8_addr_lo_add(uint8_t *out, unsigned lo_half, unsigned base_common_dword,
+                                unsigned index_half, bool kill, bool vs);
 unsigned g5p_usc_vertex_address_load(uint8_t *out, unsigned dst_half, unsigned byte_count,
                                      unsigned address_half);
 
