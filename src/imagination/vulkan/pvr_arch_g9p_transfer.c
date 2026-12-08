@@ -34,6 +34,8 @@
 
 #include "util/format/u_format.h"
 #include "util/u_atomic.h"
+#include "util/texcompress_astc.h"
+#include "util/texcompress_etc.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "util/os_time.h"
@@ -83,6 +85,8 @@ struct surface {
    unsigned pw, ph;
    /* D32F_S8: from the depth to the stencil, 0 when unknown */
    uint64_t stencil_offset;
+   /* ASTC: the block grid it is twiddled over, per side; 0 for its own size */
+   unsigned grid_w, grid_h;
    bool twiddled;
 };
 
@@ -95,6 +99,7 @@ surface_samples(struct surface *out, unsigned samples)
    out->sy = out->samples / out->sx;
    out->pw = out->width;
    out->ph = out->height;
+   out->grid_w = out->grid_h = 0;
    out->width *= out->sx;
    out->height *= out->sy;
 }
@@ -112,6 +117,8 @@ surface_init(struct pvr_device *device, const struct pvr_transfer_cmd_surface *s
    out->twiddled = s->mem_layout == PVR_MEMLAYOUT_TWIDDLED;
    out->stencil_offset = s->g9p_stencil_offset;
    surface_samples(out, s->sample_count);
+   out->grid_w = s->g9p_grid_width;
+   out->grid_h = s->g9p_grid_height;
    if (!out->base)
       mesa_loge("G9P transfer: no CPU mapping for %#" PRIx64, s->dev_addr.addr);
    return out->base != NULL;
@@ -163,7 +170,8 @@ column_offset(const struct surface *s, unsigned x)
       return ((size_t)twiddle(x / s->sx, 0, s->pw, s->ph) * s->samples +
               ms_sample_bits(s, x % s->sx, 0)) * s->bpp;
    if (s->twiddled)
-      return (size_t)twiddle(x, 0, s->width, s->height) * s->bpp;
+      return (size_t)twiddle(x, 0, s->grid_w ? s->grid_w : s->width,
+                             s->grid_h ? s->grid_h : s->height) * s->bpp;
    return (size_t)x * s->bpp;
 }
 
@@ -174,7 +182,8 @@ row_offset(const struct surface *s, unsigned y)
       return ((size_t)twiddle(0, y / s->sy, s->pw, s->ph) * s->samples +
               ms_sample_bits(s, 0, y % s->sy)) * s->bpp;
    if (s->twiddled)
-      return (size_t)twiddle(0, y, s->width, s->height) * s->bpp;
+      return (size_t)twiddle(0, y, s->grid_w ? s->grid_w : s->width,
+                             s->grid_h ? s->grid_h : s->height) * s->bpp;
    return (size_t)y * s->stride * s->bpp;
 }
 
@@ -1131,6 +1140,67 @@ copy_samples(const struct pvr_rect_mapping *m, const struct surface *src, const 
    }
 }
 
+/* What util's ETC2/EAC and ASTC decoders write for a compressed format */
+static enum pipe_format
+decoded_format(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_ETC2_R11_UNORM:
+      return PIPE_FORMAT_R16_UNORM;
+   case PIPE_FORMAT_ETC2_R11_SNORM:
+      return PIPE_FORMAT_R16_SNORM;
+   case PIPE_FORMAT_ETC2_RG11_UNORM:
+      return PIPE_FORMAT_R16G16_UNORM;
+   case PIPE_FORMAT_ETC2_RG11_SNORM:
+      return PIPE_FORMAT_R16G16_SNORM;
+   default:
+      return util_format_is_srgb(format) ? PIPE_FORMAT_R8G8B8A8_SRGB : PIPE_FORMAT_R8G8B8A8_UNORM;
+   }
+}
+
+/*
+ * The source of a blit from a block-compressed image (upstream hands it over in
+ * texels, pvr_setup_transfer_surface()): its blocks decoded by util's ETC2/EAC
+ * or ASTC LDR decoder into a linear surface @out, which the copies convert as
+ * any other. The blocks are twiddled over the level's block grid (grid_w,
+ * grid_h for ASTC), as uploads wrote them. The caller frees out->base.
+ */
+static bool
+decode_blocks(const struct surface *src, struct surface *out)
+{
+   const struct util_format_description *desc = util_format_description(src->format);
+   const unsigned bw = desc->block.width, bh = desc->block.height;
+   const unsigned bx = DIV_ROUND_UP(src->width, bw), by = DIV_ROUND_UP(src->height, bh);
+   const bool astc = desc->layout == UTIL_FORMAT_LAYOUT_ASTC;
+
+   if (!astc && desc->layout != UTIL_FORMAT_LAYOUT_ETC)
+      return false;
+   *out = *src;
+   out->format = decoded_format(src->format);
+   out->bpp = util_format_get_blocksize(out->format);
+   out->stride = bx * bw;
+   out->twiddled = false;
+   out->base = malloc((size_t)out->stride * by * bh * out->bpp);
+   if (!out->base)
+      return false;
+   for (unsigned j = 0; j < by; j++) {
+      for (unsigned i = 0; i < bx; i++) {
+         const size_t at = src->twiddled ? twiddle(i, j, src->grid_w ? src->grid_w : bx,
+                                                   src->grid_h ? src->grid_h : by)
+                                         : (size_t)j * src->stride + i;
+         const uint8_t *block = src->base + at * src->bpp;
+         uint8_t *to = out->base + ((size_t)j * bh * out->stride + (size_t)i * bw) * out->bpp;
+
+         if (astc)
+            _mesa_unpack_astc_2d_ldr(to, out->stride * out->bpp, block, src->bpp, bw, bh, src->format);
+         else
+            _mesa_unpack_etc2_format(to, out->stride * out->bpp, block, src->bpp, bw, bh, src->format,
+                                     false);
+      }
+   }
+   return true;
+}
+
 static void
 run(struct pvr_device *device, const struct pvr_transfer_cmd *cmd)
 {
@@ -1148,6 +1218,27 @@ run(struct pvr_device *device, const struct pvr_transfer_cmd *cmd)
 
       if (!surface_init(device, &source->surface, &src))
          continue;
+      /* a blit from a compressed image: from its decoded texels */
+      if (util_format_is_compressed(src.format) && !util_format_is_compressed(dst.format)) {
+         struct surface decoded;
+
+         if (!decode_blocks(&src, &decoded)) {
+            mesa_loge("G9P transfer: no decoder for %s", util_format_name(src.format));
+            continue;
+         }
+         for (unsigned k = 0; k < source->mapping_count; k++) {
+            const struct pvr_rect_mapping *m = &source->mappings[k];
+
+            if (source->filter == PVR_FILTER_LINEAR &&
+                (m->src_rect.extent.width != m->dst_rect.extent.width ||
+                 m->src_rect.extent.height != m->dst_rect.extent.height))
+               copy_linear(m, &decoded, &dst);
+            else
+               copy_samples(m, &decoded, &dst);
+         }
+         free(decoded.base);
+         continue;
+      }
       if (cmd->flags & PVR_TRANSFER_CMD_FLAGS_DSMERGE) {
          for (unsigned k = 0; k < source->mapping_count; k++)
             copy_ds_aspect(&source->mappings[k], &src, &dst,

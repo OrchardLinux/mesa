@@ -278,6 +278,25 @@ static void pvr_setup_transfer_surface(struct pvr_device *device,
       rect->extent.height =
          MAX2(1U, DIV_ROUND_UP(rect->extent.height, block_height));
    }
+
+   /*
+    * G9P: a twiddled ASTC level's blocks are twiddled over its whole block grid
+    * (pvr_g9p_block_grid()); ETC2/EAC's over their own count, padded to powers
+    * of two. (A10, exact-texel tests: an ASTC 4x4 36x128 image read blocks
+    * (0,2) and (0,3) of its 4x16 level from where a two-block-wide grid puts
+    * them; ETC2 of that size read them from the one-block one.)
+    */
+   surface->g9p_grid_width = surface->g9p_grid_height = 0;
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) &&
+       surface->mem_layout == PVR_MEMLAYOUT_TWIDDLED &&
+       util_format_description(image_pformat)->layout == UTIL_FORMAT_LAYOUT_ASTC) {
+      surface->g9p_grid_width = pvr_g9p_block_grid(image->vk.extent.width,
+                                                   util_format_get_blockwidth(image_pformat),
+                                                   mip_level);
+      surface->g9p_grid_height = pvr_g9p_block_grid(image->vk.extent.height,
+                                                    util_format_get_blockheight(image_pformat),
+                                                    mip_level);
+   }
 }
 
 void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
