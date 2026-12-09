@@ -347,4 +347,32 @@ g9p_format_filterable(VkFormat format)
    return key && !(code & 0x100) && code != 0x221 && code != 0x231 && code != 0x238;
 }
 
+/* Every format of first..last (VkFormat order) has a key */
+static inline bool
+g9p_formats_keyed(VkFormat first, VkFormat last)
+{
+   for (unsigned f = first; f <= (unsigned)last; f++) {
+      if (!g9p_image_format((VkFormat)f))
+         return false;
+   }
+   return true;
+}
+
+/*
+ * The block-compressed families a device feature offers whole: offered only
+ * when each format has a key, so no format the image state cannot encode is
+ * advertised (an ETC2 view without one was sampled as BGRA8 and hung the GPU)
+ */
+static inline bool
+g9p_etc2_keyed(void)
+{
+   return g9p_formats_keyed(VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_FORMAT_EAC_R11G11_SNORM_BLOCK);
+}
+
+static inline bool
+g9p_astc_ldr_keyed(void)
+{
+   return g9p_formats_keyed(VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
+}
+
 #endif /* G9P_FORMATS_H */

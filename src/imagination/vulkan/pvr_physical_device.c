@@ -273,9 +273,11 @@ static void pvr_physical_device_get_supported_features(
       .alphaToOne = true,
       .multiViewport = false,
       .samplerAnisotropy = true,
-      .textureCompressionETC2 = true,
+      /* G9P: only when every format of the family has an image-state key (g9p_formats.h) */
+      .textureCompressionETC2 = !PVR_HAS_FEATURE(dev_info, apple_g9p) || g9p_etc2_keyed(),
       /* G5P: all 28 ASTC LDR formats sampled, filtered and blit sources (pvr_g5p_format_table.h) */
-      .textureCompressionASTC_LDR = PVR_HAS_FEATURE(dev_info, apple_g5p) || PVR_HAS_FEATURE(dev_info, apple_g9p),
+      .textureCompressionASTC_LDR = PVR_HAS_FEATURE(dev_info, apple_g5p) ||
+                                    (PVR_HAS_FEATURE(dev_info, apple_g9p) && g9p_astc_ldr_keyed()),
       .textureCompressionBC = false,
       .occlusionQueryPrecise = true,
       .pipelineStatisticsQuery = false,
