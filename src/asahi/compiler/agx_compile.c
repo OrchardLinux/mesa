@@ -589,7 +589,16 @@ cf_for_intrinsic(agx_builder *b, nir_intrinsic_instr *intr)
     * to shift the offset by 2 before adding.
     */
    if (!nir_src_is_const(*offset)) {
-      I = agx_iadd(b, I, agx_src_index(offset), compact ? 0 : 2);
+      agx_index slot = agx_src_index(offset);
+      unsigned shift = compact ? 0 : 2;
+
+      /* G10P's iadd has no shift field (agx_emit_imadshl_agx) */
+      if (shift && b->shader->key->dev.g10p) {
+         slot = agx_bfi(b, agx_immediate(0), slot, agx_immediate(shift), 0);
+         shift = 0;
+      }
+
+      I = agx_iadd(b, I, slot, shift);
    }
 
    return I;
@@ -1845,6 +1854,15 @@ agx_emit_imadshl_agx(agx_builder *b, nir_alu_instr *alu, agx_index dst,
    }
 
    assert(shift <= 4 && "domain restriction on the input NIR");
+
+   /* G10P's iadd and imad have no shift field (bits 42:40 are other source
+    * modifiers there): a shifted add, such as a vertex fetch with a 32 or 64
+    * byte stride, read the wrong address. Shift first, as for a variable shift.
+    */
+   if (shift && b->shader->key->dev.g10p) {
+      s2 = agx_bfi(b, agx_immediate(0), s2, agx_immediate(shift), 0);
+      shift = 0;
+   }
 
    /* Emit iadd if possible, else imad */
    if (nir_src_is_const(alu->src[1].src) &&
