@@ -87,6 +87,13 @@ struct g9p_storage_image {
 /* uniform operands of vertex code reach dword 255 (dEQP ubo: from 240 on they read wrong) */
 #define G9P_VS_UNIFORM_LIMIT 256
 #define G9P_FS_BUF_DWORDS 512
+/*
+ * Fragment shaders: the buffer dwords they may read at constant offsets, wherever in the
+ * buffer (16 KiB, GL's least MAX_UNIFORM_BLOCK_SIZE; Zink's default uniform block of a
+ * large GL program reaches past 2 KiB). Only the dwords read are copied, packed into the
+ * G9P_FS_BUF_DWORDS operand window (g9p_compile_fragment(), fs_runs).
+ */
+#define G9P_FS_SRC_DWORDS 4096
 #define G9P_MAX_FS_RUNS 64
 /*
  * A DOUTD program's DMAs: its data (two address dwords and a control dword each) holds at

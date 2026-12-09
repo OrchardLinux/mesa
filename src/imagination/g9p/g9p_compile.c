@@ -58,6 +58,23 @@ const char *g9p_a9_last_refusal(void)
    return a9_last_refusal[0] ? a9_last_refusal : "A9 backend failed without a diagnostic";
 }
 
+/*
+ * An attempt a later one may still succeed (g9p_compile_vertex_attempts(), the fragment
+ * attempts): its refusal is not printed. Only the last attempt's reason is, when every one
+ * failed: "out of registers above r31" from the attempt limited to 32 homes looked like a
+ * refused pipeline in Omaweb's logs (YouTube, Maps) though the 92-home attempt compiled.
+ */
+static thread_local bool g9p_quiet;
+/* a whole run of attempts another run follows (g9p_compile_vertex()'s first): quiet too */
+static thread_local bool g9p_quiet_run;
+/*
+ * A refusal no other attempt can avoid (the same buffer dwords are read whatever the
+ * registers): the attempts stop. The many-stop gradient colorizer of Skia took nine
+ * attempts of 136 KiB of code each (seconds of the WebProcess's CPU on the A10) to the
+ * same refusal.
+ */
+static thread_local bool g9p_hopeless;
+
 static bool
 g9p_fail(struct g9p_shader *out, const char *fmt, ...)
 {
@@ -80,7 +97,8 @@ g9p_fail(struct g9p_shader *out, const char *fmt, ...)
       char *suffix = strstr(why, " (no parking victim)");
       if (!suffix) suffix = strstr(why, " (bank-0 homes exhausted)");
       if (suffix) *suffix = 0;
-      fprintf(stderr, "g9p: %s\n", why);
+      if (!g9p_quiet)
+         fprintf(stderr, "g9p: %s\n", why);
    }
    return false;
 }
@@ -369,7 +387,8 @@ struct g9p_ctx {
    unsigned tex_total;  /* textures the shader samples (count_textures()) */
    /* fragment shaders: each buffer's dwords in the previous pass: its place in the common store */
    unsigned prev_dwords[G9P_MAX_BUFFERS];
-   BITSET_DECLARE(fs_used[G9P_MAX_BUFFERS], G9P_FS_BUF_DWORDS);
+   /* fragment shaders: the dwords of each buffer read (any of G9P_FS_SRC_DWORDS) */
+   BITSET_DECLARE(fs_used[G9P_MAX_BUFFERS], G9P_FS_SRC_DWORDS);
    uint16_t *fs_map;
    bool flush_outputs;  /* vertex outputs written as they come */
    bool fragment_pressure_retry;
@@ -933,7 +952,9 @@ uni_of(struct g9p_ctx *ctx, nir_scalar s)
 {
    uint32_t value;
 
-   if (!ctx->uni || is_const(s, &value) || ctx->reg[key(s.def, s.comp)] >= 0)
+   /* the operand form is the vertex one (g9p_alu2_uniform()); fragment uniforms go through src_reg() */
+   if (!ctx->uni || ctx->stage != MESA_SHADER_VERTEX || is_const(s, &value) ||
+       ctx->reg[key(s.def, s.comp)] >= 0)
       return -1;
    return ctx->uni[key(s.def, s.comp)];
 }
@@ -1799,7 +1820,7 @@ static unsigned
 fs_dword(struct g9p_ctx *ctx, unsigned slot, unsigned dword)
 {
    BITSET_SET(ctx->fs_used[slot], dword);
-   return ctx->fs_map ? ctx->fs_map[slot * G9P_FS_BUF_DWORDS + dword]
+   return ctx->fs_map ? ctx->fs_map[slot * G9P_FS_SRC_DWORDS + dword]
                       : fs_buffer_base(ctx, slot) + dword;
 }
 
@@ -2077,6 +2098,23 @@ emit_alu_op(struct g9p_ctx *ctx, nir_alu_instr *alu, const int *r, int dst)
    }
 }
 
+/* Whether every use of @def is a select's source (no if conditions, no other instructions) */
+static bool
+only_select_uses(nir_def *def)
+{
+   if (nir_def_is_unused(def))
+      return false;
+   nir_foreach_use_including_if(src, def) {
+      if (nir_src_is_if(src) || nir_src_use_instr(src)->type != nir_instr_type_alu)
+         return false;
+      const nir_op op = nir_instr_as_alu(nir_src_use_instr(src))->op;
+
+      if (op != nir_op_b32csel && op != nir_op_bcsel)
+         return false;
+   }
+   return true;
+}
+
 /* Keep r[@r] (a store's value) until the end of the program */
 static void
 pin(struct g9p_ctx *ctx, int r)
@@ -2204,12 +2242,23 @@ emit_mem(struct g9p_ctx *ctx, nir_intrinsic_instr *intr, int slot, nir_scalar of
          return true;
       }
       if (value || !nir_scalar_is_const(offset) || byte % 4 ||
-          byte / 4 >= G9P_FS_BUF_DWORDS) {
+          byte / 4 >= G9P_FS_SRC_DWORDS) {
          fprintf(stderr, "g9p: %s in a fragment shader: only constant offsets below %u\n",
-                 nir_intrinsic_infos[intr->intrinsic].name, 4 * G9P_FS_BUF_DWORDS);
+                 nir_intrinsic_infos[intr->intrinsic].name, 4 * G9P_FS_SRC_DWORDS);
          return false;
       }
       ctx->out->buffers[slot].dwords = MAX2(ctx->out->buffers[slot].dwords, byte / 4 + 1);
+      /*
+       * Only selected among (the leaves of lower_dynamic_ubo_instr()'s trees): no register
+       * until each select copies it into a temporary (src_reg()). CSE merges the same
+       * dword's leaves of every tree reading the buffer, and a register each kept them all
+       * live at once: Skia's many-stop gradient colorizer had 1096 live scalars.
+       */
+      if (only_select_uses(&intr->def)) {
+         ctx->uni[key(&intr->def, 0)] = fs_dword(ctx, slot, byte / 4);
+         release(ctx, &intr->instr);
+         return true;
+      }
       zero = const_reg(ctx, 0);
       release(ctx, &intr->instr);
       data = alloc_reg(ctx);
@@ -8370,12 +8419,17 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
       if (total > 512) {
          struct { uint16_t slot, at, size; } gaps[G9P_FS_BUF_DWORDS];
          unsigned num_gaps = 0, span = g9p_fs_buf_base(out->num_textures), runs = 0;
-         BITSET_DECLARE(split, G9P_MAX_BUFFERS * G9P_FS_BUF_DWORDS) = { 0 };
+         /* a run starts at this buffer dword (slot * G9P_FS_SRC_DWORDS + dword) */
+         BITSET_WORD *split = rzalloc_array(mem_ctx, BITSET_WORD,
+                                            BITSET_WORDS(out->num_buffers * G9P_FS_SRC_DWORDS));
+
+         if (!split)
+            return g9p_fail(out, "allocation failure splitting fragment buffer runs");
 
          for (unsigned k = 0; k < out->num_buffers; k++) {
             unsigned d, last = ~0u;
 
-            BITSET_FOREACH_SET (d, ctx.fs_used[k], G9P_FS_BUF_DWORDS) {
+            BITSET_FOREACH_SET (d, ctx.fs_used[k], G9P_FS_SRC_DWORDS) {
                if (last == ~0u) {
                   runs++;
                } else if (d != last + 1 && num_gaps < ARRAY_SIZE(gaps)) {
@@ -8397,26 +8451,30 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
             }
             if (widest == ~0u)
                break;
-            BITSET_SET(split, gaps[widest].slot * G9P_FS_BUF_DWORDS + gaps[widest].at);
+            BITSET_SET(split, gaps[widest].slot * G9P_FS_SRC_DWORDS + gaps[widest].at);
             span -= gaps[widest].size;
             gaps[widest].size = 0;
             runs++;
          }
          if (span > 512) {
+            g9p_hopeless = true;
+            g9p_quiet = false;
             g9p_fail(out, "fragment shader reads %u dwords of buffers in %u runs", span, runs);
             return backend_failure(out, &ctx);
          }
 
          unsigned next = g9p_fs_buf_base(out->num_textures);
 
-         ctx.fs_map = rzalloc_array(mem_ctx, uint16_t, G9P_MAX_BUFFERS * G9P_FS_BUF_DWORDS);
+         ctx.fs_map = rzalloc_array(mem_ctx, uint16_t, out->num_buffers * G9P_FS_SRC_DWORDS);
+         if (!ctx.fs_map)
+            return g9p_fail(out, "allocation failure mapping fragment buffer dwords");
          out->num_fs_runs = 0;
          for (unsigned k = 0; k < out->num_buffers; k++) {
             unsigned d;
             bool first = true;
 
-            BITSET_FOREACH_SET (d, ctx.fs_used[k], G9P_FS_BUF_DWORDS) {
-               if (first || BITSET_TEST(split, k * G9P_FS_BUF_DWORDS + d)) {
+            BITSET_FOREACH_SET (d, ctx.fs_used[k], G9P_FS_SRC_DWORDS) {
+               if (first || BITSET_TEST(split, k * G9P_FS_SRC_DWORDS + d)) {
                   out->fs_runs[out->num_fs_runs].slot = k;
                   out->fs_runs[out->num_fs_runs].first = d;
                   out->fs_runs[out->num_fs_runs].count = 1;
@@ -8429,7 +8487,7 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
                   next += d - end;
                }
                first = false;
-               ctx.fs_map[k * G9P_FS_BUF_DWORDS + d] = next++;
+               ctx.fs_map[k * G9P_FS_SRC_DWORDS + d] = next++;
             }
          }
          if (!generate(&ctx, impl, st))
@@ -9336,7 +9394,9 @@ g9p_compile_vertex(nir_shader *nir, const struct g9p_vertex_attrib *attribs,
       bool together_ok;
 
       g9p_move_inputs = false;
+      g9p_quiet_run = true;
       together_ok = g9p_compile_vertex_attempts(nir, attribs, point_size, &together_out, mem_ctx);
+      g9p_quiet_run = false;
       g9p_move_inputs = true;
       const bool moved_ok = g9p_compile_vertex_attempts(moved, attribs, point_size, out, mem_ctx);
 
@@ -9382,15 +9442,17 @@ g9p_compile_vertex_attempts(nir_shader *nir, const struct g9p_vertex_attrib *att
             nir_shader *n = nir_shader_clone(mem_ctx, attempt[i]);
 
             g9p_no_schedule = i == 2;
+            /* only the last attempt (homes 2, its pressure pass, i 2) may print its refusal */
+            g9p_quiet = g9p_quiet_run || homes < 2 || pass + 1 < max_pass || i < 2;
             if (compile_back(n, out, MESA_SHADER_VERTEX, attribs, 0, i > 0, point_size, mem_ctx, pressure, false)) {
-               g9p_no_schedule = g9p_no_homes = false;
+               g9p_no_schedule = g9p_no_homes = g9p_quiet = false;
                g9p_max_homes = 92;
                return true;
             }
          }
       }
    }
-   g9p_no_schedule = g9p_no_homes = false;
+   g9p_no_schedule = g9p_no_homes = g9p_quiet = false;
    g9p_max_homes = 92;
    return false;
 }
@@ -9873,9 +9935,36 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
    nir_shader *attempt[3] = { nir, copy, copy2 };
 
    /*
+    * A uniform array indexed at run time reaching past the common-store window: its
+    * selection (lower_dynamic_ubo_instr()) gives the buffer's first vec4 for the entries
+    * past it, a wrong value with no other sign (Zink's default uniform block is one buffer,
+    * a read's range all of it). Said once per shader until fragment memory loads exist.
+    */
+   nir_foreach_function_impl (impl, nir) {
+      bool said = false;
+
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (said || instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+            if (intr->intrinsic == nir_intrinsic_load_ubo && !nir_src_is_const(intr->src[1]) &&
+                nir_intrinsic_range(intr) / 4 > G9P_FS_BUF_DWORDS) {
+               fprintf(stderr, "g9p: fragment uniform array indexed at run time in a %u-byte "
+                       "buffer: entries past byte %u read its first vec4\n",
+                       nir_intrinsic_range(intr), 4 * G9P_FS_BUF_DWORDS);
+               said = true;
+            }
+         }
+      }
+   }
+
+   /*
     * every attempt within r0-r31 first, then the same with values parked in r32-r63, then
     * above: the fewer registers, the more instances run at once
     */
+   g9p_hopeless = false;
    for (unsigned homes = 0; homes < 3; homes++) {
       g9p_no_homes = !homes;
       g9p_max_homes = homes == 1 ? 32 : 92;
@@ -9883,22 +9972,29 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
          nir_shader *n = nir_shader_clone(mem_ctx, attempt[i]);
 
          g9p_no_schedule = i == 2;
+         /* the copy3 attempt below follows these unless the shader writes memory */
+         g9p_quiet = g9p_quiet_run || homes < 2 || i < 2 || !nir->info.writes_memory;
          if (compile_back(n, out, MESA_SHADER_FRAGMENT, NULL, frag_coord_slot, i > 0, false, mem_ctx, false, false)) {
-            g9p_no_schedule = g9p_no_homes = false;
+            g9p_no_schedule = g9p_no_homes = g9p_quiet = false;
             g9p_max_homes = 92;
             return true;
          }
+         if (g9p_hopeless)
+            goto refused;
       }
    }
-   g9p_no_schedule = g9p_no_homes = false;
+refused:
+   g9p_no_schedule = g9p_no_homes = g9p_quiet = false;
    g9p_max_homes = 92;
-   if (!nir->info.writes_memory) {
+   /* a refusal no attempt can avoid stops the pressure attempt too */
+   if (!nir->info.writes_memory && !g9p_hopeless) {
       if (compile_back(copy3, out, MESA_SHADER_FRAGMENT, NULL, frag_coord_slot,
                        false, false, mem_ctx, true, false) &&
           out->num_regs <= 124)
          return true;
       out->code = NULL;
    }
+   g9p_hopeless = false;
    return false;
 }
 
