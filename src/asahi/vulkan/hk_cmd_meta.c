@@ -610,6 +610,16 @@ build_image_copy_shader(const struct vk_meta_image_copy_key *key)
    return b->shader;
 }
 
+/* Whether a copy may store with the block image store. G11's is not known, and
+ * G10P (A11) has no block image store: those copies store per pixel instead.
+ */
+static bool
+hk_copy_block_store(struct vk_device *device)
+{
+   return !AGX_G11 &&
+          !agx_is_g10p(&container_of(device, struct hk_device, vk)->dev);
+}
+
 static VkResult
 get_image_copy_descriptor_set_layout(struct vk_device *device,
                                      struct vk_meta_device *meta,
@@ -984,7 +994,7 @@ hk_meta_copy_buffer_to_image2(struct vk_command_buffer *cmd,
 
             /* TODO: MSAA path. G11's block store is not known. */
             .block_based = (image->image_type != VK_IMAGE_TYPE_1D) &&
-                           image->samples == 1 && !AGX_G11,
+                           image->samples == 1 && hk_copy_block_store(device),
          };
 
          VkPipelineLayout pipeline_layout;
@@ -1161,7 +1171,8 @@ hk_meta_copy_image2(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
 
                /* TODO: MSAA path. G11's block store is not known. */
                .block_based = (dst_image->image_type != VK_IMAGE_TYPE_1D) &&
-                              dst_image->samples == 1 && !AGX_G11,
+                              dst_image->samples == 1 &&
+                              hk_copy_block_store(device),
             };
 
             assert(g11_wide || key.nr_samples == src_image->samples);
