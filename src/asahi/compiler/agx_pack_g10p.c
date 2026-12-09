@@ -278,6 +278,8 @@ agx_pack_instr_g10p(struct util_dynarray *emission, const agx_instr *I,
       g10p_assert(I, d.type == AGX_INDEX_REGISTER && d.value < 0x100);
       /* No shift field on G10P: agx_emit_imadshl_agx() shifts first */
       g10p_assert(I, I->shift == 0);
+      /* No 64-bit add either: agx_compile_shader_nir() has them split */
+      g10p_assert(I, is_imad || d.size != AGX_SIZE_64);
 
       bool is_sub = is_imad ? I->src[2].neg : s1.neg;
       uint8_t op = (is_imad ? 0x8eu : 0x0eu) | (is_sub ? 0x40u : 0u);
