@@ -576,7 +576,11 @@ copy_texture(struct sgx_context *ctx, struct sgx_resource *res, unsigned first)
             return false;
          }
          if (partial) {
-            copy_level(res, first + l, f, dst, dw, dh, scale, x0, y0, x1, y1, row, &t);
+            /* (the boxes already in the shadow, written there from the
+             * application's memory by sgx_texture_subdata: the range alone
+             * to copy over) */
+            if (res->tw_cpu_writes != res->tw_writes)
+               copy_level(res, first + l, f, dst, dw, dh, scale, x0, y0, x1, y1, row, &t);
             lo = twiddle_at(&t, x0, y0) * b;
             hi = (twiddle_at(&t, x1 - 1, y1 - 1) + 1) * b;
          } else {
@@ -602,12 +606,15 @@ copy_texture(struct sgx_context *ctx, struct sgx_resource *res, unsigned first)
       if (on)
          mesa_logi("sgx: copy %p %s %ux%u l%u: %s, %s buffer, %u bytes (%u writes, seq +%u%s%s)",
                    (void *)res, util_format_short_name(p->format), w, h, levels,
-                   partial ? "a box" : "all", fresh ? "a new" : "the same", hi - lo,
+                   partial ? (res->tw_cpu_writes == res->tw_writes ? "a box (shadow)" : "a box") :
+                             "all",
+                   fresh ? "a new" : "the same", hi - lo,
                    res->tw_writes, res->seq - res->tw_seq, res->gpu_written ? ", GPU-written" : "",
                    same ? "" : ", new size");
    }
    res->tw_seq = res->seq;
    res->tw_writes = 0;
+   res->tw_cpu_writes = 0;
    return true;
 }
 
@@ -1322,7 +1329,7 @@ buffer_map_direct(struct sgx_context *ctx, struct sgx_resource *res, unsigned us
    uint32_t lo = box->x, hi = box->x + box->width;
    struct sgx_bo *bo;
 
-   if ((usage & want) != want ||
+   if (!(usage & PIPE_MAP_WRITE) ||
        (usage & (PIPE_MAP_READ | PIPE_MAP_THREAD_SAFE | PIPE_MAP_PERSISTENT)) || !res->data ||
        (res->base.bind & PIPE_BIND_CONSTANT_BUFFER) || hi > res->base.width0 || hi - lo < 4096)
       return NULL;
@@ -1332,6 +1339,28 @@ buffer_map_direct(struct sgx_context *ctx, struct sgx_resource *res, unsigned us
       return NULL;
    }
    bo = res->bo;
+   /* A write that keeps the rest of the buffer (glMapBufferOES with
+    * GL_WRITE_ONLY: glmark2's buffer scene, 562 KB a frame written into the
+    * CPU copy, then copied on into the GPU's by the next draw): into the GPU
+    * copy itself when it holds the content (the CPU copy is not ahead of it)
+    * and nothing reads it -- no render gathered or running.  The CPU copy is
+    * behind by the box as well then.  Else the CPU copy, as before. */
+   if ((usage & want) != want) {
+      if (!bo || res->dirty_lo < res->dirty_hi || sgx_batch_reads(ctx, bo) || !sgx_bo_idle(bo) ||
+          !(bo->map || sgx_bo_map(bo))) {
+         simple_mtx_unlock(&res->dirty_lock);
+         return NULL;
+      }
+      if (res->stale_lo < res->stale_hi) {
+         lo = MIN2(lo, res->stale_lo);
+         hi = MAX2(hi, res->stale_hi);
+      }
+      res->stale_lo = lo;
+      res->stale_hi = hi;
+      sgx_stat_up[SGX_UP_MAPPED] += box->width;
+      simple_mtx_unlock(&res->dirty_lock);
+      return bo->map;
+   }
    if (!bo || sgx_batch_reads(ctx, bo) || !sgx_bo_idle(bo)) {
       /* (four bytes more, as sgx_buffer_bo's: a fetch reads whole words) */
       if (!(bo = sgx_bo_cache_get(&screen->dev, res->base.width0 + 4))) {
@@ -1786,6 +1815,100 @@ sgx_buffer_subdata(struct pipe_context *pctx, struct pipe_resource *prsc, unsign
    u_default_buffer_subdata(pctx, prsc, usage, offset, size, data);
 }
 
+/* glTexSubImage2D, the compositor's way of taking a client's shared-memory
+ * frame (labwc while Firefox scrolls: 640 x 1136 a frame, labwc's CPU most
+ * of it in copies).  The linear content is written as before
+ * (u_default_texture_subdata).  Two things on top:
+ *
+ *  - a texture of one level written whole while a render may still read
+ *    its linear content (sampled linear): a fresh buffer from the cache,
+ *    the old one left to the renders, instead of waiting for them;
+ *  - a texture the sampler reads through its copy, with the copy's CPU
+ *    shadow (tw_cpu, M37): the box twiddled into the shadow straight from
+ *    the application's memory too -- the next copy then only copies the
+ *    shadow's range over, and never reads the write-combined linear
+ *    content back (copy_level's row reads, the slow half of the upload).
+ *    The padding beyond the edge: its first column and row, which a
+ *    bilinear lookup at the edge reads.
+ *
+ * SGX_SUBDATA=0: the default's alone. */
+static void
+sgx_texture_subdata(struct pipe_context *pctx, struct pipe_resource *prsc, unsigned level,
+                    unsigned usage, const struct pipe_box *box, const void *data,
+                    unsigned stride, uintptr_t layer_stride)
+{
+   struct sgx_context *ctx = sgx_context(pctx);
+   struct sgx_resource *res = sgx_resource(prsc);
+   struct sgx_screen *screen = sgx_screen(prsc->screen);
+   const struct pipe_resource *p = prsc;
+   static int on = -1;
+   uint32_t fmt, swizzle;
+   unsigned b = 0, tw = 0, th = 0;
+   bool simple, shadow = false;
+
+   if (on < 0)
+      on = debug_get_bool_option("SGX_SUBDATA", true);
+   simple = on && prsc->target != PIPE_BUFFER && !level && !p->last_level &&
+            p->array_size == 1 && box->depth == 1 && !box->z &&
+            (p->target == PIPE_TEXTURE_2D || p->target == PIPE_TEXTURE_RECT) &&
+            !res->external && !res->gpu_written && !res->tw_gpu &&
+            !(p->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) &&
+            !util_format_is_depth_or_stencil(p->format) && res->bo;
+   if (simple) {
+      b = native_format(p, &fmt, &swizzle);
+      tw = util_next_power_of_two(p->width0);
+      th = util_next_power_of_two(p->height0);
+   }
+   /* (a whole one, the old buffer busy: a fresh one) */
+   if (simple && !box->x && !box->y && box->width == (int)p->width0 &&
+       box->height == (int)p->height0 && ctx->batch.rt != prsc &&
+       (sgx_batch_reads(ctx, res->bo) || !sgx_bo_idle(res->bo))) {
+      struct sgx_bo *bo = sgx_bo_cache_get(&screen->dev, res->bo->size);
+
+      if (bo) {
+         sgx_bo_destroy(res->bo);
+         res->bo = bo;
+      }
+   }
+   /* (the shadow current for every box since the copy was made) */
+   shadow = simple && b && b == util_format_get_blocksize(p->format) && res->tw_cpu &&
+            res->tw && !res->tw_first && res->tw_levels == 1 && res->tw_w == tw &&
+            res->tw_h == th && res->tw_cpu_writes == res->tw_writes &&
+            res->tw_writes == res->seq - res->tw_seq;
+   u_default_texture_subdata(pctx, prsc, level, usage, box, data, stride, layer_stride);
+   if (shadow) {
+      struct twiddle t;
+      unsigned x1 = box->x + box->width, y1 = box->y + box->height;
+
+      if (!twiddle_init(&t, tw, th)) {
+         res->tw_cpu_writes = 0;
+         return;
+      }
+      for (unsigned y = box->y; y < y1 + (y1 == p->height0 && th > p->height0); y++) {
+         /* (the row past the bottom edge: the last one's again) */
+         const uint8_t *src = (const uint8_t *)data + (MIN2(y, y1 - 1) - box->y) * stride;
+
+         for (unsigned x = box->x; x < x1 + (x1 == p->width0 && tw > p->width0); x++) {
+            uint8_t *d = res->tw_cpu + twiddle_at(&t, x, y) * b;
+            const uint8_t *s = src + (MIN2(x, x1 - 1) - box->x) * b;
+
+            /* (fixed sizes: inlined, unaligned-safe) */
+            if (b == 4)
+               memcpy(d, s, 4);
+            else if (b == 2)
+               memcpy(d, s, 2);
+            else
+               *d = *s;
+         }
+      }
+      FREE(t.mx);
+      /* (u_default_texture_subdata's unmap counted the box in tw_writes) */
+      res->tw_cpu_writes++;
+   } else if (simple) {
+      res->tw_cpu_writes = 0;
+   }
+}
+
 void
 sgx_resource_context_init(struct pipe_context *pctx)
 {
@@ -1796,5 +1919,5 @@ sgx_resource_context_init(struct pipe_context *pctx)
    pctx->transfer_flush_region = sgx_transfer_flush_region;
    pctx->buffer_subdata = sgx_buffer_subdata;
    pctx->generate_mipmap = sgx_generate_mipmap;
-   pctx->texture_subdata = u_default_texture_subdata;
+   pctx->texture_subdata = sgx_texture_subdata;
 }
