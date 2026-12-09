@@ -243,9 +243,12 @@ pvr_get_format(struct pvr_physical_device *pdevice, VkFormat vk_format)
    /* G5P: ASTC LDR and the 16-bit packed forms Rogue lacks (A1R5G5B5,
     * B5G6R5, R4G4B4A4, ...) exist only in the A9's own table (Rogue's table,
     * which G9P shares, has none); the G5P hooks take their features and
-    * texture state from that row (pvr_g5p_format_table.h) */
+    * texture state from that row (pvr_g5p_format_table.h). No ASTC on the A8
+    * and A7: their views keep Rogue's texture words (pvr_arch_image.c), and
+    * Rogue's table has no ASTC texture format (ROGUE_TEXSTATE_FORMAT_INVALID) */
    if (((PVR_HAS_FEATURE(&pdevice->dev_info, apple_g5p) &&
-         (vk_format_description(vk_format)->layout == UTIL_FORMAT_LAYOUT_ASTC ||
+         ((vk_format_description(vk_format)->layout == UTIL_FORMAT_LAYOUT_ASTC &&
+           !PVR_HAS_FEATURE(&pdevice->dev_info, apple_g4p)) ||
           vk_format_get_blocksize(vk_format) == 2)) ||
         (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p) &&
          vk_format_description(vk_format)->layout == UTIL_FORMAT_LAYOUT_ASTC &&
@@ -438,9 +441,16 @@ pvr_get_image_format_features2(struct pvr_physical_device *pdevice,
                        VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT
                   : 0;
    }
-   /* G9P: colour images the driver copies can be copied from the host too */
+   /* G9P: block-compressed images are twiddled only (pvr_image.c): nothing in linear tiling */
+   if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p) && vk_format_is_compressed(vk_format) &&
+       vk_tiling != VK_IMAGE_TILING_OPTIMAL)
+      flags = 0;
+   /*
+    * G9P: colour images the driver copies can be copied from the host too; not
+    * compressed ones (the host copies address texels, not blocks)
+    */
    if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p) && vk_format_is_color(vk_format) &&
-       (flags & VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT))
+       !vk_format_is_compressed(vk_format) && (flags & VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT))
       flags |= VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT;
    PVR_G5P_HOOK(ds_format_features, pdevice, vk_format, flags)
    return flags;
