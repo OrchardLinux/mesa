@@ -2365,8 +2365,11 @@ PVR_PER_ARCH(QueueSubmit2)(VkQueue _queue,
     * (vk_queue_submit_add_command_buffer()); without asserts its half-built
     * jobs would reach the GPU. Refuse the whole call first, with the
     * recording's error, before any wait, signal or job is touched (the spec's
-    * rule for a failed vkQueueSubmit: semaphores and fences unaffected). */
-   if (PVR_HAS_FEATURE(&container_of(device, struct pvr_device, vk)->pdevice->dev_info, apple_g5p)) {
+    * rule for a failed vkQueueSubmit: semaphores and fences unaffected).
+    * Nothing here depends on the chip: the A10 (G9P) gets it as the A7, A8
+    * and A9 (G5P) do. */
+   const struct pvr_device_info *dev_info = &container_of(device, struct pvr_device, vk)->pdevice->dev_info;
+   if (PVR_HAS_FEATURE(dev_info, apple_g5p) || PVR_HAS_FEATURE(dev_info, apple_g9p)) {
       for (uint32_t i = 0; i < submitCount; i++) {
          for (uint32_t j = 0; j < pSubmits[i].commandBufferInfoCount; j++) {
             VK_FROM_HANDLE(vk_command_buffer, cmd, pSubmits[i].pCommandBufferInfos[j].commandBuffer);
