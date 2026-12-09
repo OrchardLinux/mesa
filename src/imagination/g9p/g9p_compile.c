@@ -3758,9 +3758,18 @@ emit_tex(struct g9p_ctx *ctx, nir_tex_instr *tex)
        * Only a program's first sample iterates to the sampler: helper pixels have no
        * coordinates in a second one, and its level is wrong where a quad leaves the
        * primitive (dEQP samplers.multi_tex_2d). Later ones iterate into r0-r1.
+       *
+       * The iterate keeps the varyings' interpolation (emit_varying_load() set it): a
+       * noperspective one (Skia's texture coordinates) is no perspective iterate, whose index
+       * also counts a W the DOUTI program then does not place. Read wrong, Skia's composited
+       * tiles drew shifted, transposed coordinates. The straight iterate is the perspective
+       * form only (g9p_sample_varying()); others iterate into r0-r1 as later samples do.
        */
-      if (ctx->num_frag_samples) {
-         g9p_iterate(ctx->c, 0, first, 2, true);
+      const bool persp = ctx->out->varying_perspective[first / 4] &&
+                         ctx->out->varying_perspective[(first + 1) / 4];
+
+      if (ctx->num_frag_samples || !persp) {
+         g9p_iterate(ctx->c, 0, first, 2, persp);
          g9p_wait(ctx->c);
          g9p_sample_regs(ctx->c, dst, tex_state_dword(ctx, slot), tex_sampler_dword(ctx, slot));
       } else {
