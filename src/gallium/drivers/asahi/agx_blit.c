@@ -229,7 +229,13 @@ asahi_blit_compute_shader(struct pipe_context *ctx, struct asahi_blit_key *key)
 static bool
 asahi_compute_blit_supported(const struct pipe_blit_info *info)
 {
-   /* G11's block image store is unknown; blit with draws instead */
+   /* G11's block image store is unknown; blit with draws instead. G10P (A11)
+    * compute blits complete but store nothing (a format-converting
+    * glReadPixels reads back zeros), so it blits with draws as well.
+    */
+   if (agx_is_g10p(agx_device(info->dst.resource->screen)))
+      return false;
+
    return !AGX_G11 && (info->src.box.depth == info->dst.box.depth) &&
           !info->alpha_blend &&
           !info->num_window_rectangles && !info->sample0_only &&
