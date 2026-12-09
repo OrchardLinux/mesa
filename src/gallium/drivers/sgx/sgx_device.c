@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "sgx_device.h"
+#include "util/u_atomic.h"
 
 #include <dlfcn.h>
 
@@ -70,6 +71,8 @@ sgx_device_init(struct sgx_device *dev, int fd)
    simple_mtx_init(&dev->bo_lock, mtx_plain);
    simple_mtx_init(&dev->cache_lock, mtx_plain);
    list_inithead(&dev->cache);
+   simple_mtx_init(&dev->fence_lock, mtx_plain);
+   dev->now_ns = os_time_get_nano();
    if (!(dev->bos = _mesa_hash_table_u64_create(NULL)))
       return false;
    if (!sgx_device_param(dev, APPLE_SGX_PARAM_UKERNEL_UP))
@@ -84,6 +87,11 @@ sgx_device_fini(struct sgx_device *dev)
 {
    list_for_each_entry_safe(struct sgx_bo, bo, &dev->cache, cache_link)
       close_bo(bo);
+   for (unsigned i = 0; i < dev->nfence_pool; i++) {
+      drmSyncobjDestroy(dev->fd, dev->fence_pool[i]->syncobj);
+      FREE(dev->fence_pool[i]);
+   }
+   simple_mtx_destroy(&dev->fence_lock);
    _mesa_hash_table_u64_destroy(dev->bos);
    simple_mtx_destroy(&dev->cache_lock);
    simple_mtx_destroy(&dev->bo_lock);
@@ -258,7 +266,7 @@ sgx_bo_destroy(struct sgx_bo *bo)
       struct sgx_device *dev = bo->dev;
 
       simple_mtx_lock(&dev->cache_lock);
-      bo->freed = os_time_get_nano();
+      bo->freed = p_atomic_read(&dev->now_ns);
       bo->batch_ctx = NULL;
       list_addtail(&bo->cache_link, &dev->cache);
       dev->cache_size += bo->size;
@@ -317,7 +325,8 @@ sgx_bo_cache_get(struct sgx_device *dev, uint32_t size)
 
    size = cache_class(size);
    simple_mtx_lock(&dev->cache_lock);
-   cache_trim(dev, os_time_get_nano());
+   if (!list_is_empty(&dev->cache))
+      cache_trim(dev, p_atomic_read(&dev->now_ns));
    /* the oldest of the size first: the likeliest to be idle (two looked
     * at, an ioctl each) */
    list_for_each_entry(struct sgx_bo, bo, &dev->cache, cache_link) {
@@ -372,6 +381,31 @@ sgx_fence_create(struct sgx_device *dev, bool signalled)
    }
    pipe_reference_init(&f->reference, 1);
    f->dev = dev;
+   f->signalled = signalled;
+   return f;
+}
+
+struct sgx_fence *
+sgx_fence_create_for_submit(struct sgx_device *dev)
+{
+   static int off = -1;
+   struct sgx_fence *f = NULL;
+
+   if (off < 0)
+      off = getenv("SGX_NO_FENCE_POOL") != NULL;
+   if (!off) {
+      simple_mtx_lock(&dev->fence_lock);
+      if (dev->nfence_pool)
+         f = dev->fence_pool[--dev->nfence_pool];
+      simple_mtx_unlock(&dev->fence_lock);
+   }
+   if (f) {
+      pipe_reference_init(&f->reference, 1);
+      f->signalled = false;
+      return f;
+   }
+   if ((f = sgx_fence_create(dev, false)))
+      f->pooled = !off;
    return f;
 }
 
@@ -381,8 +415,21 @@ sgx_fence_reference(struct sgx_fence **ptr, struct sgx_fence *f)
    struct sgx_fence *old = *ptr;
 
    if (pipe_reference(old ? &old->reference : NULL, f ? &f->reference : NULL)) {
-      drmSyncobjDestroy(old->dev->fd, old->syncobj);
-      FREE(old);
+      struct sgx_device *dev = old->dev;
+      bool kept = false;
+
+      if (old->pooled) {
+         simple_mtx_lock(&dev->fence_lock);
+         if (dev->nfence_pool < ARRAY_SIZE(dev->fence_pool)) {
+            dev->fence_pool[dev->nfence_pool++] = old;
+            kept = true;
+         }
+         simple_mtx_unlock(&dev->fence_lock);
+      }
+      if (!kept) {
+         drmSyncobjDestroy(dev->fd, old->syncobj);
+         FREE(old);
+      }
    }
    *ptr = f;
 }
@@ -418,14 +465,40 @@ sgx_fence_signal_time(struct sgx_fence *f)
 }
 
 bool
+sgx_stats_on(void)
+{
+   static int on = -1;
+
+   if (on < 0)
+      on = getenv("SGX_TRACE_WAITS") ||
+           (getenv("SGX_DEBUG") && strstr(getenv("SGX_DEBUG"), "fps"));
+   return on;
+}
+
+/* (lane C) a fence seen signalled is not asked about again (glmark2
+ * desktop's renders and a cached buffer's idle check asked the kernel each
+ * time: 7 ioctls and 13 clock reads a render, round 15); a wait of 0 is a
+ * poll (an absolute timeout of 0 has passed), the clock read only for the
+ * statistics */
+bool
 sgx_fence_wait(struct sgx_fence *f, uint64_t timeout_ns)
 {
    static int trace = -1;
-   int64_t abs = timeout_ns == OS_TIMEOUT_INFINITE ? INT64_MAX :
-                 os_time_get_absolute_timeout(timeout_ns), t0 = os_time_get_nano();
-   bool done = !drmSyncobjWait(f->dev->fd, &f->syncobj, 1, abs,
-                               DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+   bool stats = sgx_stats_on();
+   int64_t abs, t0;
+   bool done;
 
+   if (p_atomic_read(&f->signalled))
+      return true;
+   abs = timeout_ns == OS_TIMEOUT_INFINITE ? INT64_MAX :
+         timeout_ns ? os_time_get_absolute_timeout(timeout_ns) : 0;
+   t0 = stats ? os_time_get_nano() : 0;
+   done = !drmSyncobjWait(f->dev->fd, &f->syncobj, 1, abs,
+                          DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+   if (done)
+      p_atomic_set(&f->signalled, true);
+   if (!stats)
+      return done;
    sgx_fence_waited += os_time_get_nano() - t0;
    /* SGX_DEBUG=waits: who waited a millisecond or more */
    if (trace < 0)
@@ -459,12 +532,19 @@ sgx_submit(struct sgx_device *dev, const uint32_t *cmd, uint32_t pb_va,
       .in_sync_count = dev->nwait_syncs,
    };
    int ret = 0;
+   bool stats = sgx_stats_on();
 
    sgx_ioctls[SGX_IOCTL_SUBMIT]++;
+   /* (the fence handed out again: not signalled until this render is) */
+   if (done)
+      p_atomic_set(&done->signalled, false);
    int64_t t0 = os_time_get_nano();
    int r = drmIoctl(dev->fd, DRM_IOCTL_APPLE_SGX_SUBMIT, &s);
 
-   sgx_submit_ns += os_time_get_nano() - t0;
+   /* (the clock the cache ages its buffers by) */
+   p_atomic_set(&dev->now_ns, t0);
+   if (stats)
+      sgx_submit_ns += os_time_get_nano() - t0;
    sgx_submit_handles += count;
    if (r) {
       mesa_loge("sgx: SUBMIT: %s", strerror(errno));
