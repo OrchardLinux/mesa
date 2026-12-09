@@ -40,7 +40,14 @@ struct sgx_shader {
    /* (M46) a fragment shader's TClampST lookup (sgx_fs_texclamp), if it has one */
    bool has_texclamp;
    struct sgx_texclamp texclamp;
+   /* (M47) a fragment shader's uniforms that only choose
+    * (sgx_fs_selectors), and the variants made for their values so far:
+    * past SGX_SEL_MAX_VARIANTS (values that change from draw to draw) they
+    * are left uniforms */
+   uint16_t sel_word[SGX_FS_MAX_SEL];
+   unsigned nsel, sel_variants;
 };
+#define SGX_SEL_MAX_VARIANTS 8
 
 /* Draws gathered into one render until something needs it done
  * (sgx_draw.c: sgx_batch_flush): a flush, a map of what it writes or
