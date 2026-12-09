@@ -12,6 +12,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <xf86drm.h>
 
 #include "drm-uapi/apple_sgx_drm.h"
@@ -151,7 +152,12 @@ sgx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pctx,
 }
 
 /* A dma-buf (or a handle on this device) as a texture or a render target:
- * linear, its stride and offset as given. */
+ * linear, its stride and offset as given.  A plane of a YUV image is one
+ * too, whichever plane it is: the frontend imports NV12 as an R8 and a
+ * GR88 resource (dri2's lowered planes, or an EGLImage for each) -- a video
+ * decoder's frame, one dma-buf with the CbCr plane at an offset, or a
+ * dma-buf a plane.  Both are external, so sampled as they are (type 6, no
+ * copy: sgx_resource_linear) when their stride and offset allow it. */
 static struct pipe_resource *
 sgx_resource_from_handle(struct pipe_screen *pscreen, const struct pipe_resource *templ,
                          struct winsys_handle *whandle, unsigned usage)
@@ -162,14 +168,18 @@ sgx_resource_from_handle(struct pipe_screen *pscreen, const struct pipe_resource
    uint32_t handle;
 
    if ((templ->target != PIPE_TEXTURE_2D && templ->target != PIPE_TEXTURE_RECT) ||
-       templ->last_level || templ->array_size > 1 || whandle->plane ||
+       templ->last_level || templ->array_size > 1 ||
        (whandle->modifier != DRM_FORMAT_MOD_INVALID &&
         whandle->modifier != DRM_FORMAT_MOD_LINEAR))
       return NULL;
    switch (whandle->type) {
    case WINSYS_HANDLE_TYPE_FD:
-      if (drmPrimeFDToHandle(dev->fd, whandle->handle, &handle))
+      /* (another device's dma-buf: the kernel imports it from 2026-12-08
+       * on, EINVAL before) */
+      if (drmPrimeFDToHandle(dev->fd, whandle->handle, &handle)) {
+         mesa_logw_once("sgx: the kernel did not take a dma-buf: %s", strerror(errno));
          return NULL;
+      }
       break;
    case WINSYS_HANDLE_TYPE_KMS:
       handle = whandle->handle;
