@@ -718,12 +718,12 @@ fs_for_draw(struct sgx_context *ctx, const struct pipe_draw_info *info,
    struct sgx_shader *sh = ctx->fs;
    struct sgx_fs *fs;
 
-   if (sh && ctx->fs_cache_ok && ctx->fs_cache_sh == sh && !sh->has_texclamp)
+   if (sh && ctx->fs_cache_ok && ctx->fs_cache_sh == sh && !sh->has_texclamp && !sh->nsel)
       return ctx->fs_cache;
    fs = fs_for_draw_key(ctx, info, draws, num_draws);
    /* (a search may have compiled a variant and buried another) */
    ctx->opaque_ok = false;
-   ctx->fs_cache_ok = sh && sh->compiled && !sh->has_texclamp && state_cache_on();
+   ctx->fs_cache_ok = sh && sh->compiled && !sh->has_texclamp && !sh->nsel && state_cache_on();
    ctx->fs_cache_sh = sh;
    ctx->fs_cache = fs;
    return fs;
