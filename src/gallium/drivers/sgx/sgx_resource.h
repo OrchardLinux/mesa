@@ -66,10 +66,8 @@ struct sgx_resource {
    bool gpu_written;                              /* a render has written it */
    /* renders into it go into the twiddled copy, at the level's place
     * (sgx_resource_tw_prepare: iOS's twiddled render-to-texture), the
-    * copy then newer than the linear content (tw_gpu) and, for a size not
-    * a power of two, its padding's first column and row not the edge's
-    * yet (tw_pad) */
-   bool tw_rt, tw_gpu, tw_pad;
+    * copy then newer than the linear content (tw_gpu) */
+   bool tw_rt, tw_gpu;
    /* a depth buffer's tiles (M24), each level's face or layer its own
     * (M43: a depth texture's levels rendered to), level * array_size +
     * layer; made at their first use */

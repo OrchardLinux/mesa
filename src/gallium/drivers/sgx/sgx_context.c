@@ -953,6 +953,8 @@ sgx_delete_shader_state(struct pipe_context *pctx, void *state)
    struct sgx_context *ctx = sgx_context(pctx);
    struct sgx_shader *sh = state;
 
+   sgx_state_dirty(ctx);
+
    if (ctx->vs == sh)
       ctx->vs = NULL;
    if (ctx->draw_vs == sh) {
@@ -996,6 +998,7 @@ sgx_bind_fs_state(struct pipe_context *pctx, void *state)
    struct sgx_context *ctx = sgx_context(pctx);
    struct sgx_shader *sh = state;
 
+   sgx_state_dirty(ctx);
    ctx->fs = sh;
    if (ctx->draw)
       draw_bind_fragment_shader(ctx->draw, sh ? sh->draw_fs : NULL);
@@ -1011,6 +1014,7 @@ sgx_bind_rs_state(struct pipe_context *pctx, void *state)
     * one the GPU's vertex side then goes by */
    if (ctx->draw && state)
       draw_set_rasterizer_state(ctx->draw, state, state);
+   sgx_state_dirty(ctx);
    ctx->rast = state;
    /* (M43) depth clamping as the program's state has it: the draw
     * module's wide line and point stages bind one of their own for their
@@ -1042,6 +1046,7 @@ sgx_bind_sampler_states(struct pipe_context *pctx, mesa_shader_stage shader,
 
    if (shader != MESA_SHADER_FRAGMENT)
       return;
+   sgx_state_dirty(ctx);
    for (unsigned i = 0; i < count && start + i < PIPE_MAX_SAMPLERS; i++)
       ctx->fs_samplers[start + i] = states ? states[i] : NULL;
 }
@@ -1078,6 +1083,7 @@ sgx_set_sampler_views(struct pipe_context *pctx, mesa_shader_stage shader,
 
    if (shader != MESA_SHADER_FRAGMENT)
       return;
+   sgx_state_dirty(ctx);
    for (unsigned i = 0; i < count + unbind_trailing; i++)
       if (start + i < PIPE_MAX_SHADER_SAMPLER_VIEWS)
          pipe_sampler_view_reference(&ctx->fs_views[start + i],
@@ -1092,6 +1098,7 @@ sgx_set_framebuffer_state(struct pipe_context *pctx,
 
    if (!util_framebuffer_state_equal(&ctx->fb, fb))
       sgx_batch_flush(ctx);
+   sgx_state_dirty(ctx);
    util_copy_framebuffer_state(&ctx->fb, fb);
 }
 
@@ -1104,6 +1111,7 @@ sgx_set_blend_color(struct pipe_context *pctx, const struct pipe_blend_color *c)
 static void
 sgx_bind_blend_state(struct pipe_context *pctx, void *state)
 {
+   sgx_state_dirty(sgx_context(pctx));
    sgx_context(pctx)->blend = state;
 }
 

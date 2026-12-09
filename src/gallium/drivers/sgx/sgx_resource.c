@@ -633,9 +633,9 @@ copy_texture(struct sgx_context *ctx, struct sgx_resource *res, unsigned first)
  * copied for it after a render: the GPU drew what it samples.  The linear
  * content is then behind, made current from the copy only when the CPU
  * reads or writes it.  A size not a power of two is padded to one, as the
- * copy is (iOS renders those tiled, without mipmaps); the padding's first
- * column and row, which a bilinear lookup at the edge reads, are made the
- * edge's on the CPU before the texture is sampled. */
+ * copy is (iOS renders those tiled, without mipmaps); the sampler, given
+ * the real size (type 5), clamps there and does not read the padding
+ * (glrtt edge and edgemip; refract's frames identical, round 27). */
 static bool
 tw_rt_ok(const struct sgx_resource *res)
 {
@@ -759,37 +759,6 @@ sgx_resource_tw_prepare(struct sgx_context *ctx, struct sgx_resource *res, unsig
       return false;
    }
    res->tw_rt = true;
-   return true;
-}
-
-/* each level's padding's first column and row made its edge's (a bilinear
- * lookup at the edge reads them): from the copy renders wrote, read and
- * written in place -- a column and a row a level */
-static bool
-tw_pad_fill(struct sgx_context *ctx, struct sgx_resource *res)
-{
-   const struct pipe_resource *p = &res->base;
-
-   res->tw_pad = false;
-   if (sgx_batch_uses(ctx, &res->base))
-      sgx_batch_flush(ctx);
-   if (!sgx_bo_wait(res->tw, -1) || !sgx_bo_map(res->tw))
-      return false;
-   for (unsigned l = res->tw_first; l < res->tw_first + res->tw_levels && l <= p->last_level; l++) {
-      unsigned aw = u_minify(p->width0, l), ah = u_minify(p->height0, l), dw, dh;
-      uint32_t off, *m;
-      struct twiddle t;
-
-      sgx_resource_tw_level(res, l, &off, &dw, &dh);
-      if ((aw == dw && ah == dh) || !twiddle_init(&t, dw, dh))
-         continue;
-      m = (uint32_t *)((uint8_t *)res->tw->map + off);
-      for (unsigned y = 0; aw < dw && y < ah; y++)
-         m[twiddle_at(&t, aw, y)] = m[twiddle_at(&t, aw - 1, y)];
-      for (unsigned x = 0; ah < dh && x < MIN2(aw + 1, dw); x++)
-         m[twiddle_at(&t, x, ah)] = m[twiddle_at(&t, x, ah - 1)];
-      FREE(t.mx);
-   }
    return true;
 }
 
@@ -948,11 +917,9 @@ sgx_resource_texture(struct sgx_context *ctx, struct sgx_resource *res,
       if (res->tw_gpu && res->tw && res->tw_seq == res->seq && first >= res->tw_first &&
           first < res->tw_first + res->tw_levels) {
          /* (twiddled render-to-texture) the chain renders wrote: its
-          * level `first` where it is, the padding made the edge's first */
+          * level `first` where it is */
          uint32_t off;
 
-         if (res->tw_pad && !tw_pad_fill(ctx, res))
-            return false;
          sgx_resource_tw_level(res, first, &off, &cw, &ch);
          va = res->tw->va + off;
          clevels = res->tw_levels - (first - res->tw_first);
@@ -1675,21 +1642,12 @@ gen_mipmap_gpu(struct sgx_context *ctx, struct sgx_resource *res, enum pipe_form
       return false;
    while (lg < last_level && sgx_resource_tw_target(res, lg + 1))
       lg++;
-   /* (the padding is made the edge's once, at the end: the blits at half
-    * the size do not read it) */
-   res->tw_pad = false;
-   ctx->in_genmip = true;
    ok = lg == base_level ||
         util_gen_mipmap(&ctx->base, &res->base, format, base_level, lg, 0, 0,
                         PIPE_TEX_FILTER_LINEAR);
-   ctx->in_genmip = false;
    if (ok && lg < last_level)
       ok = tw_tail(ctx, res, lg, last_level);
-   if (!ok)
-      return false;
-   res->tw_pad = !util_is_power_of_two_nonzero(p->width0) ||
-                 !util_is_power_of_two_nonzero(p->height0);
-   return true;
+   return ok;
 }
 
 /* glGenerateMipmap by the CPU (M28): each level a 2 x 2 box filter of the

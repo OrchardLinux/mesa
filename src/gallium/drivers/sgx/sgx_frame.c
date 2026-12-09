@@ -45,6 +45,7 @@
 #include "drm-uapi/apple_sgx_drm.h"
 #include "util/log.h"
 #include "util/os_time.h"
+#include "util/u_atomic.h"
 #include "util/u_call_once.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
@@ -410,9 +411,20 @@ static struct {
 static bool
 rt_format(enum pipe_format format, struct sgx_eot *to)
 {
-   for (unsigned i = 0; i < ARRAY_SIZE(rt_fmts); i++) {
+   /* (lane C) the last format found and its row, in one word (format in
+    * 15:0, row + 1 above): asked several times a draw (glmark2 ideas: 350
+    * draws a frame, the table walked each time) */
+   static uint32_t last;
+   uint32_t l = p_atomic_read(&last);
+   unsigned i = 0;
+
+   if (l >> 16 && (l & 0xffff) == (unsigned)format)
+      i = (l >> 16) - 1;
+   for (; i < ARRAY_SIZE(rt_fmts); i++) {
       if (rt_fmts[i].format != format)
          continue;
+      if (format <= 0xffff)
+         p_atomic_set(&last, (uint32_t)(i + 1) << 16 | format);
       to->pbe = rt_fmts[i].pbe;
       to->bytes = rt_fmts[i].bytes;
       to->bg_fmt = rt_fmts[i].bg_fmt;
