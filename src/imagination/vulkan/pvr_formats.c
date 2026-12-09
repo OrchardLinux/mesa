@@ -898,6 +898,16 @@ pvr_get_image_format_properties(struct pvr_physical_device *pdevice,
       if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p) && vk_format_is_color(info->format) &&
           g9p_format_output(info->format) == G9P_OUTPUT_RAW4)
          pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+      /*
+       * One sample for targets of one word of 16-bit channels (R8, RG8, R16F, RG16F and
+       * their integer forms). Their multisampled store has no device test, and Skia's 4x R8
+       * coverage atlas came out with blocks of other paths' coverage. GL then backs a
+       * multisampled R8 renderbuffer with RGBA8, and EXT_multisampled_render_to_texture on
+       * an R8 texture renders single-sampled (renderbuffer.c).
+       */
+      if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p) && vk_format_is_color(info->format) &&
+          g9p_format_output(info->format) == G9P_OUTPUT_HALF1)
+         pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
       /* the A8 renders one sample a pixel (pvr_physical_device.c: its limits offer one) */
       if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g4p) && !PVR_HAS_FEATURE(&pdevice->dev_info, apple_g3))
          pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
