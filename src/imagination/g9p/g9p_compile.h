@@ -87,6 +87,13 @@ struct g9p_storage_image {
 /* uniform operands of vertex code reach dword 255 (dEQP ubo: from 240 on they read wrong) */
 #define G9P_VS_UNIFORM_LIMIT 256
 #define G9P_FS_BUF_DWORDS 512
+/*
+ * Fragment shaders: the buffer dwords they may read at constant offsets, wherever in the
+ * buffer (16 KiB, GL's least MAX_UNIFORM_BLOCK_SIZE; Zink's default uniform block of a
+ * large GL program reaches past 2 KiB). Only the dwords read are copied, packed into the
+ * G9P_FS_BUF_DWORDS operand window (g9p_compile_fragment(), fs_runs).
+ */
+#define G9P_FS_SRC_DWORDS 4096
 #define G9P_MAX_FS_RUNS 64
 /*
  * A DOUTD program's DMAs: its data (two address dwords and a control dword each) holds at
@@ -133,6 +140,12 @@ g9p_fs_buf_base(unsigned n)
 
 /* Compute: where shared variables start in threadgroup memory (the workgroup IDs before) */
 #define G9P_SHARED_BASE 16
+/*
+ * Compute: the most threadgroup memory the kernel record's allocation gives, workgroup IDs
+ * included (511 units of 16 bytes; 513 read back wrong, g9p_compile_compute()). How Apple
+ * allocates more (A10 Metal allows 16 KiB) is not decoded.
+ */
+#define G9P_MAX_TG_BYTES (511 * 16)
 /* Compute: gl_NumWorkGroups, x and y in binding 0's slot, z in binding 1's (filled per dispatch) */
 #define G9P_NUM_WORKGROUPS (~22u)
 /* Device-backed workgroup memory, binding 0. */

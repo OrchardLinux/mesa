@@ -174,6 +174,8 @@ struct pvr_device {
          struct pvr_suballoc_bo *ctx_state;
          /* zeros (texture state dwords 4-7) */
          struct pvr_suballoc_bo *zeros;
+         /* the sampler word of textures read without a sampler (G9P_FETCH_SAMPLER_WORD) */
+         struct pvr_suballoc_bo *fetch_sampler;
       } gfx;
       /*
        * The parameter buffer every render-target dataset shares as its local

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Apple's A9 GPU (G5P): submit-time reuse (pvr_g5p_reuse.h).
+ * Apple G5P and G9P submit-time reuse (pvr_g5p_reuse.h).
  */
 
 #include "pvr_g5p_reuse.h"
@@ -34,7 +34,9 @@ void pvr_g5p_reuse_init(struct pvr_device *device)
    struct pvr_g5p_reuse *r;
 
    device->g5p_reuse = NULL;
-   if (!PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p) || !pvr_g5p_reuse_option())
+   if (!(PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p) ||
+         PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p)) ||
+       !pvr_g5p_reuse_option())
       return;
    if (!ops->stamp_create || !ops->stamp_destroy || !ops->stamp_query || !ops->syncs_reset ||
        !vk_sync_type_is_drm_syncobj(&device->pdevice->sync_type))

@@ -12,6 +12,7 @@
 #include <stdlib.h>
 
 #include "compiler/nir/nir.h"
+#include "drm-uapi/drm_fourcc.h"
 #include "pipe/p_defines.h"
 #include "util/format/u_format.h"
 #include "util/log.h"
@@ -265,6 +266,30 @@ sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
    return true;
 }
 
+/* The layouts a dma-buf of a format may have: linear, the only one
+ * (resource_from_handle takes LINEAR and INVALID).  Said, not left
+ * unsaid: with no list EGL reports no modifiers for a format, and a client
+ * takes that for "LINEAR, not external only" -- GStreamer's glupload then
+ * binds a decoder's NV12 image to GL_TEXTURE_2D, which samples the Y plane
+ * alone as R8 (the planes are put together by samplerExternalOES's
+ * lowering in the state tracker, nothing else).  A YUV format is external
+ * only (the frontend makes any format this screen does not sample so). */
+static void
+sgx_query_dmabuf_modifiers(struct pipe_screen *pscreen, enum pipe_format format, int max,
+                           uint64_t *modifiers, unsigned int *external_only, int *count)
+{
+   if (!modifiers) {
+      *count = 1;
+      return;
+   }
+   *count = MIN2(max, 1);
+   if (*count > 0) {
+      modifiers[0] = DRM_FORMAT_MOD_LINEAR;
+      if (external_only)
+         external_only[0] = util_format_is_yuv(format);
+   }
+}
+
 static void
 sgx_init_shader_caps(struct pipe_screen *pscreen)
 {
@@ -431,6 +456,7 @@ sgx_screen_create(int fd, const struct pipe_screen_config *config, struct render
    screen->base.get_device_vendor = sgx_get_device_vendor;
    screen->base.get_screen_fd = sgx_get_screen_fd;
    screen->base.is_format_supported = sgx_is_format_supported;
+   screen->base.query_dmabuf_modifiers = sgx_query_dmabuf_modifiers;
    screen->base.get_timestamp = sgx_get_timestamp;
    screen->base.context_create = sgx_context_create;
    for (unsigned i = 0; i <= MESA_SHADER_COMPUTE; i++)

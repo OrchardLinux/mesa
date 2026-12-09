@@ -76,6 +76,7 @@ static void pvr_image_init_memlayout(const struct pvr_device *device,
                (image->vk.array_layers > 1 ||
                 (image->vk.create_flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)))
          image->memlayout = PVR_MEMLAYOUT_TWIDDLED;
+      /* (compressed images are twiddled only, as on the A9: pvr_g9p_compressed_layout()) */
       else if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) &&
                image->vk.image_type == VK_IMAGE_TYPE_2D && image->vk.mip_levels == 1 &&
                image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
@@ -185,44 +186,6 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
    {
       const struct pvr_device *g9p_device =
          container_of(image->vk.base.device, struct pvr_device, vk);
-
-      if (PVR_HAS_FEATURE(&g9p_device->pdevice->dev_info, apple_g9p) &&
-          vk_format_is_compressed(plane_format) &&
-          image->memlayout == PVR_MEMLAYOUT_TWIDDLED) {
-         const unsigned cpp_c = vk_format_get_blocksize(plane_format);
-         const unsigned bw = vk_format_get_blockwidth(plane_format);
-         const unsigned bh = vk_format_get_blockheight(plane_format);
-         const bool pow2_blocks = bw != 4 || bh != 4;
-         const uint32_t pw = plane->physical_extent.width, ph = plane->physical_extent.height;
-         const uint32_t chain = image->vk.mip_levels > 1 ? util_logbase2(MAX2(pw, ph)) + 1 : 1;
-         VkDeviceSize size = 0, own = 0;
-
-         for (uint32_t l = 0; l < MAX2(chain, image->vk.mip_levels); l++) {
-            uint32_t ew = DIV_ROUND_UP(u_minify(pw, l), bw);
-            uint32_t eh = DIV_ROUND_UP(u_minify(ph, l), bh);
-            if (pow2_blocks) {
-               ew = util_next_power_of_two(ew);
-               eh = util_next_power_of_two(eh);
-            }
-            const VkDeviceSize level_size = (VkDeviceSize)cpp_c * ew * eh;
-
-            if (l < image->vk.mip_levels) {
-               plane->mip_levels[l].pitch = cpp_c * ew;
-               plane->mip_levels[l].height_pitch = eh;
-               plane->mip_levels[l].size = level_size;
-               plane->mip_levels[l].offset = own;
-            }
-            if (l < chain)
-               size += level_size;
-            if (l < image->vk.mip_levels)
-               own += level_size;
-         }
-         plane->layer_size = image->vk.array_layers > 1
-                                ? align64(size, size >= 16384 ? 16384 : 64)
-                                : own;
-         plane->size = plane->layer_size * image->vk.array_layers;
-         return;
-      }
 
       if (PVR_HAS_FEATURE(&g9p_device->pdevice->dev_info, apple_g9p) &&
           image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED) {
@@ -343,6 +306,49 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
       plane->layer_size = align64(plane->layer_size, image->alignment);
 
    plane->size = plane->layer_size * image->vk.array_layers;
+}
+
+/*
+ * G9P: a block-compressed image (twiddled only, pvr_image_init_memlayout()):
+ * level l is pvr_g9p_block_grid() blocks per side, the levels back to back.
+ * For 4x4 blocks these are upstream's level sizes; ASTC's other block sizes
+ * take them from here. An array's layer holds the chain of the image's own
+ * size, as on the A9 (pvr_g5p_image_layout()), rounded as G9P arrays' layers
+ * (not yet run on the A10).
+ */
+static void pvr_g9p_compressed_layout(struct pvr_image *image)
+{
+   struct pvr_image_plane *plane = &image->planes[0];
+   const VkFormat format = image->vk.format;
+   const uint32_t bw = vk_format_get_blockwidth(format), bh = vk_format_get_blockheight(format);
+   const uint32_t cpp = vk_format_get_blocksize(format);
+   const uint32_t w = image->vk.extent.width, h = image->vk.extent.height;
+   const uint32_t chain = image->vk.mip_levels > 1 ? util_logbase2(MAX2(w, h)) + 1 : 1;
+   VkDeviceSize size = 0, own = 0;
+
+   if (image->plane_count != 1 || image->vk.image_type != VK_IMAGE_TYPE_2D ||
+       image->memlayout != PVR_MEMLAYOUT_TWIDDLED)
+      return;
+   for (uint32_t l = 0; l < MAX2(chain, image->vk.mip_levels); l++) {
+      const uint32_t gw = pvr_g9p_block_grid(w, bw, l), gh = pvr_g9p_block_grid(h, bh, l);
+      const VkDeviceSize level_size = (VkDeviceSize)cpp * gw * gh;
+
+      if (l < image->vk.mip_levels) {
+         struct pvr_mip_level *level = &plane->mip_levels[l];
+
+         level->pitch = cpp * gw;
+         level->height_pitch = gh;
+         level->size = level_size;
+         level->offset = own;
+         own += level_size;
+      }
+      if (l < chain)
+         size += level_size;
+   }
+   plane->layer_size = image->vk.array_layers > 1 ? align64(size, size >= 16384 ? 16384 : 64) : own;
+   plane->size = plane->layer_size * image->vk.array_layers;
+   plane->offset = 0;
+   image->total_size = plane->size;
 }
 
 static void pvr_image_setup_mip_levels(struct pvr_image *image)
@@ -525,6 +531,10 @@ VkResult pvr_image_init(struct pvr_device *device,
    /* G5P: the A9's colour layouts (pvr_g5p_image.c) */
    if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p))
       pvr_g5p_image_layout(image, pbe_stride_align);
+   /* G9P: compressed images' levels (pvr_g9p_compressed_layout()) */
+   else if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p) &&
+            vk_format_is_compressed(image->vk.format))
+      pvr_g9p_compressed_layout(image);
    PVR_G5P_HOOK(ds_image, device, image)
    /* the A8: linear colour images run to whole tiles (pvr_g5p_tex.h) */
    if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p))

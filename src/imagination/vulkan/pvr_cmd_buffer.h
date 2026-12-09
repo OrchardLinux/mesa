@@ -59,6 +59,10 @@ struct pvr_transfer_cmd_surface {
    /* G9P: from this surface's depth to its stencil (D32F_S8), 0 when unknown */
    uint64_t g9p_stencil_offset;
 
+   /* G9P: the block grid a twiddled ASTC level's blocks are twiddled over, per
+    * side; 0 for the level's own block count (pvr_setup_transfer_surface()) */
+   uint32_t g9p_grid_width, g9p_grid_height;
+
    /* Z position in a 3D tecture. 0.0f <= z_position <= depth. */
    float z_position;
 

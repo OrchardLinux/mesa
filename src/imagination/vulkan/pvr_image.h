@@ -17,6 +17,7 @@
 #include <stdint.h>
 
 #include "util/macros.h"
+#include "util/u_math.h"
 #include "util/u_atomic.h"
 #include "vk_image.h"
 
@@ -96,6 +97,19 @@ struct pvr_image {
 /* Gets the first plane and asserts we only have one plane. For use in areas
  * where we never want to deal with multiplanar images.
  */
+/*
+ * G9P: along one side of a twiddled block-compressed image of @extent0 texels
+ * in blocks of @block, the blocks of level @level: the level-0 block count
+ * padded to a power of two, halved per level (A10, exact-texel tests: an ASTC
+ * 5x5 37x23 image's 9x5 level 2 is 2x2 blocks, not the A9's 2x1). The level
+ * sizes of every compressed format; ASTC's blocks are twiddled over it too.
+ */
+static inline uint32_t
+pvr_g9p_block_grid(uint32_t extent0, uint32_t block, uint32_t level)
+{
+   return MAX2(util_next_power_of_two(DIV_ROUND_UP(extent0, block)) >> level, 1u);
+}
+
 static inline struct pvr_image_plane *pvr_single_plane(struct pvr_image *image)
 {
    assert(image->plane_count == 1);
