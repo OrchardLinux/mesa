@@ -1326,8 +1326,18 @@ agx_batch_upload_pbe(struct agx_batch *batch, struct agx_pbe_packed *out,
          if (tex->base.nr_samples > 1)
             cfg.samples = agx_translate_sample_count(tex->base.nr_samples);
 
+         /* The A11 (G10P) writes its GPU-tiled images (fully twiddled, see
+          * ail_layout::g10p_twiddled) through the twiddled layout, one level
+          * at a time: with the GPU layout its writes fault, and with more than
+          * one level they come out altered (sRGB-encoded).
+          */
+         bool g10p_tiled = agx_is_g10p(agx_device(tex->base.screen)) &&
+                           tex->layout.tiling != AIL_TILING_LINEAR;
+         if (g10p_tiled)
+            cfg.layout = AGX_LAYOUT_TWIDDLED;
+
          /* G11 image writes take level 0, so point at the level itself */
-         if (AGX_G11 && level) {
+         if ((AGX_G11 && level) || g10p_tiled) {
             cfg.buffer += ail_get_level_offset_B(&tex->layout, level);
             cfg.width = u_minify(cfg.width, level);
             cfg.height = u_minify(cfg.height, level);
