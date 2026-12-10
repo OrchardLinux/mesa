@@ -1766,6 +1766,19 @@ agx_compile_variant(struct agx_device *dev, struct pipe_context *pctx,
 
       /* Discards must be lowering before lowering MSAA to handle discards */
       NIR_PASS(_, nir, agx_nir_lower_discard_zs_emit);
+
+      /* The A11's (G10P) sample_mask does not kill samples (and with a depth
+       * buffer it rejects everything), and its render targets live in memory
+       * (AGX_G11), which sample_mask would not mask anyway. Discard through the
+       * epilog's masked samples instead, which condition the colour stores, by
+       * forcing early tests. Depth and stencil are then tested in hardware;
+       * such shaders do not write depth on the A11 yet.
+       */
+      if (agx_is_g10p(dev) && nir->info.fs.uses_discard &&
+          !(nir->info.outputs_written & (BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
+                                         BITFIELD64_BIT(FRAG_RESULT_STENCIL))))
+         nir->info.fs.early_fragment_tests = true;
+
       NIR_PASS(_, nir, agx_nir_lower_fs_output_to_epilog, &epilog_key);
 
       if (nir->info.fs.uses_fbfetch_output) {
