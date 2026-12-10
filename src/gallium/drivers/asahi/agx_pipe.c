@@ -372,6 +372,15 @@ agx_linear_allowed(const struct agx_resource *pres)
    case PIPE_TEXTURE_2D:
    case PIPE_TEXTURE_2D_ARRAY:
    case PIPE_TEXTURE_RECT:
+      /* The A11's sampler ignores the layer of a linear array: every layer
+       * reads layer 0. Arrays take the tiled layout, which samples right.
+       */
+      if (agx_is_g10p(agx_device(pres->base.screen)) &&
+          pres->base.array_size > 1 &&
+          (pres->base.target == PIPE_TEXTURE_1D_ARRAY ||
+           pres->base.target == PIPE_TEXTURE_2D_ARRAY))
+         return false;
+
       /* G11 has no image atomics, so its images can be linear */
       if ((pres->base.bind & PIPE_BIND_SHADER_IMAGE) && !AGX_G11)
          return false;
