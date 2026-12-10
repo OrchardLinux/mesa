@@ -3014,6 +3014,14 @@ texture_slot(struct g9p_ctx *ctx, nir_tex_instr *tex)
    if (!texture_key(tex, &set, &binding, &index, &plane))
       return -1;
    sampler_key(tex, &sset, &sbinding, &sindex);
+   /* a query of the texture alone: any slot of that texture */
+   if (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels || tex->op == nir_texop_texture_samples) {
+      for (k = 0; k < ctx->out->num_textures; k++) {
+         if (ctx->out->textures[k].set == set && ctx->out->textures[k].binding == binding &&
+             ctx->out->textures[k].index == index && ctx->out->textures[k].plane == plane)
+            return k;
+      }
+   }
    for (k = 0; k < ctx->out->num_textures; k++) {
       if (ctx->out->textures[k].set == set && ctx->out->textures[k].binding == binding &&
           ctx->out->textures[k].index == index && ctx->out->textures[k].plane == plane &&
@@ -7731,6 +7739,9 @@ lower_txf(nir_builder *b, nir_tex_instr *tex, void *data)
    b->cursor = nir_before_instr(&tex->instr);
    lod = li >= 0 ? tex->src[li].src.ssa : nir_imm_int(b, 0);
    size = nir_get_texture_size(b, tex);
+   /* the same slot as the fetch (texture_slot()), not one more per texture */
+   if (data)
+      nir_instr_as_tex(nir_def_instr(size))->backend_flags |= G9P_TEX_COMPUTE_FETCH;
    /*
     * Robust image access: a texel outside the level reads 0, where the
     * sample would wrap or clamp to one inside (Zink bounds the level itself)
