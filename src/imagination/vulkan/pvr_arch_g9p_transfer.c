@@ -1245,6 +1245,28 @@ run(struct pvr_device *device, const struct pvr_transfer_cmd *cmd)
                            cmd->flags & PVR_TRANSFER_CMD_FLAGS_PICKD);
          continue;
       }
+      /*
+       * One aspect of D32F_S8 to or from a buffer or an image of that aspect alone
+       * (vkCmdCopyImageToBuffer, vkCmdCopyBufferToImage): that aspect's plane (ds_plane())
+       */
+      if ((src.format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) != (dst.format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) &&
+          (src.format == PIPE_FORMAT_Z32_FLOAT || src.format == PIPE_FORMAT_S8_UINT ||
+           dst.format == PIPE_FORMAT_Z32_FLOAT || dst.format == PIPE_FORMAT_S8_UINT)) {
+         const bool two_src = src.format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+         const enum pipe_format aspect = two_src ? dst.format : src.format;
+         struct surface sp = two_src ? ds_plane(&src, aspect == PIPE_FORMAT_Z32_FLOAT) : src;
+         struct surface dp = two_src ? dst : ds_plane(&dst, aspect == PIPE_FORMAT_Z32_FLOAT);
+
+         sp.format = dp.format = aspect;
+         if (!source->mapping_count) {
+            const struct pvr_rect_mapping m = { .src_rect = cmd->scissor, .dst_rect = cmd->scissor };
+
+            copy_samples(&m, &sp, &dp);
+         }
+         for (unsigned k = 0; k < source->mapping_count; k++)
+            copy_samples(&source->mappings[k], &sp, &dp);
+         continue;
+      }
       /* Both aspects of D32F_S8: each plane by itself */
       if (src.format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT &&
           dst.format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT && source->mapping_count) {
