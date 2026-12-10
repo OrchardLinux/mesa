@@ -5445,6 +5445,11 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    if (unlikely(!agx_render_condition_check(ctx)))
       return;
 
+   /* The A11's draw word holds instances - 1, so it cannot encode none */
+   if (agx_is_g10p(agx_device(pctx->screen)) && !indirect &&
+       info->instance_count == 0)
+      return;
+
    if (num_draws > 1) {
       util_draw_multi(pctx, info, drawid_offset, indirect, draws, num_draws);
       return;
@@ -5933,7 +5938,8 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
          draw.index_bias = draws->index_bias;
    }
 
-   out = (void *)agx_vdm_draw((uint32_t *)out, 0 /* ignored for now */, draw,
+   out = (void *)agx_vdm_draw((uint32_t *)out,
+                              agx_device(ctx->base.screen)->chip, draw,
                               agx_primitive_for_pipe(info->mode));
 
    /* Barrier transform feedback writes on themselves for consistency.
