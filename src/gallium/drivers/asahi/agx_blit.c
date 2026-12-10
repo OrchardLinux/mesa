@@ -525,12 +525,140 @@ agx_blitter_save(struct agx_context *ctx, struct blitter_context *blitter,
    }
 }
 
+/*
+ * The A11 (G10P) faults or misplaces writes when it renders into some
+ * GPU-tiled images (mip levels and array layers past the first), while its
+ * CPU tiling (ail_tile, through texture maps) is right. So on the A11, copies
+ * and blits into GPU-tiled images go through the CPU. That covers level
+ * uploads, glGenerateMipmap (u_gen_mipmap blits) and texture copies.
+ */
+static bool
+agx_g10p_cpu_dst(struct pipe_context *pctx, struct pipe_resource *dst)
+{
+   struct agx_resource *rsrc = agx_resource(dst);
+
+   return agx_is_g10p(agx_device(pctx->screen)) &&
+          dst->target != PIPE_BUFFER &&
+          rsrc->layout.tiling != AIL_TILING_LINEAR &&
+          !rsrc->layout.compressed && dst->nr_samples <= 1;
+}
+
+static bool
+agx_g10p_cpu_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
+{
+   const struct pipe_box *s = &info->src.box, *d = &info->dst.box;
+   enum pipe_format sf = info->src.format, df = info->dst.format;
+
+   if (!agx_g10p_cpu_dst(pctx, info->dst.resource))
+      return false;
+
+   if (info->src.resource->nr_samples > 1 || info->scissor_enable ||
+       info->swizzle_enable || info->num_window_rectangles ||
+       info->alpha_blend || s->width <= 0 || s->height <= 0 ||
+       d->width <= 0 || d->height <= 0 || s->depth != d->depth)
+      return false;
+
+   /* A plain copy: any format, by blocks */
+   if (sf == df && s->width == d->width && s->height == d->height &&
+       util_format_get_blocksize(info->src.resource->format) ==
+          util_format_get_blocksize(info->dst.resource->format) &&
+       (info->mask & util_format_get_mask(df)) == util_format_get_mask(df)) {
+      util_resource_copy_region(pctx, info->dst.resource, info->dst.level,
+                                d->x, d->y, d->z, info->src.resource,
+                                info->src.level, s);
+      return true;
+   }
+
+   /* Otherwise colour only, through 32-bit RGBA */
+   if (util_format_is_depth_or_stencil(sf) ||
+       util_format_is_depth_or_stencil(df) || util_format_is_compressed(sf) ||
+       util_format_is_compressed(df) || info->mask != PIPE_MASK_RGBA ||
+       util_format_is_pure_uint(sf) != util_format_is_pure_uint(df) ||
+       util_format_is_pure_sint(sf) != util_format_is_pure_sint(df))
+      return false;
+
+   const struct util_format_unpack_description *ud =
+      util_format_unpack_description(sf);
+   const struct util_format_pack_description *pd =
+      util_format_pack_description(df);
+   bool integer = util_format_is_pure_integer(df);
+
+   bool can_pack = pd && (util_format_is_pure_uint(df)   ? !!pd->pack_rgba_uint
+                          : util_format_is_pure_sint(df) ? !!pd->pack_rgba_sint
+                                                         : !!pd->pack_rgba_float);
+   if (!ud || !ud->unpack_rgba || !can_pack)
+      return false;
+
+   struct pipe_transfer *st, *dt;
+   uint8_t *sp = pctx->texture_map(pctx, info->src.resource, info->src.level,
+                                   PIPE_MAP_READ, s, &st);
+   if (!sp)
+      return false;
+
+   uint8_t *dp = pctx->texture_map(pctx, info->dst.resource, info->dst.level,
+                                   PIPE_MAP_WRITE, d, &dt);
+   if (!dp) {
+      pctx->texture_unmap(pctx, st);
+      return false;
+   }
+
+   unsigned sbs = util_format_get_blocksize(sf);
+   unsigned dbs = util_format_get_blocksize(df);
+   unsigned sw = s->width, sh = s->height, dw = d->width, dh = d->height;
+   bool box = !integer && info->filter == PIPE_TEX_FILTER_LINEAR;
+
+   for (int z = 0; z < d->depth; ++z) {
+      const uint8_t *sl = sp + (size_t)z * st->layer_stride;
+      uint8_t *dl = dp + (size_t)z * dt->layer_stride;
+
+      for (unsigned y = 0; y < dh; ++y) {
+         for (unsigned x = 0; x < dw; ++x) {
+            union {
+               float f[4];
+               uint32_t u[4];
+            } texel, out = {0};
+
+            if (box) {
+               /* Average the source texels this one covers */
+               unsigned x0 = x * sw / dw, x1 = MAX2((x + 1) * sw / dw, x0 + 1);
+               unsigned y0 = y * sh / dh, y1 = MAX2((y + 1) * sh / dh, y0 + 1);
+
+               for (unsigned j = y0; j < y1; ++j) {
+                  for (unsigned i = x0; i < x1; ++i) {
+                     ud->unpack_rgba(texel.f, sl + j * st->stride + i * sbs, 1);
+                     for (unsigned c = 0; c < 4; ++c)
+                        out.f[c] += texel.f[c];
+                  }
+               }
+
+               float n = (x1 - x0) * (y1 - y0);
+               for (unsigned c = 0; c < 4; ++c)
+                  out.f[c] /= n;
+            } else {
+               unsigned i = (2 * x + 1) * sw / (2 * dw);
+               unsigned j = (2 * y + 1) * sh / (2 * dh);
+               ud->unpack_rgba(out.u, sl + j * st->stride + i * sbs, 1);
+            }
+
+            util_format_pack_rgba(df, dl + y * dt->stride + x * dbs, out.u, 1);
+         }
+      }
+   }
+
+   pctx->texture_unmap(pctx, dt);
+   pctx->texture_unmap(pctx, st);
+   return true;
+}
+
 void
 agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
 {
    struct agx_context *ctx = agx_context(pipe);
 
    if (info->render_condition_enable && !agx_render_condition_check(ctx))
+      return;
+
+   if (agx_g10p_cpu_blit(pipe, info))
       return;
 
    /* Legalize compression /before/ calling into u_blitter to avoid recursion.
@@ -662,7 +790,8 @@ agx_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
       return;
    }
 
-   if (try_copy_via_blit(pctx, dst, dst_level, dstx, dsty, dstz, src, src_level,
+   if (!agx_g10p_cpu_dst(pctx, dst) &&
+       try_copy_via_blit(pctx, dst, dst_level, dstx, dsty, dstz, src, src_level,
                          src_box))
       return;
 
