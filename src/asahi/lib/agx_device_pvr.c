@@ -195,6 +195,17 @@ struct agx_pvr_device {
 
    uint32_t free_list_handle;
 
+   /*
+    * Submissions are serialized: each waits for the previous one's last job
+    * (last_sync) before it goes in. The kernel reserves one fence slot per
+    * render-target object a submission uses but adds the geometry and the
+    * fragment job's fences to it; a finished fence is replaced and needs no
+    * slot, an unfinished one from another queue does, and a full list is a
+    * kernel BUG (dma_resv_add_fence), as Qt's several contexts hit.
+    */
+   simple_mtx_t submit_lock;
+   uint32_t last_sync;
+
    simple_mtx_t lock;
    struct agx_pvr_hwrt_entry hwrt_cache[PVR_G10P_HWRT_CACHE_SIZE];
    uint64_t hwrt_lru_seq;
@@ -325,6 +336,7 @@ agx_pvr_open_device(struct agx_device *dev)
       return false;
 
    simple_mtx_init(&pvr->lock, mtx_plain);
+   simple_mtx_init(&pvr->submit_lock, mtx_plain);
    pvr->gen_heap_base = heaps[DRM_PVR_HEAP_GENERAL].base;
    pvr->gen_heap_size = heaps[DRM_PVR_HEAP_GENERAL].size;
    pvr->usc_heap_base = heaps[DRM_PVR_HEAP_USC_CODE].base;
@@ -341,12 +353,19 @@ agx_pvr_open_device(struct agx_device *dev)
    pvr->mlist_va = PVR_G10P_INTERNAL_VA + PVR_G10P_MLIST_VA_OFF;
    pvr->work_va = PVR_G10P_INTERNAL_VA + PVR_G10P_WORK_VA_OFF;
 
+   if (drmSyncobjCreate(dev->fd, DRM_SYNCOBJ_CREATE_SIGNALED,
+                        &pvr->last_sync)) {
+      fprintf(stderr, "agx_pvr: syncobj create failed: %m\n");
+      goto err_free;
+   }
+
    dev->pvr = pvr;
    dev->is_pvr = true;
    dev->ops = agx_pvr_device_ops;
    return true;
 
 err_free:
+   simple_mtx_destroy(&pvr->submit_lock);
    simple_mtx_destroy(&pvr->lock);
    free(pvr);
    return false;
@@ -475,6 +494,9 @@ agx_pvr_close_device(struct agx_device *dev)
       dev->vm_id = 0;
    }
 
+   if (pvr->last_sync)
+      drmSyncobjDestroy(dev->fd, pvr->last_sync);
+   simple_mtx_destroy(&pvr->submit_lock);
    simple_mtx_destroy(&pvr->lock);
    free(pvr);
    dev->pvr = NULL;
@@ -1170,7 +1192,8 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
 
    for (unsigned i = 0; i < num_jobs; i++) {
       uint32_t n_in = (i == 0) ? submit->in_sync_count : 1;
-      uint32_t n_out = (i + 1 == num_jobs) ? submit->out_sync_count : 1;
+      /* The last job also signals last_sync */
+      uint32_t n_out = (i + 1 == num_jobs) ? submit->out_sync_count + 1 : 1;
       uint32_t total = n_in + n_out;
 
       if (!total)
@@ -1199,6 +1222,11 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             job_syncs[i][k++] =
                translate_sync_op(&asahi_syncs[submit->in_sync_count + s], true);
          }
+         job_syncs[i][k++] = (struct drm_pvr_sync_op){
+            .handle = pvr->last_sync,
+            .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
+                     DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
+         };
       } else {
          job_syncs[i][k++] = (struct drm_pvr_sync_op){
             .handle = chain_syncs[i],
@@ -1218,6 +1246,12 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
     * SUBMIT_JOBS ioctl, draining between batches so G10P firmware does not
     * run a compute job concurrently with an in-flight render pass.
     */
+   simple_mtx_lock(&pvr->submit_lock);
+   drmSyncobjWait(dev->fd, &pvr->last_sync, 1, INT64_MAX,
+                  DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
+                     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+                  NULL);
+
    for (unsigned b = 0; b < num_jobs; ) {
       unsigned count =
          (jobs[b].type == DRM_PVR_JOB_TYPE_GEOMETRY && b + 1 < num_jobs &&
@@ -1245,6 +1279,7 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
 
       b += count;
    }
+   simple_mtx_unlock(&pvr->submit_lock);
 
 out:
    for (unsigned i = 0; i < num_jobs; i++)
