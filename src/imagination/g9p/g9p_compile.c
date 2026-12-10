@@ -5911,6 +5911,29 @@ lower_coverage(nir_shader *nir, const struct g9p_coverage *coverage)
          }
       }
    }
+   /* the shader's own gl_SampleMask, kept to AND in at the end */
+   nir_variable *written = NULL;
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr_safe (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+         if (intr->intrinsic != nir_intrinsic_store_output ||
+             nir_intrinsic_io_semantics(intr).location != FRAG_RESULT_SAMPLE_MASK)
+            continue;
+         if (!written) {
+            nir_builder s = nir_builder_at(nir_before_impl(impl));
+
+            written = nir_local_variable_create(impl, glsl_uint_type(), "sample_mask");
+            nir_store_var(&s, written, nir_imm_int(&s, ~0), 1);
+         }
+         b.cursor = nir_before_instr(instr);
+         nir_store_var(&b, written, intr->src[0].ssa, 1);
+         nir_instr_remove(instr);
+      }
+   }
    b.cursor = nir_after_impl(impl);
    nir_foreach_block (block, impl) {
       nir_foreach_instr (instr, block) {
@@ -5957,6 +5980,8 @@ lower_coverage(nir_shader *nir, const struct g9p_coverage *coverage)
 
       mask = nir_iand(&b, mask, nir_bcsel(&b, nir_ine_imm(&b, enabled, 0), by_alpha, nir_imm_int(&b, ~0)));
    }
+   if (written)
+      mask = nir_iand(&b, mask, nir_load_var(&b, written));
    if (kept)
       mask = nir_bcsel(&b, nir_load_var(&b, kept), mask, nir_imm_int(&b, 0));
    nir_store_output(&b, mask, nir_imm_int(&b, 0), .base = FRAG_RESULT_SAMPLE_MASK,
