@@ -8323,11 +8323,17 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
                                 g9p_a9_max_homes(MAX2(out->local_size[0], 1) *
                                                  MAX2(out->local_size[1], 1) *
                                                  MAX2(out->local_size[2], 1)))
-                         /* A10 compute: bank-0 homes too, the A9's per-workgroup budget */
-                         : MIN2(g9p_a9_max_homes(MAX2(out->local_size[0], 1) *
-                                                 MAX2(out->local_size[1], 1) *
-                                                 MAX2(out->local_size[2], 1)),
-                                208);
+                         /*
+                          * A10 compute: bank-0 homes too, the A9's per-workgroup budget. With
+                          * bank 1 capped (g9p_compile_compute_bank0()) the homes are bank 0's,
+                          * which the kick's DOUTU temps allocate for each task: 64 of them ran
+                          * at 512 invocations (r95, bank 1 at 16), past what that budget allows.
+                          */
+                         : MAX2(MIN2(g9p_a9_max_homes(MAX2(out->local_size[0], 1) *
+                                                      MAX2(out->local_size[1], 1) *
+                                                      MAX2(out->local_size[2], 1)),
+                                     208),
+                                g9p_bank1_cap ? MIN2(g9p_max_homes, 64) : 0);
             int home = -1;
 
             for (unsigned h = 0; home < 0 && h < max_homes; h++) {

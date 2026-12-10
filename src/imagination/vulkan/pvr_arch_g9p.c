@@ -250,7 +250,25 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
    cache_key key;
    const bool keyed = !capture && g9p_cache_key(dcache, nir, NULL, robust, key);
    const int cached = keyed ? g9p_cache_get(dcache, key, &shader, mem_ctx) : 0;
-   const bool compiled = cached ? cached > 0 : g9p_compile_compute(nir, &shader, robust, mem_ctx);
+   bool compiled = cached ? cached > 0 : g9p_compile_compute(nir, &shader, robust, mem_ctx);
+   /*
+    * A large workgroup can fail with every value in bank 1 and fit with the ones past
+    * what its tasks may hold there in bank 0 (below): that attempt then comes first
+    */
+   const uint32_t wg_threads = nir->info.workgroup_size[0] * nir->info.workgroup_size[1] *
+                               nir->info.workgroup_size[2];
+   /* a cached result of that attempt says so by its bank-1 count */
+   bool bank0_first = cached > 0 && shader.a9_bank1_regs;
+
+   if (!compiled && !cached && wg_threads > 256 && !getenv("G9P_NO_BANK0")) {
+      const unsigned tasks = DIV_ROUND_UP(wg_threads, 32);
+      const unsigned bank1 = tasks <= 2 ? 96 : tasks <= 4 ? 64 : tasks <= 5 ? 40 : tasks <= 6 ? 32 :
+                             tasks <= 8 ? 24 : 16;
+
+      compiled = g9p_compile_compute_bank0(nir_shader_clone(mem_ctx, again), &shader, robust, mem_ctx, bank1) &&
+                 tasks <= g9p_compute_max_tasks(shader.a9_bank1_regs);
+      bank0_first = compiled;
+   }
 
    if (keyed && !cached) {
       if (compiled)
@@ -282,8 +300,9 @@ PVR_PER_ARCH(g9p_compute_pipeline_compile)(
     * there in bank 0, as A9 compute keeps them (g9p_compile_compute_bank0()); the kick's
     * DOUTU temps allocate bank 0
     */
-   state->bank1_regs = 0;
-   if (DIV_ROUND_UP(threads, 32) > g9p_compute_max_tasks(shader.num_regs) && !getenv("G9P_NO_BANK0")) {
+   state->bank1_regs = bank0_first ? shader.a9_bank1_regs : 0;
+   if (!bank0_first && DIV_ROUND_UP(threads, 32) > g9p_compute_max_tasks(shader.num_regs) &&
+       !getenv("G9P_NO_BANK0")) {
       const unsigned tasks = DIV_ROUND_UP(threads, 32);
       const unsigned bank1 = tasks <= 2 ? 96 : tasks <= 4 ? 64 : tasks <= 5 ? 40 : tasks <= 6 ? 32 :
                              tasks <= 8 ? 24 : 16;
