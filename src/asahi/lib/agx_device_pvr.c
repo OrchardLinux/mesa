@@ -971,21 +971,38 @@ fill_g10p_render_streams(struct agx_device *dev,
                                              : (base + WORK_OFF_DUMMY_SCISSOR);
    f->isp_dbias_base = c->isp_dbias_base;
    f->isp_oclqry_base = 0;
-   /* Note: in G10P Start3D, regs64[7/9/11] are 0x15020/0x15320/0x15318
-    * (isp_ctl and auxiliary words), not ZLS load/store. Leave them 0 so
-    * single-pass on-chip depth testing via isp_bgobjdepth/isp_bgobjvals works
-    * without clobbering unrelated registers. Since on-chip depth stays 32F
-    * when ZLS is off, convert Z16 clear values (Z Format == 2) to float32.
+   /* G10P Start3D register map, from Apple's Metal driver and kext:
+    *   regs64[7]  0x15020  auxiliary word (not ZLS)         isp_zlsctl (misnomer)
+    *   regs64[8]  0x15048  auxiliary word (not ZLS)         r_15048
+    *   regs64[9]  0x15320  ZLS pixels, (h-1) << 15 | (w-1)  isp_zload_store_base
+    *   regs64[11] 0x15318  ZLS control                      isp_stencil_load_store_base
+    *   regs64[12..13] 0x15328/0x15330  depth buffer address (two copies)
+    *   regs64[14..15] 0x15338/0x15340  stencil buffer address (two copies)
+    * The ZLS control has the G13 load/store bits (Z load 15, S load 14,
+    * Z store 19, S store 18) and Z format in bits 25:26 (2 = 16-bit), plus
+    * Apple's constants 0x22000 (and bit 24 for Z16); bits 62:63 are set when
+    * a stencil buffer is present. With ZLS enabled the on-chip depth has the
+    * attachment's format, so a Z16 clear value is passed unconverted.
+    * Never put addresses in regs64[9]/[11]: they are not base registers.
     */
    f->isp_zlsctl = 0;
    f->isp_zload_store_base = 0;
    f->isp_stencil_load_store_base = 0;
-   if (((c->zls_ctrl >> 25) & 3u) == 2u) {
-      f->isp_bgobjdepth =
-         f32_to_u32((float)(c->isp_bgobjdepth & 0xffffu) / 65535.0f);
-   } else {
-      f->isp_bgobjdepth = c->isp_bgobjdepth;
+   if (c->depth.base) {
+      bool z16 = ((c->zls_ctrl >> 25) & 3u) == 2u;
+      uint64_t ctl = z16 ? 0x05022000ull : 0x00022000ull;
+
+      ctl |= c->zls_ctrl & (BITFIELD64_BIT(14) | BITFIELD64_BIT(15) |
+                            BITFIELD64_BIT(18) | BITFIELD64_BIT(19));
+      if (c->stencil.base)
+         ctl |= 3ull << 62;
+
+      f->isp_stencil_load_store_base = ctl;
+      f->isp_zload_store_base = c->isp_zls_pixels & 0x3fffffffull;
+      f->r_15328[0] = f->r_15328[1] = c->depth.base & ~1ull;
+      f->r_15328[2] = f->r_15328[3] = c->stencil.base;
    }
+   f->isp_bgobjdepth = c->isp_bgobjdepth;
    f->isp_bgobjvals = c->isp_bgobjvals ? c->isp_bgobjvals : 0x300u;
 
    f->ext_hdr = PVR_STREAM_EXTHDR_FRAG_G10P;
