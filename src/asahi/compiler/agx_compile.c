@@ -4036,11 +4036,9 @@ lower_printf_buffer(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *_)
 }
 
 /*
- * The A11 (G10P) has no 64-bit integer add: its iadd size field has codes for
- * 16- and 32-bit operands only (no G13 64-bit code), so a 64-bit add keeps the
- * low half and leaves the high register as it was. A pointer computed that
- * way loses its top bits. Its shaders take agx_nir_options with 64-bit adds
- * split into 32-bit ones by nir_lower_int64.
+ * The A11 (G10P) shaders take agx_nir_options with 64-bit adds split into
+ * 32-bit ones by nir_lower_int64. The G10 iadd does have a 64-bit form (size
+ * code 2, agx_pack_g10p.c), but the split is the form tested on the device.
  */
 static nir_shader_compiler_options agx_g10p_options;
 static util_once_flag agx_g10p_options_once = UTIL_ONCE_FLAG_INIT;
