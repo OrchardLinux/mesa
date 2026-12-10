@@ -1607,13 +1607,14 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
       /* so does one that discards (g9p_folds_discards()) */
       const unsigned samples = vk_state->ms ? vk_state->ms->rasterization_samples : 1;
       const uint32_t all = BITFIELD_MASK(samples);
-      const struct g9p_coverage coverage = { true, samples };
-      const struct g9p_coverage *coverage_ptr =
-         samples > 1 &&
-               ((vk_state->ms->sample_mask & all) != all || vk_state->ms->alpha_to_coverage_enable ||
-                g9p_folds_discards(fs_nir))
-            ? &coverage
-            : NULL;
+      /* without a coverage to write, the samples alone (gl_SampleID, gl_SamplePosition) */
+      const struct g9p_coverage coverage = {
+         true, samples,
+         samples > 1 && ((vk_state->ms->sample_mask & all) != all || vk_state->ms->alpha_to_coverage_enable ||
+                         g9p_folds_discards(fs_nir)),
+         samples > 1 && vk_state->ms->sample_shading_enable && vk_state->ms->min_sample_shading > 0.0f,
+      };
+      const struct g9p_coverage *coverage_ptr = samples > 1 ? &coverage : NULL;
       struct g9p_target targets[G9P_MAX_TARGETS] = { 0 }, group_targets[G9P_MAX_TARGETS];
 
       for (unsigned t = 0; vk_state->rp && t < MIN2(vk_state->rp->color_attachment_count, G9P_MAX_TARGETS); t++) {
