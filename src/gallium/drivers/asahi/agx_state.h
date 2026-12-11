@@ -292,6 +292,8 @@ struct agx_uncompiled_shader {
       uint8_t cull_distance_size;
       bool has_edgeflags;
       bool uses_fbfetch;
+      bool reads_instance_id;
+      bool reads_base_instance;
 
       /* Number of bindful textures, images used */
       unsigned nr_bindful_textures, nr_bindful_images;
@@ -523,6 +525,9 @@ struct agx_vertex_elements {
    /* These parts do not affect the generated code so are not in the key */
    uint16_t src_offsets[PIPE_MAX_ATTRIBS];
    uint16_t buffers[PIPE_MAX_ATTRIBS];
+
+   /* Whether any attribute has an instance divisor above 1 */
+   bool instance_divisor;
 };
 
 struct asahi_fs_shader_key {

@@ -1460,6 +1460,8 @@ agx_create_vertex_elements(struct pipe_context *ctx, unsigned count,
          .divisor = ve.instance_divisor,
          .instanced = ve.instance_divisor > 0,
       };
+
+      so->instance_divisor |= ve.instance_divisor > 1;
    }
 
    return so;
@@ -1978,6 +1980,11 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
     * qualifiers which got lost when mesa/st lowered I/O back to vars.
     */
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+
+   so->info.reads_instance_id =
+      BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_INSTANCE_ID);
+   so->info.reads_base_instance =
+      BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_BASE_INSTANCE);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       so->info.uses_fbfetch = nir->info.fs.uses_fbfetch_output;
@@ -5513,6 +5520,58 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
             agx_draw_vbo(pctx, info, drawid_offset, NULL, &d, 1);
             d.start += step;
             left -= step;
+         }
+         return;
+      }
+   }
+
+   /* The A11 blends through memory: a fragment reads the render target
+    * through the texture unit and writes it back, and nothing in a pass makes
+    * one fragment's write visible to a later overlapping fragment. Separate
+    * draws are right, as each blended draw starts a new pass (below). So a
+    * blended draw of up to AGX_G10P_SPLIT_INST instances (default 128, 0 for
+    * none) is drawn one instance at a time: WebRender draws a rounded box and
+    * its corner arcs, and Firefox's new-tab tiles all their corners, as
+    * instances of one draw (up to 100). Each instance costs a pass (about
+    * 0.5 ms), so draws of more instances, such as text runs, stay whole.
+    * Instances whose position depends on gl_InstanceID cannot be drawn with
+    * a base instance and stay whole too. So do draws whose vertex shader reads
+    * gl_BaseInstance, which the split changes, and draws with an instance
+    * divisor above 1: an instanced attribute fetches element
+    * base_instance + instance_id / divisor, so stepping the base instance by
+    * one would fetch a new element for every instance.
+    *
+    * ponytail: overlap within one instance, or among many, is still wrong;
+    * blending in the tilebuffer would fix it, once the A11's re-shaded
+    * fragments in translucent passes are understood.
+    */
+   if (agx_is_g10p(agx_device(pctx->screen)) && !indirect &&
+       info->instance_count > 1 && info->mode != MESA_PRIM_PATCHES &&
+       ctx->blend && ctx->stage[MESA_SHADER_VERTEX].shader &&
+       ctx->stage[MESA_SHADER_FRAGMENT].shader &&
+       !ctx->stage[MESA_SHADER_VERTEX].shader->info.reads_instance_id &&
+       !ctx->stage[MESA_SHADER_VERTEX].shader->info.reads_base_instance &&
+       !ctx->attributes->instance_divisor &&
+       !ctx->stage[MESA_SHADER_GEOMETRY].shader &&
+       !ctx->stage[MESA_SHADER_TESS_EVAL].shader &&
+       !ctx->streamout.num_targets) {
+      static int max_instances = -1;
+      if (max_instances < 0)
+         max_instances = debug_get_num_option("AGX_G10P_SPLIT_INST", 128);
+
+      unsigned reads =
+         (ctx->stage[MESA_SHADER_FRAGMENT].shader->info.uses_fbfetch
+             ? ~0u
+             : ctx->blend->reads) &
+         BITFIELD_MASK(ctx->framebuffer.nr_cbufs);
+
+      if (reads && info->instance_count <= (unsigned)max_instances) {
+         struct pipe_draw_info one = *info;
+         one.instance_count = 1;
+
+         for (unsigned i = 0; i < info->instance_count; ++i) {
+            one.start_instance = info->start_instance + i;
+            agx_draw_vbo(pctx, &one, drawid_offset, NULL, draws, 1);
          }
          return;
       }
