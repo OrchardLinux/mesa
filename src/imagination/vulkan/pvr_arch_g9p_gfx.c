@@ -714,16 +714,20 @@ static unsigned g9p_render_groups(const struct pvr_render_pass_info *info,
                                   const struct pvr_renderpass_hwsetup_render *hw,
                                   unsigned masks[G9P_MAX_GROUPS]);
 static VkFormat g9p_attachment_format(const struct pvr_render_pass_info *info, unsigned idx);
+static int g9p_colour_surface(const struct pvr_renderpass_hwsetup_render *hw, unsigned j);
 
 /*
- * The targets of a render the fragment program writes to memory (g9p_overflow_targets()),
- * none when the render runs once per group of them
+ * The end-of-tile surfaces of a render the fragment program writes to memory
+ * (g9p_overflow_targets()), none when the render runs once per group of them.
+ * The pipeline numbers its targets by colour attachment, so the choice is made
+ * over those, without the resolve surfaces between them, and returned by surface.
  */
 static unsigned
 g9p_hw_overflow(const struct pvr_render_pass_info *info, const struct pvr_renderpass_hwsetup_render *hw)
 {
    enum g9p_output outputs[8] = { 0 };
-   unsigned present = 0, masks[G9P_MAX_GROUPS];
+   unsigned present = 0, masks[G9P_MAX_GROUPS], mask = 0;
+   int surface[8];
 
    /*
     * a secondary command buffer inside a render pass: none, as their clears by the CPU
@@ -732,11 +736,16 @@ g9p_hw_overflow(const struct pvr_render_pass_info *info, const struct pvr_render
    if (!info->attachments || g9p_render_groups(info, hw, masks) > 1)
       return 0;
 
-   for (unsigned t = 0; hw && t < MIN2(hw->eot_surface_count, 8); t++) {
-      outputs[t] = g9p_format_output(g9p_attachment_format(info, hw->eot_surfaces[t].attachment_idx));
-      present |= hw->eot_surfaces[t].need_resolve ? 0 : BITFIELD_BIT(t);
+   for (unsigned j = 0; j < 8; j++) {
+      surface[j] = g9p_colour_surface(hw, j);
+      if (surface[j] < 0)
+         break;
+      outputs[j] = g9p_format_output(g9p_attachment_format(info, hw->eot_surfaces[surface[j]].attachment_idx));
+      present |= BITFIELD_BIT(j);
    }
-   return g9p_overflow_targets(outputs, present);
+   u_foreach_bit (j, g9p_overflow_targets(outputs, present))
+      mask |= BITFIELD_BIT(surface[j]);
+   return mask;
 }
 
 /* A clear of such a target, by the CPU before the job */
