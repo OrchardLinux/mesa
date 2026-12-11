@@ -99,6 +99,7 @@ struct dri_drawable
    struct kopper_loader_info info;
    /* GL pre-rotation the next allocation uses (latched after a present) */
    uint8_t pending_rotation;
+   bool prerotate_logged; /* the first decision was logged (MESA_LOG_LEVEL=info) */
    struct dri_image   *image; //texture_from_pixmap
    bool is_window;
    bool window_valid;

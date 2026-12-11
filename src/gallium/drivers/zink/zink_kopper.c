@@ -373,6 +373,10 @@ kopper_CreateSwapchain(struct zink_screen *screen, struct kopper_displaytarget *
    }
    /* The frontend sized the image physically (w/h swapped for 90/270). */
    cswap->scci.preTransform = kopper_pick_pretransform(cdt);
+   if (cdt->type == KOPPER_WAYLAND)
+      mesa_logi("zink: kopper swapchain %ux%u preTransform 0x%x (rotation %u; surface current 0x%x, supported 0x%x)",
+                w, h, cswap->scci.preTransform, cdt->rotation * 90, cdt->caps.currentTransform,
+                cdt->caps.supportedTransforms);
    if (cdt->formats[1])
       cswap->scci.pNext = &cdt->format_list;
 

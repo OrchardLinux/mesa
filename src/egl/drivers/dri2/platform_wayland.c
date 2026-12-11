@@ -47,6 +47,7 @@
 #include "util/anon_file.h"
 #include "util/u_debug.h"
 #include "util/simple_mtx.h"
+#include "util/log.h"
 #include "util/perf/cpu_trace.h"
 #include "util/u_vector.h"
 #include "util/format/u_formats.h"
@@ -60,6 +61,7 @@
 #include "dri_screen.h"
 #include "dri_util.h"
 #include <loader_wayland_helper.h>
+#include <loader_wayland_output_heads.h>
 
 #include "linux-dmabuf-v1-client-protocol.h"
 #ifdef HAVE_BIND_WL_DISPLAY
@@ -758,6 +760,7 @@ struct dri2_wl_output_watch {
    struct wl_display *display;
    struct wl_registry *registry;
    struct wl_list outputs;
+   int32_t logged_transform; /* last single-output transform logged */
 };
 
 /* guards creating dri2_egl_display::wl_output_watch */
@@ -975,6 +978,9 @@ dri2_wl_output_watch_create(struct wl_display *wl_dpy)
       dri2_wl_output_watch_destroy(watch);
       return NULL;
    }
+   watch->logged_transform = -2;
+   mesa_logi("egl/wayland: output watch on %s: %d output(s)", addr.sun_path,
+             wl_list_length(&watch->outputs));
    return watch;
 }
 
@@ -1014,6 +1020,11 @@ dri2_wl_output_watch_single_transform(struct dri2_wl_output_watch *watch)
          wl_container_of(watch->outputs.next, o, link);
       transform = o->transform;
    }
+   if (transform != watch->logged_transform) {
+      mesa_logi("egl/wayland: %d output(s), single-output transform %d",
+                wl_list_length(&watch->outputs), transform);
+      watch->logged_transform = transform;
+   }
 
 out:
    simple_mtx_unlock(&watch->lock);
@@ -1038,13 +1049,33 @@ dri2_wl_query_rotation(struct dri2_egl_surface *dri2_surf)
    simple_mtx_lock(&output_watch_create_lock);
    if (!dri2_dpy->wl_output_watch_tried) {
       dri2_dpy->wl_output_watch = dri2_wl_output_watch_create(dri2_dpy->wl_dpy);
+      /* No private connection (a proxy or sandbox between the application
+       * and the compositor): read the heads through wlr-output-management
+       * on the application's own connection, which creates no wl_output
+       * resources and so no wl_surface.enter events. */
+      if (!dri2_dpy->wl_output_watch) {
+         dri2_dpy->wl_output_heads = loader_wayland_output_heads_create(dri2_dpy->wl_dpy);
+         dri2_dpy->wl_output_heads_logged = -2;
+         mesa_logi("egl/wayland: no private connection; wlr-output-management on the application's "
+                   "connection: %s", dri2_dpy->wl_output_heads ? "bound" : "not offered");
+      }
       dri2_dpy->wl_output_watch_tried = true;
    }
    struct dri2_wl_output_watch *watch = dri2_dpy->wl_output_watch;
    simple_mtx_unlock(&output_watch_create_lock);
 
-   return watch ? wl_transform_to_rotation(
-                     dri2_wl_output_watch_single_transform(watch)) : 0;
+   if (watch)
+      return wl_transform_to_rotation(dri2_wl_output_watch_single_transform(watch));
+   if (dri2_dpy->wl_output_heads) {
+      int enabled = 0;
+      const int32_t t = loader_wayland_output_heads_single_transform(dri2_dpy->wl_output_heads, &enabled);
+      if (t != dri2_dpy->wl_output_heads_logged) {
+         mesa_logi("egl/wayland: %d enabled head(s), single-head transform %d", enabled, t);
+         dri2_dpy->wl_output_heads_logged = t;
+      }
+      return wl_transform_to_rotation(t);
+   }
+   return 0;
 }
 
 /* Whether this window may be pre-rotated: a double-buffered, single-sampled
@@ -1205,6 +1236,15 @@ dri2_wl_create_window_surface(_EGLDisplay *disp, _EGLConfig *conf,
    dri2_surf->sent_buffer_transform = -1;
    dri2_surf->prerotate = dri2_wl_can_prerotate(dri2_dpy, dri2_surf);
    dri2_surf->pending_rotation = dri2_wl_query_rotation(dri2_surf);
+   mesa_logi("egl/wayland: window %dx%d: pre-rotation %s (kopper %d, swrast %d, samples %d, "
+             "single buffer %d, wl_surface v%u), first rotation %u degrees",
+             dri2_surf->base.Width, dri2_surf->base.Height,
+             dri2_surf->prerotate ? "eligible" :
+             dri2_wl_prerotate_mode() == 4 ? "off (MESA_GL_PREROTATE=0)" : "not eligible",
+             dri2_dpy->kopper, dri2_dpy->swrast, dri2_surf->base.Config->Samples,
+             dri2_surf->base.RequestedRenderBuffer == EGL_SINGLE_BUFFER,
+             wl_proxy_get_version((struct wl_proxy *)dri2_surf->wayland_surface.wrapper),
+             dri2_surf->pending_rotation * 90);
 
    if (dri2_dpy->wp_presentation) {
       loader_wayland_wrap_presentation(&dri2_surf->wayland_presentation,
@@ -1926,6 +1966,9 @@ update_buffers(struct dri2_egl_surface *dri2_surf,
     * committed with one rotation.
     */
    if (dri2_surf->pending_rotation != dri2_surf->rotation) {
+      mesa_logi("egl/wayland: window %dx%d: rotation %u -> %u degrees",
+                dri2_surf->base.Width, dri2_surf->base.Height,
+                dri2_surf->rotation * 90, dri2_surf->pending_rotation * 90);
       dri2_surf->rotation = dri2_surf->pending_rotation;
       dri2_surf->resized = true;
    }
@@ -3828,6 +3871,8 @@ dri2_teardown_wayland(struct dri2_egl_display *dri2_dpy)
 {
    dri2_wl_output_watch_destroy(dri2_dpy->wl_output_watch);
    dri2_dpy->wl_output_watch = NULL;
+   loader_wayland_output_heads_destroy(dri2_dpy->wl_output_heads);
+   dri2_dpy->wl_output_heads = NULL;
    dri2_wl_formats_fini(&dri2_dpy->formats);
    if (dri2_dpy->wp_presentation)
       wp_presentation_destroy(dri2_dpy->wp_presentation);

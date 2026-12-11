@@ -286,6 +286,9 @@ struct dri2_egl_display {
    /* GL pre-rotation: the outputs, on a private connection (lazy) */
    struct dri2_wl_output_watch *wl_output_watch;
    bool wl_output_watch_tried;
+   /* without a private connection: wlr-output-management on wl_dpy */
+   struct loader_wayland_output_heads *wl_output_heads;
+   int32_t wl_output_heads_logged;
 #endif
 
 #ifdef HAVE_ANDROID_PLATFORM
