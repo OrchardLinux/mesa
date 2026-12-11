@@ -36,7 +36,9 @@
 #include <assert.h>
 
 #include "st_context.h"
+#include "st_rotation.h"
 #include "st_atom.h"
+#include "main/framebuffer.h"
 #include "pipe/p_context.h"
 #include "pipe/p_defines.h"
 #include "util/u_pstipple.h"
@@ -61,6 +63,31 @@ invert_stipple(GLuint dest[32], const GLuint src[32], GLuint winHeight)
 }
 
 
+/**
+ * Lay the GL pattern out for a pre-rotated window (st_rotation.h): the
+ * driver indexes the pattern with physical surface coordinates.
+ */
+static void
+rotate_stipple(GLuint dest[32], const GLuint src[32], unsigned rot,
+               unsigned w, unsigned h)
+{
+   const GLuint bit31 = 1u << 31;
+   for (unsigned gy = 0; gy < 32; gy++) {
+      dest[gy] = 0;
+      for (unsigned gx = 0; gx < 32; gx++) {
+         /* physical pixel -> GL window pixel (mod 32) */
+         unsigned x, y;
+         switch (rot) {
+         case 1: x = gy; y = gx; break;
+         case 2: x = w - 1 - gx; y = gy; break;
+         default: x = w - 1 - gy; y = h - 1 - gx; break;
+         }
+         if (src[y & 0x1f] & (bit31 >> (x & 0x1f)))
+            dest[gy] |= bit31 >> gx;
+      }
+   }
+}
+
 /** Update the stipple when the pattern or window height changes */
 void
 st_update_polygon_stipple( struct st_context *st )
@@ -69,13 +96,32 @@ st_update_polygon_stipple( struct st_context *st )
    const GLuint sz = sizeof(st->state.poly_stipple);
    assert(sz == sizeof(ctx->PolygonStipple));
 
-   if (memcmp(st->state.poly_stipple, ctx->PolygonStipple, sz) || (st->emulate_polygon_stipple && !st->pstipple.texture)) {
+   const unsigned rot = _mesa_fb_rotation(ctx->DrawBuffer);
+   const unsigned layout[3] = {
+      /* unrotated layouts keep the existing (pattern-only) update rule */
+      rot,
+      rot ? ctx->DrawBuffer->Width : 0,
+      rot ? ctx->DrawBuffer->Height : 0,
+   };
+
+   if (memcmp(st->state.poly_stipple, ctx->PolygonStipple, sz) ||
+       memcmp(st->state.poly_stipple_layout, layout, sizeof(layout)) ||
+       (st->emulate_polygon_stipple && !st->pstipple.texture)) {
       /* state has changed */
       struct pipe_poly_stipple newStipple;
 
       memcpy(st->state.poly_stipple, ctx->PolygonStipple, sz);
+      memcpy(st->state.poly_stipple_layout, layout, sizeof(layout));
 
-      if (!ctx->DrawBuffer->FlipY) {
+      if (rot && st->emulate_polygon_stipple) {
+         /* the emulation samples with logical (FBO-convention) fragment
+          * coordinates, see st_nir_lower_fb_rotation_fs()
+          */
+         memcpy(newStipple.stipple, ctx->PolygonStipple, sizeof(newStipple.stipple));
+      } else if (rot) {
+         rotate_stipple(newStipple.stipple, ctx->PolygonStipple, rot,
+                        ctx->DrawBuffer->Width, ctx->DrawBuffer->Height);
+      } else if (!ctx->DrawBuffer->FlipY) {
          memcpy(newStipple.stipple, ctx->PolygonStipple, sizeof(newStipple.stipple));
       } else {
          invert_stipple(newStipple.stipple, ctx->PolygonStipple,

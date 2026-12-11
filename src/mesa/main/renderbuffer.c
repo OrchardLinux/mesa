@@ -432,6 +432,128 @@ _mesa_reference_renderbuffer_(struct gl_renderbuffer **ptr,
    *ptr = rb;
 }
 
+/**
+ * GL window pixel (x, y) of a pre-rotated renderbuffer -> physical texel
+ * (see state_tracker/st_rotation.h).
+ */
+static inline void
+rotated_texel(const struct gl_renderbuffer *rb, unsigned x, unsigned y,
+              unsigned *px, unsigned *py)
+{
+   switch (rb->Rotation & 3) {
+   case 1: *px = y; *py = x; break;
+   case 2: *px = rb->Width - 1 - x; *py = y; break;
+   default: *px = rb->Height - 1 - y; *py = rb->Width - 1 - x; break;
+   }
+}
+
+/* Copy between the logical copy and the physical mapping (to_logical: read) */
+static void
+rotated_copy(const struct gl_renderbuffer *rb, uint8_t *logical,
+             uint8_t *phys, unsigned phys_stride, unsigned px0, unsigned py0,
+             bool to_logical)
+{
+   const unsigned bpp = util_format_get_blocksize(rb->texture->format);
+   const unsigned lstride = rb->rotated_w * bpp;
+   for (unsigned r = 0; r < rb->rotated_h; r++) {
+      for (unsigned c = 0; c < rb->rotated_w; c++) {
+         unsigned px, py;
+         rotated_texel(rb, rb->rotated_x + c, rb->rotated_y + r, &px, &py);
+         uint8_t *p = phys + (size_t)(py - py0) * phys_stride + (size_t)(px - px0) * bpp;
+         uint8_t *l = logical + (size_t)r * lstride + (size_t)c * bpp;
+         if (to_logical)
+            memcpy(l, p, bpp);
+         else
+            memcpy(p, l, bpp);
+      }
+   }
+}
+
+/**
+ * Map a pre-rotated window renderbuffer: the physical texels under the GL
+ * rect are copied into a logical-orientation buffer (rows bottom-to-top, or
+ * top-to-bottom without flip_y, as for an unrotated window buffer), which
+ * is written back on unmap.
+ */
+static void
+map_rotated_renderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb,
+                         GLuint x, GLuint y, GLuint w, GLuint h,
+                         GLbitfield mode, GLubyte **mapOut,
+                         GLint *rowStrideOut, bool flip_y)
+{
+   struct pipe_context *pipe = ctx->pipe;
+   const unsigned bpp = util_format_get_blocksize(rb->texture->format);
+   unsigned ax, ay, bx, by;
+
+   *mapOut = NULL;
+   *rowStrideOut = 0;
+   if (!w || !h)
+      return;
+
+   rotated_texel(rb, x, y, &ax, &ay);
+   rotated_texel(rb, x + w - 1, y + h - 1, &bx, &by);
+   const unsigned px0 = MIN2(ax, bx), py0 = MIN2(ay, by);
+   const unsigned pw = MAX2(ax, bx) - px0 + 1, ph = MAX2(ay, by) - py0 + 1;
+
+   rb->rotated_map = malloc((size_t)w * h * bpp);
+   if (!rb->rotated_map)
+      return;
+   rb->rotated_x = x;
+   rb->rotated_y = y;
+   rb->rotated_w = w;
+   rb->rotated_h = h;
+
+   enum pipe_map_flags transfer_flags =
+      _mesa_access_flags_to_transfer_flags(mode, false);
+   /* the logical copy is written back whole: keep what it doesn't cover */
+   transfer_flags &= ~PIPE_MAP_DISCARD_RANGE;
+   if (mode & GL_MAP_WRITE_BIT)
+      transfer_flags |= PIPE_MAP_READ;
+
+   _mesa_update_renderbuffer_surface(ctx, rb);
+   uint8_t *map = pipe_texture_map(pipe, rb->texture, rb->surface.level,
+                                   rb->surface.first_layer, transfer_flags,
+                                   px0, py0, pw, ph, &rb->transfer);
+   if (!map) {
+      free(rb->rotated_map);
+      rb->rotated_map = NULL;
+      return;
+   }
+   rb->transfer_map = map;
+   rotated_copy(rb, rb->rotated_map, map, rb->transfer->stride, px0, py0, true);
+   if (util_format_description(rb->texture->format)->is_byte_swapped)
+      util_format_byte_swap_rect(rb->texture->format, rb->rotated_map,
+                                 rb->rotated_map, w * bpp, w, h);
+
+   if (flip_y) {
+      *mapOut = rb->rotated_map;
+      *rowStrideOut = w * bpp;
+   } else {
+      *mapOut = rb->rotated_map + (size_t)(h - 1) * w * bpp;
+      *rowStrideOut = -(GLint)(w * bpp);
+   }
+}
+
+static void
+unmap_rotated_renderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb)
+{
+   if (rb->transfer->usage & PIPE_MAP_WRITE) {
+      const unsigned bpp = util_format_get_blocksize(rb->texture->format);
+      if (util_format_description(rb->texture->format)->is_byte_swapped)
+         util_format_byte_swap_rect(rb->texture->format, rb->rotated_map,
+                                    rb->rotated_map, rb->rotated_w * bpp,
+                                    rb->rotated_w, rb->rotated_h);
+      rotated_copy(rb, rb->rotated_map, rb->transfer_map,
+                   rb->transfer->stride, rb->transfer->box.x, rb->transfer->box.y,
+                   false);
+   }
+   free(rb->rotated_map);
+   rb->rotated_map = NULL;
+   rb->transfer_map = NULL;
+   pipe_texture_unmap(ctx->pipe, rb->transfer);
+   rb->transfer = NULL;
+}
+
 void
 _mesa_map_renderbuffer(struct gl_context *ctx,
                        struct gl_renderbuffer *rb,
@@ -465,6 +587,12 @@ _mesa_map_renderbuffer(struct gl_context *ctx,
    assert((mode & ~(GL_MAP_READ_BIT |
                     GL_MAP_WRITE_BIT |
                     GL_MAP_INVALIDATE_RANGE_BIT)) == 0);
+
+   if (rb->Rotation) {
+      map_rotated_renderbuffer(ctx, rb, x, y, w, h, mode, mapOut,
+                               rowStrideOut, flip_y);
+      return;
+   }
 
    const enum pipe_map_flags transfer_flags =
       _mesa_access_flags_to_transfer_flags(mode, false);
@@ -524,6 +652,11 @@ _mesa_unmap_renderbuffer(struct gl_context *ctx,
 
    if (rb->software) {
       /* software-allocated renderbuffer (probably an accum buffer) */
+      return;
+   }
+
+   if (rb->rotated_map) {
+      unmap_rotated_renderbuffer(ctx, rb);
       return;
    }
 

@@ -2568,6 +2568,11 @@ struct gl_renderbuffer
    GLchar *Label;         /**< GL_KHR_debug */
    GLint RefCount;
    GLuint Width, Height;
+   /**
+    * Pre-rotation of a window-system renderbuffer whose texture came from
+    * the drawable: Width/Height are logical, the texture is physical-shaped.
+    */
+   GLubyte Rotation;
    GLuint Depth;
    GLboolean AttachedAnytime; /**< TRUE if it was attached to a framebuffer */
    GLubyte NumSamples;    /**< zero means not multisampled */
@@ -2602,6 +2607,13 @@ struct gl_renderbuffer
     */
    uint8_t *transfer_map;
    uint8_t *swapped_map;
+
+   /**
+    * The logical-orientation copy handed out when mapping a pre-rotated
+    * window renderbuffer (Rotation != 0), in GL bottom-to-top row order.
+    */
+   uint8_t *rotated_map;
+   GLuint rotated_x, rotated_y, rotated_w, rotated_h;
 
    /**
     * Used only when hardware accumulation buffers are not supported.
@@ -2784,6 +2796,14 @@ struct gl_framebuffer
 
    /* GL_MESA_framebuffer_flip_y */
    bool FlipY;
+
+   /**
+    * Pre-rotation of a window-system framebuffer (0..3 = 0/90/180/270 degrees
+    * clockwise, see st_rotation.h).  Width/Height stay the logical GL size;
+    * the window renderbuffers' textures are physical-shaped.  Only meaningful
+    * together with FlipY.
+    */
+   GLubyte Rotation;
 
    /** Delete this framebuffer */
    void (*Delete)(struct gl_framebuffer *fb);

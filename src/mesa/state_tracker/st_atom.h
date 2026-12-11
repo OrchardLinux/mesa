@@ -83,6 +83,8 @@ enum {
 };
 
 /* Declare function prototypes. */
+void st_update_fb_rotation(struct st_context *st);
+
 #define ST_STATE(FLAG, st_update) void st_update(struct st_context *st);
 #include "st_atom_list.h"
 #undef ST_STATE

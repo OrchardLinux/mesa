@@ -257,6 +257,15 @@ struct pipe_frontend_drawable
    const struct st_visual *visual;
 
    /**
+    * Pre-rotation of the window-system textures (0..3 = 0/90/180/270 degrees
+    * clockwise, VkSurfaceTransformFlagBitsKHR order). 0 unless the frontend
+    * pre-rotates; otherwise the color/depth textures returned by validate()
+    * are physical-shaped (width/height swapped for 90/270) and the content
+    * is the GL image rotated by this amount. Updated by validate().
+    */
+   uint8_t rotation;
+
+   /**
     * Flush the front buffer.
     *
     * On some window systems, changes to the front buffers are not immediately

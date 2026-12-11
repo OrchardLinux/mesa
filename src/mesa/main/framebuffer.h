@@ -104,6 +104,13 @@ _mesa_geometric_layers(const struct gl_framebuffer *buffer)
 #define Y_0_TOP 1
 #define Y_0_BOTTOM 2
 
+/** Pre-rotation of a window-system framebuffer (0 for FBOs). */
+static inline unsigned
+_mesa_fb_rotation(const struct gl_framebuffer *fb)
+{
+   return fb && fb->FlipY ? fb->Rotation & 3 : 0;
+}
+
 static inline GLuint
 _mesa_fb_orientation(const struct gl_framebuffer *fb)
 {

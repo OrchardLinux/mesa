@@ -106,6 +106,10 @@ struct kopper_displaytarget
    unsigned readback_counter;
 
    bool age_locked; //disables buffer age during readback
+   /* rotation the frontend renders with (0..3 = 0/90/180/270 degrees clockwise,
+    * VkSurfaceTransformFlagBitsKHR order); the swapchain's preTransform follows it
+    */
+   uint8_t rotation;
    bool frontend_tracks_front; //the frontend reports the front buffer, else last_dt_idx is used
 };
 
@@ -182,6 +186,11 @@ bool
 zink_kopper_update(struct pipe_screen *pscreen, struct pipe_resource *pres, int *w, int *h);
 bool
 zink_kopper_is_cpu(const struct pipe_screen *pscreen);
+/* pre-rotation (GL window framebuffers rendered in the output's orientation) */
+unsigned
+zink_kopper_query_rotation(struct pipe_screen *pscreen, struct pipe_resource *pres);
+void
+zink_kopper_set_rotation(struct pipe_resource *pres, unsigned rotation);
 void
 zink_kopper_fixup_depth_buffer(struct zink_context *ctx);
 bool

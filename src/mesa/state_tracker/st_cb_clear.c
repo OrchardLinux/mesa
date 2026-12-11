@@ -43,6 +43,7 @@
 #include "main/renderbuffer.h"
 #include "program/prog_instruction.h"
 #include "st_context.h"
+#include "st_rotation.h"
 #include "st_atom.h"
 #include "st_cb_bitmap.h"
 #include "st_cb_clear.h"
@@ -282,8 +283,8 @@ clear_with_quad(struct gl_context *ctx, unsigned clear_buffers)
    cso_set_rasterizer(cso, &st->clear.raster);
 
    /* viewport state: viewport matching window dims */
-   cso_set_viewport_dims(st->cso_context, fb_width, fb_height,
-                         _mesa_fb_orientation(fb) == Y_0_TOP);
+   st_set_quad_viewport(st, fb, fb_width, fb_height,
+                        _mesa_fb_orientation(fb) == Y_0_TOP);
 
    /* Set constant buffer */
    struct pipe_resource *releasebuf = NULL;
@@ -498,7 +499,28 @@ st_Clear(struct gl_context *ctx, GLbitfield mask)
       /* Now invert Y if needed.
        * Gallium drivers use the convention Y=0=top for surfaces.
        */
-      if (st->state.fb_orientation == Y_0_TOP) {
+      if (st->state.fb_rotation) {
+         /* pre-rotated window (st_rotation.h): clip in GL window space,
+          * then map the (non-empty) rect to the rotated surface
+          */
+         const struct gl_framebuffer *fb = ctx->DrawBuffer;
+         scissor_state.maxx = MIN2(scissor_state.maxx, fb->Width);
+         scissor_state.maxy = MIN2(scissor_state.maxy, fb->Height);
+         const bool empty = scissor_state.minx >= scissor_state.maxx ||
+                            scissor_state.miny >= scissor_state.maxy;
+         if (have_scissor_buffers && empty)
+            return;
+         if (!empty) {
+            int minx, miny, maxx, maxy;
+            st_fb_map_rect(fb, scissor_state.minx, scissor_state.miny,
+                           scissor_state.maxx, scissor_state.maxy,
+                           &minx, &miny, &maxx, &maxy);
+            scissor_state.minx = MAX2(minx, 0);
+            scissor_state.miny = MAX2(miny, 0);
+            scissor_state.maxx = MAX2(maxx, 0);
+            scissor_state.maxy = MAX2(maxy, 0);
+         }
+      } else if (st->state.fb_orientation == Y_0_TOP) {
          const struct gl_framebuffer *fb = ctx->DrawBuffer;
          /* use intermediate variables to avoid uint underflow */
          GLint miny, maxy;
@@ -507,7 +529,7 @@ st_Clear(struct gl_context *ctx, GLbitfield mask)
          scissor_state.miny = MAX2(miny, 0);
          scissor_state.maxy = MAX2(maxy, 0);
       }
-      if (have_scissor_buffers) {
+      if (have_scissor_buffers && !st->state.fb_rotation) {
          const struct gl_framebuffer *fb = ctx->DrawBuffer;
          scissor_state.maxx = MIN2(scissor_state.maxx, fb->Width);
          scissor_state.maxy = MIN2(scissor_state.maxy, fb->Height);

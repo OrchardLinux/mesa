@@ -47,6 +47,7 @@
 #include "api_exec_decl.h"
 
 #include "state_tracker/st_cb_bitmap.h"
+#include "state_tracker/st_cb_rotblit.h"
 #include "state_tracker/st_cb_texture.h"
 #include "state_tracker/st_manager.h"
 #include "state_tracker/st_context.h"
@@ -445,6 +446,22 @@ do_blit_framebuffer(struct gl_context *ctx,
                         &clip.dstX0, &clip.dstY0, &clip.dstX1, &clip.dstY1)) {
       return; /* nothing to draw/blit */
    }
+
+   /* A pre-rotated window on either side (state_tracker/st_rotation.h):
+    * a pipe blit cannot swap axes.
+    */
+   if (_mesa_fb_rotation(readFB) || _mesa_fb_rotation(drawFB)) {
+      const GLint dst_clip[4] = {
+         MIN2(clip.dstX0, clip.dstX1), MIN2(clip.dstY0, clip.dstY1),
+         MAX2(clip.dstX0, clip.dstX1), MAX2(clip.dstY0, clip.dstY1),
+      };
+      st_blit_framebuffer_rotated(ctx, readFB, drawFB,
+                                  srcX0, srcY0, srcX1, srcY1,
+                                  dstX0, dstY0, dstX1, dstY1,
+                                  dst_clip, mask, filter);
+      return;
+   }
+
    memset(&blit, 0, sizeof(struct pipe_blit_info));
    blit.scissor_enable =
       (dstX0 != clip.dstX0) ||

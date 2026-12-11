@@ -3040,17 +3040,39 @@ fallback_copy_texsubimage(struct gl_context *ctx,
    if (ST_DEBUG & DEBUG_FALLBACK)
       debug_printf("%s: fallback processing\n", __func__);
 
-   if (_mesa_fb_orientation(ctx->ReadBuffer) == Y_0_TOP) {
-      srcY = rb->Height - srcY - height;
-   }
+   /* A pre-rotated window buffer is read through its rotated mapping, in
+    * GL bottom-to-top row order like an FBO (see st_rotation.h).
+    */
+   const bool rotated = rb->Rotation != 0;
+   const bool invert = !rotated &&
+                       _mesa_fb_orientation(ctx->ReadBuffer) == Y_0_TOP;
+   struct pipe_transfer rotated_trans = {0};
 
-   map = pipe_texture_map(pipe,
-                           rb->texture,
-                           rb->surface.level,
-                           rb->surface.first_layer,
-                           PIPE_MAP_READ,
-                           srcX, srcY,
-                           width, height, &src_trans);
+   if (rotated) {
+      GLint stride = 0;
+      GLubyte *m = NULL;
+      _mesa_map_renderbuffer(ctx, rb, srcX, srcY, width, height,
+                             GL_MAP_READ_BIT, &m, &stride, true);
+      map = m;
+      rotated_trans.box.width = width;
+      rotated_trans.box.height = height;
+      rotated_trans.box.depth = 1;
+      rotated_trans.stride = stride;
+      rotated_trans.resource = rb->texture; /* for its format */
+      src_trans = &rotated_trans;
+   } else {
+      if (invert) {
+         srcY = rb->Height - srcY - height;
+      }
+
+      map = pipe_texture_map(pipe,
+                              rb->texture,
+                              rb->surface.level,
+                              rb->surface.first_layer,
+                              PIPE_MAP_READ,
+                              srcX, srcY,
+                              width, height, &src_trans);
+   }
    if (!map) {
       _mesa_error(ctx, GL_OUT_OF_MEMORY, "glCopyTexSubImage()");
       return;
@@ -3087,7 +3109,7 @@ fallback_copy_texsubimage(struct gl_context *ctx,
       uint *data;
 
       /* determine bottom-to-top vs. top-to-bottom order for src buffer */
-      if (_mesa_fb_orientation(ctx->ReadBuffer) == Y_0_TOP) {
+      if (invert) {
          srcY = height - 1;
          yStep = -1;
       }
@@ -3131,7 +3153,7 @@ fallback_copy_texsubimage(struct gl_context *ctx,
          struct gl_texture_image *texImage = stImage;
          struct gl_pixelstore_attrib unpack = ctx->DefaultPacking;
 
-         if (_mesa_fb_orientation(ctx->ReadBuffer) == Y_0_TOP) {
+         if (invert) {
             unpack.Invert = GL_TRUE;
          }
 
@@ -3180,7 +3202,10 @@ fallback_copy_texsubimage(struct gl_context *ctx,
    else
       st_texture_image_unmap(st, stImage, slice);
 err:
-   pipe->texture_unmap(pipe, src_trans);
+   if (rotated)
+      _mesa_unmap_renderbuffer(ctx, rb);
+   else
+      pipe->texture_unmap(pipe, src_trans);
 }
 
 
@@ -3252,6 +3277,10 @@ st_CopyTexSubImage(struct gl_context *ctx, GLuint dims,
                                          texImage->TexFormat)) {
       goto fallback;
    }
+
+   /* pre-rotated window buffer: read through its rotated mapping */
+   if (rb->Rotation)
+      goto fallback;
 
    if (!st_can_copyteximage_using_blit(texImage, rb)) {
       goto fallback;
