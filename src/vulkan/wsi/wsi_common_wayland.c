@@ -4011,7 +4011,13 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
       wp_fifo_v1_wait_barrier(chain->fifo);
       chain->next_present_force_wait_barrier = false;
    }
-   if (chain->buffer_transform != wsi_wl_surface->buffer_transform) {
+   /* A rotated transform is sent with every present: the application shares
+    * the wl_surface and may set its own transform (Qt sends NORMAL on
+    * wl_surface.enter and preferred_buffer_transform, e.g. through Zink and
+    * Kopper), which would otherwise stay on every later rotated image.
+    */
+   if (chain->buffer_transform != WL_OUTPUT_TRANSFORM_NORMAL ||
+       chain->buffer_transform != wsi_wl_surface->buffer_transform) {
       wl_surface_set_buffer_transform(wsi_wl_surface->wayland_surface.wrapper,
                                       chain->buffer_transform);
       wsi_wl_surface->buffer_transform = chain->buffer_transform;

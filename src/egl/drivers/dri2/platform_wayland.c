@@ -745,8 +745,11 @@ dri2_wl_modifiers_have_common(struct u_vector *modifiers1,
  * Every buffer is drawn and committed with one rotation.
  *
  * MESA_GL_PREROTATE=0 turns it off; force90/force180/force270 rotate
- * regardless of the output (testing only). Applications that set a buffer
- * transform themselves need MESA_GL_PREROTATE=0.
+ * regardless of the output (testing only). While rotated, the transform is
+ * re-sent with every buffer, so an application that sets the NORMAL
+ * transform itself (Qt does) is still shown correctly. Applications that
+ * rotate their own content and set a non-NORMAL transform need
+ * MESA_GL_PREROTATE=0.
  */
 struct dri2_wl_output {
    struct wl_list link;
@@ -2395,11 +2398,24 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
 
    /* The committed buffer was drawn with dri2_surf->rotation. Without
     * pre-rotation the application's own buffer transform is left alone.
+    *
+    * While rotated, the transform is sent again with every buffer: the
+    * application shares this wl_surface and may set its own transform at
+    * any time. Qt does so (WL_OUTPUT_TRANSFORM_NORMAL for an unrotated
+    * content orientation) on wl_surface.enter and
+    * wl_surface.preferred_buffer_transform, i.e. right after the first
+    * frame is mapped. Sent only on a change, Qt's NORMAL would then stay
+    * on every later rotated buffer, which the compositor shows sideways,
+    * and stretched to the window when the client sets a wp_viewport
+    * destination. Unrotated, it is sent only to undo an earlier rotation,
+    * so an unrotated window never overrides the application's transform.
     */
    if (dri2_surf->prerotate) {
       const int32_t buffer_transform =
          rotation_to_wl_transform(dri2_surf->rotation);
-      if (buffer_transform != dri2_surf->sent_buffer_transform) {
+      if (buffer_transform != WL_OUTPUT_TRANSFORM_NORMAL ||
+          (dri2_surf->sent_buffer_transform != -1 &&
+           dri2_surf->sent_buffer_transform != WL_OUTPUT_TRANSFORM_NORMAL)) {
          wl_surface_set_buffer_transform(dri2_surf->wayland_surface.wrapper,
                                          buffer_transform);
          dri2_surf->sent_buffer_transform = buffer_transform;
