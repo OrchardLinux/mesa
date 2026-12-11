@@ -3014,6 +3014,14 @@ texture_slot(struct g9p_ctx *ctx, nir_tex_instr *tex)
    if (!texture_key(tex, &set, &binding, &index, &plane))
       return -1;
    sampler_key(tex, &sset, &sbinding, &sindex);
+   /* a query of the texture alone: any slot of that texture */
+   if (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels || tex->op == nir_texop_texture_samples) {
+      for (k = 0; k < ctx->out->num_textures; k++) {
+         if (ctx->out->textures[k].set == set && ctx->out->textures[k].binding == binding &&
+             ctx->out->textures[k].index == index && ctx->out->textures[k].plane == plane)
+            return k;
+      }
+   }
    for (k = 0; k < ctx->out->num_textures; k++) {
       if (ctx->out->textures[k].set == set && ctx->out->textures[k].binding == binding &&
           ctx->out->textures[k].index == index && ctx->out->textures[k].plane == plane &&
@@ -4213,6 +4221,61 @@ emit_intrinsic(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
          if (!ctx->last_use[key(&intr->def, c)])
             ctx->busy &= ~BITFIELD64_BIT(dst[c]);
       }
+      return true;
+   }
+   case nir_intrinsic_load_sample_id: {
+      /*
+       * A multisampled render runs the fragment program once per sample (the kick's
+       * sample rate, g9p_kick_ms()). `111c 0006` reads the sample's y in 1/16 pixel,
+       * which tells the samples of a pixel apart (Vulkan's positions, g9p_positions()):
+       * 4x (y >> 2) & 3, 2x ((y >> 3) & 1) ^ 1, 8x a table of nibbles by (y >> 1) & 7.
+       */
+      const unsigned samples = ctx->out->samples;
+      int dst, t;
+
+      if (ctx->stage != MESA_SHADER_FRAGMENT)
+         return false;
+      dst = alloc_reg(ctx);
+      if (dst < 0)
+         return false;
+      if (samples <= 1) {
+         g9p_mov_imm(ctx->c, dst, 0);
+      } else {
+         t = alloc_temp(ctx);
+         if (t < 0)
+            return false;
+         G9P_EMIT(ctx->c, 0x111c, 0x6900 | 2 * dst, 0x0006);
+         g9p_wait(ctx->c);
+         switch (samples) {
+         case 2:
+            g9p_mov_imm(ctx->c, t, 3);
+            g9p_shift(ctx->c, dst, dst, t, true);
+            g9p_mov_imm(ctx->c, t, 1);
+            g9p_alu2(ctx->c, G9P_AND, dst, dst, t, false);
+            g9p_alu2(ctx->c, G9P_XOR, dst, dst, t, false);
+            break;
+         case 8:
+            g9p_mov_imm(ctx->c, t, 1);
+            g9p_shift(ctx->c, dst, dst, t, true);
+            g9p_mov_imm(ctx->c, t, 7);
+            g9p_alu2(ctx->c, G9P_AND, dst, dst, t, false);
+            g9p_mov_imm(ctx->c, t, 2);
+            g9p_shift(ctx->c, dst, dst, t, false);
+            g9p_mov_imm(ctx->c, t, 0x64125037);
+            g9p_shift(ctx->c, dst, t, dst, true);
+            g9p_mov_imm(ctx->c, t, 7);
+            g9p_alu2(ctx->c, G9P_AND, dst, dst, t, false);
+            break;
+         default:
+            g9p_mov_imm(ctx->c, t, 2);
+            g9p_shift(ctx->c, dst, dst, t, true);
+            g9p_mov_imm(ctx->c, t, 3);
+            g9p_alu2(ctx->c, G9P_AND, dst, dst, t, false);
+            break;
+         }
+      }
+      ctx->reg[key(&intr->def, 0)] = dst;
+      release(ctx, &intr->instr);
       return true;
    }
    case nir_intrinsic_load_front_face: {
@@ -5856,6 +5919,29 @@ lower_coverage(nir_shader *nir, const struct g9p_coverage *coverage)
          }
       }
    }
+   /* the shader's own gl_SampleMask, kept to AND in at the end */
+   nir_variable *written = NULL;
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr_safe (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+         if (intr->intrinsic != nir_intrinsic_store_output ||
+             nir_intrinsic_io_semantics(intr).location != FRAG_RESULT_SAMPLE_MASK)
+            continue;
+         if (!written) {
+            nir_builder s = nir_builder_at(nir_before_impl(impl));
+
+            written = nir_local_variable_create(impl, glsl_uint_type(), "sample_mask");
+            nir_store_var(&s, written, nir_imm_int(&s, ~0), 1);
+         }
+         b.cursor = nir_before_instr(instr);
+         nir_store_var(&b, written, intr->src[0].ssa, 1);
+         nir_instr_remove(instr);
+      }
+   }
    b.cursor = nir_after_impl(impl);
    nir_foreach_block (block, impl) {
       nir_foreach_instr (instr, block) {
@@ -5902,6 +5988,8 @@ lower_coverage(nir_shader *nir, const struct g9p_coverage *coverage)
 
       mask = nir_iand(&b, mask, nir_bcsel(&b, nir_ine_imm(&b, enabled, 0), by_alpha, nir_imm_int(&b, ~0)));
    }
+   if (written)
+      mask = nir_iand(&b, mask, nir_load_var(&b, written));
    if (kept)
       mask = nir_bcsel(&b, nir_load_var(&b, kept), mask, nir_imm_int(&b, 0));
    nir_store_output(&b, mask, nir_imm_int(&b, 0), .base = FRAG_RESULT_SAMPLE_MASK,
@@ -7651,6 +7739,9 @@ lower_txf(nir_builder *b, nir_tex_instr *tex, void *data)
    b->cursor = nir_before_instr(&tex->instr);
    lod = li >= 0 ? tex->src[li].src.ssa : nir_imm_int(b, 0);
    size = nir_get_texture_size(b, tex);
+   /* the same slot as the fetch (texture_slot()), not one more per texture */
+   if (data)
+      nir_instr_as_tex(nir_def_instr(size))->backend_flags |= G9P_TEX_COMPUTE_FETCH;
    /*
     * Robust image access: a texel outside the level reads 0, where the
     * sample would wrap or clamp to one inside (Zink bounds the level itself)
@@ -8232,11 +8323,17 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
                                 g9p_a9_max_homes(MAX2(out->local_size[0], 1) *
                                                  MAX2(out->local_size[1], 1) *
                                                  MAX2(out->local_size[2], 1)))
-                         /* A10 compute: bank-0 homes too, the A9's per-workgroup budget */
-                         : MIN2(g9p_a9_max_homes(MAX2(out->local_size[0], 1) *
-                                                 MAX2(out->local_size[1], 1) *
-                                                 MAX2(out->local_size[2], 1)),
-                                208);
+                         /*
+                          * A10 compute: bank-0 homes too, the A9's per-workgroup budget. With
+                          * bank 1 capped (g9p_compile_compute_bank0()) the homes are bank 0's,
+                          * which the kick's DOUTU temps allocate for each task: 64 of them ran
+                          * at 512 invocations (r95, bank 1 at 16), past what that budget allows.
+                          */
+                         : MAX2(MIN2(g9p_a9_max_homes(MAX2(out->local_size[0], 1) *
+                                                      MAX2(out->local_size[1], 1) *
+                                                      MAX2(out->local_size[2], 1)),
+                                     208),
+                                g9p_bank1_cap ? MIN2(g9p_max_homes, 64) : 0);
             int home = -1;
 
             for (unsigned h = 0; home < 0 && h < max_homes; h++) {
@@ -9777,6 +9874,152 @@ native_blend_kind(const nir_lower_blend_options *blend, bool *keep_alpha)
  * nearest and linear filtering. The size is the base level's (txs), right
  * for the single-level views blits read.
  */
+/*
+ * Per-sample inputs. A multisampled render runs the program once per sample, but iterates
+ * its inputs and gl_FragCoord at the pixel's centre (measured with gl_SampleID in each
+ * slot: the slots lie at Vulkan's positions, g9p_positions()). gl_SampleMaskIn is the
+ * sample's own bit and gl_SamplePosition that position, by gl_SampleID. A shader that
+ * runs per sample (gl_SampleID, gl_SamplePosition, a sample-qualified input, or sample
+ * shading on) gets gl_FragCoord and its sample inputs (all of them with sample shading)
+ * moved from the centre to the sample by their derivatives; interpolateAtSample() and
+ * interpolateAtOffset() likewise from the centre.
+ */
+static const uint8_t g9p_sample_xy[4][8] = {
+   { 0x88 },
+   { 0xcc, 0x44 },
+   { 0x26, 0x6e, 0xa2, 0xea },
+   { 0x59, 0xb7, 0x9d, 0x35, 0xd3, 0x71, 0xfb, 0x1f },
+};
+
+struct sample_inputs {
+   unsigned samples;
+   bool per_sample;     /* gl_FragCoord at the sample */
+   bool all_inputs;     /* every input at the sample, not only sample-qualified ones */
+};
+
+static nir_def *
+sample_position(nir_builder *b, unsigned samples, nir_def *id)
+{
+   const unsigned row = samples == 8 ? 3 : samples == 4 ? 2 : samples == 2 ? 1 : 0;
+   const unsigned n = samples > 1 ? samples : 1;
+   nir_def *x = nir_imm_float(b, (g9p_sample_xy[row][n - 1] & 0xf) / 16.0f);
+   nir_def *y = nir_imm_float(b, (g9p_sample_xy[row][n - 1] >> 4) / 16.0f);
+
+   for (int k = n - 2; k >= 0; k--) {
+      nir_def *is = nir_ieq_imm(b, id, k);
+
+      x = nir_bcsel(b, is, nir_imm_float(b, (g9p_sample_xy[row][k] & 0xf) / 16.0f), x);
+      y = nir_bcsel(b, is, nir_imm_float(b, (g9p_sample_xy[row][k] >> 4) / 16.0f), y);
+   }
+   return nir_vec2(b, x, y);
+}
+
+/* the sample's offset from the pixel's centre */
+static nir_def *
+sample_offset(nir_builder *b, unsigned samples)
+{
+   return nir_fadd_imm(b, sample_position(b, samples, samples > 1 ? nir_load_sample_id(b) : nir_imm_int(b, 0)),
+                       -0.5f);
+}
+
+/* the input @deref names, moved by @d pixels from the centre */
+static nir_def *
+moved(nir_builder *b, nir_deref_instr *deref, nir_def *d)
+{
+   nir_def *v = nir_load_deref(b, deref);
+
+   if (glsl_get_base_type(glsl_without_array(deref->type)) != GLSL_TYPE_FLOAT)
+      return v;
+   v = nir_ffma(b, nir_ddx_fine(b, nir_load_deref(b, deref)), nir_channel(b, d, 0), v);
+   return nir_ffma(b, nir_ddy_fine(b, nir_load_deref(b, deref)), nir_channel(b, d, 1), v);
+}
+
+static bool
+lower_sample_inputs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct sample_inputs *si = data;
+   const unsigned samples = si->samples;
+   nir_def *v;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_sample_mask_in:
+      v = samples > 1 ? nir_ishl(b, nir_imm_int(b, 1), nir_load_sample_id(b)) : nir_imm_int(b, 1);
+      break;
+   case nir_intrinsic_load_sample_pos:
+   case nir_intrinsic_load_sample_pos_or_center:
+      v = sample_position(b, samples, samples > 1 ? nir_load_sample_id(b) : nir_imm_int(b, 0));
+      break;
+   case nir_intrinsic_load_frag_coord: {
+      if (!si->per_sample || samples <= 1)
+         return false;
+      nir_def *c = nir_load_frag_coord(b);
+      nir_def *d = sample_offset(b, samples);
+
+      v = nir_vec4(b, nir_fadd(b, nir_channel(b, c, 0), nir_channel(b, d, 0)),
+                   nir_fadd(b, nir_channel(b, c, 1), nir_channel(b, d, 1)), nir_channel(b, c, 2),
+                   nir_channel(b, c, 3));
+      break;
+   }
+   case nir_intrinsic_load_deref: {
+      nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      nir_variable *var = nir_deref_instr_get_variable(deref);
+
+      if (!nir_deref_mode_is(deref, nir_var_shader_in) || !var || samples <= 1 ||
+          var->data.interpolation == INTERP_MODE_FLAT || var->data.location < VARYING_SLOT_VAR0 ||
+          !(var->data.sample || si->all_inputs) ||
+          glsl_get_base_type(glsl_without_array(deref->type)) != GLSL_TYPE_FLOAT)
+         return false;
+      v = moved(b, deref, sample_offset(b, samples));
+      break;
+   }
+   case nir_intrinsic_interp_deref_at_sample:
+   case nir_intrinsic_interp_deref_at_offset: {
+      nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      nir_variable *var = nir_deref_instr_get_variable(deref);
+      nir_def *to;
+
+      if (var && var->data.interpolation == INTERP_MODE_FLAT) {
+         v = nir_load_deref(b, deref);
+         break;
+      }
+      if (intr->intrinsic == nir_intrinsic_interp_deref_at_sample)
+         to = sample_position(b, samples, samples > 1 ? nir_umin(b, intr->src[1].ssa, nir_imm_int(b, samples - 1))
+                                                      : nir_imm_int(b, 0));
+      else
+         to = nir_fadd_imm(b, intr->src[1].ssa, 0.5f);
+      v = moved(b, deref, nir_fadd_imm(b, to, -0.5f));
+      break;
+   }
+   default:
+      return false;
+   }
+   nir_def_replace(&intr->def, v);
+   return true;
+}
+
+/* gl_SampleID or gl_SamplePosition read, or a sample-qualified input */
+static bool
+runs_per_sample(nir_shader *nir)
+{
+   if (BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_ID) ||
+       BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_POS) ||
+       BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_POS_OR_CENTER))
+      return true;
+   nir_foreach_shader_in_variable(var, nir) {
+      if (var->data.sample)
+         return true;
+   }
+   nir_foreach_function_impl (impl, nir)
+      nir_foreach_block (block, impl)
+         nir_foreach_instr (instr, block)
+            if (instr->type == nir_instr_type_intrinsic &&
+                (nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_sample_id ||
+                 nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_sample_pos))
+               return true;
+   return false;
+}
+
 /* Centroid: renders have one sample, at the pixel's centre */
 static bool
 lower_centroid(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -9858,6 +10101,13 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
    NIR_PASS(_, nir, discards_to_if);
    NIR_PASS(_, nir, discards_to_flag);
    NIR_PASS(_, nir, discards_to_end);
+   out->samples = coverage && coverage->samples > 1 ? coverage->samples : 1;
+   {
+      const bool all = coverage && coverage->per_sample;
+      struct sample_inputs si = { out->samples, all || runs_per_sample(nir), all };
+
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_sample_inputs, nir_metadata_control_flow, &si);
+   }
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_centroid, nir_metadata_control_flow, NULL);
    find_flat_varyings(nir, out);
    {
@@ -9877,7 +10127,7 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
                base);
    }
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_overflow_target, nir_metadata_control_flow, (void *)targets);
-   if (coverage)
+   if (coverage && coverage->writes)
       lower_coverage(nir, coverage);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_keep_target, nir_metadata_control_flow, out);
    out->native_blend_kind = blend ? native_blend_kind(blend, &out->native_keep_alpha)
