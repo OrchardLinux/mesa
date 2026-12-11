@@ -165,6 +165,8 @@ g9p_a9_bank1_limit(unsigned threads)
 /* nir_tex_instr.backend_flags: a seamful cube's gradients, for the hardware */
 #define G9P_TEX_NATIVE_GRADIENTS 1
 #define G9P_TEX_COMPUTE_FETCH 2
+/* a multisampled 2D array's fetch or size, in its layers' texels (lower_ms_array()) */
+#define G9P_TEX_MS_TEXELS 4
 
 static const struct spirv_to_nir_options spirv_options = {
    .environment = NIR_SPIRV_VULKAN,
@@ -3239,6 +3241,44 @@ emit_txs(struct g9p_ctx *ctx, nir_tex_instr *tex)
 }
 
 /*
+ * The sample count of a multisampled view (texture_samples), from its texture state:
+ * log2(samples) - 1 in bits 23-24 of d1 (g9p_pack_view_plane())
+ */
+static bool
+emit_texture_samples(struct g9p_ctx *ctx, nir_tex_instr *tex)
+{
+   const int slot = texture_slot(ctx, tex);
+   const unsigned u = tex_state_dword(ctx, MAX2(slot, 0));
+   int dst, d1, t, zero;
+
+   if (slot < 0) {
+      fprintf(stderr, "g9p: sample counts of bound textures only\n");
+      return false;
+   }
+   release(ctx, &tex->instr);
+   dst = alloc_reg(ctx);
+   zero = const_reg(ctx, 0);
+   d1 = alloc_temp(ctx);
+   t = alloc_temp(ctx);
+   if (dst < 0 || zero < 0 || d1 < 0 || t < 0)
+      return false;
+   g9p_mov_uniform(ctx->c, d1, u + 1, zero);
+   g9p_mov_imm(ctx->c, t, 23);
+   g9p_shift(ctx->c, d1, d1, t, true);
+   g9p_mov_imm(ctx->c, t, 3);
+   g9p_alu2(ctx->c, G9P_AND, d1, d1, t, false);
+   /* samples = 2 << field */
+   g9p_mov_imm(ctx->c, t, 2);
+   g9p_shift(ctx->c, dst, t, d1, false);
+   ctx->busy &= ~ctx->temps;
+   ctx->temps = 0;
+   ctx->reg[key(&tex->def, 0)] = dst;
+   if (!ctx->last_use[key(&tex->def, 0)])
+      ctx->busy &= ~BITFIELD64_BIT(dst);
+   return true;
+}
+
+/*
  * Mip level count of a texture view (query_levels), from its texture state in
  * the common store: twiddled views store base_mip_level in bits 25-28 of d1
  * and last_mip_level (= base + count - 1) in bits 0-3 of d2; linear views have
@@ -3591,7 +3631,15 @@ emit_txf_ms(struct g9p_ctx *ctx, nir_tex_instr *tex)
    unsigned at;
    int dst;
 
-   if (ci < 0 || slot < 0 || tex->is_array) {
+   /*
+    * A 2D array's fetch, in its layer's texels (lower_ms_array()): the plain 2D array
+    * form with integer coordinates, the texel and the layer where a 2D fetch has the
+    * pixel and the sample
+    */
+   const bool texels = tex->is_array && (tex->backend_flags & G9P_TEX_MS_TEXELS);
+   const unsigned dim = texels ? G9P_TEX_2D_ARRAY : G9P_TEX_2D_MS;
+
+   if (ci < 0 || slot < 0 || (tex->is_array && !texels)) {
       fprintf(stderr, "g9p: multisample fetches of 2D textures only\n");
       return false;
    }
@@ -3609,7 +3657,7 @@ emit_txf_ms(struct g9p_ctx *ctx, nir_tex_instr *tex)
          return false;
       ctx->temps |= BITFIELD64_RANGE(coord, 4);
       for (unsigned c = 0; c < 3; c++) {
-         const int r = c < 2 ? src_reg(ctx, nir_get_scalar(tex->src[ci].src.ssa, c))
+         const int r = c < 2 || texels ? src_reg(ctx, nir_get_scalar(tex->src[ci].src.ssa, c))
                        : si >= 0 ? src_reg(ctx, nir_get_scalar(tex->src[si].src.ssa, 0))
                                  : const_reg(ctx, 0);
 
@@ -3627,7 +3675,7 @@ emit_txf_ms(struct g9p_ctx *ctx, nir_tex_instr *tex)
       at = ctx->c->n;
       g9p_sample_vertex(ctx->c, dst, tex_state_dword(ctx, slot), tex_sampler_dword(ctx, slot),
                         coord, lod);
-      (*g9p_code_word(ctx->c, at)) = ((*g9p_code_word(ctx->c, at)) & ~0x0f00) | G9P_TEX_2D_MS << 8;
+      (*g9p_code_word(ctx->c, at)) = ((*g9p_code_word(ctx->c, at)) & ~0x0f00) | dim << 8;
       (*g9p_code_word(ctx->c, at + 1)) |= 0x40;
       g9p_wait(ctx->c);
       release(ctx, &tex->instr);
@@ -3641,7 +3689,7 @@ emit_txf_ms(struct g9p_ctx *ctx, nir_tex_instr *tex)
       return true;
    }
    for (unsigned c = 0; c < 3; c++) {
-      const int r = c < 2 ? src_reg(ctx, nir_get_scalar(tex->src[ci].src.ssa, c))
+      const int r = c < 2 || texels ? src_reg(ctx, nir_get_scalar(tex->src[ci].src.ssa, c))
                     : si >= 0 ? src_reg(ctx, nir_get_scalar(tex->src[si].src.ssa, 0))
                               : const_reg(ctx, 0);
 
@@ -3654,7 +3702,7 @@ emit_txf_ms(struct g9p_ctx *ctx, nir_tex_instr *tex)
    if (dst < 0)
       return false;
    at = ctx->c->n;
-   G9P_EMIT(ctx->c, 0xf91a, g9p_sample_w1(dst, tex_state_dword(ctx, slot)) | 0x40,
+   G9P_EMIT(ctx->c, 0xf01a | dim << 8, g9p_sample_w1(dst, tex_state_dword(ctx, slot)) | 0x40,
             0x8100 | tex_sampler_dword(ctx, slot), 0x0700, 0x0200);
    note_sample(ctx, tex, at);
    g9p_wait(ctx->c);
@@ -3785,6 +3833,8 @@ emit_tex(struct g9p_ctx *ctx, nir_tex_instr *tex)
       return emit_txf_ms(ctx, tex);
    if (tex->op == nir_texop_query_levels)
       return emit_query_levels(ctx, tex);
+   if (tex->op == nir_texop_texture_samples)
+      return emit_texture_samples(ctx, tex);
    /* compute samples as vertex shaders do: explicit levels, no derivatives */
    if (ctx->stage == MESA_SHADER_VERTEX || ctx->stage == MESA_SHADER_COMPUTE)
       return emit_tex_explicit_regs(ctx, tex);
@@ -7725,6 +7775,52 @@ lower_tg4(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
+/*
+ * A multisampled 2D array is sampled as the plain 2D array of its layers' samples
+ * (g9p_pack_ms_array_view()): the fetch of sample s of pixel (x, y) reads the texel
+ * whose twiddled index is the pixel's times the sample count plus s. With n = log2
+ * (samples), the sample's bits 0 and 2 go to y and bit 1 to x, and x and y change
+ * places when n is odd. The size query divides the texels back into pixels.
+ */
+static bool
+lower_ms_array(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_MS || !tex->is_array ||
+       (tex->op != nir_texop_txf_ms && tex->op != nir_texop_txs) ||
+       (tex->backend_flags & G9P_TEX_MS_TEXELS))
+      return false;
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *samples = nir_build_texture_query(b, tex, nir_texop_texture_samples, 1, nir_type_int32,
+                                              false, false);
+   nir_def *n = nir_ufind_msb(b, samples);
+   nir_def *nx = nir_ushr_imm(b, n, 1), *ny = nir_isub(b, n, nx);
+   nir_def *odd = nir_i2b(b, nir_iand_imm(b, n, 1));
+
+   tex->backend_flags |= G9P_TEX_MS_TEXELS;
+   if (tex->op == nir_texop_txs) {
+      b->cursor = nir_after_instr(&tex->instr);
+      nir_def *tw = nir_channel(b, &tex->def, 0), *th = nir_channel(b, &tex->def, 1);
+      nir_def *w = nir_bcsel(b, odd, nir_ushr(b, th, ny), nir_ushr(b, tw, nx));
+      nir_def *h = nir_bcsel(b, odd, nir_ushr(b, tw, nx), nir_ushr(b, th, ny));
+      nir_def *size = nir_vec3(b, w, h, nir_channel(b, &tex->def, 2));
+
+      nir_def_rewrite_uses_after(&tex->def, size);
+      return true;
+   }
+   const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   const int si = nir_tex_instr_src_index(tex, nir_tex_src_ms_index);
+   nir_def *coord = tex->src[ci].src.ssa;
+   nir_def *s = si >= 0 ? tex->src[si].src.ssa : nir_imm_int(b, 0);
+   nir_def *x = nir_channel(b, coord, 0), *y = nir_channel(b, coord, 1);
+   nir_def *sx = nir_iand_imm(b, nir_ushr_imm(b, s, 1), 1);
+   nir_def *sy = nir_ior(b, nir_iand_imm(b, s, 1), nir_iand_imm(b, nir_ushr_imm(b, s, 1), 2));
+   nir_def *tx = nir_ior(b, nir_ishl(b, nir_bcsel(b, odd, y, x), nx), sx);
+   nir_def *ty = nir_ior(b, nir_ishl(b, nir_bcsel(b, odd, x, y), ny), sy);
+
+   nir_src_rewrite(&tex->src[ci].src, nir_vec3(b, tx, ty, nir_channel(b, coord, 2)));
+   return true;
+}
+
 static bool
 lower_txf(nir_builder *b, nir_tex_instr *tex, void *data)
 {
@@ -7892,6 +7988,8 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
          NIR_PASS(_, nir, nir_lower_tex, &levels);
       }
       /* A9 compute reads texels with the sampler's read form and the fetch sampler (g9p_a9_tex.h) */
+      if (!out->a9)
+         NIR_PASS(_, nir, nir_shader_tex_pass, lower_ms_array, nir_metadata_control_flow, NULL);
       if (!(out->a9 && stage == MESA_SHADER_COMPUTE))
       NIR_PASS(_, nir, nir_shader_tex_pass, lower_txf, nir_metadata_control_flow,
                stage == MESA_SHADER_COMPUTE && !out->a9 ? nir : NULL);

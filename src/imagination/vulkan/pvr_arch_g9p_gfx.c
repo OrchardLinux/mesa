@@ -4597,6 +4597,33 @@ PVR_PER_ARCH(g9p_pack_image_view)(const struct pvr_image_view *iview, uint64_t w
    g9p_pack_view_plane(iview, 0, words);
 }
 
+/*
+ * The sampled view of a multisampled 2D array (emit_txf_ms()). The texture unit's
+ * multisample form reads no layer, so each layer is described as the plain 2D array of
+ * its samples. A layer is twiddled by pixel with each pixel's samples one after another,
+ * and the twiddle takes y as its low bit, so log2(samples) = n sample bits come first,
+ * alternately y and x, and the pixel's bits continue that order: n even, a 2D image of
+ * (w << n / 2) x (h << n - n / 2); n odd, x and y change places,
+ * (h << n / 2) x (w << n - n / 2). Measured at 2, 4 and 8 samples. The layer stride
+ * stays the same, and log2(samples) - 1 stays at bit 55 for the shader.
+ */
+void
+PVR_PER_ARCH(g9p_pack_ms_array_view)(const struct pvr_image_view *iview, uint64_t words[2])
+{
+   const struct pvr_image *image = pvr_image_view_get_image(iview);
+   const unsigned n = util_logbase2(image->vk.samples), nx = n / 2, ny = n - nx;
+   const uint32_t w = (n & 1 ? image->vk.extent.height : image->vk.extent.width) << nx;
+   const uint32_t h = (n & 1 ? image->vk.extent.width : image->vk.extent.height) << ny;
+   uint32_t d0, d1;
+
+   g9p_pack_view_plane(iview, 0, words);
+   d0 = (uint32_t)words[0];
+   d1 = (uint32_t)(words[0] >> 32);
+   d0 = (d0 & ~(0x1fu << 27)) | (w - 1) << 27;
+   d1 = (d1 & ~0x7fffffu) | (w - 1) >> 5 | (h - 1) << 9;
+   words[0] = d0 | (uint64_t)d1 << 32;
+}
+
 /* plane p's state of a YCbCr view (g9p_plane_state_offset()) */
 void
 PVR_PER_ARCH(g9p_pack_image_view_plane)(const struct pvr_image_view *iview, unsigned p,

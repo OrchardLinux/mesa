@@ -256,7 +256,12 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p)) {
       uint64_t words[2];
 
-      pvr_arch_g9p_pack_image_view(iview, words);
+      /* a multisampled 2D array is sampled only by texel fetches (emit_txf_ms()) */
+      if (image->vk.samples > 1 && iview->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY &&
+          image->memlayout == PVR_MEMLAYOUT_TWIDDLED)
+         pvr_arch_g9p_pack_ms_array_view(iview, words);
+      else
+         pvr_arch_g9p_pack_image_view(iview, words);
       memcpy(iview->image_state[PVR_TEXTURE_STATE_SAMPLE].words, words, sizeof(words));
       /*
        * YCbCr: no YUV sampling in the TPU here, the shader samples each plane

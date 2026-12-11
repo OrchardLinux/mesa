@@ -240,6 +240,7 @@ void PVR_PER_ARCH(g9p_storage_image_record)(const struct pvr_image_view *iview,
                                             struct g9p_storage_image *rec);
 void PVR_PER_ARCH(g9p_pack_image_view_plane)(const struct pvr_image_view *iview, unsigned p,
                                              uint64_t words[2]);
+void PVR_PER_ARCH(g9p_pack_ms_array_view)(const struct pvr_image_view *iview, uint64_t words[2]);
 uint64_t PVR_PER_ARCH(g9p_pack_sampler)(const VkSamplerCreateInfo *info);
 struct pvr_descriptor_state;
 void PVR_PER_ARCH(g9p_texture_words)(const struct pvr_descriptor_state *desc, unsigned set_idx,
@@ -280,6 +281,7 @@ bool PVR_PER_ARCH(g9p_meta_resolve)(struct pvr_cmd_buffer *cmd_buffer, struct pv
 #   define pvr_arch_g9p_meta_resolve PVR_PER_ARCH(g9p_meta_resolve)
 #   define pvr_arch_g9p_pack_image_view PVR_PER_ARCH(g9p_pack_image_view)
 #   define pvr_arch_g9p_pack_image_view_plane PVR_PER_ARCH(g9p_pack_image_view_plane)
+#   define pvr_arch_g9p_pack_ms_array_view PVR_PER_ARCH(g9p_pack_ms_array_view)
 #   define pvr_arch_g9p_pack_sampler PVR_PER_ARCH(g9p_pack_sampler)
 #   define pvr_arch_g9p_gfx_device_init PVR_PER_ARCH(g9p_gfx_device_init)
 #   define pvr_arch_g9p_gfx_device_finish PVR_PER_ARCH(g9p_gfx_device_finish)
