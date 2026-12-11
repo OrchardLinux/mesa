@@ -1460,8 +1460,16 @@ zink_bo_init(struct zink_screen *screen)
                  total_mem / 8, offsetof(struct zink_bo, cache_entry), screen,
                  (void*)bo_destroy, (void*)bo_can_reclaim);
 
+   /* Every size class in use keeps a slab of twice the largest entry, and on
+    * Apple PowerVR (A7 to A10) a slab is pinned RAM on a 1 to 2 GiB device.
+    * Measured on the iPad Air (A7) in orchard#461: the desktop shell held 16
+    * slabs of 2 MiB for 3.2 MiB of textures and buffers. There, entries up to
+    * 128 KiB share 256 KiB slabs and larger ones get their own allocation.
+    */
+   const unsigned max_slab_order = screen->is_apple_pvr ? 17 : 20;
+
    if (!pb_slabs_init(&screen->pb.bo_slabs,
-                        MIN_SLAB_ORDER, 20,
+                        MIN_SLAB_ORDER, max_slab_order,
                         screen->info.mem_props.memoryTypeCount, true,
                         screen,
                         bo_can_reclaim_slab,
