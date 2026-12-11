@@ -25,6 +25,7 @@
 #include "util/os_mman.h"
 #include "util/os_time.h"
 #include "util/simple_mtx.h"
+#include "util/u_debug.h"
 #include "util/u_math.h"
 
 /* Apple A11 (T8015, G10P) BVNC reported by powervr: 14.10.6.2 */
@@ -1203,12 +1204,23 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       cmd_ptr += hdr.size;
    }
 
+   /* Submissions are ordered on the GPU: the first job waits on last_sync and
+    * each job on the one before it, so the jobs still run one at a time, but
+    * the CPU no longer stalls on each of them. That leaves the previous
+    * submission's fences unfinished on the render-target object, which needs
+    * a kernel that reserves a fence slot per job (drm/imagination's Apple
+    * path); AGX_G10P_CPU_SYNC=1 restores the CPU waits for older kernels.
+    */
+   static int gpu_order = -1;
+   if (gpu_order < 0)
+      gpu_order = !debug_get_bool_option("AGX_G10P_CPU_SYNC", false);
+
    /* Wire sync ops: first job waits on in_syncs, chain between jobs, last signals out_syncs */
    const struct drm_asahi_sync *asahi_syncs =
       (const struct drm_asahi_sync *)(uintptr_t)submit->syncs;
 
    for (unsigned i = 0; i < num_jobs; i++) {
-      uint32_t n_in = (i == 0) ? submit->in_sync_count : 1;
+      uint32_t n_in = (i == 0) ? submit->in_sync_count + gpu_order : 1;
       /* The last job also signals last_sync */
       uint32_t n_out = (i + 1 == num_jobs) ? submit->out_sync_count + 1 : 1;
       uint32_t total = n_in + n_out;
@@ -1226,6 +1238,13 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       if (i == 0) {
          for (uint32_t s = 0; s < submit->in_sync_count; s++)
             job_syncs[i][k++] = translate_sync_op(&asahi_syncs[s], false);
+         if (gpu_order) {
+            job_syncs[i][k++] = (struct drm_pvr_sync_op){
+               .handle = pvr->last_sync,
+               .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
+                        DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
+            };
+         }
       } else {
          job_syncs[i][k++] = (struct drm_pvr_sync_op){
             .handle = chain_syncs[i - 1],
@@ -1260,14 +1279,17 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    }
 
    /* Submit each render pair (GEOM+FRAG) and each compute job in its own
-    * SUBMIT_JOBS ioctl, draining between batches so G10P firmware does not
-    * run a compute job concurrently with an in-flight render pass.
+    * SUBMIT_JOBS ioctl. The G10P firmware must not run a compute job
+    * concurrently with an in-flight render pass: the wait ops order them, or
+    * with CPU syncs, a drain between batches.
     */
    simple_mtx_lock(&pvr->submit_lock);
-   drmSyncobjWait(dev->fd, &pvr->last_sync, 1, INT64_MAX,
-                  DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
-                     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
-                  NULL);
+   if (!gpu_order) {
+      drmSyncobjWait(dev->fd, &pvr->last_sync, 1, INT64_MAX,
+                     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
+                        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+                     NULL);
+   }
 
    for (unsigned b = 0; b < num_jobs; ) {
       unsigned count =
@@ -1288,7 +1310,7 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          break;
       }
 
-      if (b + count < num_jobs) {
+      if (!gpu_order && b + count < num_jobs) {
          uint32_t wait_handle = chain_syncs[b + count - 1];
          drmSyncobjWait(dev->fd, &wait_handle, 1, INT64_MAX,
                         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
