@@ -7,6 +7,9 @@
 #include <string.h>
 #include "vk_pipeline.h"
 #include "vk_alloc.h"
+#include "vk_format.h"
+#include "compiler/nir/nir_builder.h"
+#include "pvr_buffer.h"
 #include "util/ralloc.h"
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
@@ -67,6 +70,56 @@ g5p_nir_has_device_atomics(nir_shader *nir)
       }
    }
    return false;
+}
+
+static VkResult
+g5p_upload_compute_program(struct pvr_device *device,
+                           struct pvr_g9p_compute_state *state,
+                           nir_shader *nir,
+                           const struct g9p_shader *shader)
+{
+   VkResult result = pvr_gpu_upload_usc(device, shader->code, shader->code_size, 64,
+                                        &state->shader_bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   state->num_buffers = shader->num_buffers;
+   for (unsigned i = 0; i < shader->num_buffers; i++) {
+      state->buffers[i].set = shader->buffers[i].set;
+      state->buffers[i].binding = shader->buffers[i].binding;
+   }
+   state->num_regs = shader->num_regs;
+   state->a9_bank1_regs = shader->a9_bank1_regs;
+   state->a9_bodyless = shader->a9_bodyless;
+   state->a9_wgid_z = shader->a9_wgid_z;
+   state->a9_local_dwords = shader->a9_local_dwords;
+   state->a9_has_barriers = shader->a9_has_barriers;
+   state->a9_device_fence = shader->a9_device_fence;
+   state->a8_device_atomics = g5p_nir_has_device_atomics(nir);
+   state->a9_num_images=shader->num_textures;
+   for(unsigned i=0;i<shader->num_textures;i++) {
+      state->a9_images[i].set=shader->textures[i].set;
+      state->a9_images[i].binding=shader->textures[i].binding;
+   }
+   /* sampled textures' descriptor words (g9p_a9_tex.h) */
+   STATIC_ASSERT(ARRAY_SIZE(state->a9_uploads) == G9P_A9_MAX_UPLOADS);
+   state->a9_num_uploads = shader->a9_num_uploads;
+   for (unsigned i = 0; i < shader->a9_num_uploads; i++) {
+      const struct g9p_a9_upload *u = &shader->a9_uploads[i];
+      state->a9_uploads[i].kind = u->kind;
+      state->a9_uploads[i].set = u->set;
+      state->a9_uploads[i].binding = u->binding;
+      state->a9_uploads[i].element = u->element;
+      state->a9_uploads[i].combined = u->combined;
+      state->a9_uploads[i].level = u->level;
+      state->a9_uploads[i].common = u->common;
+      state->a9_uploads[i].dwords = u->dwords;
+      state->a9_uploads[i].value = u->value;
+   }
+   state->shared_spill_stride = shader->shared_spill_stride;
+   state->uses_workgroup_id = shader->uses_workgroup_id;
+   memcpy(state->local_size, shader->local_size, sizeof(state->local_size));
+   return VK_SUCCESS;
 }
 
 VkResult
@@ -161,47 +214,7 @@ PVR_PER_ARCH(g5p_compute_pipeline_compile)(
       }
    }
 
-   result = pvr_gpu_upload_usc(device, shader.code, shader.code_size, 64,
-                               &state->shader_bo);
-   if (result != VK_SUCCESS)
-      goto out;
-
-   state->num_buffers = shader.num_buffers;
-   for (unsigned i = 0; i < shader.num_buffers; i++) {
-      state->buffers[i].set = shader.buffers[i].set;
-      state->buffers[i].binding = shader.buffers[i].binding;
-   }
-   state->num_regs = shader.num_regs;
-   state->a9_bank1_regs = shader.a9_bank1_regs;
-   state->a9_bodyless = shader.a9_bodyless;
-   state->a9_wgid_z = shader.a9_wgid_z;
-   state->a9_local_dwords = shader.a9_local_dwords;
-   state->a9_has_barriers = shader.a9_has_barriers;
-   state->a9_device_fence = shader.a9_device_fence;
-   state->a8_device_atomics = g5p_nir_has_device_atomics(nir);
-   state->a9_num_images=shader.num_textures;
-   for(unsigned i=0;i<shader.num_textures;i++) {
-      state->a9_images[i].set=shader.textures[i].set;
-      state->a9_images[i].binding=shader.textures[i].binding;
-   }
-   /* sampled textures' descriptor words (g9p_a9_tex.h) */
-   STATIC_ASSERT(ARRAY_SIZE(state->a9_uploads) == G9P_A9_MAX_UPLOADS);
-   state->a9_num_uploads = shader.a9_num_uploads;
-   for (unsigned i = 0; i < shader.a9_num_uploads; i++) {
-      const struct g9p_a9_upload *u = &shader.a9_uploads[i];
-      state->a9_uploads[i].kind = u->kind;
-      state->a9_uploads[i].set = u->set;
-      state->a9_uploads[i].binding = u->binding;
-      state->a9_uploads[i].element = u->element;
-      state->a9_uploads[i].combined = u->combined;
-      state->a9_uploads[i].level = u->level;
-      state->a9_uploads[i].common = u->common;
-      state->a9_uploads[i].dwords = u->dwords;
-      state->a9_uploads[i].value = u->value;
-   }
-   state->shared_spill_stride = shader.shared_spill_stride;
-   state->uses_workgroup_id = shader.uses_workgroup_id;
-   memcpy(state->local_size, shader.local_size, sizeof(state->local_size));
+   result = g5p_upload_compute_program(device, state, nir, &shader);
 
 out:
    ralloc_free(mem_ctx);
@@ -326,16 +339,16 @@ g5p_record_dispatch(struct pvr_cmd_buffer *cmd, struct pvr_sub_cmd_compute *sub,
  * kernel, whose PDS program writes the workgroup ID into threadgroup words
  * 0-1 and kicks the USC.
  */
-VkResult
-PVR_PER_ARCH(g5p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
-                               struct pvr_sub_cmd_compute *sub_cmd,
-                               uint64_t indirect_va, uint64_t indirect_offset, const uint32_t base_group[static 3],
-                               const uint32_t group_count[static 3])
+static VkResult
+g5p_emit_dispatch(struct pvr_cmd_buffer *cmd_buffer,
+                  struct pvr_sub_cmd_compute *sub_cmd,
+                  const struct pvr_g9p_compute_state *state,
+                  const uint64_t *buf_vas,
+                  uint64_t indirect_va,
+                  const uint32_t group_count[static 3])
 {
    struct pvr_device *device = cmd_buffer->device;
    const bool g4p = PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p);
-   const struct pvr_compute_pipeline *pipeline = cmd_buffer->state.compute_pipeline;
-   const struct pvr_g9p_compute_state *state = &pipeline->g9p;
    const struct pvr_descriptor_state *desc = &cmd_buffer->state.compute_desc_state;
    const unsigned n = state->num_buffers;
    const uint32_t threads =
@@ -351,45 +364,6 @@ PVR_PER_ARCH(g5p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_pds_upload bind, kernel;
    unsigned bind_dwords, ctrl0, nc = 0;
    VkResult result;
-
-   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3))
-      return pvr_refusal_to_api(pvr_arch_g3_cmd_dispatch(cmd_buffer, sub_cmd, indirect_va, base_group, group_count));
-   if (!state->shader_bo)
-      return G5P_REFUSE(cmd_buffer,
-                        "a dispatch of a compute pipeline without a G5P program (refused at creation, named there)");
-   if (state->a9_compute_log) {
-      result = g5p_record_dispatch(cmd_buffer, sub_cmd, indirect_va, indirect_offset, group_count);
-      if (result != VK_SUCCESS) return result;
-   }
-
-   if (base_group[0] || base_group[1] || base_group[2])
-      return vk_errorf(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY, "G5P: base dispatch not implemented yet");
-   /* Apple's A8 driver has no indirect dispatch: AGXMetalA8's
-    * dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup: is a bare return
-    * (0x1a14458d4; the sampled encoder's 0x1a1447638 only books statistics) */
-   if (indirect_va && g4p)
-      return vk_errorf(cmd_buffer, VK_ERROR_FEATURE_NOT_PRESENT,
-                       "G5P: an indirect dispatch on the A8 (Apple's A8 driver has none; not hardware-proven)");
-   if (indirect_va && ((indirect_va & 3) || indirect_va >> 40))
-      return vk_error(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
-   if (!indirect_va && (!group_count[0] || !group_count[1] || !group_count[2]))
-      return VK_SUCCESS;
-   if (!threads || threads > 512 || group_count[0] > 65536 || group_count[1] > 65536 || group_count[2] > 65536)
-      return vk_error(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
-
-   /* A bodyless shader has no observable invocation.  Apple's standalone
-    * empty program does not retire under our CDM launch contract, so do not
-    * launch it: the sub-command's ordinary completion tail still establishes
-    * command-buffer ordering and signals the submit fence. */
-   if (state->a9_bodyless) {
-      /* An indirect bodyless dispatch has no consumer of its dimensions,
-       * so its argument read is unobservable and is omitted like the kernel
-       * record. A standalone usc_common_shared PDS DMA task here (the
-       * earlier form) left the CDM silent on A9 hardware: its shared common
-       * store allocation has no following kernel to consume it. The ordered
-       * pass tail alone retires (direct case). */
-      return VK_SUCCESS;
-   }
 
    struct pvr_bo *shared_spill = NULL;
    if (state->shared_spill_stride) {
@@ -441,6 +415,14 @@ PVR_PER_ARCH(g5p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
     * push-constant buffer's address and the thread count.
     */
    for (unsigned k = 0; k < n; k++) {
+      if (buf_vas) {
+         const uint64_t addr = buf_vas[state->buffers[k].binding];
+         from_uniforms[k] = true;
+         uniforms[2 * k] = addr;
+         uniforms[2 * k + 1] = addr >> 32;
+         continue;
+      }
+
       /* gl_NumWorkGroups (the A9 compiler's G9P_NUM_WORKGROUPS slots, g9p_compile.c): x and y in binding 0's
        * slot, z in binding 1's (G9P's 496e44739dc ("pvr/g9p: gl_NumWorkGroups, workgroup ID z, storage buffer array elements in compute")). An indirect dispatch's counts are the GPU's. */
       if (state->buffers[k].set == G9P_NUM_WORKGROUPS) {
@@ -834,6 +816,268 @@ PVR_PER_ARCH(g5p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
    return VK_SUCCESS;
 }
 
+
+VkResult
+PVR_PER_ARCH(g5p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
+                               struct pvr_sub_cmd_compute *sub_cmd,
+                               uint64_t indirect_va, uint64_t indirect_offset, const uint32_t base_group[static 3],
+                               const uint32_t group_count[static 3])
+{
+   struct pvr_device *device = cmd_buffer->device;
+   const struct pvr_g9p_compute_state *state = &cmd_buffer->state.compute_pipeline->g9p;
+   const bool g4p = PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p);
+   const uint32_t threads = state->local_size[0] * state->local_size[1] * state->local_size[2];
+   VkResult result;
+
+   sub_cmd->g5p_cdm_copy_only = false;
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3))
+      return pvr_refusal_to_api(pvr_arch_g3_cmd_dispatch(cmd_buffer, sub_cmd, indirect_va, base_group, group_count));
+   if (!state->shader_bo)
+      return G5P_REFUSE(cmd_buffer,
+                        "a dispatch of a compute pipeline without a G5P program (refused at creation, named there)");
+   if (state->a9_compute_log) {
+      result = g5p_record_dispatch(cmd_buffer, sub_cmd, indirect_va, indirect_offset, group_count);
+      if (result != VK_SUCCESS) return result;
+   }
+
+   if (base_group[0] || base_group[1] || base_group[2])
+      return vk_errorf(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY, "G5P: base dispatch not implemented yet");
+   /* Apple's A8 driver has no indirect dispatch: AGXMetalA8's
+    * dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup: is a bare return
+    * (0x1a14458d4; the sampled encoder's 0x1a1447638 only books statistics) */
+   if (indirect_va && g4p)
+      return vk_errorf(cmd_buffer, VK_ERROR_FEATURE_NOT_PRESENT,
+                       "G5P: an indirect dispatch on the A8 (Apple's A8 driver has none; not hardware-proven)");
+   if (indirect_va && ((indirect_va & 3) || indirect_va >> 40))
+      return vk_error(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
+   if (!indirect_va && (!group_count[0] || !group_count[1] || !group_count[2]))
+      return VK_SUCCESS;
+   if (!threads || threads > 512 || group_count[0] > 65536 || group_count[1] > 65536 || group_count[2] > 65536)
+      return vk_error(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   /* A bodyless shader has no observable invocation.  Apple's standalone
+    * empty program does not retire under our CDM launch contract, so do not
+    * launch it: the sub-command's ordinary completion tail still establishes
+    * command-buffer ordering and signals the submit fence. */
+   if (state->a9_bodyless) {
+      /* An indirect bodyless dispatch has no consumer of its dimensions,
+       * so its argument read is unobservable and is omitted like the kernel
+       * record. A standalone usc_common_shared PDS DMA task here (the
+       * earlier form) left the CDM silent on A9 hardware: its shared common
+       * store allocation has no following kernel to consume it. The ordered
+       * pass tail alone retires (direct case). */
+      return VK_SUCCESS;
+   }
+
+   return g5p_emit_dispatch(cmd_buffer, sub_cmd, state, NULL, indirect_va, group_count);
+}
+
+util_once_flag pvr_g5p_cdm_copy_once = UTIL_ONCE_FLAG_INIT;
+bool pvr_g5p_cdm_copy_option;
+
+void
+pvr_g5p_cdm_copy_read_option(void)
+{
+   pvr_g5p_cdm_copy_option = debug_get_bool_option("PVR_G5P_CDM_COPY", false);
+}
+
+#define G5P_COPY_LOCAL_SIZE 64
+
+static VkResult
+g5p_cdm_copy_compile(struct pvr_device *device,
+                     struct pvr_g9p_compute_state *state,
+                     unsigned components)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  g9p_nir_options(),
+                                                  "g5p-cdm-copy-%u", components);
+   const unsigned unit = components * sizeof(uint32_t);
+   b.shader->info.workgroup_size[0] = G5P_COPY_LOCAL_SIZE;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *buffers[3];
+   for (unsigned i = 0; i < ARRAY_SIZE(buffers); i++) {
+      buffers[i] = nir_vulkan_resource_index(&b, 2, 32, nir_imm_int(&b, 0),
+         .desc_set = 0, .binding = i, .desc_type = nir_descriptor_type_storage_buffer,
+         .resource_type = nir_resource_type_read_write_storage_buffer);
+   }
+
+   nir_def *params = nir_load_ssbo(&b, 4, 32, buffers[2], nir_imm_int(&b, 0),
+                                   .align_mul = 16, .access = ACCESS_NON_WRITEABLE);
+   nir_def *id = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, id, 0), *y = nir_channel(&b, id, 1);
+   nir_def *in_width = nir_ult(&b, x, nir_channel(&b, params, 0));
+   nir_def *in_height = nir_ult(&b, y, nir_channel(&b, params, 1));
+   nir_if *in_bounds = nir_push_if(&b, nir_iand(&b, in_width, in_height));
+   nir_def *offsets[2];
+   for (unsigned i = 0; i < ARRAY_SIZE(offsets); i++) {
+      nir_def *row = nir_imul(&b, y, nir_channel(&b, params, 2 + i));
+      offsets[i] = nir_imul_imm(&b, nir_iadd(&b, row, x), unit);
+   }
+   nir_def *value = nir_load_ssbo(&b, components, 32, buffers[0], offsets[0],
+                                  .align_mul = unit, .access = ACCESS_NON_WRITEABLE);
+   nir_store_ssbo(&b, value, buffers[1], offsets[1], .align_mul = unit,
+                  .write_mask = BITFIELD_MASK(components));
+   nir_pop_if(&b, in_bounds);
+
+   struct g9p_shader shader;
+   unsigned max_lanes;
+   VkResult result = VK_ERROR_FEATURE_NOT_PRESENT;
+   if (!g9p_a9_compile_compute(b.shader, &shader, b.shader) ||
+       shader.num_buffers != ARRAY_SIZE(buffers) || shader.num_textures ||
+       shader.a9_num_uploads || shader.shared_spill_stride ||
+       !pvr_compute_wg_residency_ok(&device->pdevice->dev_info, shader.num_regs,
+                                    shader.a9_bank1_regs, G5P_COPY_LOCAL_SIZE,
+                                    shader.a9_has_barriers, &max_lanes))
+      goto out;
+
+   /* Common-store slots are allocated in compiler traversal order. */
+   for (unsigned i = 0; i < shader.num_buffers; i++) {
+      if (shader.buffers[i].set != 0 || shader.buffers[i].binding >= ARRAY_SIZE(buffers))
+         goto out;
+   }
+   result = g5p_upload_compute_program(device, state, b.shader, &shader);
+out:
+   ralloc_free(b.shader);
+   return result;
+}
+
+static VkResult
+g5p_cdm_copy_ensure_pipelines(struct pvr_device *device)
+{
+   struct pvr_g5p_device *g5p = device->g5p;
+   simple_mtx_lock(&g5p->clear_lock);
+   VkResult result = g5p->cdm_copy_failed ? VK_ERROR_FEATURE_NOT_PRESENT : VK_SUCCESS;
+   if (!g5p->cdm_copy_init) {
+      result = g5p_cdm_copy_compile(device, &g5p->cdm_copy_u32, 1);
+      if (result == VK_SUCCESS)
+         result = g5p_cdm_copy_compile(device, &g5p->cdm_copy_u128, 4);
+      g5p->cdm_copy_failed = result != VK_SUCCESS;
+      g5p->cdm_copy_init = true;
+   }
+   simple_mtx_unlock(&g5p->clear_lock);
+   return result;
+}
+
+void
+PVR_PER_ARCH(g5p_cdm_copy_finish)(struct pvr_device *device)
+{
+   pvr_bo_suballoc_free(device->g5p->cdm_copy_u32.shader_bo);
+   pvr_bo_suballoc_free(device->g5p->cdm_copy_u128.shader_bo);
+}
+
+struct g5p_copy_region {
+   uint64_t src, dst;
+   uint64_t src_row, dst_row, width;
+   uint64_t src_layer, dst_layer;
+   uint32_t height, layers;
+};
+
+static struct g5p_copy_region
+g5p_cdm_copy_region(const struct pvr_buffer *src, const struct pvr_image *dst,
+                    const VkBufferImageCopy2 *r)
+{
+   const VkImageSubresource subresource = {
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .mipLevel = r->imageSubresource.mipLevel,
+      .arrayLayer = r->imageSubresource.baseArrayLayer,
+   };
+   VkSubresourceLayout layout;
+   pvr_get_image_subresource_layout(dst, &subresource, &layout);
+   const uint64_t bpp = vk_format_get_blocksize(dst->vk.format);
+   const uint64_t src_row = (r->bufferRowLength ? r->bufferRowLength : r->imageExtent.width) * bpp;
+   return (struct g5p_copy_region){
+      .src = src->dev_addr.addr + r->bufferOffset,
+      .dst = pvr_image_addr(dst).addr + layout.offset + r->imageOffset.y * layout.rowPitch +
+             r->imageOffset.x * bpp,
+      .src_row = src_row,
+      .dst_row = layout.rowPitch,
+      .width = r->imageExtent.width * bpp,
+      .src_layer = src_row * (r->bufferImageHeight ? r->bufferImageHeight : r->imageExtent.height),
+      .dst_layer = layout.arrayPitch,
+      .height = r->imageExtent.height,
+      .layers = vk_image_subresource_layer_count(&dst->vk, &r->imageSubresource),
+   };
+}
+
+static VkResult
+g5p_cdm_copy_dispatch(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd_compute *sub_cmd,
+                      const struct g5p_copy_region *r, uint32_t layer)
+{
+   const struct pvr_g5p_device *g5p = cmd_buffer->device->g5p;
+   uint64_t buf_vas[3] = { r->src + layer * r->src_layer, r->dst + layer * r->dst_layer };
+   const bool wide = !((buf_vas[0] | buf_vas[1] | r->width | r->src_row | r->dst_row) & 15);
+   const uint32_t unit = wide ? 16 : 4;
+   const uint32_t params[4] = { r->width / unit, r->height, r->src_row / unit, r->dst_row / unit };
+   const uint32_t groups[3] = { DIV_ROUND_UP(params[0], G5P_COPY_LOCAL_SIZE), r->height, 1 };
+   struct pvr_suballoc_bo *bo;
+   VkResult result = pvr_arch_cmd_buffer_upload_general(cmd_buffer, params, sizeof(params), &bo);
+   if (result != VK_SUCCESS)
+      return result;
+   buf_vas[2] = bo->dev_addr.addr;
+   return g5p_emit_dispatch(cmd_buffer, sub_cmd,
+                            wide ? &g5p->cdm_copy_u128 : &g5p->cdm_copy_u32,
+                            buf_vas, 0, groups);
+}
+
+bool
+PVR_PER_ARCH(g5p_cdm_copy_buffer_to_image)(struct pvr_cmd_buffer *cmd_buffer,
+                                           const VkCopyBufferToImageInfo2 *info)
+{
+   struct pvr_device *device = cmd_buffer->device;
+   const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+   VK_FROM_HANDLE(pvr_buffer, src, info->srcBuffer);
+   VK_FROM_HANDLE(pvr_image, dst, info->dstImage);
+
+   if (!PVR_HAS_FEATURE(dev_info, apple_g5p) || PVR_HAS_FEATURE(dev_info, apple_g4p) ||
+       PVR_HAS_FEATURE(dev_info, apple_g3) || !pvr_g5p_cdm_copy_enabled() ||
+       cmd_buffer->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || !info->regionCount ||
+       dst->vk.image_type != VK_IMAGE_TYPE_2D || dst->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       dst->plane_count != 1 || dst->memlayout != PVR_MEMLAYOUT_LINEAR ||
+       vk_format_is_compressed(dst->vk.format))
+      return false;
+
+   /* Fall back for the entire call before recording its first dispatch. */
+   for (uint32_t i = 0; i < info->regionCount; i++) {
+      const VkBufferImageCopy2 *region = &info->pRegions[i];
+      if (region->imageSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+          region->imageExtent.depth != 1 || region->imageOffset.z != 0)
+         return false;
+      const struct g5p_copy_region r = g5p_cdm_copy_region(src, dst, region);
+      const uint64_t pitch = MAX2(r.src_row, r.dst_row);
+      if (!r.width || !r.height || r.width > UINT32_MAX || pitch > UINT32_MAX ||
+          (r.height - 1) * pitch + r.width > UINT32_MAX ||
+          ((r.src | r.dst | r.width | r.src_row | r.dst_row) & 3) ||
+          (r.layers > 1 && ((r.src_layer | r.dst_layer) & 3)))
+         return false;
+   }
+
+   if (g5p_cdm_copy_ensure_pipelines(device) != VK_SUCCESS)
+      return false;
+
+   const struct pvr_sub_cmd *current = cmd_buffer->state.current_sub_cmd;
+   const bool new_compute = !current || current->type != PVR_SUB_CMD_TYPE_COMPUTE;
+   VkResult result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_COMPUTE);
+   if (result != VK_SUCCESS)
+      goto error;
+   struct pvr_sub_cmd_compute *sub_cmd = &cmd_buffer->state.current_sub_cmd->compute;
+   if (new_compute)
+      sub_cmd->g5p_cdm_copy_only = true;
+
+   for (uint32_t i = 0; i < info->regionCount; i++) {
+      const struct g5p_copy_region r = g5p_cdm_copy_region(src, dst, &info->pRegions[i]);
+      for (uint32_t layer = 0; layer < r.layers; layer++) {
+         result = g5p_cdm_copy_dispatch(cmd_buffer, sub_cmd, &r, layer);
+         if (result != VK_SUCCESS)
+            goto error;
+      }
+   }
+   return true;
+
+error:
+   vk_command_buffer_set_error(&cmd_buffer->vk, result);
+   return true;
+}
 
 /* A9's fenced task needs the single-word C4/01 control operation before
  * the ordinary branch-to-END sequence (compute.md §9.2). The instruction's
