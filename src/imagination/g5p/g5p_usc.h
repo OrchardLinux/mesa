@@ -292,6 +292,10 @@ struct g5p_tex_ext {
  * coordinate kept live (fields at the encoder). */
 unsigned g5p_usc_sample_register_lod(uint8_t *out, const struct g5p_tex_ext *t);
 unsigned g5p_usc_sample_ext(uint8_t *out, const struct g5p_tex_ext *t);
+/* Native bank0 2D/array/cube gather: selected post-swizzle component or
+ * four depth comparisons. Optional XY offset follows the f32 reference,
+ * or occupies the high half of an array coordinate's layer dword. */
+unsigned g5p_usc_gather_ext(uint8_t *out, const struct g5p_tex_ext *t, unsigned component);
 /* 16-bit immediate into one half (class 0x88, the 32-bit move's split map;
  * Apple's texel-offset probes witness bits 0-9). */
 unsigned g5p_usc_half_immediate(uint8_t *out, unsigned dst_half, uint16_t value);
