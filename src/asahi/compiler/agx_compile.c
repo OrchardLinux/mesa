@@ -15,6 +15,7 @@
 #include "util/glheader.h"
 #include "util/list.h"
 #include "util/macros.h"
+#include "util/u_call_once.h"
 #include "util/u_debug.h"
 #include "util/u_dynarray.h"
 #include "agx_builder.h"
@@ -589,7 +590,17 @@ cf_for_intrinsic(agx_builder *b, nir_intrinsic_instr *intr)
     * to shift the offset by 2 before adding.
     */
    if (!nir_src_is_const(*offset)) {
-      I = agx_iadd(b, I, agx_src_index(offset), compact ? 0 : 2);
+      agx_index slot = agx_src_index(offset);
+      unsigned shift = compact ? 0 : 2;
+
+      /* G10P's iadd has no shift field (agx_emit_imadshl_agx) */
+      if (shift && b->shader->key->dev.g10p) {
+         slot = agx_bfi_to(b, agx_temp(b->shader, slot.size), agx_immediate(0),
+                           slot, agx_immediate(shift), 0)->dest[0];
+         shift = 0;
+      }
+
+      I = agx_iadd(b, I, slot, shift);
    }
 
    return I;
@@ -1845,6 +1856,18 @@ agx_emit_imadshl_agx(agx_builder *b, nir_alu_instr *alu, agx_index dst,
    }
 
    assert(shift <= 4 && "domain restriction on the input NIR");
+
+   /* G10P's iadd and imad have no shift field (bits 42:40 are other source
+    * modifiers there): a shifted add, such as a vertex fetch with a 32 or 64
+    * byte stride, read the wrong address. Shift first, as for a variable shift,
+    * into a register of s2's size: agx_bfi() sizes its result by its first
+    * source, the 16-bit immediate, which wrapped indices past 16 bits.
+    */
+   if (shift && b->shader->key->dev.g10p) {
+      s2 = agx_bfi_to(b, agx_temp(b->shader, s2.size), agx_immediate(0), s2,
+                      agx_immediate(shift), 0)->dest[0];
+      shift = 0;
+   }
 
    /* Emit iadd if possible, else imad */
    if (nir_src_is_const(alu->src[1].src) &&
@@ -4012,6 +4035,28 @@ lower_printf_buffer(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *_)
    return true;
 }
 
+/*
+ * The A11 (G10P) shaders take agx_nir_options with 64-bit adds split into
+ * 32-bit ones by nir_lower_int64. The G10 iadd does have a 64-bit form (size
+ * code 2, agx_pack_g10p.c), but the split is the form tested on the device.
+ */
+static nir_shader_compiler_options agx_g10p_options;
+static util_once_flag agx_g10p_options_once = UTIL_ONCE_FLAG_INIT;
+
+static void
+agx_init_g10p_options(void)
+{
+   agx_g10p_options = agx_nir_options;
+   agx_g10p_options.lower_int64_options |= nir_lower_iadd64;
+}
+
+static const nir_shader_compiler_options *
+agx_g10p_nir_options(void)
+{
+   util_call_once(&agx_g10p_options_once, agx_init_g10p_options);
+   return &agx_g10p_options;
+}
+
 void
 agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
                        struct agx_shader_part *out)
@@ -4022,6 +4067,9 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
    struct util_dynarray binary = UTIL_DYNARRAY_INIT;
 
    memset(out, 0, sizeof *out);
+
+   if (key->dev.g10p)
+      nir->options = agx_g10p_nir_options();
 
    assert(nir->info.io_lowered &&
           "agx_preprocess_nir is called first, then the shader is specalized,"

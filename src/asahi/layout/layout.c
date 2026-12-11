@@ -381,7 +381,10 @@ ail_make_miptree(struct ail_layout *layout)
       ail_initialize_linear(layout);
       break;
    case AIL_TILING_GPU:
-      ail_initialize_gpu_tiled(layout);
+      if (layout->g10p_twiddled)
+         ail_initialize_twiddled(layout);
+      else
+         ail_initialize_gpu_tiled(layout);
       break;
    case AIL_TILING_TWIDDLED:
       ail_initialize_twiddled(layout);

@@ -54,6 +54,13 @@ g10p_fmod(agx_index s)
    return (s.abs ? 1u : 0u) | (s.neg ? 2u : 0u);
 }
 
+/*
+ * iadd and imad size codes: 0 for 16 bits, 1 for 32 and 2 for 64, as in
+ * Apple's G10 encodings (its 32-bit add has 0x15 there, its address add,
+ * 64 bits from 64 and 32, 0x1a). A 64-bit destination writes a register
+ * pair, so a 32-bit add coded as 64-bit clobbered the register after its
+ * destination.
+ */
 static inline unsigned
 g10p_int_size_bits(agx_index s)
 {
@@ -64,9 +71,9 @@ g10p_int_size_bits(agx_index s)
    case AGX_SIZE_16:
       return 0;
    case AGX_SIZE_32:
-      return 2;
-   case AGX_SIZE_64:
       return 1;
+   case AGX_SIZE_64:
+      return 2;
    default:
       UNREACHABLE("invalid integer size");
    }
@@ -276,7 +283,10 @@ agx_pack_instr_g10p(struct util_dynarray *emission, const agx_instr *I,
       agx_index s0 = I->src[0];
       agx_index s1 = I->src[1];
       g10p_assert(I, d.type == AGX_INDEX_REGISTER && d.value < 0x100);
-      g10p_assert(I, I->shift <= 4);
+      /* No shift field on G10P: agx_emit_imadshl_agx() shifts first */
+      g10p_assert(I, I->shift == 0);
+      /* 64-bit adds are split in NIR (agx_g10p_nir_options()) */
+      g10p_assert(I, is_imad || d.size != AGX_SIZE_64);
 
       bool is_sub = is_imad ? I->src[2].neg : s1.neg;
       uint8_t op = (is_imad ? 0x8eu : 0x0eu) | (is_sub ? 0x40u : 0u);
@@ -311,9 +321,11 @@ agx_pack_instr_g10p(struct util_dynarray *emission, const agx_instr *I,
                    ((uint64_t)s2_t << 54) | ((uint64_t)(s2.value >> 6) << 62);
       }
 
+      /* Bit 8 is a flag Apple's compiler never sets on these, whatever the
+       * sizes; it is not part of the size.
+       */
       uint64_t raw =
-         (uint64_t)op | ((d.size != AGX_SIZE_16) ? BITFIELD64_BIT(8) : 0) |
-         (d.cache ? BITFIELD64_BIT(9) : 0) |
+         (uint64_t)op | (d.cache ? BITFIELD64_BIT(9) : 0) |
          ((uint64_t)(d.value & 0x3f) << 10) |
          ((uint64_t)(s0.value & 0x3f) << 16) | ((uint64_t)s0_t << 22) |
          ((uint64_t)(s1.value & 0x3f) << 24) | ((uint64_t)s1_t << 30) |

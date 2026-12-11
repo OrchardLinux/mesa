@@ -1326,8 +1326,18 @@ agx_batch_upload_pbe(struct agx_batch *batch, struct agx_pbe_packed *out,
          if (tex->base.nr_samples > 1)
             cfg.samples = agx_translate_sample_count(tex->base.nr_samples);
 
+         /* The A11 (G10P) writes its GPU-tiled images (fully twiddled, see
+          * ail_layout::g10p_twiddled) through the twiddled layout, one level
+          * at a time: with the GPU layout its writes fault, and with more than
+          * one level they come out altered (sRGB-encoded).
+          */
+         bool g10p_tiled = agx_is_g10p(agx_device(tex->base.screen)) &&
+                           tex->layout.tiling != AIL_TILING_LINEAR;
+         if (g10p_tiled)
+            cfg.layout = AGX_LAYOUT_TWIDDLED;
+
          /* G11 image writes take level 0, so point at the level itself */
-         if (AGX_G11 && level) {
+         if ((AGX_G11 && level) || g10p_tiled) {
             cfg.buffer += ail_get_level_offset_B(&tex->layout, level);
             cfg.width = u_minify(cfg.width, level);
             cfg.height = u_minify(cfg.height, level);
@@ -1756,6 +1766,19 @@ agx_compile_variant(struct agx_device *dev, struct pipe_context *pctx,
 
       /* Discards must be lowering before lowering MSAA to handle discards */
       NIR_PASS(_, nir, agx_nir_lower_discard_zs_emit);
+
+      /* The A11's (G10P) sample_mask does not kill samples (and with a depth
+       * buffer it rejects everything), and its render targets live in memory
+       * (AGX_G11), which sample_mask would not mask anyway. Discard through the
+       * epilog's masked samples instead, which condition the colour stores, by
+       * forcing early tests. Depth and stencil are then tested in hardware;
+       * such shaders do not write depth on the A11 yet.
+       */
+      if (agx_is_g10p(dev) && nir->info.fs.uses_discard &&
+          !(nir->info.outputs_written & (BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
+                                         BITFIELD64_BIT(FRAG_RESULT_STENCIL))))
+         nir->info.fs.early_fragment_tests = true;
+
       NIR_PASS(_, nir, agx_nir_lower_fs_output_to_epilog, &epilog_key);
 
       if (nir->info.fs.uses_fbfetch_output) {
@@ -5422,6 +5445,11 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    if (unlikely(!agx_render_condition_check(ctx)))
       return;
 
+   /* The A11's draw word holds instances - 1, so it cannot encode none */
+   if (agx_is_g10p(agx_device(pctx->screen)) && !indirect &&
+       info->instance_count == 0)
+      return;
+
    if (num_draws > 1) {
       util_draw_multi(pctx, info, drawid_offset, indirect, draws, num_draws);
       return;
@@ -5910,7 +5938,8 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
          draw.index_bias = draws->index_bias;
    }
 
-   out = (void *)agx_vdm_draw((uint32_t *)out, 0 /* ignored for now */, draw,
+   out = (void *)agx_vdm_draw((uint32_t *)out,
+                              agx_device(ctx->base.screen)->chip, draw,
                               agx_primitive_for_pipe(info->mode));
 
    /* Barrier transform feedback writes on themselves for consistency.
