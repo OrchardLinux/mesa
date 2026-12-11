@@ -19,6 +19,7 @@
 #include "vk_meta.h"
 #include "vk_util.h"
 #include "vk_enum_to_str.h"
+#include "util/u_call_once.h"
 #include "util/u_debug.h"
 #include "util/u_math.h"
 
@@ -184,19 +185,39 @@ g5p_meta_blit_eligible(const struct pvr_cmd_buffer *cmd_buffer, const VkBlitImag
  * vkmark's clear scene at 750x1334 took 12.8 ms a frame on the A8. A8 only for now (the A9 keeps the CPU path it
  * was qualified with); the image must be one the meta blits render (g5p_meta_image(), g5p_meta_dst_level()).
  */
+static bool g5p_meta_clear_a9_enabled;
+static bool g5p_meta_cpu_clear_forced;
+
+static void
+g5p_meta_clear_read_env(void)
+{
+   const char *value = getenv("PVR_G5P_META_CLEAR");
+   g5p_meta_clear_a9_enabled = value && atoi(value) != 0;
+   g5p_meta_cpu_clear_forced = getenv("PVR_G5P_CPU_CLEAR") != NULL;
+}
+
 bool
 PVR_PER_ARCH(g5p_meta_clear_color)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_image *image,
                                    VkImageLayout layout, const VkClearColorValue *color, uint32_t range_count,
                                    const VkImageSubresourceRange *ranges)
 {
    struct pvr_device *device = cmd_buffer->device;
+   const bool is_g4p = PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p);
+   const bool is_a9 = PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p) && !is_g4p &&
+                      !PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3);
+   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
 
-   if (!PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p) || !device->g5p || !device->g5p->meta_ready ||
+   if (!is_a9 && !is_g4p)
+      return false;
+   util_call_once(&once, g5p_meta_clear_read_env);
+   if (is_a9 && !g5p_meta_clear_a9_enabled)
+      return false;
+   if (!device->g5p || !device->g5p->meta_ready ||
        cmd_buffer->state.vis_test_enabled || cmd_buffer->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
-       !g5p_meta_image(image, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || getenv("PVR_G5P_CPU_CLEAR"))
+       !g5p_meta_image(image, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || g5p_meta_cpu_clear_forced)
       return false;
    /* the A8 renders no sRGB target yet (pvr_arch_g5p.c refuses it by name): an sRGB image keeps the CPU clear */
-   if (vk_format_is_srgb(image->vk.format))
+   if (is_g4p && vk_format_is_srgb(image->vk.format))
       return false;
    for (uint32_t i = 0; i < range_count; i++) {
       if (ranges[i].aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
@@ -292,4 +313,58 @@ PVR_PER_ARCH(g5p_meta_blit)(struct pvr_cmd_buffer *cmd_buffer, const VkBlitImage
          cmd_buffer->state.barriers_needed[i] |= PVR_PIPELINE_STAGE_TRANSFER_BIT;
    }
    return true;
+}
+
+static bool g5p_meta_copy_enabled;
+
+static void
+g5p_meta_copy_read_env(void)
+{
+   const char *value = getenv("PVR_G5P_META_COPY");
+   g5p_meta_copy_enabled = value && atoi(value) != 0;
+}
+
+bool
+PVR_PER_ARCH(g5p_meta_copy)(struct pvr_cmd_buffer *cmd_buffer, const VkCopyImageInfo2 *info)
+{
+   VK_FROM_HANDLE(pvr_image, src, info->srcImage);
+   VK_FROM_HANDLE(pvr_image, dst, info->dstImage);
+   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
+   VkImageBlit2 regions[16];
+
+   util_call_once(&once, g5p_meta_copy_read_env);
+   /* Nearest sampling preserves these UNORM texels. An sRGB blit would decode and encode them. */
+   if (!g5p_meta_copy_enabled || src == dst || src->vk.format != dst->vk.format ||
+       (src->vk.format != VK_FORMAT_R8G8B8A8_UNORM && src->vk.format != VK_FORMAT_B8G8R8A8_UNORM) ||
+       info->regionCount > ARRAY_SIZE(regions))
+      return false;
+
+   for (uint32_t i = 0; i < info->regionCount; i++) {
+      const VkImageCopy2 *r = &info->pRegions[i];
+
+      regions[i] = (VkImageBlit2){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+         .srcSubresource = r->srcSubresource,
+         .srcOffsets = { r->srcOffset, { r->srcOffset.x + (int32_t)r->extent.width,
+                                         r->srcOffset.y + (int32_t)r->extent.height,
+                                         r->srcOffset.z + (int32_t)r->extent.depth } },
+         .dstSubresource = r->dstSubresource,
+         .dstOffsets = { r->dstOffset, { r->dstOffset.x + (int32_t)r->extent.width,
+                                         r->dstOffset.y + (int32_t)r->extent.height,
+                                         r->dstOffset.z + (int32_t)r->extent.depth } },
+      };
+   }
+
+   const VkBlitImageInfo2 blit = {
+      .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
+      .srcImage = info->srcImage,
+      .srcImageLayout = info->srcImageLayout,
+      .dstImage = info->dstImage,
+      .dstImageLayout = info->dstImageLayout,
+      .regionCount = info->regionCount,
+      .pRegions = regions,
+      .filter = VK_FILTER_NEAREST,
+   };
+
+   return PVR_PER_ARCH(g5p_meta_blit)(cmd_buffer, &blit);
 }
