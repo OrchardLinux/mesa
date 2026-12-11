@@ -1460,6 +1460,8 @@ agx_create_vertex_elements(struct pipe_context *ctx, unsigned count,
          .divisor = ve.instance_divisor,
          .instanced = ve.instance_divisor > 0,
       };
+
+      so->instance_divisor |= ve.instance_divisor > 1;
    }
 
    return so;
@@ -1981,6 +1983,8 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
 
    so->info.reads_instance_id =
       BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_INSTANCE_ID);
+   so->info.reads_base_instance =
+      BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_BASE_INSTANCE);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       so->info.uses_fbfetch = nir->info.fs.uses_fbfetch_output;
@@ -5531,7 +5535,11 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
     * instances of one draw (up to 100). Each instance costs a pass (about
     * 0.5 ms), so draws of more instances, such as text runs, stay whole.
     * Instances whose position depends on gl_InstanceID cannot be drawn with
-    * a base instance and stay whole too.
+    * a base instance and stay whole too. So do draws whose vertex shader reads
+    * gl_BaseInstance, which the split changes, and draws with an instance
+    * divisor above 1: an instanced attribute fetches element
+    * base_instance + instance_id / divisor, so stepping the base instance by
+    * one would fetch a new element for every instance.
     *
     * ponytail: overlap within one instance, or among many, is still wrong;
     * blending in the tilebuffer would fix it, once the A11's re-shaded
@@ -5542,6 +5550,8 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
        ctx->blend && ctx->stage[MESA_SHADER_VERTEX].shader &&
        ctx->stage[MESA_SHADER_FRAGMENT].shader &&
        !ctx->stage[MESA_SHADER_VERTEX].shader->info.reads_instance_id &&
+       !ctx->stage[MESA_SHADER_VERTEX].shader->info.reads_base_instance &&
+       !ctx->attributes->instance_divisor &&
        !ctx->stage[MESA_SHADER_GEOMETRY].shader &&
        !ctx->stage[MESA_SHADER_TESS_EVAL].shader &&
        !ctx->streamout.num_targets) {
