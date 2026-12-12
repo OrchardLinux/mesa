@@ -7044,6 +7044,9 @@ texture_image_multisample(struct gl_context *ctx, GLuint dims,
    texFormat = _mesa_choose_texture_format(ctx, texObj, target, 0,
          internalformat, GL_NONE, GL_NONE);
    assert(texFormat != MESA_FORMAT_NONE);
+   /* a format with no multisampled form is stored in one that has one */
+   texFormat = st_choose_multisample_texture_format(ctx, target, internalformat,
+                                                    samples, texFormat);
 
    dimensionsOK = _mesa_legal_texture_dimensions(ctx, target, 0,
          width, height, depth, 0);

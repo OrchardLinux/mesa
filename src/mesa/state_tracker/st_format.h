@@ -70,6 +70,11 @@ extern mesa_format
 st_ChooseTextureFormat(struct gl_context * ctx, GLenum target,
                        GLint internalFormat,
                        GLenum format, GLenum type);
+extern mesa_format
+st_choose_multisample_texture_format(struct gl_context *ctx, GLenum target,
+                                     GLenum internalFormat, GLsizei samples,
+                                     mesa_format chosen);
+
 bool
 st_QueryTextureFormatSupport(struct gl_context *ctx, GLenum target, GLenum internalFormat);
 void

@@ -1024,11 +1024,11 @@ static const struct format_mapping format_map[] = {
    },
    {
      { GL_R8I, GL_RED_INTEGER_EXT, 0},
-     { PIPE_FORMAT_R8_SINT, PIPE_FORMAT_R8G8_SINT, 0},
+     { PIPE_FORMAT_R8_SINT, PIPE_FORMAT_R8G8_SINT, PIPE_FORMAT_R8G8B8A8_SINT, 0},
    },
    {
      { GL_R16I, 0},
-     { PIPE_FORMAT_R16_SINT, 0},
+     { PIPE_FORMAT_R16_SINT, PIPE_FORMAT_R16G16_SINT, PIPE_FORMAT_R16G16B16A16_SINT, 0},
    },
    {
      { GL_R32I, 0},
@@ -1036,11 +1036,11 @@ static const struct format_mapping format_map[] = {
    },
   {
      { GL_R8UI, 0},
-     { PIPE_FORMAT_R8_UINT, PIPE_FORMAT_R8G8_UINT, 0},
+     { PIPE_FORMAT_R8_UINT, PIPE_FORMAT_R8G8_UINT, PIPE_FORMAT_R8G8B8A8_UINT, 0},
    },
    {
      { GL_R16UI, 0},
-     { PIPE_FORMAT_R16_UINT, 0},
+     { PIPE_FORMAT_R16_UINT, PIPE_FORMAT_R16G16_UINT, PIPE_FORMAT_R16G16B16A16_UINT, 0},
    },
    {
      { GL_R32UI, 0},
@@ -1048,11 +1048,11 @@ static const struct format_mapping format_map[] = {
    },
    {
      { GL_RG8I, GL_GREEN_INTEGER_EXT, 0},
-     { PIPE_FORMAT_R8G8_SINT, 0},
+     { PIPE_FORMAT_R8G8_SINT, PIPE_FORMAT_R8G8B8A8_SINT, 0},
    },
    {
      { GL_RG16I, 0},
-     { PIPE_FORMAT_R16G16_SINT, 0},
+     { PIPE_FORMAT_R16G16_SINT, PIPE_FORMAT_R16G16B16A16_SINT, 0},
    },
    {
      { GL_RG32I, 0},
@@ -1060,11 +1060,11 @@ static const struct format_mapping format_map[] = {
    },
   {
      { GL_RG8UI, 0},
-     { PIPE_FORMAT_R8G8_UINT, 0},
+     { PIPE_FORMAT_R8G8_UINT, PIPE_FORMAT_R8G8B8A8_UINT, 0},
    },
    {
      { GL_RG16UI, 0},
-     { PIPE_FORMAT_R16G16_UINT, 0},
+     { PIPE_FORMAT_R16G16_UINT, PIPE_FORMAT_R16G16B16A16_UINT, 0},
    },
    {
      { GL_RG32UI, 0},
@@ -1505,6 +1505,47 @@ st_ChooseTextureFormat(struct gl_context *ctx, GLenum target,
    }
 
    return mFormat;
+}
+
+
+/**
+ * The format of a multisampled texture of @internalFormat: @chosen, which
+ * ChooseTextureFormat picked without a sample count, when the driver has a
+ * multisampled form of it. Otherwise the format that st_QuerySamplesForFormat()
+ * found for the sample count, as a renderbuffer of @internalFormat would get,
+ * so that every sample count the query reports can be allocated.
+ */
+mesa_format
+st_choose_multisample_texture_format(struct gl_context *ctx, GLenum target,
+                                     GLenum internalFormat, GLsizei samples,
+                                     mesa_format chosen)
+{
+   struct st_context *st = st_context(ctx);
+   struct pipe_screen *screen = st->screen;
+   const enum pipe_texture_target ptarget =
+      target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY ||
+      target == GL_PROXY_TEXTURE_2D_MULTISAMPLE_ARRAY ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D;
+   const unsigned bind = _mesa_is_depth_or_stencil_format(internalFormat) ?
+      PIPE_BIND_DEPTH_STENCIL : PIPE_BIND_RENDER_TARGET;
+   enum pipe_format pf = st_mesa_format_to_pipe_format(st, chosen);
+   /* as st_texture_storage(): no 1x with drivers that support real msaa */
+   const unsigned first = samples == 1 && ctx->Const.MaxSamples > 1 ? 2 : MAX2(samples, 1);
+
+   for (unsigned i = first; i <= MAX_SAMPLES; i++) {
+      if (screen->is_format_supported(screen, pf, ptarget, i, i, PIPE_BIND_SAMPLER_VIEW))
+         return chosen;
+   }
+   for (unsigned i = first; i <= MAX_SAMPLES; i++) {
+      pf = st_choose_format(st, internalFormat, GL_NONE, GL_NONE, ptarget, i, i,
+                            bind | PIPE_BIND_SAMPLER_VIEW, false, false);
+      if (pf != PIPE_FORMAT_NONE) {
+         const mesa_format mf = st_pipe_format_to_mesa_format(pf);
+
+         if (mf != MESA_FORMAT_NONE)
+            return mf;
+      }
+   }
+   return chosen;
 }
 
 
