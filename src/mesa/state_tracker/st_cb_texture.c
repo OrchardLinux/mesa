@@ -86,6 +86,8 @@
 #include "util/u_memory.h"
 #include "util/u_cpu_detect.h"
 #include "util/u_thread.h"
+#include "util/u_call_once.h"
+#include "util/u_debug.h"
 #include "cso_cache/cso_context.h"
 
 #define DBG if (0) printf
@@ -2274,6 +2276,22 @@ fail:
 }
 
 
+static bool st_pbo_copy_enabled;
+
+static void
+st_pbo_copy_init(void)
+{
+   st_pbo_copy_enabled = debug_get_bool_option("PVR_G5P_CDM_COPY", false);
+}
+
+static bool
+st_pbo_copy_buffer_enabled(void)
+{
+   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
+   util_call_once(&once, st_pbo_copy_init);
+   return st_pbo_copy_enabled;
+}
+
 void
 st_TexSubImage(struct gl_context *ctx, GLuint dims,
                struct gl_texture_image *texImage,
@@ -2390,6 +2408,35 @@ st_TexSubImage(struct gl_context *ctx, GLuint dims,
    }
 
    if (unpack->BufferObj) {
+      if (pipe->image_copy_buffer && st_pbo_copy_buffer_enabled() &&
+          dims == 2 && gl_target == GL_TEXTURE_2D && !is_ms &&
+          dst->target == PIPE_TEXTURE_2D && width > 0 && height > 0 &&
+          !unpack->Invert && !unpack->SkipImages &&
+          util_format_is_plain(dst->format) &&
+          !util_format_is_depth_or_stencil(dst->format) &&
+          _mesa_texstore_can_use_memcpy(ctx, texImage->_BaseFormat,
+                                        texImage->TexFormat, format, type, unpack)) {
+         struct pipe_resource *pbo = unpack->BufferObj->buffer;
+         unsigned bpp = util_format_get_blocksize(dst->format);
+         uint64_t row_bytes = (uint64_t)width * bpp;
+         GLint stride = _mesa_image_row_stride(unpack, width, format, type);
+         intptr_t off = (intptr_t)_mesa_image_address(dims, unpack, pixels,
+                                                      width, height, format, type, 0, 0, 0);
+
+         /* A buffer-image copy uses a whole-texel offset and row length.
+          * GL also permits overlapping source rows. */
+         if (pbo && off >= 0 && (uint64_t)off <= pbo->width0 &&
+             stride > 0 && row_bytes <= (unsigned)stride &&
+             !(off % 4) && !(off % bpp) && !(stride % 4) && !(stride % bpp) &&
+             !(row_bytes % 4) &&
+             (uint64_t)(height - 1) * stride + row_bytes <= pbo->width0 - (uint64_t)off) {
+            struct pipe_box box;
+            u_box_3d(xoffset, yoffset, zoffset + dstz, width, height, 1, &box);
+            pipe->image_copy_buffer(pipe, dst, pbo, (unsigned)off, stride, 0, dst_level, &box);
+            return;
+         }
+      }
+
       if (try_pbo_upload(ctx, dims, texImage, format, type, dst_format,
                          xoffset, yoffset, zoffset,
                          width, height, depth, pixels, unpack))
@@ -2993,17 +3040,39 @@ fallback_copy_texsubimage(struct gl_context *ctx,
    if (ST_DEBUG & DEBUG_FALLBACK)
       debug_printf("%s: fallback processing\n", __func__);
 
-   if (_mesa_fb_orientation(ctx->ReadBuffer) == Y_0_TOP) {
-      srcY = rb->Height - srcY - height;
-   }
+   /* A pre-rotated window buffer is read through its rotated mapping, in
+    * GL bottom-to-top row order like an FBO (see st_rotation.h).
+    */
+   const bool rotated = rb->Rotation != 0;
+   const bool invert = !rotated &&
+                       _mesa_fb_orientation(ctx->ReadBuffer) == Y_0_TOP;
+   struct pipe_transfer rotated_trans = {0};
 
-   map = pipe_texture_map(pipe,
-                           rb->texture,
-                           rb->surface.level,
-                           rb->surface.first_layer,
-                           PIPE_MAP_READ,
-                           srcX, srcY,
-                           width, height, &src_trans);
+   if (rotated) {
+      GLint stride = 0;
+      GLubyte *m = NULL;
+      _mesa_map_renderbuffer(ctx, rb, srcX, srcY, width, height,
+                             GL_MAP_READ_BIT, &m, &stride, true);
+      map = m;
+      rotated_trans.box.width = width;
+      rotated_trans.box.height = height;
+      rotated_trans.box.depth = 1;
+      rotated_trans.stride = stride;
+      rotated_trans.resource = rb->texture; /* for its format */
+      src_trans = &rotated_trans;
+   } else {
+      if (invert) {
+         srcY = rb->Height - srcY - height;
+      }
+
+      map = pipe_texture_map(pipe,
+                              rb->texture,
+                              rb->surface.level,
+                              rb->surface.first_layer,
+                              PIPE_MAP_READ,
+                              srcX, srcY,
+                              width, height, &src_trans);
+   }
    if (!map) {
       _mesa_error(ctx, GL_OUT_OF_MEMORY, "glCopyTexSubImage()");
       return;
@@ -3040,7 +3109,7 @@ fallback_copy_texsubimage(struct gl_context *ctx,
       uint *data;
 
       /* determine bottom-to-top vs. top-to-bottom order for src buffer */
-      if (_mesa_fb_orientation(ctx->ReadBuffer) == Y_0_TOP) {
+      if (invert) {
          srcY = height - 1;
          yStep = -1;
       }
@@ -3084,7 +3153,7 @@ fallback_copy_texsubimage(struct gl_context *ctx,
          struct gl_texture_image *texImage = stImage;
          struct gl_pixelstore_attrib unpack = ctx->DefaultPacking;
 
-         if (_mesa_fb_orientation(ctx->ReadBuffer) == Y_0_TOP) {
+         if (invert) {
             unpack.Invert = GL_TRUE;
          }
 
@@ -3133,7 +3202,10 @@ fallback_copy_texsubimage(struct gl_context *ctx,
    else
       st_texture_image_unmap(st, stImage, slice);
 err:
-   pipe->texture_unmap(pipe, src_trans);
+   if (rotated)
+      _mesa_unmap_renderbuffer(ctx, rb);
+   else
+      pipe->texture_unmap(pipe, src_trans);
 }
 
 
@@ -3205,6 +3277,10 @@ st_CopyTexSubImage(struct gl_context *ctx, GLuint dims,
                                          texImage->TexFormat)) {
       goto fallback;
    }
+
+   /* pre-rotated window buffer: read through its rotated mapping */
+   if (rb->Rotation)
+      goto fallback;
 
    if (!st_can_copyteximage_using_blit(texImage, rb)) {
       goto fallback;

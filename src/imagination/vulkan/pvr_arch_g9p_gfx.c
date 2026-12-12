@@ -713,6 +713,7 @@ g9p_current_hw_render(const struct pvr_render_pass_info *info);
 static unsigned g9p_render_groups(const struct pvr_render_pass_info *info,
                                   const struct pvr_renderpass_hwsetup_render *hw,
                                   unsigned masks[G9P_MAX_GROUPS]);
+static VkFormat g9p_attachment_format(const struct pvr_render_pass_info *info, unsigned idx);
 
 /*
  * The targets of a render the fragment program writes to memory (g9p_overflow_targets()),
@@ -724,11 +725,15 @@ g9p_hw_overflow(const struct pvr_render_pass_info *info, const struct pvr_render
    enum g9p_output outputs[8] = { 0 };
    unsigned present = 0, masks[G9P_MAX_GROUPS];
 
-   if (g9p_render_groups(info, hw, masks) > 1)
+   /*
+    * a secondary command buffer inside a render pass: none, as their clears by the CPU
+    * (g9p_fill_target()) need the image views it does not know
+    */
+   if (!info->attachments || g9p_render_groups(info, hw, masks) > 1)
       return 0;
 
    for (unsigned t = 0; hw && t < MIN2(hw->eot_surface_count, 8); t++) {
-      outputs[t] = g9p_format_output(info->attachments[hw->eot_surfaces[t].attachment_idx]->vk.format);
+      outputs[t] = g9p_format_output(g9p_attachment_format(info, hw->eot_surfaces[t].attachment_idx));
       present |= hw->eot_surfaces[t].need_resolve ? 0 : BITFIELD_BIT(t);
    }
    return g9p_overflow_targets(outputs, present);
@@ -775,6 +780,22 @@ PVR_PER_ARCH(g9p_run_fills)(struct pvr_device *device, struct pvr_sub_cmd_gfx *s
 }
 
 /* The words before a render's target @first, and all of its targets' words */
+/*
+ * An attachment's format: its image view's, or in a secondary command buffer recorded inside a
+ * render pass (no views known) the render pass's or dynamic rendering's description of it
+ */
+static VkFormat
+g9p_attachment_format(const struct pvr_render_pass_info *info, unsigned idx)
+{
+   if (info->attachments && info->attachments[idx])
+      return info->attachments[idx]->vk.format;
+   if (info->pass)
+      return info->pass->attachments[idx].vk_format;
+   if (info->dr_info)
+      return info->dr_info->attachments[idx].vk_format;
+   return VK_FORMAT_UNDEFINED;
+}
+
 static unsigned
 g9p_render_words(const struct pvr_render_pass_info *info,
                  const struct pvr_renderpass_hwsetup_render *hw, unsigned first)
@@ -784,7 +805,7 @@ g9p_render_words(const struct pvr_render_pass_info *info,
 
    for (unsigned t = 0; hw && t < MIN2(hw->eot_surface_count, first); t++) {
       if (!(overflow >> t & 1) && !hw->eot_surfaces[t].need_resolve)
-         words += g9p_output_words(g9p_format_output(info->attachments[hw->eot_surfaces[t].attachment_idx]->vk.format));
+         words += g9p_output_words(g9p_format_output(g9p_attachment_format(info, hw->eot_surfaces[t].attachment_idx)));
    }
    return words;
 }
@@ -841,7 +862,7 @@ g9p_render_groups(const struct pvr_render_pass_info *info, const struct pvr_rend
             masks[g] = g ? 0 : BITFIELD_MASK(G9P_MAX_TARGETS);
          return 1;
       }
-      outputs[j] = g9p_format_output(info->attachments[hw->eot_surfaces[t].attachment_idx]->vk.format);
+      outputs[j] = g9p_format_output(g9p_attachment_format(info, hw->eot_surfaces[t].attachment_idx));
       present |= BITFIELD_BIT(j);
    }
    const unsigned n = g9p_target_groups(outputs, present, masks);
@@ -862,7 +883,7 @@ g9p_group_words(const struct pvr_render_pass_info *info, const struct pvr_render
       if (t < 0)
          break;
       if (mask >> j & 1)
-         words += g9p_output_words(g9p_format_output(info->attachments[hw->eot_surfaces[t].attachment_idx]->vk.format));
+         words += g9p_output_words(g9p_format_output(g9p_attachment_format(info, hw->eot_surfaces[t].attachment_idx)));
    }
    return words;
 }
@@ -1607,13 +1628,14 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
       /* so does one that discards (g9p_folds_discards()) */
       const unsigned samples = vk_state->ms ? vk_state->ms->rasterization_samples : 1;
       const uint32_t all = BITFIELD_MASK(samples);
-      const struct g9p_coverage coverage = { true, samples };
-      const struct g9p_coverage *coverage_ptr =
-         samples > 1 &&
-               ((vk_state->ms->sample_mask & all) != all || vk_state->ms->alpha_to_coverage_enable ||
-                g9p_folds_discards(fs_nir))
-            ? &coverage
-            : NULL;
+      /* without a coverage to write, the samples alone (gl_SampleID, gl_SamplePosition) */
+      const struct g9p_coverage coverage = {
+         true, samples,
+         samples > 1 && ((vk_state->ms->sample_mask & all) != all || vk_state->ms->alpha_to_coverage_enable ||
+                         g9p_folds_discards(fs_nir)),
+         samples > 1 && vk_state->ms->sample_shading_enable && vk_state->ms->min_sample_shading > 0.0f,
+      };
+      const struct g9p_coverage *coverage_ptr = samples > 1 ? &coverage : NULL;
       struct g9p_target targets[G9P_MAX_TARGETS] = { 0 }, group_targets[G9P_MAX_TARGETS];
 
       for (unsigned t = 0; vk_state->rp && t < MIN2(vk_state->rp->color_attachment_count, G9P_MAX_TARGETS); t++) {
@@ -3123,7 +3145,7 @@ g9p_ds_isp_words(const struct pvr_cmd_buffer *cmd_buffer, unsigned pass, bool sc
    const struct vk_dynamic_graphics_state *dyn = &cmd_buffer->vk.dynamic_graphics_state;
    const struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
    const struct pvr_renderpass_hwsetup_render *hw = g9p_current_hw_render(info);
-   const VkFormat f = info->attachments[hw->ds_attach_idx]->vk.format;
+   const VkFormat f = g9p_attachment_format(info, hw->ds_attach_idx);
    const VkImageAspectFlags aspects = (vk_format_has_depth(f) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
                                       (vk_format_has_stencil(f) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
    struct vk_depth_stencil_state ds = dyn->ds;
@@ -3210,7 +3232,7 @@ g9p_ds_draw_isp(const struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_gr
    const unsigned pass = g9p_pass_type(state);
 
    if (!hw || hw->ds_attach_idx == VK_ATTACHMENT_UNUSED ||
-       !vk_format_has_stencil(info->attachments[hw->ds_attach_idx]->vk.format))
+       !vk_format_has_stencil(g9p_attachment_format(info, hw->ds_attach_idx)))
       return;
    g9p_ds_isp_words(cmd_buffer, pass, scissor, false, &ppp_block[1]);
    /* a shader's depth: bit 20 of the ISPA words off (iOS `fragdepth`) */
@@ -3310,7 +3332,7 @@ g9p_cmd_draw_now(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_draw *d
           hw->ds_attach_idx != VK_ATTACHMENT_UNUSED &&
           hw->ds_attach_idx < info->clear_value_count &&
           hw->stencil_init == VK_ATTACHMENT_LOAD_OP_CLEAR &&
-          vk_format_has_stencil(info->attachments[hw->ds_attach_idx]->vk.format) &&
+          vk_format_has_stencil(g9p_attachment_format(info, hw->ds_attach_idx)) &&
           (info->clear_values[hw->ds_attach_idx].depthStencil.stencil & 0xff)) {
          const VkClearAttachment att = {
             .aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT,
@@ -3468,12 +3490,12 @@ g9p_cmd_draw_now(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_draw *d
       const struct pvr_renderpass_hwsetup_render *hw = g9p_current_hw_render(info);
       const bool has_depth = hw && hw->ds_attach_idx != VK_ATTACHMENT_UNUSED &&
                              vk_format_has_depth(
-                                info->attachments[hw->ds_attach_idx]->vk.format);
+                                g9p_attachment_format(info, hw->ds_attach_idx));
 
       dp.dbias = -1;
       if (has_depth && dyn->rs.depth_bias.enable &&
           g9p_isp_objtype(dyn) == ROGUE_TA_OBJTYPE_TRIANGLE)
-         dp.dbias = depth_bias_index(cmd_buffer, info->attachments[hw->ds_attach_idx]->vk.format);
+         dp.dbias = depth_bias_index(cmd_buffer, g9p_attachment_format(info, hw->ds_attach_idx));
       dp.depth_test = has_depth && dyn->ds.depth.test_enable;
       dp.depth_write = dp.depth_test && dyn->ds.depth.write_enable;
       dp.depth_compare = dyn->ds.depth.compare_op;
@@ -4187,7 +4209,7 @@ g9p_ds_clear(struct pvr_cmd_buffer *cmd_buffer, const VkClearAttachment *att,
    struct pvr_g9p_graphics_state state = {
       .vs_kick = p->clear_vs_kick,
       .fs_kick = p->keep_kick[hw && hw->eot_surface_count
-                                 ? g9p_format_output(info->attachments[hw->eot_surfaces[0].attachment_idx]->vk.format)
+                                 ? g9p_format_output(g9p_attachment_format(info, hw->eot_surfaces[0].attachment_idx))
                                  : G9P_OUTPUT_HALF2],
       .vs_outputs = 4,
       .vs_regs = 8,
@@ -4395,7 +4417,7 @@ PVR_PER_ARCH(g9p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer, uint32_t 
       }
       if (surface >= 0) {
          const unsigned t = surface;
-         const VkFormat format = info->attachments[hw->eot_surfaces[t].attachment_idx]->vk.format;
+         const VkFormat format = g9p_attachment_format(info, hw->eot_surfaces[t].attachment_idx);
 
          if (hw->eot_surface_count > 1) {
             g9p_pack_clear(format, colour->clearValue.color.float32, packed);
@@ -4840,7 +4862,7 @@ g9p_background_mrt(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_render_pa
       unsigned base = 0;
 
       for (unsigned t = 0; t < n; t++) {
-         const unsigned w = g9p_output_words(g9p_format_output(info->attachments[hw->eot_surfaces[t].attachment_idx]->vk.format));
+         const unsigned w = g9p_output_words(g9p_format_output(g9p_attachment_format(info, hw->eot_surfaces[t].attachment_idx)));
 
          if (hw->eot_surfaces[t].need_resolve)
             continue;
@@ -5111,7 +5133,7 @@ g9p_job_init_targets(struct pvr_cmd_buffer *cmd_buffer,
 
          for (unsigned t = 0; t < eot_targets; t++) {
             const VkFormat f =
-               info->attachments[hw_render->eot_surfaces[t].attachment_idx]->vk.format;
+               g9p_attachment_format(info, hw_render->eot_surfaces[t].attachment_idx);
 
             /* several samples: the emit of 16-bit channels (g9p_eot_format()) */
             if (g9p_format_output(f) >= G9P_OUTPUT_RAW1 && job->g9p.samples == 1)

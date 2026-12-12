@@ -35,6 +35,7 @@
 
 #include "st_context.h"
 #include "st_atom.h"
+#include "st_rotation.h"
 #include "st_cb_bitmap.h"
 #include "st_manager.h"
 #include "st_texture.h"
@@ -117,6 +118,7 @@ st_update_framebuffer_state( struct st_context *st )
    GLuint i;
 
    /* Window framebuffer changes are received here. */
+   const unsigned old_rotation = _mesa_fb_rotation(fb);
    st_manager_validate_framebuffers(st);
 
    st_flush_bitmap_cache(st);
@@ -137,6 +139,11 @@ st_update_framebuffer_state( struct st_context *st )
 
    framebuffer.width  = _mesa_geometric_width(fb);
    framebuffer.height = _mesa_geometric_height(fb);
+   if (st_fb_swaps_axes(fb)) {
+      /* pre-rotated window: the surfaces are physical-shaped */
+      framebuffer.width  = _mesa_geometric_height(fb);
+      framebuffer.height = _mesa_geometric_width(fb);
+   }
    framebuffer.samples = _mesa_geometric_samples(fb);
    framebuffer.layers = _mesa_geometric_layers(fb);
    framebuffer.resolve = fb->resolve;
@@ -220,6 +227,17 @@ st_update_framebuffer_state( struct st_context *st )
    st->state.fb_num_samples = util_framebuffer_get_num_samples(&framebuffer);
    st->state.fb_num_layers = util_framebuffer_get_num_layers(&framebuffer);
    st->state.fb_num_cb = framebuffer.nr_cbufs;
+
+   /* A window rotation change (the first frame on a re-oriented output) is
+    * only discovered here, after the shader atoms of this draw ran with the
+    * old rotation.  Re-select everything that depends on it now, so not even
+    * the first draw uses stale state.  Switches between an FBO and a rotated
+    * window are seen earlier, in st_invalidate_state().
+    */
+   const unsigned rotation = _mesa_fb_rotation(fb);
+   st->state.fb_rotation = rotation;
+   if (rotation != old_rotation)
+      st_update_fb_rotation(st);
 
    /* Cache whether the (single) color target is a multi-planar YUV render
     * target (GL_EXT_YUV_target), ie. one with a separate chroma plane.  Packed

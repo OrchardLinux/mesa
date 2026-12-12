@@ -67,6 +67,7 @@
 #include "util/macros.h"
 #include "util/u_atomic.h"
 #include "util/u_call_once.h"
+#include "util/u_debug.h"
 #include "vk_alloc.h"
 #include "vk_common_entrypoints.h"
 #include "vk_enum_to_str.h"
@@ -90,6 +91,7 @@ struct pvr_queue_debug_env {
    bool grab;
    bool dump;
    bool serial_submits;
+   bool narrow_xfer_wait;
 };
 
 static struct pvr_queue_debug_env pvr_qenv;
@@ -97,6 +99,7 @@ static struct pvr_queue_debug_env pvr_qenv;
 static void
 pvr_queue_debug_env_init(void)
 {
+   pvr_qenv.narrow_xfer_wait = debug_get_bool_option("PVR_G5P_NARROW_XFER_WAIT", false);
    pvr_qenv.time = getenv("G9P_TIME") != NULL;
    pvr_qenv.waitlog = getenv("G9P_WAITLOG") != NULL;
    pvr_qenv.debug = getenv("G9P_DEBUG") != NULL;
@@ -1016,7 +1019,7 @@ static VkResult pvr_process_transfer_cmds(struct pvr_device *device,
    /* G5P: the A9's firmware has no transfer engine either; the CPU does
     * them, as on G9P, plus what only the A9's copies know (pvr_g5p_layout.h).
     *
-    * The copy runs here, at submit, so it waits for every job submitted
+    * By default the copy runs here, at submit, and waits for every job submitted
     * before it, not only for what barriers and semaphores name: G5P keeps
     * the last submission's jobs in flight (pvr_clear_last_submits_syncs()),
     * where G9P has waited for them before it gets here.
@@ -1030,12 +1033,24 @@ static VkResult pvr_process_transfer_cmds(struct pvr_device *device,
             .sync = queue->next_job_wait_sync[PVR_JOB_TYPE_TRANSFER],
             .stage_mask = ~(VkPipelineStageFlags2)0,
          };
-      for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
-         if (queue->last_job_signal_sync[i] && !queue->g5p_src_done[i])
+      if (pvr_queue_env()->narrow_xfer_wait) {
+         /* Explicit dependencies are in next_job_wait_sync. Transfer order
+          * is implicit, including fragment jobs used for meta transfers.
+          */
+         if (queue->last_job_signal_sync[PVR_JOB_TYPE_TRANSFER] &&
+             !queue->g5p_src_done[PVR_JOB_TYPE_TRANSFER])
             waits[wait_count++] = (struct vk_sync_wait){
-               .sync = queue->last_job_signal_sync[i],
+               .sync = queue->last_job_signal_sync[PVR_JOB_TYPE_TRANSFER],
                .stage_mask = ~(VkPipelineStageFlags2)0,
             };
+      } else {
+         for (uint32_t i = 0; i < PVR_JOB_TYPE_MAX; i++) {
+            if (queue->last_job_signal_sync[i] && !queue->g5p_src_done[i])
+               waits[wait_count++] = (struct vk_sync_wait){
+                  .sync = queue->last_job_signal_sync[i],
+                  .stage_mask = ~(VkPipelineStageFlags2)0,
+               };
+         }
       }
       result = pvr_arch_g5p_transfer_submit(device, sub_cmd, waits, wait_count, sync);
    } else

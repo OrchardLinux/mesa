@@ -42,6 +42,8 @@
 #include "g5p_texel_backend.h"
 #include "util/half_float.h"
 #include "util/macros.h"
+#include "util/u_call_once.h"
+#include "util/u_debug.h"
 #include "util/u_math.h"
 #include "util/u_qsort.h"
 
@@ -938,6 +940,57 @@ static int packed_offset(const nir_tex_instr *t)
    return packed_offset_components(t, 2);
 }
 
+static bool native_gather;
+
+static void read_native_gather_option(void)
+{
+   native_gather = debug_get_bool_option("PVR_G5P_NATIVE_GATHER", false);
+}
+
+static bool pvr_g5p_native_gather_enabled(void)
+{
+   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
+   util_call_once(&once, read_native_gather_option);
+   return native_gather;
+}
+
+static const char *gather_sources_refusal(const nir_tex_instr *t, bool fragment, int skip_offset)
+{
+   if (!fragment || (t->sampler_dim != GLSL_SAMPLER_DIM_2D && t->sampler_dim != GLSL_SAMPLER_DIM_CUBE) ||
+       (t->is_array && t->sampler_dim != GLSL_SAMPLER_DIM_2D))
+      return "gather: only fragment 2D/array/cube is qualified";
+   if (t->def.num_components != 4 || t->component > 3 || (t->is_shadow && t->component))
+      return "gather: invalid component or result width";
+   for (unsigned i = 0; i < t->num_srcs; i++) {
+      if ((int)i == skip_offset)
+         continue;
+      switch (t->src[i].src_type) {
+      case nir_tex_src_coord: case nir_tex_src_texture_deref: case nir_tex_src_sampler_deref:
+         break;
+      case nir_tex_src_comparator:
+         if (!t->is_shadow) return "gather: comparator on a colour texture";
+         break;
+      case nir_tex_src_offset:
+         if (t->sampler_dim == GLSL_SAMPLER_DIM_CUBE || packed_offset(t) < 0)
+            return "gather: constant XY offset outside -8..7";
+         break;
+      case nir_tex_src_backend2:
+         if (t->sampler_dim == GLSL_SAMPLER_DIM_CUBE ||
+             t->src[i].src.ssa->num_components != 1 || t->src[i].src.ssa->bit_size != 32)
+            return "gather: invalid packed dynamic offset";
+         break;
+      default:
+         return "gather: unqualified source (bias, level or clamp)";
+      }
+   }
+   return NULL;
+}
+
+static const char *gather_shape_refusal(const nir_tex_instr *t, bool fragment)
+{
+   return gather_sources_refusal(t, fragment, -1);
+}
+
 /* Why Apple's probes do not cover this texture instruction, or NULL. */
 static const char *tex_shape_refusal(const nir_tex_instr *t, bool vertex_gradient, bool vertex_xyz_offset, bool fragment)
 {
@@ -951,6 +1004,8 @@ static const char *tex_shape_refusal(const nir_tex_instr *t, bool vertex_gradien
       return "cube or 3D array (A9 has no cube arrays)";
    if (base != nir_type_float && base != nir_type_int && base != nir_type_uint)
       return "result type";
+   if (t->op == nir_texop_tg4 && !g5p_usc_g4p && pvr_g5p_native_gather_enabled())
+      return gather_shape_refusal(t, fragment);
    if (size_query(t)) {
       int l = nir_tex_instr_src_index(t, nir_tex_src_lod);
       if (t->op == nir_texop_txs && (l < 0 || !nir_src_is_const(t->src[l].src)))
@@ -1872,7 +1927,8 @@ static void liveness(struct gctx *c)
             continue;
          for (unsigned i = 0; i < t->num_srcs; i++) {
             nir_tex_src_type ty = t->src[i].src_type;
-            unsigned n = ty == nir_tex_src_backend1 && t->sampler_dim == GLSL_SAMPLER_DIM_BUF ? 2 :
+            unsigned n = ty == nir_tex_src_backend2 && t->op == nir_texop_tg4 ? 1 :
+                         ty == nir_tex_src_backend1 && t->sampler_dim == GLSL_SAMPLER_DIM_BUF ? 2 :
                          ty == nir_tex_src_coord ? t->coord_components :
                          ty == nir_tex_src_ddx || ty == nir_tex_src_ddy ?
                             (t->sampler_dim == GLSL_SAMPLER_DIM_3D ||
@@ -5774,6 +5830,77 @@ static void emit_vertex_qualified_texture(struct gctx *c, nir_tex_instr *t)
    c->p->evidence |= PCO_G5P_EV_TEX_TYPES;
 }
 
+static void emit_fragment_gather(struct gctx *c, nir_tex_instr *t)
+{
+   uint8_t raw[G5P_USC_MAX];
+   struct tex_bind *b = tex_for(c, t);
+   bool array = t->is_array, cube = t->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
+   unsigned ncoord = cube ? 4 : array ? 3 : 2;
+   unsigned coord = alloc_run(c, ncoord, "gather coordinates");
+   uint64_t scratch = BITFIELD64_RANGE(coord, ncoord);
+   nir_def *cd = nir_get_tex_src(t, nir_tex_src_coord);
+   move_into(c, coord, cd, 0, "gather x");
+   move_into(c, coord + 1, cd, 1, "gather y");
+   if (array) {
+      unsigned layer = alloc_reg(c, -1);
+      scratch |= BITFIELD64_BIT(layer);
+      move_into(c, layer, cd, 2, "gather array layer");
+      put(c, raw, g5p_usc_binary_literal(raw, G5P_BIN_FADD, 2 * layer, 0x3800,
+          2 * layer, 0, 1, 1, true, -1), "gather layer + 0.5");
+      put(c, raw, g5p_usc_f2u16_half(raw, 2 * (coord + 2), 2 * layer, 1),
+          "gather layer f32 -> u16");
+   } else if (cube) {
+      move_into(c, coord + 2, cd, 2, "gather cube direction z");
+   }
+   int packed = packed_offset(t);
+   nir_def *dynamic = nir_get_tex_src(t, nir_tex_src_backend2);
+   unsigned extras = 0, offset_half = 0;
+   if (t->is_shadow) {
+      unsigned e = alloc_run(c, 1 + (packed >= 0 || dynamic), "gather reference/offset");
+      scratch |= BITFIELD64_RANGE(e, 1 + (packed >= 0 || dynamic));
+      move_into(c, e, nir_get_tex_src(t, nir_tex_src_comparator), 0, "gather compare reference");
+      extras = 2 * e;
+      offset_half = 2 * (e + 1);
+   } else if (array) {
+      extras = offset_half = 2 * (coord + 2) + 1;
+   } else if (packed >= 0 || dynamic) {
+      unsigned e = alloc_reg(c, -1);
+      scratch |= BITFIELD64_BIT(e);
+      extras = offset_half = 2 * e;
+   }
+   if (packed >= 0 || dynamic) {
+      if (dynamic && array && !t->is_shadow) {
+         /* A low eight-bit integer has an exact f32 representation. The
+          * existing half conversion writes only the high half, preserving
+          * the layer in the low half of the same coordinate dword. */
+         struct ref ref = resolve_value(c, dynamic, 0);
+         unsigned source = reg_of(c, ref, "gather packed offset float");
+         put(c, raw, g5p_usc_f2u16_half(raw, offset_half, 2 * source, vgrp(c, ref)),
+             "gather dynamic offset f32 -> u16");
+      } else if (dynamic) {
+         move_into(c, offset_half / 2, dynamic, 0, "packed gather offset");
+      } else {
+         put(c, raw, g5p_usc_half_immediate(raw, offset_half, packed), "gather offset");
+      }
+   }
+   if (cube)
+      put(c, raw, g5p_usc_cube_coords(raw, 2 * coord, 2 * coord), "gather cube coordinates");
+   unsigned dst = alloc_run(c, 4, "gather result");
+   struct g5p_tex_ext x = {.dst_half = 2 * dst, .image_qword = b->image / 2,
+      .sampler_qword = b->sampler / 2, .coord_dword = coord,
+      .dim = cube ? G5P_TEX_CUBE : array ? G5P_TEX_2D_ARRAY : G5P_TEX_2D,
+      .mask = 15, .compare = t->is_shadow, .offset = packed >= 0 || dynamic,
+      .extras_half = extras};
+   put(c, raw, g5p_usc_gather_ext(raw, &x, t->component), "gather");
+   put(c, raw, g5p_usc_wait(raw, 0), "wait");
+   c->scratch |= scratch;
+   for (unsigned k = 0; k < 4; k++) {
+      struct val *v = V(c, &t->def, k);
+      v->state = VAL_REG; v->reg = dst + k; v->held = true;
+   }
+   c->p->evidence |= PCO_G5P_EV_TEX_TYPES;
+}
+
 /* The 4x LOAD background's sample (key ms_own_sample): Apple's loader form. The coordinates in a
  * three-register run, the own-sample operand in its third register (the fetch reads it implicitly, so it is
  * part of the run), then the narrow sample of dimension G5P_TEX_2D_MS with coordinate control. Only the narrow form
@@ -5932,6 +6059,10 @@ static void emit_tex(struct gctx *c, nir_tex_instr *t)
 {
    if (c->tex_batch == 4 || c->vs || !plain_tex(t) || size_query(t) || c->narrow_tex == t)
       tex_flush(c);
+   if (!c->vs && t->op == nir_texop_tg4 && !g5p_usc_g4p && pvr_g5p_native_gather_enabled()) {
+      emit_fragment_gather(c, t);
+      return;
+   }
    if (size_query(t)) {
       emit_size(c, t);
       return;
@@ -7289,7 +7420,7 @@ static bool hoist_branch_derivatives(nir_shader *nir)
  * no array state for a linear image, and its array sample needs one even
  * for one layer (pvr_arch_g5p_tex.c). PPSSPP binds every texture and
  * framebuffer as a 2D_ARRAY view and samples layer 0.0. */
-static bool layer0_as_2d(nir_builder *b, nir_tex_instr *t, void *data)
+static bool layer0_2d_eligible(const nir_tex_instr *t)
 {
    if (!t->is_array || t->sampler_dim != GLSL_SAMPLER_DIM_2D || t->coord_components != 3 ||
        (t->op != nir_texop_tex && t->op != nir_texop_txb && t->op != nir_texop_txl &&
@@ -7301,8 +7432,14 @@ static bool layer0_as_2d(nir_builder *b, nir_tex_instr *t, void *data)
    nir_scalar z = nir_scalar_chase_movs(nir_get_scalar(t->src[ci].src.ssa, 2));
    if (!nir_scalar_is_const(z))
       return false;
-   if (t->op == nir_texop_txf ? nir_scalar_as_int(z) != 0 : !(nir_scalar_as_float(z) <= 0.5))
+   return t->op == nir_texop_txf ? nir_scalar_as_int(z) == 0 : nir_scalar_as_float(z) <= 0.5;
+}
+
+static bool layer0_as_2d(nir_builder *b, nir_tex_instr *t, void *data)
+{
+   if (!layer0_2d_eligible(t))
       return false;
+   int ci = nir_tex_instr_src_index(t, nir_tex_src_coord);
    b->cursor = nir_before_instr(&t->instr);
    nir_def *c = t->src[ci].src.ssa;
    nir_src_rewrite(&t->src[ci].src, nir_channels(b, c, 0x3));
@@ -7578,6 +7715,9 @@ static bool lower_tg4(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
 {
    if (tex->op != nir_texop_tg4 || getenv("G5P_NOGATHER"))
       return false;
+   if (pvr_g5p_native_gather_enabled() && !g5p_usc_g4p &&
+       !gather_shape_refusal(tex, b->shader->info.stage == MESA_SHADER_FRAGMENT))
+      return false;
    if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
       return lower_tg4_cube(b, tex);
    if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D)
@@ -7659,6 +7799,32 @@ static bool lower_tg4(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
    return true;
 }
 
+/* TPU offsets are signed XY nibbles, independent of their producer. A
+ * dynamic GLSL gather offset is packed with ordinary qualified integer ALU,
+ * then consumed through exactly the native constant-offset register ABI.
+ * GLSL guarantees the implementation's -8..7 offset range. */
+static bool lower_fragment_gather_offset(nir_builder *b, nir_tex_instr *t, void *data)
+{
+   if (b->shader->info.stage != MESA_SHADER_FRAGMENT || t->op != nir_texop_tg4 ||
+       t->sampler_dim != GLSL_SAMPLER_DIM_2D)
+      return false;
+   int i = nir_tex_instr_src_index(t, nir_tex_src_offset);
+   if (i < 0 || nir_src_is_const(t->src[i].src)) return false;
+   nir_def *offset = t->src[i].src.ssa;
+   if (offset->num_components != 2 || offset->bit_size != 32 || gather_sources_refusal(t, true, i))
+      return false;
+   b->cursor = nir_before_instr(&t->instr);
+   nir_def *x = nir_iand_imm(b, nir_channel(b, offset, 0), 15);
+   nir_def *y = nir_ishl_imm(b, nir_iand_imm(b, nir_channel(b, offset, 1), 15), 4);
+   nir_def *packed = nir_ior(b, x, y);
+   /* layer0_as_2d runs after this pass. Its 2D gather uses the packed integer directly. */
+   if (t->is_array && !t->is_shadow && !layer0_2d_eligible(t))
+      packed = nir_u2f32(b, packed);
+   nir_tex_instr_remove_src(t, i);
+   nir_tex_instr_add_src(t, nir_tex_src_backend2, packed);
+   return true;
+}
+
 static bool lower(nir_shader *nir, bool preserve_cf)
 {
    bool progress;
@@ -7685,6 +7851,11 @@ static bool lower(nir_shader *nir, bool preserve_cf)
        * gradients keep their device-qualified recipe (R24). */
       .lower_txd = nir->info.stage == MESA_SHADER_VERTEX && !g5p_vtex_gradient_probe(),
    };
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && !g5p_usc_g4p && pvr_g5p_native_gather_enabled()) {
+      const nir_lower_tex_options gather_opts = { .lower_tg4_offsets = true };
+      NIR_PASS(_, nir, nir_lower_tex, &gather_opts);
+      NIR_PASS(_, nir, nir_shader_tex_pass, lower_fragment_gather_offset, nir_metadata_control_flow, NULL);
+   }
    NIR_PASS(_, nir, nir_shader_tex_pass, lower_tg4, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_lower_tex, &txp);
    NIR_PASS(_, nir, nir_shader_tex_pass, ms_as_2d, nir_metadata_control_flow, NULL);

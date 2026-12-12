@@ -231,8 +231,15 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
 
          if (reads_tib && writes_sample_mask)
             cfg.pass_type = AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH;
-         else if (reads_tib)
+         else if (reads_tib && !agx_is_g10p(dev))
             cfg.pass_type = AGX_PASS_TYPE_TRANSLUCENT;
+         /* The A11 (G10P) runs some thread groups of a translucent pass
+          * twice, so shaders that blend through the tilebuffer blend those
+          * 16x16 blocks twice. The opaque pass type shades each pixel once,
+          * in order, with blending and overlapping layers correct.
+          */
+         else if (reads_tib)
+            cfg.pass_type = AGX_PASS_TYPE_OPAQUE;
          else if (writes_sample_mask)
             cfg.pass_type = AGX_PASS_TYPE_PUNCH_THROUGH;
          else

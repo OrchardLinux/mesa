@@ -112,6 +112,10 @@ bool st_nir_lower_fog(struct nir_shader *s, enum gl_fog_mode fog_mode,
                       bool fog_coord_abs,
                       struct gl_program_parameter_list *paramList,
                       bool packed_driver_uniform_storage);
+bool st_nir_lower_fb_rotation_position(struct nir_shader *nir, unsigned key);
+bool st_nir_lower_fb_rotation_fs(struct nir_shader *nir, unsigned key,
+                                 struct gl_program_parameter_list *params,
+                                 bool packed_driver_uniform_storage);
 bool st_nir_lower_position_invariant(struct nir_shader *s,
                                      struct gl_program_parameter_list *paramList,
                                      bool packed_driver_uniform_storage);

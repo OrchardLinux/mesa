@@ -206,6 +206,7 @@ st_set_ws_renderbuffer_surface(struct gl_renderbuffer *rb,
    pipe_resource_reference(&rb->texture, surf->texture);
    rb->Width = pipe_surface_width(surf);
    rb->Height = pipe_surface_height(surf);
+   rb->Rotation = 0;
 }
 
 
@@ -247,6 +248,11 @@ st_framebuffer_validate(struct gl_framebuffer *stfb,
    width = stfb->Width;
    height = stfb->Height;
 
+   /* Pre-rotated window textures are physical-shaped; the renderbuffers keep
+    * the logical GL size (see st_rotation.h).
+    */
+   const unsigned rotation = stfb->drawable->rotation & 3;
+
    for (i = 0; i < stfb->num_statts; i++) {
       struct gl_renderbuffer *rb;
       struct pipe_surface surf_tmpl;
@@ -263,15 +269,21 @@ st_framebuffer_validate(struct gl_framebuffer *stfb,
 
       rb = stfb->Attachment[idx].Renderbuffer;
       assert(rb);
+      const unsigned logical_w = rotation & 1 ? textures[i]->height0 : textures[i]->width0;
+      const unsigned logical_h = rotation & 1 ? textures[i]->width0 : textures[i]->height0;
       if (rb->texture == textures[i] &&
-          rb->Width == textures[i]->width0 &&
-          rb->Height == textures[i]->height0) {
+          rb->Width == logical_w &&
+          rb->Height == logical_h &&
+          rb->Rotation == rotation) {
          pipe_resource_reference(&textures[i], NULL);
          continue;
       }
 
       u_surface_default_template(&surf_tmpl, textures[i]);
       st_set_ws_renderbuffer_surface(rb, &surf_tmpl);
+      rb->Width = logical_w;
+      rb->Height = logical_h;
+      rb->Rotation = rotation;
 
       changed = true;
 
@@ -282,6 +294,10 @@ st_framebuffer_validate(struct gl_framebuffer *stfb,
    }
 
    changed |= resolve != stfb->resolve;
+   if (stfb->Rotation != rotation) {
+      stfb->Rotation = rotation;
+      changed = true;
+   }
    /* ref is removed here */
    pipe_resource_reference(&stfb->resolve, NULL);
    /* ref is taken here */

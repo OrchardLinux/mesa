@@ -37,12 +37,17 @@
 #include <unistd.h>
 #include "util/libdrm.h"
 #include "drm-uapi/drm_fourcc.h"
+#include <poll.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <vulkan/vulkan_core.h>
 #include <vulkan/vulkan_wayland.h>
 
 #include "util/anon_file.h"
 #include "util/u_debug.h"
+#include "util/simple_mtx.h"
+#include "util/log.h"
 #include "util/perf/cpu_trace.h"
 #include "util/u_vector.h"
 #include "util/format/u_formats.h"
@@ -56,6 +61,7 @@
 #include "dri_screen.h"
 #include "dri_util.h"
 #include <loader_wayland_helper.h>
+#include <loader_wayland_output_heads.h>
 
 #include "linux-dmabuf-v1-client-protocol.h"
 #ifdef HAVE_BIND_WL_DISPLAY
@@ -715,6 +721,400 @@ dri2_wl_modifiers_have_common(struct u_vector *modifiers1,
 /**
  * Called via eglCreateWindowSurface(), drv->CreateWindowSurface().
  */
+/*
+ * GL pre-rotation.
+ *
+ * On an output with a 90/180/270 transform, a GL window is drawn straight
+ * into panel-shaped color buffers (the gallium frontend rotates rendering,
+ * see pipe_frontend_drawable::rotation) and committed with
+ * wl_surface.set_buffer_transform(output transform). The compositor then
+ * needs no rotation pass and can scan the buffer out directly.
+ *
+ * EGL does not see wl_surface.preferred_buffer_transform (the application
+ * owns the surface's listener) and must not bind wl_output on the
+ * application's connection: the compositor would send wl_surface.enter/leave
+ * naming outputs the application never bound, which GTK turns into a NULL
+ * monitor (WebKitGTK aborts on it). So, as the Vulkan WSI does, the outputs
+ * are tracked on a private connection to the same compositor, and the
+ * transform of the only output is used. With several outputs, windows stay
+ * unrotated.
+ *
+ * The rotation changes only at a frame boundary: it is read after a present
+ * and applied when the next back buffer is taken, like a resize (all color
+ * buffers are re-created, so EGL_BUFFER_AGE reads 0 for the first frame).
+ * Every buffer is drawn and committed with one rotation.
+ *
+ * MESA_GL_PREROTATE=0 turns it off; force90/force180/force270 rotate
+ * regardless of the output (testing only). While rotated, the transform is
+ * re-sent with every buffer, so an application that sets the NORMAL
+ * transform itself (Qt does) is still shown correctly. Applications that
+ * rotate their own content and set a non-NORMAL transform need
+ * MESA_GL_PREROTATE=0.
+ */
+struct dri2_wl_output {
+   struct wl_list link;
+   struct wl_output *output;
+   uint32_t name;
+   int32_t transform;
+};
+
+struct dri2_wl_output_watch {
+   simple_mtx_t lock; /* protects everything below */
+   struct wl_display *display;
+   struct wl_registry *registry;
+   struct wl_list outputs;
+   int32_t logged_transform; /* last single-output transform logged */
+};
+
+/* guards creating dri2_egl_display::wl_output_watch */
+static simple_mtx_t output_watch_create_lock = SIMPLE_MTX_INITIALIZER;
+
+DEBUG_GET_ONCE_OPTION(egl_wl_prerotate, "MESA_GL_PREROTATE", NULL)
+
+/* 0 = follow the output, 1..3 = forced rotation, 4 = off */
+static int
+dri2_wl_prerotate_mode(void)
+{
+   const char *env = debug_get_option_egl_wl_prerotate();
+   if (!env || !strcmp(env, "1") || !strcmp(env, "true"))
+      return 0;
+   if (!strcmp(env, "force90"))
+      return 1;
+   if (!strcmp(env, "force180"))
+      return 2;
+   if (!strcmp(env, "force270"))
+      return 3;
+   return 4;
+}
+
+/* wl_output.transform is counter-clockwise, the rotation clockwise
+ * (VkSurfaceTransformFlagBitsKHR order, mapped as the Vulkan WSI does).
+ * Mirrored transforms are not pre-rotated.
+ */
+static unsigned
+wl_transform_to_rotation(int32_t transform)
+{
+   switch (transform) {
+   case WL_OUTPUT_TRANSFORM_90:
+      return 3;
+   case WL_OUTPUT_TRANSFORM_180:
+      return 2;
+   case WL_OUTPUT_TRANSFORM_270:
+      return 1;
+   default:
+      return 0;
+   }
+}
+
+static int32_t
+rotation_to_wl_transform(unsigned rotation)
+{
+   static const int32_t wl[4] = {
+      WL_OUTPUT_TRANSFORM_NORMAL, WL_OUTPUT_TRANSFORM_270,
+      WL_OUTPUT_TRANSFORM_180, WL_OUTPUT_TRANSFORM_90,
+   };
+   return wl[rotation & 3];
+}
+
+static void
+watch_output_geometry(void *data, struct wl_output *output, int32_t x,
+                      int32_t y, int32_t physical_width,
+                      int32_t physical_height, int32_t subpixel,
+                      const char *make, const char *model, int32_t transform)
+{
+   struct dri2_wl_output *o = data;
+   o->transform = transform;
+}
+
+static void
+watch_output_mode(void *data, struct wl_output *output, uint32_t flags,
+                  int32_t width, int32_t height, int32_t refresh)
+{
+}
+
+static void
+watch_output_done(void *data, struct wl_output *output)
+{
+}
+
+static void
+watch_output_scale(void *data, struct wl_output *output, int32_t factor)
+{
+}
+
+static void
+watch_output_name(void *data, struct wl_output *output, const char *name)
+{
+}
+
+static void
+watch_output_description(void *data, struct wl_output *output,
+                         const char *description)
+{
+}
+
+static const struct wl_output_listener watch_output_listener = {
+   .geometry = watch_output_geometry,
+   .mode = watch_output_mode,
+   .done = watch_output_done,
+   .scale = watch_output_scale,
+   .name = watch_output_name,
+   .description = watch_output_description,
+};
+
+static void
+watch_output_destroy(struct dri2_wl_output *o)
+{
+   wl_list_remove(&o->link);
+   if (wl_output_get_version(o->output) >= WL_OUTPUT_RELEASE_SINCE_VERSION)
+      wl_output_release(o->output);
+   else
+      wl_output_destroy(o->output);
+   free(o);
+}
+
+static void
+watch_registry_global(void *data, struct wl_registry *registry,
+                      uint32_t name, const char *interface, uint32_t version)
+{
+   struct dri2_wl_output_watch *watch = data;
+
+   if (strcmp(interface, wl_output_interface.name) != 0 || version < 2)
+      return;
+
+   struct dri2_wl_output *o = calloc(1, sizeof(*o));
+   if (!o)
+      return;
+   o->name = name;
+   o->transform = WL_OUTPUT_TRANSFORM_NORMAL;
+   o->output = wl_registry_bind(registry, name, &wl_output_interface,
+                                MIN2(version, 4));
+   if (!o->output) {
+      free(o);
+      return;
+   }
+   wl_output_add_listener(o->output, &watch_output_listener, o);
+   wl_list_insert(&watch->outputs, &o->link);
+}
+
+static void
+watch_registry_global_remove(void *data, struct wl_registry *registry,
+                             uint32_t name)
+{
+   struct dri2_wl_output_watch *watch = data;
+   struct dri2_wl_output *o, *tmp;
+   wl_list_for_each_safe(o, tmp, &watch->outputs, link) {
+      if (o->name == name)
+         watch_output_destroy(o);
+   }
+}
+
+static const struct wl_registry_listener watch_registry_listener = {
+   .global = watch_registry_global,
+   .global_remove = watch_registry_global_remove,
+};
+
+static void
+dri2_wl_output_watch_destroy(struct dri2_wl_output_watch *watch)
+{
+   struct dri2_wl_output *o, *tmp;
+
+   if (!watch)
+      return;
+   wl_list_for_each_safe(o, tmp, &watch->outputs, link)
+      watch_output_destroy(o);
+   if (watch->registry)
+      wl_registry_destroy(watch->registry);
+   if (watch->display)
+      wl_display_disconnect(watch->display);
+   simple_mtx_destroy(&watch->lock);
+   free(watch);
+}
+
+/* A private connection to the compositor the application's wl_display is
+ * connected to (the peer address of its socket, so this works when
+ * WAYLAND_DISPLAY does not name it). NULL when that is not a named AF_UNIX
+ * socket (e.g. WAYLAND_SOCKET) or the connection fails.
+ */
+static struct dri2_wl_output_watch *
+dri2_wl_output_watch_create(struct wl_display *wl_dpy)
+{
+   struct sockaddr_un addr;
+   socklen_t addr_len = sizeof(addr);
+
+   memset(&addr, 0, sizeof(addr));
+   if (getpeername(wl_display_get_fd(wl_dpy), (struct sockaddr *)&addr,
+                   &addr_len) < 0 ||
+       addr.sun_family != AF_UNIX ||
+       addr_len <= offsetof(struct sockaddr_un, sun_path) ||
+       addr_len > sizeof(addr))
+      return NULL;
+
+   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+   if (fd < 0)
+      return NULL;
+   if (connect(fd, (const struct sockaddr *)&addr, addr_len) < 0) {
+      close(fd);
+      return NULL;
+   }
+
+   struct dri2_wl_output_watch *watch = calloc(1, sizeof(*watch));
+   if (!watch) {
+      close(fd);
+      return NULL;
+   }
+   simple_mtx_init(&watch->lock, mtx_plain);
+   wl_list_init(&watch->outputs);
+
+   /* Takes the fd, and closes it if it fails. */
+   watch->display = wl_display_connect_to_fd(fd);
+   if (watch->display)
+      watch->registry = wl_display_get_registry(watch->display);
+   if (!watch->registry) {
+      dri2_wl_output_watch_destroy(watch);
+      return NULL;
+   }
+   wl_registry_add_listener(watch->registry, &watch_registry_listener, watch);
+   /* The globals, then the initial events of the bound outputs. */
+   if (wl_display_roundtrip(watch->display) < 0 ||
+       wl_display_roundtrip(watch->display) < 0) {
+      dri2_wl_output_watch_destroy(watch);
+      return NULL;
+   }
+   watch->logged_transform = -2;
+   mesa_logi("egl/wayland: output watch on %s: %d output(s)", addr.sun_path,
+             wl_list_length(&watch->outputs));
+   return watch;
+}
+
+/* The transform of the only output, or -1 without exactly one output.
+ * Picks up output changes (a rotation) without blocking.
+ */
+static int32_t
+dri2_wl_output_watch_single_transform(struct dri2_wl_output_watch *watch)
+{
+   int32_t transform = -1;
+
+   simple_mtx_lock(&watch->lock);
+   struct wl_display *d = watch->display;
+   if (wl_display_get_error(d))
+      goto out;
+
+   while (wl_display_prepare_read(d) != 0) {
+      if (wl_display_dispatch_pending(d) < 0)
+         goto out;
+   }
+   if (wl_display_flush(d) < 0 && errno != EAGAIN) {
+      wl_display_cancel_read(d);
+      goto out;
+   }
+   struct pollfd pfd = { .fd = wl_display_get_fd(d), .events = POLLIN };
+   if (poll(&pfd, 1, 0) > 0) {
+      if (wl_display_read_events(d) < 0)
+         goto out;
+   } else {
+      wl_display_cancel_read(d);
+   }
+   if (wl_display_dispatch_pending(d) < 0)
+      goto out;
+
+   if (wl_list_length(&watch->outputs) == 1) {
+      struct dri2_wl_output *o =
+         wl_container_of(watch->outputs.next, o, link);
+      transform = o->transform;
+   }
+   if (transform != watch->logged_transform) {
+      mesa_logi("egl/wayland: %d output(s), single-output transform %d",
+                wl_list_length(&watch->outputs), transform);
+      watch->logged_transform = transform;
+   }
+
+out:
+   simple_mtx_unlock(&watch->lock);
+   return transform;
+}
+
+/* The rotation the next frame of this window is drawn with. */
+static unsigned
+dri2_wl_query_rotation(struct dri2_egl_surface *dri2_surf)
+{
+   struct dri2_egl_display *dri2_dpy =
+      dri2_egl_display(dri2_surf->base.Resource.Display);
+
+   if (!dri2_surf->prerotate)
+      return 0;
+
+   const int mode = dri2_wl_prerotate_mode();
+   if (mode)
+      return mode & 3;
+
+   /* Created once per display, by the first window that may pre-rotate. */
+   simple_mtx_lock(&output_watch_create_lock);
+   if (!dri2_dpy->wl_output_watch_tried) {
+      dri2_dpy->wl_output_watch = dri2_wl_output_watch_create(dri2_dpy->wl_dpy);
+      /* No private connection (a proxy or sandbox between the application
+       * and the compositor): read the heads through wlr-output-management
+       * on the application's own connection, which creates no wl_output
+       * resources and so no wl_surface.enter events. */
+      if (!dri2_dpy->wl_output_watch) {
+         dri2_dpy->wl_output_heads = loader_wayland_output_heads_create(dri2_dpy->wl_dpy);
+         dri2_dpy->wl_output_heads_logged = -2;
+         mesa_logi("egl/wayland: no private connection; wlr-output-management on the application's "
+                   "connection: %s", dri2_dpy->wl_output_heads ? "bound" : "not offered");
+      }
+      dri2_dpy->wl_output_watch_tried = true;
+   }
+   struct dri2_wl_output_watch *watch = dri2_dpy->wl_output_watch;
+   simple_mtx_unlock(&output_watch_create_lock);
+
+   if (watch)
+      return wl_transform_to_rotation(dri2_wl_output_watch_single_transform(watch));
+   if (dri2_dpy->wl_output_heads) {
+      int enabled = 0;
+      const int32_t t = loader_wayland_output_heads_single_transform(dri2_dpy->wl_output_heads, &enabled);
+      if (t != dri2_dpy->wl_output_heads_logged) {
+         mesa_logi("egl/wayland: %d enabled head(s), single-head transform %d", enabled, t);
+         dri2_dpy->wl_output_heads_logged = t;
+      }
+      return wl_transform_to_rotation(t);
+   }
+   return 0;
+}
+
+/* Whether this window may be pre-rotated: a double-buffered, single-sampled
+ * window drawn through the DRI image loader (not Kopper, which pre-rotates
+ * through the Vulkan WSI, and not shm).
+ */
+static bool
+dri2_wl_can_prerotate(struct dri2_egl_display *dri2_dpy,
+                      struct dri2_egl_surface *dri2_surf)
+{
+   return dri2_wl_prerotate_mode() != 4 &&
+          !dri2_dpy->kopper && !dri2_dpy->swrast &&
+          (dri2_dpy->wl_dmabuf
+#ifdef HAVE_BIND_WL_DISPLAY
+           || dri2_dpy->wl_drm
+#endif
+          ) &&
+          dri2_surf->base.Config->Samples <= 1 &&
+          dri2_surf->base.RequestedRenderBuffer != EGL_SINGLE_BUFFER &&
+          wl_proxy_get_version((struct wl_proxy *)dri2_surf->wayland_surface.wrapper) >=
+             WL_SURFACE_SET_BUFFER_TRANSFORM_SINCE_VERSION;
+}
+
+/* The color buffers' size: the window's, swapped for 90/270. */
+static inline int
+dri2_wl_buffer_width(const struct dri2_egl_surface *dri2_surf)
+{
+   return dri2_surf->rotation & 1 ? dri2_surf->base.Height : dri2_surf->base.Width;
+}
+
+static inline int
+dri2_wl_buffer_height(const struct dri2_egl_surface *dri2_surf)
+{
+   return dri2_surf->rotation & 1 ? dri2_surf->base.Width : dri2_surf->base.Height;
+}
+
 static _EGLSurface *
 dri2_wl_create_window_surface(_EGLDisplay *disp, _EGLConfig *conf,
                               void *native_window, const EGLint *attrib_list)
@@ -831,6 +1231,23 @@ dri2_wl_create_window_surface(_EGLDisplay *disp, _EGLConfig *conf,
       _eglError(EGL_BAD_ALLOC, "dri2_create_surface");
       goto cleanup_dpy_wrapper;
    }
+
+   /* The first frame is already drawn in the output's orientation. The
+    * wl_surface may carry a transform from an earlier EGL surface: the first
+    * swap always sends one.
+    */
+   dri2_surf->sent_buffer_transform = -1;
+   dri2_surf->prerotate = dri2_wl_can_prerotate(dri2_dpy, dri2_surf);
+   dri2_surf->pending_rotation = dri2_wl_query_rotation(dri2_surf);
+   mesa_logi("egl/wayland: window %dx%d: pre-rotation %s (kopper %d, swrast %d, samples %d, "
+             "single buffer %d, wl_surface v%u), first rotation %u degrees",
+             dri2_surf->base.Width, dri2_surf->base.Height,
+             dri2_surf->prerotate ? "eligible" :
+             dri2_wl_prerotate_mode() == 4 ? "off (MESA_GL_PREROTATE=0)" : "not eligible",
+             dri2_dpy->kopper, dri2_dpy->swrast, dri2_surf->base.Config->Samples,
+             dri2_surf->base.RequestedRenderBuffer == EGL_SINGLE_BUFFER,
+             wl_proxy_get_version((struct wl_proxy *)dri2_surf->wayland_surface.wrapper),
+             dri2_surf->pending_rotation * 90);
 
    if (dri2_dpy->wp_presentation) {
       loader_wayland_wrap_presentation(&dri2_surf->wayland_presentation,
@@ -1233,8 +1650,8 @@ create_dri_image(struct dri2_egl_surface *dri2_surf,
    }
 
    dri2_surf->back->dri_image = dri_create_image(
-      dri2_dpy->dri_screen_render_gpu, dri2_surf->base.Width,
-      dri2_surf->base.Height, pipe_format, modifiers, num_modifiers,
+      dri2_dpy->dri_screen_render_gpu, dri2_wl_buffer_width(dri2_surf),
+      dri2_wl_buffer_height(dri2_surf), pipe_format, modifiers, num_modifiers,
       use_flags, NULL);
 
    if (surf_modifiers_count > 0) {
@@ -1399,7 +1816,7 @@ get_back_bo(struct dri2_egl_surface *dri2_surf,
 
          linear_copy_display_gpu_image = dri_create_image(
             dri2_dpy->dri_screen_display_gpu,
-            dri2_surf->base.Width, dri2_surf->base.Height,
+            dri2_wl_buffer_width(dri2_surf), dri2_wl_buffer_height(dri2_surf),
             linear_pipe_format, display_modifiers, display_num_modifiers,
             use_flags | __DRI_IMAGE_USE_LINEAR, NULL);
 
@@ -1465,7 +1882,7 @@ get_back_bo(struct dri2_egl_surface *dri2_surf,
             dri2_surf->back->linear_copy =
                dri2_from_dma_bufs(
                   dri2_dpy->dri_screen_render_gpu,
-                  dri2_surf->base.Width, dri2_surf->base.Height,
+                  dri2_wl_buffer_width(dri2_surf), dri2_wl_buffer_height(dri2_surf),
                   fourcc, linear_mod,
                   &buffer_fds[0], num_planes, &strides[0], &offsets[0],
                   __DRI_YUV_COLOR_SPACE_UNDEFINED,
@@ -1484,7 +1901,7 @@ get_back_bo(struct dri2_egl_surface *dri2_surf,
       if (!dri2_surf->back->linear_copy) {
          dri2_surf->back->linear_copy = dri_create_image(
             dri2_dpy->dri_screen_render_gpu,
-            dri2_surf->base.Width, dri2_surf->base.Height,
+            dri2_wl_buffer_width(dri2_surf), dri2_wl_buffer_height(dri2_surf),
             linear_pipe_format, render_modifiers, render_num_modifiers,
             use_flags | __DRI_IMAGE_USE_LINEAR, NULL);
       }
@@ -1545,6 +1962,18 @@ update_buffers(struct dri2_egl_surface *dri2_surf,
       dri2_surf->base.Height = dri2_surf->wl_win->height;
       dri2_surf->dx = dri2_surf->wl_win->dx;
       dri2_surf->dy = dri2_surf->wl_win->dy;
+   }
+
+   /* A rotation change re-creates the color buffers, like a resize. This is
+    * a frame boundary (no back buffer is held), so every buffer is drawn and
+    * committed with one rotation.
+    */
+   if (dri2_surf->pending_rotation != dri2_surf->rotation) {
+      mesa_logi("egl/wayland: window %dx%d: rotation %u -> %u degrees",
+                dri2_surf->base.Width, dri2_surf->base.Height,
+                dri2_surf->rotation * 90, dri2_surf->pending_rotation * 90);
+      dri2_surf->rotation = dri2_surf->pending_rotation;
+      dri2_surf->resized = true;
    }
 
    if (dri2_surf->resized || dri2_surf->received_dmabuf_feedback) {
@@ -1621,6 +2050,7 @@ image_get_buffers(struct dri_drawable *driDrawable, unsigned int format,
 
    buffers->image_mask = __DRI_IMAGE_BUFFER_BACK;
    buffers->back = dri2_surf->back->dri_image;
+   buffers->rotation = dri2_surf->rotation;
 
    return 1;
 }
@@ -1841,12 +2271,33 @@ try_damage_buffer(struct dri2_egl_surface *dri2_surf, const EGLint *rects,
       wl_surface_damage_buffer(dri2_surf->wayland_surface.wrapper, 0, 0,
                                INT32_MAX, INT32_MAX);
    } else {
+      const int W = dri2_surf->base.Width, H = dri2_surf->base.Height;
       for (int i = 0; i < n_rects; i++) {
          const int *rect = &rects[i * 4];
+         /* GL window rect (y up) -> top-down rect x0..x1, y0..y1 in the
+          * window, then into the pre-rotated buffer.
+          */
+         const int x0 = rect[0], x1 = rect[0] + rect[2];
+         const int y0 = H - rect[1] - rect[3], y1 = H - rect[1];
 
-         wl_surface_damage_buffer(dri2_surf->wayland_surface.wrapper, rect[0],
-                                  dri2_surf->base.Height - rect[1] - rect[3],
-                                  rect[2], rect[3]);
+         switch (dri2_surf->rotation) {
+         case 1:
+            wl_surface_damage_buffer(dri2_surf->wayland_surface.wrapper,
+                                     H - y1, x0, y1 - y0, x1 - x0);
+            break;
+         case 2:
+            wl_surface_damage_buffer(dri2_surf->wayland_surface.wrapper,
+                                     W - x1, H - y1, x1 - x0, y1 - y0);
+            break;
+         case 3:
+            wl_surface_damage_buffer(dri2_surf->wayland_surface.wrapper,
+                                     y0, W - x1, y1 - y0, x1 - x0);
+            break;
+         default:
+            wl_surface_damage_buffer(dri2_surf->wayland_surface.wrapper,
+                                     x0, y0, x1 - x0, y1 - y0);
+            break;
+         }
       }
    }
 
@@ -1945,6 +2396,32 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
       loader_wayland_buffer_set_flow(&dri2_surf->current->wayland_buffer, &flow);
    }
 
+   /* The committed buffer was drawn with dri2_surf->rotation. Without
+    * pre-rotation the application's own buffer transform is left alone.
+    *
+    * While rotated, the transform is sent again with every buffer: the
+    * application shares this wl_surface and may set its own transform at
+    * any time. Qt does so (WL_OUTPUT_TRANSFORM_NORMAL for an unrotated
+    * content orientation) on wl_surface.enter and
+    * wl_surface.preferred_buffer_transform, i.e. right after the first
+    * frame is mapped. Sent only on a change, Qt's NORMAL would then stay
+    * on every later rotated buffer, which the compositor shows sideways,
+    * and stretched to the window when the client sets a wp_viewport
+    * destination. Unrotated, it is sent only to undo an earlier rotation,
+    * so an unrotated window never overrides the application's transform.
+    */
+   if (dri2_surf->prerotate) {
+      const int32_t buffer_transform =
+         rotation_to_wl_transform(dri2_surf->rotation);
+      if (buffer_transform != WL_OUTPUT_TRANSFORM_NORMAL ||
+          (dri2_surf->sent_buffer_transform != -1 &&
+           dri2_surf->sent_buffer_transform != WL_OUTPUT_TRANSFORM_NORMAL)) {
+         wl_surface_set_buffer_transform(dri2_surf->wayland_surface.wrapper,
+                                         buffer_transform);
+         dri2_surf->sent_buffer_transform = buffer_transform;
+      }
+   }
+
    wl_surface_attach(dri2_surf->wayland_surface.wrapper,
                      dri2_surf->current->wayland_buffer.buffer,
                      dri2_surf->dx,
@@ -1969,9 +2446,9 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
       struct dri_drawable *dri_drawable = dri2_surface_get_dri_drawable(draw);
       dri2_blit_image(
          dri2_ctx->dri_context, dri2_surf->current->linear_copy,
-         dri2_surf->current->dri_image, 0, 0, dri2_surf->base.Width,
-         dri2_surf->base.Height, 0, 0, dri2_surf->base.Width,
-         dri2_surf->base.Height, 0);
+         dri2_surf->current->dri_image, 0, 0, dri2_wl_buffer_width(dri2_surf),
+         dri2_wl_buffer_height(dri2_surf), 0, 0, dri2_wl_buffer_width(dri2_surf),
+         dri2_wl_buffer_height(dri2_surf), 0);
       dri_flush_drawable(dri_drawable);
    }
 
@@ -1980,6 +2457,9 @@ dri2_wl_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
                                         NULL);
 
    wl_surface_commit(dri2_surf->wayland_surface.wrapper);
+
+   /* The next frame takes the output's current orientation. */
+   dri2_surf->pending_rotation = dri2_wl_query_rotation(dri2_surf);
 
    /* If we're not waiting for a frame callback then we'll at least throttle
     * to a sync callback so that we always give a chance for the compositor to
@@ -3405,6 +3885,10 @@ dri2_initialize_wayland(_EGLDisplay *disp)
 void
 dri2_teardown_wayland(struct dri2_egl_display *dri2_dpy)
 {
+   dri2_wl_output_watch_destroy(dri2_dpy->wl_output_watch);
+   dri2_dpy->wl_output_watch = NULL;
+   loader_wayland_output_heads_destroy(dri2_dpy->wl_output_heads);
+   dri2_dpy->wl_output_heads = NULL;
    dri2_wl_formats_fini(&dri2_dpy->formats);
    if (dri2_dpy->wp_presentation)
       wp_presentation_destroy(dri2_dpy->wp_presentation);

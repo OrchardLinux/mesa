@@ -243,6 +243,10 @@ store_memory(nir_builder *b, unsigned bindless_base, unsigned nr_samples,
       nir_def *coords = g11_rt_coords(b);
       nir_def *cond = NULL;
 
+      /* Masked samples (discards with early tests) must not be stored */
+      if (nr_samples <= 1 && samples != NULL)
+         cond = nir_ine_imm(b, samples, 0);
+
       if (nr_samples > 1) {
          nir_def *sample = g11_rt_sample(b, nr_samples, samples, &cond);
          nir_def *h = nir_channel(

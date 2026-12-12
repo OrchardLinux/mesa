@@ -292,6 +292,8 @@ struct g9p_shader {
    bool uses_frag_coord;
    /* Fragment: reads gl_PointCoord (this varying, filled by the DOUTI's pointsprite bit) */
    bool uses_point_coord;
+   /* the render's samples (1 without multisampling), for gl_SampleID */
+   uint8_t samples;
    unsigned point_coord_slot;
    /* Fragment: may discard (punch-through pass type) */
    bool uses_discard;
@@ -369,6 +371,10 @@ bool g9p_compile_vertex(nir_shader *nir, const struct g9p_vertex_attrib *attribs
 struct g9p_coverage {
    bool dynamic;
    uint8_t samples; /* 2, 4 or 8 */
+   /* false: the render's samples only (gl_SampleID and the like), no coverage written */
+   bool writes;
+   /* sample shading on (minSampleShading): every input at the sample's position */
+   bool per_sample;
 };
 
 bool g9p_folds_discards(const nir_shader *nir);

@@ -27,6 +27,21 @@ In this fork:
 - Everything else below still applies, including the other restricted
   directories (asahi, nouveau, panfrost, intel jay): don't change them.
 
+## Building and trying a change
+
+Build an Orchard system with this tree through the orchard tool, never with
+meson by hand. In this checkout:
+
+```sh
+orchard build --device j71b      # Omarchy A for that board, with this Mesa
+```
+
+(`--device` names the board; without it, `device` in `orchard.local.toml` or
+the attached device). From an Omarchy A checkout, `orchard build --mesa DIR`
+does the same. The build stays in this tree, in `.orchard-out/` (git ignores
+it): after an edit only what changed compiles. Delete `.orchard-out/` to free
+the space. tools' docs/build.md ("Mesa and kernel trees") has the details.
+
 ## Upstream Mesa's instructions
 
 Mesa is a community of humans. Do not open merge requests or post comments to

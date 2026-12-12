@@ -283,6 +283,12 @@ struct dri2_egl_display {
    dev_t display_device_dev;
    bool is_render_node;
    clockid_t presentation_clock_id;
+   /* GL pre-rotation: the outputs, on a private connection (lazy) */
+   struct dri2_wl_output_watch *wl_output_watch;
+   bool wl_output_watch_tried;
+   /* without a private connection: wlr-output-management on wl_dpy */
+   struct loader_wayland_output_heads *wl_output_heads;
+   int32_t wl_output_heads_logged;
 #endif
 
 #ifdef HAVE_ANDROID_PLATFORM
@@ -328,6 +334,15 @@ struct dri2_egl_surface {
    int format;
    bool resized;
    bool received_dmabuf_feedback;
+   /* GL pre-rotation (0..3, VkSurfaceTransformFlagBitsKHR order): the
+    * rotation the color buffers are allocated and drawn with, the one the
+    * next frame takes (latched after a present), whether this window may be
+    * pre-rotated, and the buffer transform last sent to the compositor.
+    */
+   uint8_t rotation;
+   uint8_t pending_rotation;
+   bool prerotate;
+   int32_t sent_buffer_transform;
 #endif
 
 #ifdef HAVE_DRM_PLATFORM

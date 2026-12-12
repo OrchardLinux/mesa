@@ -1460,8 +1460,18 @@ zink_bo_init(struct zink_screen *screen)
                  total_mem / 8, offsetof(struct zink_bo, cache_entry), screen,
                  (void*)bo_destroy, (void*)bo_can_reclaim);
 
+   /* On Apple PowerVR (A7 to A10, 1 to 2 GiB of RAM), cap slab entries at
+    * 128 KiB: entries up to that size share 256 KiB slab blocks, larger ones
+    * get their own allocation. With the default 1 MiB cap, every size class in
+    * use keeps a 2 MiB slab block, and the desktop shell on an iPad Air held
+    * 32 MiB of slab blocks (mostly reserved address and BO space, not resident
+    * memory) for 3.2 MiB of content. With the cap, 4 to 13 MiB less RAM was
+    * in use.
+    */
+   const unsigned max_slab_order = screen->is_apple_pvr ? 17 : 20;
+
    if (!pb_slabs_init(&screen->pb.bo_slabs,
-                        MIN_SLAB_ORDER, 20,
+                        MIN_SLAB_ORDER, max_slab_order,
                         screen->info.mem_props.memoryTypeCount, true,
                         screen,
                         bo_can_reclaim_slab,

@@ -140,6 +140,7 @@ agx_resource_setup(struct agx_device *dev, struct agx_resource *nresource)
    nresource->layout = (struct ail_layout){
       .tiling = ail_drm_modifier_to_tiling(nresource->modifier),
       .compressed = ail_is_drm_modifier_compressed(nresource->modifier),
+      .g10p_twiddled = agx_is_g10p(dev),
       .mipmapped_z = templ->target == PIPE_TEXTURE_3D,
       .format = templ->format,
       .width_px = templ->width0,
@@ -371,6 +372,15 @@ agx_linear_allowed(const struct agx_resource *pres)
    case PIPE_TEXTURE_2D:
    case PIPE_TEXTURE_2D_ARRAY:
    case PIPE_TEXTURE_RECT:
+      /* The A11's sampler ignores the layer of a linear array: every layer
+       * reads layer 0. Arrays take the tiled layout, which samples right.
+       */
+      if (agx_is_g10p(agx_device(pres->base.screen)) &&
+          pres->base.array_size > 1 &&
+          (pres->base.target == PIPE_TEXTURE_1D_ARRAY ||
+           pres->base.target == PIPE_TEXTURE_2D_ARRAY))
+         return false;
+
       /* G11 has no image atomics, so its images can be linear */
       if ((pres->base.bind & PIPE_BIND_SHADER_IMAGE) && !AGX_G11)
          return false;
@@ -439,6 +449,15 @@ static uint64_t
 agx_select_modifier_from_list(const struct agx_resource *pres,
                               const uint64_t *modifiers, int count)
 {
+   /* The A11 faults rendering to GPU-tiled images: share it linear only */
+   if (agx_is_g10p(agx_device(pres->base.screen))) {
+      if (agx_linear_allowed(pres) &&
+          drm_find_modifier(DRM_FORMAT_MOD_LINEAR, modifiers, count))
+         return DRM_FORMAT_MOD_LINEAR;
+
+      return DRM_FORMAT_MOD_INVALID;
+   }
+
    if (agx_twiddled_allowed(pres) && agx_compression_allowed(pres) &&
        drm_find_modifier(DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED, modifiers,
                          count))
@@ -2391,23 +2410,41 @@ agx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
    return true;
 }
 
+/* The modifiers buffers can be shared (imported, exported) with */
+static const uint64_t *
+agx_shared_modifiers(struct pipe_screen *screen, unsigned *count)
+{
+   /* The A11 faults rendering to GPU-tiled images */
+   static const uint64_t g10p_modifiers[] = {DRM_FORMAT_MOD_LINEAR};
+
+   if (agx_is_g10p(agx_device(screen))) {
+      *count = ARRAY_SIZE(g10p_modifiers);
+      return g10p_modifiers;
+   }
+
+   *count = ARRAY_SIZE(agx_best_modifiers);
+   return agx_best_modifiers;
+}
+
 static void
 agx_query_dmabuf_modifiers(struct pipe_screen *screen, enum pipe_format format,
                            int max, uint64_t *modifiers,
                            unsigned int *external_only, int *out_count)
 {
+   unsigned count;
+   const uint64_t *list = agx_shared_modifiers(screen, &count);
    int i;
 
    if (max == 0) {
-      *out_count = ARRAY_SIZE(agx_best_modifiers);
+      *out_count = count;
       return;
    }
 
-   for (i = 0; i < ARRAY_SIZE(agx_best_modifiers) && i < max; i++) {
+   for (i = 0; i < count && i < max; i++) {
       if (external_only)
          external_only[i] = 0;
 
-      modifiers[i] = agx_best_modifiers[i];
+      modifiers[i] = list[i];
    }
 
    /* Return the number of modifiers copied */
@@ -2421,8 +2458,11 @@ agx_is_dmabuf_modifier_supported(struct pipe_screen *screen, uint64_t modifier,
    if (external_only)
       *external_only = false;
 
-   for (unsigned i = 0; i < ARRAY_SIZE(agx_best_modifiers); ++i) {
-      if (agx_best_modifiers[i] == modifier)
+   unsigned count;
+   const uint64_t *list = agx_shared_modifiers(screen, &count);
+
+   for (unsigned i = 0; i < count; ++i) {
+      if (list[i] == modifier)
          return true;
    }
 

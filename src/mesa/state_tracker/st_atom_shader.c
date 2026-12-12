@@ -213,7 +213,15 @@ st_update_fp( struct st_context *st )
    st->fp_lower_flatshade = st_fp_lower_flatshade(st);
    st->fp_lower_two_sided_color = st_fp_lower_two_sided_color(st);
 
+   /* GL pre-rotation of the draw framebuffer (st_rotation.h) */
+   const unsigned fb_rotation = _mesa_fb_rotation(st->ctx->DrawBuffer);
+
+   /* The one-variant fast paths take the first variant, which is a rotated
+    * one when the program was first drawn into a pre-rotated window.
+    */
    if (st->shader_has_one_variant[MESA_SHADER_FRAGMENT] &&
+       !fb_rotation && fp->variants &&
+       !st_fp_variant(fp->variants)->key.fb_rotation &&
        !fp->ati_fs && /* ATI_fragment_shader always has multiple variants */
        !fp->ExternalSamplersUsed && /* external samplers need variants */
        !(!fp->shader_program && fp->ShadowSamplers)) {
@@ -285,6 +293,11 @@ st_update_fp( struct st_context *st )
        */
       key.lower_polygon_stipple = st->fp_stipple_polygon;
 
+      if (fb_rotation) {
+         key.fb_rotation = fb_rotation |
+            (st->ctx->Point.SpriteOrigin == GL_UPPER_LEFT ? 4 : 0);
+      }
+
       simple_mtx_lock(&st->ctx->Shared->Mutex);
       struct st_fp_variant *fpv =
          st_get_fp_variant(st, fp, &key, false, NULL);
@@ -308,6 +321,16 @@ st_update_fp( struct st_context *st )
  * Update vertex program state/atom.  This involves translating the
  * Mesa vertex program into a gallium fragment program and binding it.
  */
+/* The st_common_variant_key::fb_rotation of the last vertex stage. */
+static unsigned
+st_last_stage_fb_rotation(struct st_context *st)
+{
+   const unsigned rot = _mesa_fb_rotation(st->ctx->DrawBuffer);
+   if (!rot)
+      return 0;
+   return rot | (st->ctx->Transform.ClipOrigin == GL_UPPER_LEFT ? 4 : 0);
+}
+
 void
 st_update_vp( struct st_context *st )
 {
@@ -325,7 +348,13 @@ st_update_vp( struct st_context *st )
       return;
    }
 
+   const bool vs_is_last = !st->ctx->GeometryProgram._Current &&
+                           !st->ctx->TessEvalProgram._Current;
+   const unsigned fb_rotation = vs_is_last ? st_last_stage_fb_rotation(st) : 0;
+
    if (st->shader_has_one_variant[MESA_SHADER_VERTEX] &&
+       !fb_rotation && vp->variants &&
+       !st_common_variant(vp->variants)->key.fb_rotation &&
        !st->ctx->Array._PerVertexEdgeFlagsEnabled) {
       st->vp_variant = st_common_variant(vp->variants);
    } else {
@@ -364,6 +393,7 @@ st_update_vp( struct st_context *st )
       }
 
       update_gl_clamp(st, st->ctx->VertexProgram._Current, key.gl_clamp);
+      key.fb_rotation = fb_rotation;
 
       simple_mtx_lock(&st->ctx->Shared->Mutex);
       st->vp_variant = st_get_common_variant(st, vp, &key, false, NULL);
@@ -392,7 +422,13 @@ st_update_common_program(struct st_context *st, struct gl_program *prog,
 
    _mesa_reference_program(st->ctx, dst, prog);
 
-   if (st->shader_has_one_variant[prog->info.stage])
+   const bool is_last = pipe_shader == MESA_SHADER_GEOMETRY ||
+                        (pipe_shader == MESA_SHADER_TESS_EVAL &&
+                         !st->ctx->GeometryProgram._Current);
+   const unsigned fb_rotation = is_last ? st_last_stage_fb_rotation(st) : 0;
+
+   if (st->shader_has_one_variant[prog->info.stage] && !fb_rotation &&
+       prog->variants && !st_common_variant(prog->variants)->key.fb_rotation)
       return prog->variants->driver_shader;
 
    struct st_common_variant_key key;
@@ -425,6 +461,7 @@ st_update_common_program(struct st_context *st, struct gl_program *prog,
    }
 
    update_gl_clamp(st, prog, key.gl_clamp);
+   key.fb_rotation = fb_rotation;
 
    simple_mtx_lock(&st->ctx->Shared->Mutex);
    void *result = st_get_common_variant(st, prog, &key, false, NULL)->base.driver_shader;
@@ -489,4 +526,28 @@ st_update_mp(struct st_context *st)
                                            st->ctx->MeshProgram._Current,
                                            MESA_SHADER_MESH, &st->mp);
    cso_set_mesh_shader_handle(st->cso_context, shader);
+}
+
+
+/**
+ * The draw framebuffer's pre-rotation changed after the shader atoms ran for
+ * this draw (see st_update_framebuffer_state): redo every atom that depends
+ * on it.  The atoms after the framebuffer atom are re-run too, since this
+ * validation pass may not have them marked dirty.
+ */
+void
+st_update_fb_rotation(struct st_context *st)
+{
+   struct gl_context *ctx = st->ctx;
+
+   if (ctx->FragmentProgram._Current)
+      st_update_fp(st);
+   st_update_vp(st);
+   st_update_tep(st);
+   st_update_gp(st);
+   st_update_rasterizer(st);
+   st_update_polygon_stipple(st);
+   st_update_scissor(st);
+   st_update_viewport(st);
+   st_update_fs_constants(st);
 }

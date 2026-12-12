@@ -73,6 +73,14 @@ struct ail_layout {
    /** Whether compression is used. Requires a non-linear layout. */
    bool compressed;
 
+   /**
+    * GPU-tiled only: lay the image out fully twiddled, as the A11's (G10P)
+    * GPU reads and writes its GPU-tiled images: each level padded to powers
+    * of two and interleaved Y first throughout, tiles included (not tiles in
+    * rows as G13 and the A12 have them).
+    */
+   bool g10p_twiddled;
+
    /** Texture format */
    enum pipe_format format;
 

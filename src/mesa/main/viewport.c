@@ -34,6 +34,7 @@
 #include "macros.h"
 #include "mtypes.h"
 #include "viewport.h"
+#include "framebuffer.h"
 #include "api_exec_decl.h"
 
 #include "state_tracker/st_manager.h"
@@ -495,6 +496,11 @@ clip_control(struct gl_context *ctx, GLenum origin, GLenum depth, bool no_error)
 
       /* Affects the winding order of the front face. */
       ST_SET_STATE(ctx->NewDriverState, ST_NEW_RASTERIZER);
+
+      /* and the position pre-rotation of a rotated window */
+      if (_mesa_fb_rotation(ctx->DrawBuffer))
+         ST_SET_STATE3(ctx->NewDriverState, ST_NEW_VS_STATE,
+                       ST_NEW_TES_STATE, ST_NEW_GS_STATE);
    }
 
    if (ctx->Transform.ClipDepthMode != depth) {

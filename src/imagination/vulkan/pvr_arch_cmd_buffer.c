@@ -5118,6 +5118,11 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
    /* FIXME: Create a separate function for everything using pass->subpasses,
     * look at cmd_buffer_begin_subpass() for example. */
    state->render_pass_info.pass = pass;
+   /* a render pass object has no dynamic render info: an earlier vkCmdBeginRendering's stays in the state
+    * after vkCmdEndRendering (its sub-command owns it), and pvr_arch_pass_info_get_hw_render() prefers it, so
+    * this pass's attachments were read with that render's hardware setup (its depth/stencil index 0 is this
+    * pass's colour attachment) */
+   state->render_pass_info.dr_info = NULL;
    state->render_pass_info.framebuffer = framebuffer;
    state->render_pass_info.rstate = framebuffer->rstate;
    state->render_pass_info.g9p_stencil_cleared = false;
@@ -12095,6 +12100,12 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
       required_stage_mask |= state->barriers_needed[stage];
    }
 
+   const uint32_t copy_stages = PVR_PIPELINE_STAGE_COMPUTE_BIT | PVR_PIPELINE_STAGE_TRANSFER_BIT;
+   const bool copy_source = (src_stage_mask & copy_stages) != 0;
+   struct pvr_sub_cmd *open = state->current_sub_cmd;
+   const bool copy_only = open && open->type == PVR_SUB_CMD_TYPE_COMPUTE &&
+                          open->compute.g5p_cdm_copy_only && pvr_g5p_cdm_copy_enabled();
+
    src_stage_mask &= required_stage_mask;
    geom_src_stage_mask &= src_stage_mask;
    for (uint32_t stage = 0U; stage != PVR_NUM_SYNC_PIPELINE_STAGES; stage++) {
@@ -12141,6 +12152,13 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
 
       case PVR_PIPELINE_STAGE_COMPUTE_BIT:
          is_barrier_needed = false;
+
+         /* A dependency between copies must end the job, including when
+          * stage pruning left only COMPUTE -> COMPUTE. */
+         if (copy_only) {
+            is_barrier_needed = true;
+            break;
+         }
 
          if (!current_sub_cmd ||
              current_sub_cmd->type != PVR_SUB_CMD_TYPE_COMPUTE) {
@@ -12204,6 +12222,31 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
       if (result != VK_SUCCESS)
          mesa_loge("Failed to insert mid frag barrier event.");
    } else if (is_barrier_needed) {
+      if (copy_only && !copy_source && (dst_stage_mask & PVR_PIPELINE_STAGE_COMPUTE_BIT)) {
+         /* Only the earlier graphics/query producer is needed here. Wait
+          * before this copy batch so later uploads can append to its CDM. */
+         struct pvr_sub_cmd *ev = vk_zalloc(&cmd_buffer->vk.pool->alloc, sizeof(*ev), 8,
+                                            VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+         if (!ev) {
+            vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+            return;
+         }
+
+         ev->owned = true;
+         ev->type = PVR_SUB_CMD_TYPE_EVENT;
+         ev->event = (struct pvr_sub_cmd_event){
+            .type = PVR_EVENT_TYPE_BARRIER,
+            .barrier = {
+               .wait_for_stage_mask = src_stage_mask,
+               .wait_at_stage_mask = dst_stage_mask,
+               .geom_precise = geom_precise,
+               .geom_wait_for_stage_mask = geom_src_stage_mask,
+            },
+         };
+         list_addtail(&ev->link, &open->link);
+         return;
+      }
+
       result = pvr_cmd_buffer_insert_barrier_event(cmd_buffer,
                                                    src_stage_mask,
                                                    dst_stage_mask,

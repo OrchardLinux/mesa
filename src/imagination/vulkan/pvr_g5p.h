@@ -30,6 +30,7 @@ static inline VkResult pvr_refusal_to_api(VkResult result)
 #include <stdio.h>
 #include "util/log.h"
 #include "util/u_atomic.h"
+#include "util/u_call_once.h"
 #include "vk_log.h"
 
 /* Whether a refusal's text is new at its call site: a small table of text hashes (racing threads can at worst
@@ -221,6 +222,41 @@ struct pvr_g5p_programs {
 
 bool pvr_g5p_alpha_coverage_enabled(void);
 
+#include "pvr_g5p_compute_state.h"
+#include "g9p_texture_binding.h"
+
+extern util_once_flag pvr_g5p_cdm_copy_once;
+extern bool pvr_g5p_cdm_copy_option;
+void pvr_g5p_cdm_copy_read_option(void);
+
+static inline bool
+pvr_g5p_cdm_copy_enabled(void)
+{
+   util_call_once(&pvr_g5p_cdm_copy_once, pvr_g5p_cdm_copy_read_option);
+   return pvr_g5p_cdm_copy_option;
+}
+
+/* Apple G9P (has_apple_g9p): the shader and what its dispatches load */
+struct pvr_g9p_compute_state {
+   struct pvr_suballoc_bo *shader_bo;
+   /* textures, their words in the common store from G9P_CS_TEX_BASE (sampler binding -1: none,
+    * G9P_FETCH_SAMPLER: texel fetches) */
+   unsigned num_textures;
+   struct g9p_texture_binding textures[G9P_MAX_TEXTURES];
+   unsigned num_buffers;
+   struct {
+      unsigned set, binding;
+   } buffers[40]; /* G9P_MAX_BUFFERS */
+   unsigned num_regs;
+   /* registers in bank 1 (the record's field) when the rest are in bank 0; 0: all in bank 1 */
+   unsigned bank1_regs;
+   bool uses_workgroup_id;
+   unsigned local_size[3]; PVR_G5P_COMPUTE_STATE_FIELDS
+   unsigned shared_size;
+   /* G9P_PIPELOG: the shader hash, named by "compute job timed out" */
+   uint32_t g9p_hash;
+};
+
 /* G5P's per-device state (pvr_device::g5p), allocated by g5p_device_init() */
 struct g3_program;
 struct pvr_g5p_device {
@@ -235,6 +271,10 @@ struct pvr_g5p_device {
     * format and colour write mask (0xf, or 0 for a depth/stencil-only
     * clear), made at first use */
    simple_mtx_t clear_lock;
+   struct pvr_g9p_compute_state cdm_copy_u32;
+   struct pvr_g9p_compute_state cdm_copy_u128;
+   bool cdm_copy_init;
+   bool cdm_copy_failed;
    VkPipelineLayout clear_layout;
    struct {
       VkFormat format;
@@ -625,10 +665,16 @@ VkResult PVR_PER_ARCH(g5p_cmd_draw_indexed)(struct pvr_cmd_buffer *cmd_buffer, u
 #   define pvr_arch_g5p_vertex_indirect PVR_PER_ARCH(g5p_vertex_indirect)
 #   define pvr_arch_g5p_cmd_draw_indexed PVR_PER_ARCH(g5p_cmd_draw_indexed)
 
+bool PVR_PER_ARCH(g5p_cdm_copy_buffer_to_image)(struct pvr_cmd_buffer *cmd_buffer,
+                                                 const VkCopyBufferToImageInfo2 *info);
+void PVR_PER_ARCH(g5p_cdm_copy_finish)(struct pvr_device *device);
+#   define pvr_arch_g5p_cdm_copy_buffer_to_image PVR_PER_ARCH(g5p_cdm_copy_buffer_to_image)
+
 VkResult PVR_PER_ARCH(g5p_device_init)(struct pvr_device *device);
 VkResult PVR_PER_ARCH(g5p_meta_init)(struct pvr_device *device);
 void PVR_PER_ARCH(g5p_meta_finish)(struct pvr_device *device);
 bool PVR_PER_ARCH(g5p_meta_blit)(struct pvr_cmd_buffer *cmd_buffer, const VkBlitImageInfo2 *info);
+bool PVR_PER_ARCH(g5p_meta_copy)(struct pvr_cmd_buffer *cmd_buffer, const VkCopyImageInfo2 *info);
 bool PVR_PER_ARCH(g5p_meta_clear_color)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_image *image,
                                         VkImageLayout layout, const VkClearColorValue *color, uint32_t range_count,
                                         const VkImageSubresourceRange *ranges);
@@ -655,6 +701,7 @@ uint32_t PVR_PER_ARCH(g5p_compute_stream)(const struct pvr_device *device, uint6
 
 #   define pvr_arch_g5p_device_init PVR_PER_ARCH(g5p_device_init)
 #   define pvr_arch_g5p_meta_blit PVR_PER_ARCH(g5p_meta_blit)
+#   define pvr_arch_g5p_meta_copy PVR_PER_ARCH(g5p_meta_copy)
 #   define pvr_arch_g5p_meta_clear_color PVR_PER_ARCH(g5p_meta_clear_color)
 #   define pvr_arch_g5p_device_finish PVR_PER_ARCH(g5p_device_finish)
 #   define pvr_arch_g5p_job_init PVR_PER_ARCH(g5p_job_init)

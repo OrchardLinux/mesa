@@ -41,6 +41,8 @@
 #include "program/prog_print.h"
 
 #include "st_context.h"
+#include "st_rotation.h"
+#include "st_draw.h"
 #include "st_atom.h"
 #include "st_atom_constbuf.h"
 #include "st_draw.h"
@@ -182,6 +184,9 @@ setup_render_state(struct gl_context *ctx,
    memset(&key, 0, sizeof(key));
    key.st = st->screen->caps.shareable_shaders ? NULL : st;
    key.bitmap = GL_TRUE;
+   if (_mesa_fb_rotation(st->ctx->DrawBuffer))
+      key.fb_rotation = _mesa_fb_rotation(st->ctx->DrawBuffer) |
+                        (st->ctx->Point.SpriteOrigin == GL_UPPER_LEFT ? 4 : 0);
    key.clamp_color = st->clamp_frag_color_in_shader &&
                      clamp_frag_color;
    key.lower_alpha_func = COMPARE_FUNC_ALWAYS;
@@ -255,9 +260,14 @@ setup_render_state(struct gl_context *ctx,
    }
 
    /* viewport state: viewport matching window dims */
-   cso_set_viewport_dims(cso, st->state.fb_width,
-                         st->state.fb_height,
-                         st->state.fb_orientation == Y_0_TOP);
+   if (st->state.fb_rotation)
+      st_set_quad_viewport(st, ctx->DrawBuffer,
+                           _mesa_geometric_width(ctx->DrawBuffer),
+                           _mesa_geometric_height(ctx->DrawBuffer), true);
+   else
+      cso_set_viewport_dims(cso, st->state.fb_width,
+                            st->state.fb_height,
+                            st->state.fb_orientation == Y_0_TOP);
 
    st->util_velems.count = 3;
    cso_set_vertex_elements(cso, &st->util_velems);
@@ -311,8 +321,11 @@ draw_bitmap_quad(struct gl_context *ctx, GLint x, GLint y, GLfloat z,
                  bool clamp_frag_color)
 {
    struct st_context *st = st_context(ctx);
-   const float fb_width = (float) st->state.fb_width;
-   const float fb_height = (float) st->state.fb_height;
+   /* logical size for a pre-rotated window (st_set_quad_viewport) */
+   const float fb_width = (float) (st->state.fb_rotation ?
+      _mesa_geometric_width(ctx->DrawBuffer) : st->state.fb_width);
+   const float fb_height = (float) (st->state.fb_rotation ?
+      _mesa_geometric_height(ctx->DrawBuffer) : st->state.fb_height);
    const float x0 = (float) x;
    const float x1 = (float) (x + width);
    const float y0 = (float) y;

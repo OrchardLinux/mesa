@@ -25,7 +25,7 @@
 #include "pvr_pds.h"
 #include "pvr_pass_log.h"
 #include "util/shader_stats.h"
-#include "pvr_g5p_compute_state.h"
+#include "pvr_g5p.h"
 struct pvr_suballoc_bo;
 
 struct pvr_pipeline_stage_state {
@@ -119,27 +119,6 @@ struct pvr_pipeline {
    enum pvr_pipeline_type type;
    struct vk_pipeline_layout *layout;
    VkPipelineCreateFlags2KHR pipeline_flags;
-};
-
-/* Apple G9P (has_apple_g9p): the shader and what its dispatches load */
-struct pvr_g9p_compute_state {
-   struct pvr_suballoc_bo *shader_bo;
-   /* textures, their words in the common store from G9P_CS_TEX_BASE (sampler binding -1: none,
-    * G9P_FETCH_SAMPLER: texel fetches) */
-   unsigned num_textures;
-   struct g9p_texture_binding textures[G9P_MAX_TEXTURES];
-   unsigned num_buffers;
-   struct {
-      unsigned set, binding;
-   } buffers[40]; /* G9P_MAX_BUFFERS */
-   unsigned num_regs;
-   /* registers in bank 1 (the record's field) when the rest are in bank 0; 0: all in bank 1 */
-   unsigned bank1_regs;
-   bool uses_workgroup_id;
-   unsigned local_size[3]; PVR_G5P_COMPUTE_STATE_FIELDS
-   unsigned shared_size;
-   /* G9P_PIPELOG: the shader hash, named by "compute job timed out" */
-   uint32_t g9p_hash;
 };
 
 /* Apple G9P (has_apple_g9p): a graphics pipeline's programs (pvr_arch_g9p_gfx.c) */
@@ -401,6 +380,10 @@ pvr_stage_mask(const struct pvr_device_info *dev_info,
       if (gpu_transfers < 0)
          gpu_transfers = !getenv("G9P_NO_GPU_BLIT") || getenv("G9P_GPU_UPLOAD");
       stages |= PVR_PIPELINE_STAGE_TRANSFER_BIT;
+      if (PVR_HAS_FEATURE(dev_info, apple_g5p) &&
+          !PVR_HAS_FEATURE(dev_info, apple_g4p) &&
+          !PVR_HAS_FEATURE(dev_info, apple_g3) && pvr_g5p_cdm_copy_enabled())
+         stages |= PVR_PIPELINE_STAGE_COMPUTE_BIT;
       if (gpu_transfers && !PVR_HAS_FEATURE(dev_info, apple_g5p))
          stages |= PVR_PIPELINE_STAGE_GEOM_BIT | PVR_PIPELINE_STAGE_FRAG_BIT;
    }

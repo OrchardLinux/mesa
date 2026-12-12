@@ -28,6 +28,7 @@
 #include "util/u_inlines.h"
 #include "util/box.h"
 #include "util/log.h"
+#include "util/u_debug.h"
 #include "pipe/p_context.h"
 #include "pipe-loader/pipe_loader.h"
 #include "state_tracker/st_context.h"
@@ -162,6 +163,66 @@ kopper_get_pixmap_buffer(struct dri_drawable *drawable,
 }
 #endif //VK_USE_PLATFORM_XCB_KHR
 
+/* MESA_GL_PREROTATE: unset or 1 = follow the output (default), 0 = never,
+ * force90/force180/force270 = always (for testing)
+ */
+DEBUG_GET_ONCE_OPTION(kopper_prerotate, "MESA_GL_PREROTATE", NULL)
+
+static int
+kopper_prerotate_mode(void)
+{
+   const char *env = debug_get_option_kopper_prerotate();
+   if (!env || !strcmp(env, "1") || !strcmp(env, "true"))
+      return 0;
+   if (!strcmp(env, "force90"))
+      return 1;
+   if (!strcmp(env, "force180"))
+      return 2;
+   if (!strcmp(env, "force270"))
+      return 3;
+   return 4; /* off */
+}
+
+/**
+ * Whether GL rendering into this drawable may be pre-rotated: a
+ * double-buffered, single-sampled Wayland window drawn through a Kopper
+ * swapchain.
+ */
+static bool
+kopper_can_prerotate(const struct dri_drawable *drawable)
+{
+   return kopper_prerotate_mode() != 4 &&
+          drawable->is_window &&
+          drawable->info.bos.sType == VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR &&
+          !drawable->screen->loader.image &&
+          drawable->stvis.samples <= 1 &&
+          (drawable->stvis.buffer_mask & ST_ATTACHMENT_BACK_LEFT_MASK);
+}
+
+/* Called after a present: the rotation the next frame is drawn with. */
+static void
+kopper_latch_rotation(struct dri_drawable *drawable, struct pipe_resource *ptex)
+{
+   unsigned rotation = 0;
+   const bool can = kopper_can_prerotate(drawable);
+   const int mode = kopper_prerotate_mode();
+   if (can)
+      rotation = mode ? mode : zink_kopper_query_rotation(drawable->screen->base.screen, ptex);
+   /* one line per decision change, for MESA_LOG_LEVEL=info */
+   if (!drawable->prerotate_logged || rotation != drawable->pending_rotation) {
+      mesa_logi("kopper: GL pre-rotation %u -> %u degrees (%s; window %d, wayland %d, image loader %d, "
+                "samples %u, back %d)", drawable->pending_rotation * 90, rotation * 90,
+                !can ? (mode == 4 ? "MESA_GL_PREROTATE=0" : "not eligible") :
+                mode ? "forced" : "from the surface's current transform",
+                drawable->is_window,
+                drawable->info.bos.sType == VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+                !!drawable->screen->loader.image, drawable->stvis.samples,
+                !!(drawable->stvis.buffer_mask & ST_ATTACHMENT_BACK_LEFT_MASK));
+      drawable->prerotate_logged = true;
+   }
+   drawable->pending_rotation = rotation;
+}
+
 void
 kopper_allocate_textures(struct dri_context *ctx,
                          struct dri_drawable *drawable,
@@ -197,8 +258,24 @@ kopper_allocate_textures(struct dri_context *ctx,
    width  = drawable->w;
    height = drawable->h;
 
+   /* GL pre-rotation: the window textures are allocated in the output's
+    * orientation, so for 90/270 the image is height x width.  The rotation
+    * only changes here, at a frame boundary (kopper_latch_rotation() runs
+    * after each present), and a change re-creates the swapchain like a
+    * resize: every write into an image is made under its preTransform.
+    */
+   unsigned rotation = !image && kopper_can_prerotate(drawable) ?
+                       drawable->pending_rotation : 0;
+   if (rotation & 1) {
+      width  = drawable->h;
+      height = drawable->w;
+   }
+
    resized = (drawable->old_w != width ||
-              drawable->old_h != height);
+              drawable->old_h != height ||
+              drawable->base.rotation != rotation);
+   drawable->base.rotation = rotation;
+   drawable->info.rotation = rotation;
 
    if (!image) {
       /* remove outdated textures */
@@ -207,6 +284,8 @@ kopper_allocate_textures(struct dri_context *ctx,
             if (drawable->textures[i] && i < ST_ATTACHMENT_DEPTH_STENCIL && !is_pixmap) {
                drawable->textures[i]->width0 = width;
                drawable->textures[i]->height0 = height;
+               if (is_window)
+                  zink_kopper_set_rotation(drawable->textures[i], rotation);
                /* force all contexts to revalidate framebuffer */
                p_atomic_inc(&drawable->base.stamp);
             } else
@@ -276,6 +355,9 @@ XXX do this once swapinterval is hooked up
             drawable->textures[statts[i]] =
                screen->base.screen->resource_create_drawable(screen->base.screen, &templ, data);
             drawable->window_valid = !!drawable->textures[statts[i]];
+            /* the displaytarget may already exist for this surface */
+            if (drawable->textures[statts[i]])
+               zink_kopper_set_rotation(drawable->textures[statts[i]], rotation);
             if (drawable->textures[statts[i]] && (attachments & ST_ATTACHMENT_FRONT_LEFT_MASK))
                zink_kopper_set_front(drawable->textures[statts[i]], statts[i] == ST_ATTACHMENT_FRONT_LEFT);
          }
@@ -481,9 +563,12 @@ kopperSwapBuffers(struct dri_drawable *drawable, uint32_t flush_flags, int nrect
 
          u_box_2d(rect[0], rect[1], rect[2], rect[3], &stack_boxes[i]);
       }
+      if (drawable->base.rotation)
+         dri_drawable_physical_boxes(drawable, stack_boxes, nrects, stack_boxes);
    }
 
    kopper_copy_to_front(ctx->st->pipe, drawable, ptex, nrects, stack_boxes);
+   kopper_latch_rotation(drawable, ptex);
    if (drawable->is_window && !zink_kopper_check(ptex))
       return -1;
    if (!drawable->textures[ST_ATTACHMENT_FRONT_LEFT]) {
@@ -531,6 +616,13 @@ kopperQueryBufferAge(struct dri_drawable *drawable)
 
    /* can't get buffer age from non-window swapchain */
    if (!drawable->window_valid)
+      return 0;
+
+   /* The next frame is drawn into a re-created, re-oriented swapchain
+    * (kopper_latch_rotation()): none of its images has content yet.
+    */
+   if (kopper_can_prerotate(drawable) &&
+       drawable->pending_rotation != drawable->base.rotation)
       return 0;
 
    /* Wait for glthread to finish because we can't use pipe_context from

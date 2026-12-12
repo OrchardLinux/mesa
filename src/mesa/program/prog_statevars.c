@@ -736,7 +736,10 @@ fetch_state(struct gl_context *ctx, const gl_state_index16 state[],
    case STATE_FB_WPOS_Y_TRANSFORM:
       /* A driver may negate this conditional by using ZW swizzle
        * instead of XY (based on e.g. some other state). */
-      if (!ctx->DrawBuffer->FlipY) {
+      /* A pre-rotated window gets the FBO values: its fragment variants
+       * supply logical, FBO-convention coordinates (st_rotation.h).
+       */
+      if (!ctx->DrawBuffer->FlipY || ctx->DrawBuffer->Rotation) {
          /* Identity (XY) followed by flipping Y upside down (ZW). */
          value[0] = 1.0F;
          value[1] = 0.0F;
@@ -754,7 +757,7 @@ fetch_state(struct gl_context *ctx, const gl_state_index16 state[],
    case STATE_FB_PNTC_Y_TRANSFORM:
       {
          bool flip_y = (ctx->Point.SpriteOrigin == GL_LOWER_LEFT) ^
-            (ctx->DrawBuffer->FlipY);
+            (ctx->DrawBuffer->FlipY && !ctx->DrawBuffer->Rotation);
 
          value[0] = flip_y ? -1.0F : 1.0F;
          value[1] = flip_y ? 1.0F : 0.0F;

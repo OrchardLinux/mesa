@@ -97,6 +97,9 @@ struct dri_drawable
 
    /* kopper */
    struct kopper_loader_info info;
+   /* GL pre-rotation the next allocation uses (latched after a present) */
+   uint8_t pending_rotation;
+   bool prerotate_logged; /* the first decision was logged (MESA_LOG_LEVEL=info) */
    struct dri_image   *image; //texture_from_pixmap
    bool is_window;
    bool window_valid;
@@ -105,6 +108,11 @@ struct dri_drawable
    uint32_t present_eid;
 #endif
 };
+
+void
+dri_drawable_physical_boxes(const struct dri_drawable *drawable,
+                            const struct pipe_box *in, unsigned n,
+                            struct pipe_box *out);
 
 static inline void
 dri_get_drawable(struct dri_drawable *drawable)

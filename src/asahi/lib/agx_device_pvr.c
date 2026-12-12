@@ -25,6 +25,7 @@
 #include "util/os_mman.h"
 #include "util/os_time.h"
 #include "util/simple_mtx.h"
+#include "util/u_debug.h"
 #include "util/u_math.h"
 
 /* Apple A11 (T8015, G10P) BVNC reported by powervr: 14.10.6.2 */
@@ -195,6 +196,17 @@ struct agx_pvr_device {
 
    uint32_t free_list_handle;
 
+   /*
+    * Submissions are serialized: each waits for the previous one's last job
+    * (last_sync) before it goes in. The kernel reserves one fence slot per
+    * render-target object a submission uses but adds the geometry and the
+    * fragment job's fences to it; a finished fence is replaced and needs no
+    * slot, an unfinished one from another queue does, and a full list is a
+    * kernel BUG (dma_resv_add_fence), as Qt's several contexts hit.
+    */
+   simple_mtx_t submit_lock;
+   uint32_t last_sync;
+
    simple_mtx_t lock;
    struct agx_pvr_hwrt_entry hwrt_cache[PVR_G10P_HWRT_CACHE_SIZE];
    uint64_t hwrt_lru_seq;
@@ -325,6 +337,7 @@ agx_pvr_open_device(struct agx_device *dev)
       return false;
 
    simple_mtx_init(&pvr->lock, mtx_plain);
+   simple_mtx_init(&pvr->submit_lock, mtx_plain);
    pvr->gen_heap_base = heaps[DRM_PVR_HEAP_GENERAL].base;
    pvr->gen_heap_size = heaps[DRM_PVR_HEAP_GENERAL].size;
    pvr->usc_heap_base = heaps[DRM_PVR_HEAP_USC_CODE].base;
@@ -341,12 +354,19 @@ agx_pvr_open_device(struct agx_device *dev)
    pvr->mlist_va = PVR_G10P_INTERNAL_VA + PVR_G10P_MLIST_VA_OFF;
    pvr->work_va = PVR_G10P_INTERNAL_VA + PVR_G10P_WORK_VA_OFF;
 
+   if (drmSyncobjCreate(dev->fd, DRM_SYNCOBJ_CREATE_SIGNALED,
+                        &pvr->last_sync)) {
+      fprintf(stderr, "agx_pvr: syncobj create failed: %m\n");
+      goto err_free;
+   }
+
    dev->pvr = pvr;
    dev->is_pvr = true;
    dev->ops = agx_pvr_device_ops;
    return true;
 
 err_free:
+   simple_mtx_destroy(&pvr->submit_lock);
    simple_mtx_destroy(&pvr->lock);
    free(pvr);
    return false;
@@ -475,6 +495,9 @@ agx_pvr_close_device(struct agx_device *dev)
       dev->vm_id = 0;
    }
 
+   if (pvr->last_sync)
+      drmSyncobjDestroy(dev->fd, pvr->last_sync);
+   simple_mtx_destroy(&pvr->submit_lock);
    simple_mtx_destroy(&pvr->lock);
    free(pvr);
    dev->pvr = NULL;
@@ -949,21 +972,38 @@ fill_g10p_render_streams(struct agx_device *dev,
                                              : (base + WORK_OFF_DUMMY_SCISSOR);
    f->isp_dbias_base = c->isp_dbias_base;
    f->isp_oclqry_base = 0;
-   /* Note: in G10P Start3D, regs64[7/9/11] are 0x15020/0x15320/0x15318
-    * (isp_ctl and auxiliary words), not ZLS load/store. Leave them 0 so
-    * single-pass on-chip depth testing via isp_bgobjdepth/isp_bgobjvals works
-    * without clobbering unrelated registers. Since on-chip depth stays 32F
-    * when ZLS is off, convert Z16 clear values (Z Format == 2) to float32.
+   /* G10P Start3D register map, from Apple's Metal driver and kext:
+    *   regs64[7]  0x15020  auxiliary word (not ZLS)         isp_zlsctl (misnomer)
+    *   regs64[8]  0x15048  auxiliary word (not ZLS)         r_15048
+    *   regs64[9]  0x15320  ZLS pixels, (h-1) << 15 | (w-1)  isp_zload_store_base
+    *   regs64[11] 0x15318  ZLS control                      isp_stencil_load_store_base
+    *   regs64[12..13] 0x15328/0x15330  depth buffer address (two copies)
+    *   regs64[14..15] 0x15338/0x15340  stencil buffer address (two copies)
+    * The ZLS control has the G13 load/store bits (Z load 15, S load 14,
+    * Z store 19, S store 18) and Z format in bits 25:26 (2 = 16-bit), plus
+    * Apple's constants 0x22000 (and bit 24 for Z16); bits 62:63 are set when
+    * a stencil buffer is present. With ZLS enabled the on-chip depth has the
+    * attachment's format, so a Z16 clear value is passed unconverted.
+    * Never put addresses in regs64[9]/[11]: they are not base registers.
     */
    f->isp_zlsctl = 0;
    f->isp_zload_store_base = 0;
    f->isp_stencil_load_store_base = 0;
-   if (((c->zls_ctrl >> 25) & 3u) == 2u) {
-      f->isp_bgobjdepth =
-         f32_to_u32((float)(c->isp_bgobjdepth & 0xffffu) / 65535.0f);
-   } else {
-      f->isp_bgobjdepth = c->isp_bgobjdepth;
+   if (c->depth.base) {
+      bool z16 = ((c->zls_ctrl >> 25) & 3u) == 2u;
+      uint64_t ctl = z16 ? 0x05022000ull : 0x00022000ull;
+
+      ctl |= c->zls_ctrl & (BITFIELD64_BIT(14) | BITFIELD64_BIT(15) |
+                            BITFIELD64_BIT(18) | BITFIELD64_BIT(19));
+      if (c->stencil.base)
+         ctl |= 3ull << 62;
+
+      f->isp_stencil_load_store_base = ctl;
+      f->isp_zload_store_base = c->isp_zls_pixels & 0x3fffffffull;
+      f->r_15328[0] = f->r_15328[1] = c->depth.base & ~1ull;
+      f->r_15328[2] = f->r_15328[3] = c->stencil.base;
    }
+   f->isp_bgobjdepth = c->isp_bgobjdepth;
    f->isp_bgobjvals = c->isp_bgobjvals ? c->isp_bgobjvals : 0x300u;
 
    f->ext_hdr = PVR_STREAM_EXTHDR_FRAG_G10P;
@@ -1164,13 +1204,25 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       cmd_ptr += hdr.size;
    }
 
+   /* Submissions are ordered on the GPU: the first job waits on last_sync and
+    * each job on the one before it, so the jobs still run one at a time, but
+    * the CPU no longer stalls on each of them. That leaves the previous
+    * submission's fences unfinished on the render-target object, which needs
+    * a kernel that reserves a fence slot per job (drm/imagination's Apple
+    * path); AGX_G10P_CPU_SYNC=1 restores the CPU waits for older kernels.
+    */
+   static int gpu_order = -1;
+   if (gpu_order < 0)
+      gpu_order = !debug_get_bool_option("AGX_G10P_CPU_SYNC", false);
+
    /* Wire sync ops: first job waits on in_syncs, chain between jobs, last signals out_syncs */
    const struct drm_asahi_sync *asahi_syncs =
       (const struct drm_asahi_sync *)(uintptr_t)submit->syncs;
 
    for (unsigned i = 0; i < num_jobs; i++) {
-      uint32_t n_in = (i == 0) ? submit->in_sync_count : 1;
-      uint32_t n_out = (i + 1 == num_jobs) ? submit->out_sync_count : 1;
+      uint32_t n_in = (i == 0) ? submit->in_sync_count + gpu_order : 1;
+      /* The last job also signals last_sync */
+      uint32_t n_out = (i + 1 == num_jobs) ? submit->out_sync_count + 1 : 1;
       uint32_t total = n_in + n_out;
 
       if (!total)
@@ -1186,6 +1238,13 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       if (i == 0) {
          for (uint32_t s = 0; s < submit->in_sync_count; s++)
             job_syncs[i][k++] = translate_sync_op(&asahi_syncs[s], false);
+         if (gpu_order) {
+            job_syncs[i][k++] = (struct drm_pvr_sync_op){
+               .handle = pvr->last_sync,
+               .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
+                        DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
+            };
+         }
       } else {
          job_syncs[i][k++] = (struct drm_pvr_sync_op){
             .handle = chain_syncs[i - 1],
@@ -1199,6 +1258,11 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             job_syncs[i][k++] =
                translate_sync_op(&asahi_syncs[submit->in_sync_count + s], true);
          }
+         job_syncs[i][k++] = (struct drm_pvr_sync_op){
+            .handle = pvr->last_sync,
+            .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
+                     DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
+         };
       } else {
          job_syncs[i][k++] = (struct drm_pvr_sync_op){
             .handle = chain_syncs[i],
@@ -1215,9 +1279,18 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    }
 
    /* Submit each render pair (GEOM+FRAG) and each compute job in its own
-    * SUBMIT_JOBS ioctl, draining between batches so G10P firmware does not
-    * run a compute job concurrently with an in-flight render pass.
+    * SUBMIT_JOBS ioctl. The G10P firmware must not run a compute job
+    * concurrently with an in-flight render pass: the wait ops order them, or
+    * with CPU syncs, a drain between batches.
     */
+   simple_mtx_lock(&pvr->submit_lock);
+   if (!gpu_order) {
+      drmSyncobjWait(dev->fd, &pvr->last_sync, 1, INT64_MAX,
+                     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
+                        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+                     NULL);
+   }
+
    for (unsigned b = 0; b < num_jobs; ) {
       unsigned count =
          (jobs[b].type == DRM_PVR_JOB_TYPE_GEOMETRY && b + 1 < num_jobs &&
@@ -1237,7 +1310,7 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          break;
       }
 
-      if (b + count < num_jobs) {
+      if (!gpu_order && b + count < num_jobs) {
          uint32_t wait_handle = chain_syncs[b + count - 1];
          drmSyncobjWait(dev->fd, &wait_handle, 1, INT64_MAX,
                         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
@@ -1245,6 +1318,7 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
 
       b += count;
    }
+   simple_mtx_unlock(&pvr->submit_lock);
 
 out:
    for (unsigned i = 0; i < num_jobs; i++)

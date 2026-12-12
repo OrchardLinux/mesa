@@ -295,7 +295,7 @@ agx_cdm_launch(GLOBAL uint32_t *out, enum agx_chip chip, struct agx_grid grid,
  * set index size 2 as Apple does. Restart goes in a token before the draw.
  */
 static inline GLOBAL uint32_t *
-agx_vdm_draw_g11(GLOBAL uint32_t *out, struct agx_draw draw,
+agx_vdm_draw_g11(GLOBAL uint32_t *out, enum agx_chip chip, struct agx_draw draw,
                  enum agx_primitive topology)
 {
    uint64_t ib = draw.indexed ? agx_draw_index_buffer(draw) : 0;
@@ -321,7 +321,8 @@ agx_vdm_draw_g11(GLOBAL uint32_t *out, struct agx_draw draw,
       *(out++) = draw.b.ptr & BITFIELD_MASK(32);
    } else {
       *(out++) = draw.b.count[0];
-      *(out++) = draw.b.count[1];
+      /* The A11 (G10P) draws one instance more than this word says */
+      *(out++) = draw.b.count[1] - (chip == AGX_CHIP_G10P ? 1 : 0);
       *(out++) = draw.indexed ? draw.index_bias : draw.start;
    }
 
@@ -334,7 +335,7 @@ agx_vdm_draw(GLOBAL uint32_t *out, enum agx_chip chip, struct agx_draw draw,
              enum agx_primitive topology)
 {
 #if AGX_G11
-   return agx_vdm_draw_g11(out, draw, topology);
+   return agx_vdm_draw_g11(out, chip, draw, topology);
 #endif
    uint64_t ib = draw.indexed ? agx_draw_index_buffer(draw) : 0;
 

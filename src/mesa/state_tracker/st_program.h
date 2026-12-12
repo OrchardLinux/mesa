@@ -285,6 +285,10 @@ struct st_fp_variant_key
 
    GLuint lower_polygon_stipple:1;
 
+   /** GL pre-rotation of the draw framebuffer (st_nir_lower_fb_rotation_fs):
+    * bits 0-1 the rotation, bit 2 an upper-left point sprite origin */
+   GLuint fb_rotation:3;
+
    /** needed for ATI_fragment_shader */
    uint8_t texture_index[MAX_NUM_FRAGMENT_REGISTERS_ATI];
 
@@ -361,6 +365,12 @@ struct st_common_variant_key
     * not for the driver.
     */
    bool is_draw_shader;
+
+   /* GL pre-rotation of the draw framebuffer, last vertex stage only
+    * (st_nir_lower_fb_rotation_position): bits 0-1 the rotation, bit 2
+    * GL_UPPER_LEFT clip control
+    */
+   uint8_t fb_rotation;
 
    /* bitmask of sampler units; pipe_caps.gl_clamp */
    uint32_t gl_clamp[4];

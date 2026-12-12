@@ -74,6 +74,11 @@ struct kopper_loader_info {
    int initial_swap_interval;
    bool present_opaque;
    uint32_t compression;
+   /* GL window pre-rotation (0..3 = 0/90/180/270 degrees clockwise), set by
+    * the GL frontend; the image is then allocated physically (w/h swapped
+    * for 90/270) and presented with the matching preTransform
+    */
+   uint8_t rotation;
 };
 
 struct __DRIkopperLoaderExtensionRec {

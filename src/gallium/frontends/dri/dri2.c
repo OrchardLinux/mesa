@@ -137,6 +137,7 @@ dri_image_drawable_get_buffers(struct dri_drawable *drawable,
     *    st_api_make_current
     *    st_manager_validate_framebuffers (part of st_validate_state)
     */
+   memset(images, 0, sizeof(*images));
    return drawable->screen->loader.image->getBuffers(
                                           drawable,
                                           color_format,
@@ -243,6 +244,20 @@ dri2_allocate_textures(struct dri_context *ctx,
     */
    templ.width0 = drawable->w;
    templ.height0 = drawable->h;
+
+   /* A loader that pre-rotates (EGL Wayland) returns physical-shaped images:
+    * the depth and MSAA buffers take their shape (templ), while the drawable
+    * keeps the logical GL size, as with Kopper.
+    */
+   const unsigned rotation =
+      images.image_mask & (__DRI_IMAGE_BUFFER_BACK | __DRI_IMAGE_BUFFER_FRONT) ?
+      images.rotation & 3 : 0;
+   /* st_framebuffer_validate() reads it right after this validate. */
+   drawable->base.rotation = rotation;
+   if (rotation & 1) {
+      drawable->w = templ.height0;
+      drawable->h = templ.width0;
+   }
 
    dri_drawable_allocate_msaa_textures(ctx, drawable, statts, statts_count,
                                        &templ);
@@ -1603,9 +1618,22 @@ dri_set_damage_region(struct dri_drawable *drawable, unsigned int nrects, int *r
       else
          resource = drawable->textures[ST_ATTACHMENT_BACK_LEFT];
 
+      struct pipe_box *rects = drawable->damage_rects;
+      struct pipe_box *rotated = NULL;
+      if (drawable->base.rotation && drawable->num_damage_rects) {
+         rotated = CALLOC(drawable->num_damage_rects, sizeof(*rotated));
+         if (rotated) {
+            dri_drawable_physical_boxes(drawable, rects,
+                                        drawable->num_damage_rects, rotated);
+            rects = rotated;
+         }
+      }
+      /* without the rotated copy, damage nothing less than everything */
       screen->set_damage_region(screen, resource,
-                                drawable->num_damage_rects,
-                                drawable->damage_rects);
+                                rotated || !drawable->base.rotation ?
+                                drawable->num_damage_rects : 0,
+                                rects);
+      FREE(rotated);
    }
 }
 

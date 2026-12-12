@@ -65,6 +65,7 @@
 #include <util/os_time.h>
 
 #include <loader/loader_wayland_helper.h>
+#include <loader/loader_wayland_output_heads.h>
 
 #ifdef MAJOR_IN_MKDEV
 #include <sys/mkdev.h>
@@ -132,6 +133,7 @@ struct wsi_wl_output_watch {
    struct wl_display *display;
    struct wl_registry *registry;
    struct wl_list outputs;
+   int32_t logged_transform; /* last single-output transform logged */
 };
 
 /* Vulkan VkSurfaceTransformFlagBitsKHR defines clockwise rotations, while
@@ -232,6 +234,14 @@ struct wsi_wl_display {
 
    dev_t display_device_dev;
    bool same_gpu;
+
+   /* The outputs through wlr-output-management on this (the application's)
+    * connection, when no private connection to the compositor can be made
+    * (e.g. Firefox's Wayland proxy): created at the first capability query.
+    */
+   struct loader_wayland_output_heads *output_heads;
+   bool output_heads_tried;
+   int32_t logged_heads_transform;
 
    clockid_t presentation_clock_id;
 
@@ -1773,6 +1783,10 @@ wsi_wl_get_output_watch(struct wsi_wayland *wsi, struct wl_display *wl_display)
          watch->display = NULL;
       }
    }
+   watch->logged_transform = -2;
+   mesa_logi("wsi/wayland: output watch on %s: %s, %d output(s)", addr.sun_path,
+             watch->display ? "connected" : "connection failed",
+             watch->display ? wl_list_length(&watch->outputs) : 0);
    wl_list_insert(&wsi->output_watches, &watch->link);
 
 out:
@@ -1820,6 +1834,11 @@ wsi_wl_output_watch_single_transform(struct wsi_wl_output_watch *watch)
       struct wsi_wl_output *output =
          wl_container_of(watch->outputs.next, output, link);
       transform = output->transform;
+   }
+   if (transform != watch->logged_transform) {
+      mesa_logi("wsi/wayland: %d output(s), single-output transform %d",
+                wl_list_length(&watch->outputs), transform);
+      watch->logged_transform = transform;
    }
 
 out:
@@ -1911,6 +1930,9 @@ static const struct wl_registry_listener registry_listener = {
 static void
 wsi_wl_display_finish(struct wsi_wl_display *display)
 {
+   loader_wayland_output_heads_destroy(display->output_heads);
+   display->output_heads = NULL;
+
    struct wsi_wl_format *f;
    u_vector_foreach(f, &display->formats)
       u_vector_finish(&f->modifiers);
@@ -1959,6 +1981,7 @@ wsi_wl_display_init(struct wsi_wayland *wsi_wl,
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    display->presentation_clock_id = -1; // 0 is a valid clock ID
+   display->logged_heads_transform = -2;
    display->wsi_wl = wsi_wl;
    display->wl_display = wl_display;
    display->sw = sw;
@@ -2256,8 +2279,30 @@ wsi_wl_surface_get_capabilities(VkIcdSurfaceBase *icd_surface,
       /* Without the application's surface enter/leave events, only a single
        * output tells us which transform applies. Otherwise prefer identity.
        */
-      int32_t transform = wsi_wl_output_watch_single_transform(
-         wsi_wl_get_output_watch(wsi, surface->display));
+      struct wsi_wl_output_watch *watch = wsi_wl_get_output_watch(wsi, surface->display);
+      int32_t transform = wsi_wl_output_watch_single_transform(watch);
+      /* No private connection (a proxy or sandbox between the application
+       * and the compositor): read the heads on the application's own
+       * connection instead. Only for the surface's lasting display, which
+       * goes before the application's wl_display does. */
+      if ((!watch || !watch->display) && wsi_wl_surface->display) {
+         mtx_lock(&wsi->output_watches_lock);
+         if (!display->output_heads_tried) {
+            display->output_heads_tried = true;
+            display->output_heads = loader_wayland_output_heads_create(display->wl_display);
+            mesa_logi("wsi/wayland: no private connection; wlr-output-management on the application's "
+                      "connection: %s", display->output_heads ? "bound" : "not offered");
+         }
+         mtx_unlock(&wsi->output_watches_lock);
+         if (display->output_heads) {
+            int enabled = 0;
+            transform = loader_wayland_output_heads_single_transform(display->output_heads, &enabled);
+            if (transform != display->logged_heads_transform) {
+               mesa_logi("wsi/wayland: %d enabled head(s), single-head transform %d", enabled, transform);
+               display->logged_heads_transform = transform;
+            }
+         }
+      }
       if (transform >= WL_OUTPUT_TRANSFORM_NORMAL &&
           transform <= WL_OUTPUT_TRANSFORM_FLIPPED_270)
          caps->surfaceCapabilities.currentTransform =
@@ -3966,7 +4011,13 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
       wp_fifo_v1_wait_barrier(chain->fifo);
       chain->next_present_force_wait_barrier = false;
    }
-   if (chain->buffer_transform != wsi_wl_surface->buffer_transform) {
+   /* A rotated transform is sent with every present: the application shares
+    * the wl_surface and may set its own transform (Qt sends NORMAL on
+    * wl_surface.enter and preferred_buffer_transform, e.g. through Zink and
+    * Kopper), which would otherwise stay on every later rotated image.
+    */
+   if (chain->buffer_transform != WL_OUTPUT_TRANSFORM_NORMAL ||
+       chain->buffer_transform != wsi_wl_surface->buffer_transform) {
       wl_surface_set_buffer_transform(wsi_wl_surface->wayland_surface.wrapper,
                                       chain->buffer_transform);
       wsi_wl_surface->buffer_transform = chain->buffer_transform;

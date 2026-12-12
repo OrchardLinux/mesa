@@ -453,6 +453,13 @@ st_ReadPixels(struct gl_context *ctx, GLint x, GLint y,
    if (rb->TexImage && st->force_compute_based_texture_transfer)
       goto fallback;
 
+   /* A pre-rotated window buffer is read through its rotated mapping
+    * (_mesa_map_renderbuffer); the blit and PBO-shader paths address it
+    * physically.
+    */
+   if (rb->Rotation)
+      goto fallback;
+
    if (!st->prefer_blit_based_texture_transfer) {
       goto fallback;
    }
