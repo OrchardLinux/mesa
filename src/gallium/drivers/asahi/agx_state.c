@@ -5534,6 +5534,10 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
     * its corner arcs, and Firefox's new-tab tiles all their corners, as
     * instances of one draw (up to 100). Each instance costs a pass (about
     * 0.5 ms), so draws of more instances, such as text runs, stay whole.
+    * Draws to targets larger than AGX_G10P_SPLIT_MAXDIM (default 2047) in both
+    * directions stay whole too: Firefox's rounded corners are drawn into its
+    * 1024x512 picture tiles, while its 2048x2048 texture and clip atlases get
+    * many instanced draws whose split made video choppy.
     * Instances whose position depends on gl_InstanceID cannot be drawn with
     * a base instance and stay whole too. So do draws whose vertex shader reads
     * gl_BaseInstance, which the split changes, and draws with an instance
@@ -5565,7 +5569,15 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
              : ctx->blend->reads) &
          BITFIELD_MASK(ctx->framebuffer.nr_cbufs);
 
-      if (reads && info->instance_count <= (unsigned)max_instances) {
+      static int max_dim = -1;
+      if (max_dim < 0)
+         max_dim = debug_get_num_option("AGX_G10P_SPLIT_MAXDIM", 2047);
+
+      bool large = ctx->framebuffer.width > (unsigned)max_dim &&
+                   ctx->framebuffer.height > (unsigned)max_dim;
+
+      if (reads && !large &&
+          info->instance_count <= (unsigned)max_instances) {
          struct pipe_draw_info one = *info;
          one.instance_count = 1;
 
