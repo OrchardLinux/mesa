@@ -2450,7 +2450,13 @@ emit_attrib_load(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
       g9p_alu2(ctx->c, G9P_IMUL, t, t, rs, false);
    }
    ctx->busy &= ~BITFIELD64_RANGE(rs, 2);
-   release(ctx, &intr->instr);
+   /*
+    * The sources only: t, a temporary, holds the element's byte offset until the address
+    * below. release() frees the temporaries too, which let the offset's constant or the
+    * address pair take t's register first (Skia's rounded rectangles in Ladybird: the
+    * pair r7-r8 built from t in r8 fetched the wrong instance's x coordinates).
+    */
+   nir_foreach_src(&intr->instr, release_src, ctx);
    if (offset) {
       if (offset < 64) {
          g9p_add_imm(ctx->c, t, t, offset);
