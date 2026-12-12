@@ -121,6 +121,13 @@ jobs:
             'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' |
             sudo tee /etc/apt/sources.list.d/armhf.sources >/dev/null
           sudo apt-get update -q
+          # libgcc-s1 is shared between both architectures and must be the same version in
+          # both; the runner image can carry a newer amd64 one than the ports mirror has.
+          apt-cache policy libgcc-s1 libgcc-s1:armhf | grep -E '^libgcc|Installed|Candidate'
+          armhf=$(apt-cache policy libgcc-s1:armhf | awk '/Candidate:/ {print $2}')
+          if [[ -n $armhf && $armhf != "$(dpkg-query -W -f '${Version}' libgcc-s1)" ]]; then
+            sudo apt-get install -y -q --allow-downgrades "libgcc-s1=$armhf" "libgcc-s1:armhf=$armhf"
+          fi
           # GCC 14: the NEON intrinsics the driver's copies use (vld1q_u8_x4) are newer than GCC 13.
           sudo apt-get install -y -q --no-install-recommends gcc-14-arm-linux-gnueabihf g++-14-arm-linux-gnueabihf \
             pkgconf ninja-build bison flex python3-mako python3-yaml python3-ply python3-packaging \
