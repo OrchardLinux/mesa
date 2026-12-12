@@ -6240,7 +6240,11 @@ static void setup_inputs(struct gctx *c)
 {
    struct vs_convert cv[4 * PCO_G5P_MAX_ATTRIBS];
    unsigned ncv = 0;
-   uint32_t raw_regs = 0;
+   /* 64 bits, as c->busy: the clear below must keep the vertex bank-0 bits (32..63), where vs_converts() puts
+    * converted attributes once bank 1 is full of fetched dwords (Skia's packed nine-location layout: 33 input
+    * dwords). A 32-bit mask zero-extended by ~ freed them before the first instruction, and the bank-1
+    * eviction then moved attributes over the converted colour. */
+   uint64_t raw_regs = 0;
    foreach_instr_all(ins, c) {
       if (ins->type != nir_instr_type_intrinsic)
          continue;
