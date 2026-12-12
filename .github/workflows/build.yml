@@ -121,13 +121,16 @@ jobs:
             'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' |
             sudo tee /etc/apt/sources.list.d/armhf.sources >/dev/null
           sudo apt-get update -q
-          # libgcc-s1 is shared between both architectures and must be the same version in
-          # both. The archive mirror can be a release ahead of the ports mirror, so both
-          # are installed at the version ports has and held there.
-          apt-cache policy libgcc-s1 libgcc-s1:armhf | grep -E '^libgcc|Installed|Candidate'
+          # GCC 14's runtime (gcc-14-base, libgcc-s1, libstdc++6) is shared between both
+          # architectures and must be one version in both. The archive mirror can be a
+          # release ahead of the ports mirror, so all of it is installed at the version
+          # ports has and held there.
           armhf=$(apt-cache policy libgcc-s1:armhf | awk '/Candidate:/ {print $2}')
-          sudo apt-get install -y -q --allow-downgrades "libgcc-s1=$armhf" "libgcc-s1:armhf=$armhf"
-          sudo apt-mark hold libgcc-s1 libgcc-s1:armhf
+          echo "GCC 14 runtime at $armhf (amd64 candidate: $(apt-cache policy libgcc-s1 | awk '/Candidate:/ {print $2}'))"
+          runtime=()
+          for p in gcc-14-base libgcc-s1 libstdc++6; do runtime+=("$p=$armhf" "$p:armhf=$armhf"); done
+          sudo apt-get install -y -q --allow-downgrades "${runtime[@]}"
+          sudo apt-mark hold gcc-14-base libgcc-s1 libstdc++6 gcc-14-base:armhf libgcc-s1:armhf libstdc++6:armhf
           # GCC 14: the NEON intrinsics the driver's copies use (vld1q_u8_x4) are newer than GCC 13.
           sudo apt-get install -y -q --no-install-recommends gcc-14-arm-linux-gnueabihf g++-14-arm-linux-gnueabihf \
             pkgconf ninja-build bison flex python3-mako python3-yaml python3-ply python3-packaging \
