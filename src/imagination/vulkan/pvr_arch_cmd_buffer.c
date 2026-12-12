@@ -6710,6 +6710,20 @@ PVR_PER_ARCH(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
                pBeginInfo->pInheritanceInfo);
          }
 
+         /*
+          * G9P: the render area is the primary's and not known here. Draws bin into the
+          * tiles of the render area (their region clip) and clears map their rectangles
+          * through it, so a secondary takes the largest framebuffer. The primary's render
+          * stores only its own area.
+          */
+         if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
+            const struct vk_properties *props = &cmd_buffer->device->pdevice->vk.properties;
+
+            state->render_pass_info.render_area = (VkRect2D){
+               .extent = { props->maxFramebufferWidth, props->maxFramebufferHeight },
+            };
+         }
+
          result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer,
                                                     PVR_SUB_CMD_TYPE_GRAPHICS);
          if (result != VK_SUCCESS)
