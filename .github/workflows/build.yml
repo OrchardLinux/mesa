@@ -111,6 +111,9 @@ jobs:
       - name: Install the armhf toolchain and libraries
         run: |
           sudo dpkg --add-architecture armhf
+          # The runner image's Microsoft package source answers 403 now and fails every
+          # apt-get update; nothing here needs it.
+          sudo find /etc/apt/sources.list.d -name 'microsoft-prod*' -delete
           # The archive mirrors carry amd64 only; armhf comes from the ports mirror.
           sudo sed -i '/^Types:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
           printf '%s\n' 'Types: deb' 'URIs: http://ports.ubuntu.com/ubuntu-ports' \
@@ -118,6 +121,16 @@ jobs:
             'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' |
             sudo tee /etc/apt/sources.list.d/armhf.sources >/dev/null
           sudo apt-get update -q
+          # GCC 14's runtime (gcc-14-base, libgcc-s1, libstdc++6) is shared between both
+          # architectures and must be one version in both. The archive mirror can be a
+          # release ahead of the ports mirror, so all of it is installed at the version
+          # ports has and held there.
+          armhf=$(apt-cache policy libgcc-s1:armhf | awk '/Candidate:/ {print $2}')
+          echo "GCC 14 runtime at $armhf (amd64 candidate: $(apt-cache policy libgcc-s1 | awk '/Candidate:/ {print $2}'))"
+          runtime=()
+          for p in gcc-14-base libgcc-s1 libstdc++6; do runtime+=("$p=$armhf" "$p:armhf=$armhf"); done
+          sudo apt-get install -y -q --allow-downgrades "${runtime[@]}"
+          sudo apt-mark hold gcc-14-base libgcc-s1 libstdc++6 gcc-14-base:armhf libgcc-s1:armhf libstdc++6:armhf
           # GCC 14: the NEON intrinsics the driver's copies use (vld1q_u8_x4) are newer than GCC 13.
           sudo apt-get install -y -q --no-install-recommends gcc-14-arm-linux-gnueabihf g++-14-arm-linux-gnueabihf \
             pkgconf ninja-build bison flex python3-mako python3-yaml python3-ply python3-packaging \
