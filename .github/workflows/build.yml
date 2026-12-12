@@ -111,6 +111,9 @@ jobs:
       - name: Install the armhf toolchain and libraries
         run: |
           sudo dpkg --add-architecture armhf
+          # The runner image's Microsoft package source answers 403 now and fails every
+          # apt-get update; nothing here needs it.
+          sudo find /etc/apt/sources.list.d -name 'microsoft-prod*' -delete
           # The archive mirrors carry amd64 only; armhf comes from the ports mirror.
           sudo sed -i '/^Types:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
           printf '%s\n' 'Types: deb' 'URIs: http://ports.ubuntu.com/ubuntu-ports' \
