@@ -128,6 +128,9 @@ agx_batch_init(struct agx_context *ctx,
    batch->draw = 0;
    batch->g11_heap_B = 0;
    batch->g11_tib = false;
+   memset(batch->g10p_write_tiles, 0, sizeof(batch->g10p_write_tiles));
+   memset(batch->g10p_read_tiles, 0, sizeof(batch->g10p_read_tiles));
+   batch->g10p_tiles_all = false;
    batch->load = 0;
    batch->resolve = 0;
    batch->feedback = 0;

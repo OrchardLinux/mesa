@@ -5660,32 +5660,99 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
          batch->g11_tib = true;
       }
 
-      if ((reads & ~copied) &&
-          ((batch->draw | batch->clear) & PIPE_CLEAR_COLOR)) {
+      unsigned minx, miny, maxx, maxy;
+      agx_get_scissor_extents(&ctx->viewport[0],
+                              ctx->rast->base.scissor ? &ctx->scissor[0] : NULL,
+                              &batch->key, &minx, &miny, &maxx, &maxy);
+
+      bool g10p_overlap_opt = false;
+      if (agx_is_g10p(agx_device(ctx->base.screen))) {
+         static int opt_env = -1;
+         if (unlikely(opt_env < 0)) {
+            const char *e = getenv("AGX_G10P_OVERLAP_FLUSH");
+            opt_env = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
+         }
+         g10p_overlap_opt = opt_env != 0;
+      }
+
+      bool has_tiles = maxx > minx && maxy > miny;
+      bool tiles_fit = batch->key.width <= 2048 && batch->key.height <= 2048 &&
+                       nr <= 1 && !ctx->stage[MESA_SHADER_GEOMETRY].shader;
+      unsigned tx0 = 0, tx1 = 0, ty0 = 0, ty1 = 0;
+      uint64_t row_mask = 0;
+      if (has_tiles && tiles_fit) {
+         tx0 = minx / 32;
+         tx1 = MIN2(DIV_ROUND_UP(maxx, 32), 64u);
+         ty0 = miny / 32;
+         ty1 = MIN2(DIV_ROUND_UP(maxy, 32), 64u);
+         unsigned w = tx1 - tx0;
+         row_mask = (w >= 64) ? ~0ull : (BITFIELD64_MASK(w) << tx0);
+      }
+
+      bool does_read = (reads & ~copied) != 0;
+      bool does_write = nr > 0;
+      bool need_rt_flush = false;
+
+      if (g10p_overlap_opt) {
+         if (does_read && ((batch->draw | batch->clear) & PIPE_CLEAR_COLOR)) {
+            if ((batch->clear & PIPE_CLEAR_COLOR) || batch->g10p_tiles_all ||
+                !tiles_fit) {
+               need_rt_flush = true;
+            } else if (has_tiles) {
+               for (unsigned ty = ty0; ty < ty1; ++ty) {
+                  if (batch->g10p_write_tiles[ty] & row_mask) {
+                     need_rt_flush = true;
+                     break;
+                  }
+               }
+            }
+         } else if (does_write && (batch->draw & PIPE_CLEAR_COLOR)) {
+            /* WAR hazard: avoid writing a tile already read by an earlier
+             * blended draw in the same pass.
+             */
+            if (batch->g10p_tiles_all || !tiles_fit) {
+               for (unsigned ty = 0; ty < 64; ++ty) {
+                  if (batch->g10p_read_tiles[ty]) {
+                     need_rt_flush = true;
+                     break;
+                  }
+               }
+            } else if (has_tiles) {
+               for (unsigned ty = ty0; ty < ty1; ++ty) {
+                  if (batch->g10p_read_tiles[ty] & row_mask) {
+                     need_rt_flush = true;
+                     break;
+                  }
+               }
+            }
+         }
+      } else if (does_read &&
+                 ((batch->draw | batch->clear) & PIPE_CLEAR_COLOR)) {
+         need_rt_flush = true;
+      }
+
+      if (need_rt_flush) {
          agx_flush_batch_for_reason(ctx, batch, "G11 render target read");
          batch = agx_get_batch(ctx);
          batch->g11_tib = copied != 0;
       }
-   }
 
-   if (AGX_G11) {
       uint64_t cost =
          indirect ? AGX_G11_HEAP_INDIRECT
                   : agx_g11_heap_cost((uint64_t)draws[0].count *
                                          MAX2(info->instance_count, 1),
                                       g11_outputs);
-      unsigned minx, miny, maxx, maxy;
-
       /* The viewport's tiles, not cut by the scissor: the tiler bins each
        * primitive into every tile of its bounds, and the scissor only clips it
-       * later.
+       * later. The overlap tracking above keeps the scissored footprint.
        */
-      agx_get_scissor_extents(&ctx->viewport[0], NULL, &batch->key, &minx,
-                              &miny, &maxx, &maxy);
-      if (maxx > minx && maxy > miny) {
+      unsigned hminx, hminy, hmaxx, hmaxy;
+      agx_get_scissor_extents(&ctx->viewport[0], NULL, &batch->key, &hminx,
+                              &hminy, &hmaxx, &hmaxy);
+      if (hmaxx > hminx && hmaxy > hminy) {
          cost += (uint64_t)AGX_G11_HEAP_TILE_B *
-                 (DIV_ROUND_UP(maxx, 32) - minx / 32) *
-                 (DIV_ROUND_UP(maxy, 32) - miny / 32);
+                 (DIV_ROUND_UP(hmaxx, 32) - hminx / 32) *
+                 (DIV_ROUND_UP(hmaxy, 32) - hminy / 32);
       }
 
       if (batch->g11_heap_B && batch->g11_heap_B + cost > g11_heap_budget) {
@@ -5694,6 +5761,19 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       }
 
       batch->g11_heap_B += cost;
+
+      if (g10p_overlap_opt && (does_write || does_read)) {
+         if (!tiles_fit) {
+            batch->g10p_tiles_all = true;
+         } else if (has_tiles) {
+            for (unsigned ty = ty0; ty < ty1; ++ty) {
+               if (does_write)
+                  batch->g10p_write_tiles[ty] |= row_mask;
+               if (does_read)
+                  batch->g10p_read_tiles[ty] |= row_mask;
+            }
+         }
+      }
    }
 
    uint64_t ib = 0;

@@ -414,6 +414,13 @@ struct agx_batch {
    /* G11: render targets have a tilebuffer copy, see agx_draw_vbo */
    bool g11_tib;
 
+   /* G10P: 32x32 tile bitmasks (up to 2048x2048) for overlap-aware RT-read
+    * batching, tracking tiles written by color draws and read by blended draws.
+    */
+   uint64_t g10p_write_tiles[64];
+   uint64_t g10p_read_tiles[64];
+   bool g10p_tiles_all;
+
    uint64_t uploaded_clear_color[PIPE_MAX_COLOR_BUFS];
    double clear_depth;
    unsigned clear_stencil;
