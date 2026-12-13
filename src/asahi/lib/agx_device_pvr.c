@@ -74,7 +74,10 @@
 #define WORK_OFF_COMP_STATE   0x0c8000ull /* 16 KiB */
 #define WORK_OFF_DUMMY_SCISSOR 0x0cc000ull /* 16 KiB */
 
-#define PVR_G10P_HWRT_CACHE_SIZE 16
+#define PVR_G10P_MAX_SCENES      2u
+#define PVR_G10P_SCENE_VA_STRIDE 0x400000ull /* 4 MiB per scene (fl + mlist + work) */
+
+#define PVR_G10P_HWRT_CACHE_SIZE 32
 #define PVR_G10P_MAX_QUEUES      64
 
 struct __attribute__((packed)) pvr_g10p_compute_stream {
@@ -169,8 +172,23 @@ struct agx_pvr_hwrt_entry {
    uint16_t height;
    uint8_t samples;
    uint16_t layers;
+   uint8_t scene;
    uint32_t handle;
    uint64_t last_used;
+};
+
+struct agx_pvr_scene {
+   uint32_t fl_bo_handle;
+   uint32_t mlist_bo_handle;
+   uint32_t work_bo_handle;
+   void *work_bo_map;
+
+   uint64_t fl_va;
+   uint64_t mlist_va;
+   uint64_t work_va;
+
+   uint32_t free_list_handle;
+   uint32_t sync;
 };
 
 struct agx_pvr_queue {
@@ -185,16 +203,9 @@ struct agx_pvr_device {
    uint64_t usc_heap_base;
    uint64_t usc_heap_size;
 
-   uint32_t fl_bo_handle;
-   uint32_t mlist_bo_handle;
-   uint32_t work_bo_handle;
-   void *work_bo_map;
-
-   uint64_t fl_va;
-   uint64_t mlist_va;
-   uint64_t work_va;
-
-   uint32_t free_list_handle;
+   unsigned num_scenes;
+   unsigned scene_seq;
+   struct agx_pvr_scene scenes[PVR_G10P_MAX_SCENES];
 
    /*
     * Submissions are serialized: each waits for the previous one's last job
@@ -350,9 +361,8 @@ agx_pvr_open_device(struct agx_device *dev)
    }
    dev->vm_id = vm_args.handle;
 
-   pvr->fl_va = PVR_G10P_INTERNAL_VA + PVR_G10P_FL_VA_OFF;
-   pvr->mlist_va = PVR_G10P_INTERNAL_VA + PVR_G10P_MLIST_VA_OFF;
-   pvr->work_va = PVR_G10P_INTERNAL_VA + PVR_G10P_WORK_VA_OFF;
+   int64_t req_scenes = debug_get_num_option("AGX_G10P_SCENES", 1);
+   pvr->num_scenes = (req_scenes >= 2) ? PVR_G10P_MAX_SCENES : 1u;
 
    if (drmSyncobjCreate(dev->fd, DRM_SYNCOBJ_CREATE_SIGNALED,
                         &pvr->last_sync)) {
@@ -360,16 +370,65 @@ agx_pvr_open_device(struct agx_device *dev)
       goto err_free;
    }
 
+   for (unsigned s = 0; s < pvr->num_scenes; s++) {
+      uint64_t sbase = PVR_G10P_INTERNAL_VA + s * PVR_G10P_SCENE_VA_STRIDE;
+      pvr->scenes[s].fl_va = sbase + PVR_G10P_FL_VA_OFF;
+      pvr->scenes[s].mlist_va = sbase + PVR_G10P_MLIST_VA_OFF;
+      pvr->scenes[s].work_va = sbase + PVR_G10P_WORK_VA_OFF;
+      if (drmSyncobjCreate(dev->fd, DRM_SYNCOBJ_CREATE_SIGNALED,
+                           &pvr->scenes[s].sync)) {
+         fprintf(stderr, "agx_pvr: scene syncobj create failed: %m\n");
+         goto err_syncs;
+      }
+   }
+
    dev->pvr = pvr;
    dev->is_pvr = true;
    dev->ops = agx_pvr_device_ops;
    return true;
 
+err_syncs:
+   for (unsigned s = 0; s < pvr->num_scenes; s++) {
+      if (pvr->scenes[s].sync)
+         drmSyncobjDestroy(dev->fd, pvr->scenes[s].sync);
+   }
+   if (pvr->last_sync)
+      drmSyncobjDestroy(dev->fd, pvr->last_sync);
 err_free:
    simple_mtx_destroy(&pvr->submit_lock);
    simple_mtx_destroy(&pvr->lock);
    free(pvr);
    return false;
+}
+
+static void
+agx_pvr_destroy_scene_state(struct agx_device *dev, struct agx_pvr_scene *sc)
+{
+   if (sc->free_list_handle) {
+      struct drm_pvr_ioctl_destroy_free_list_args dfl = {
+         .handle = sc->free_list_handle,
+      };
+      drmIoctl(dev->fd, DRM_IOCTL_PVR_DESTROY_FREE_LIST, &dfl);
+      sc->free_list_handle = 0;
+   }
+
+   if (sc->work_bo_handle) {
+      pvr_unmap_and_close_bo(dev->fd, dev->vm_id, sc->work_va,
+                             PVR_G10P_WORK_BO_SIZE, sc->work_bo_handle,
+                             sc->work_bo_map);
+      sc->work_bo_handle = 0;
+      sc->work_bo_map = NULL;
+   }
+   if (sc->mlist_bo_handle) {
+      pvr_unmap_and_close_bo(dev->fd, dev->vm_id, sc->mlist_va,
+                             PVR_G10P_MLIST_BO_SIZE, sc->mlist_bo_handle, NULL);
+      sc->mlist_bo_handle = 0;
+   }
+   if (sc->fl_bo_handle) {
+      pvr_unmap_and_close_bo(dev->fd, dev->vm_id, sc->fl_va,
+                             PVR_G10P_FL_BO_SIZE, sc->fl_bo_handle, NULL);
+      sc->fl_bo_handle = 0;
+   }
 }
 
 static bool
@@ -378,73 +437,67 @@ agx_pvr_ensure_render_state(struct agx_device *dev)
    struct agx_pvr_device *pvr = dev->pvr;
 
    simple_mtx_lock(&pvr->lock);
-   if (pvr->free_list_handle) {
+   if (pvr->scenes[0].free_list_handle) {
       simple_mtx_unlock(&pvr->lock);
       return true;
    }
 
-   if (pvr_create_and_map_bo(dev->fd, dev->vm_id, pvr->fl_va,
-                             PVR_G10P_FL_BO_SIZE, DRM_PVR_BO_PM_FW_PROTECT,
-                             &pvr->fl_bo_handle, NULL) != 0) {
-      fprintf(stderr, "agx_pvr: failed to allocate free-list BO: %m\n");
-      goto err_unlock;
+   for (unsigned s = 0; s < pvr->num_scenes; s++) {
+      struct agx_pvr_scene *scene = &pvr->scenes[s];
+
+      if (pvr_create_and_map_bo(dev->fd, dev->vm_id, scene->fl_va,
+                                PVR_G10P_FL_BO_SIZE, DRM_PVR_BO_PM_FW_PROTECT,
+                                &scene->fl_bo_handle, NULL) != 0) {
+         fprintf(stderr, "agx_pvr: failed to allocate free-list BO: %m\n");
+         goto err_cleanup;
+      }
+
+      if (pvr_create_and_map_bo(dev->fd, dev->vm_id, scene->mlist_va,
+                                PVR_G10P_MLIST_BO_SIZE, DRM_PVR_BO_PM_FW_PROTECT,
+                                &scene->mlist_bo_handle, NULL) != 0) {
+         fprintf(stderr, "agx_pvr: failed to allocate MList BO: %m\n");
+         goto err_cleanup;
+      }
+
+      if (pvr_create_and_map_bo(dev->fd, dev->vm_id, scene->work_va,
+                                PVR_G10P_WORK_BO_SIZE,
+                                DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS |
+                                   DRM_PVR_BO_BYPASS_DEVICE_CACHE,
+                                &scene->work_bo_handle,
+                                &scene->work_bo_map) != 0) {
+         fprintf(stderr, "agx_pvr: failed to allocate work BO: %m\n");
+         goto err_cleanup;
+      }
+
+      /* Pre-populate full-target dummy scissor entry 0: {max_x, min_x, max_y, min_y} */
+      uint16_t *sc = (uint16_t *)((uint8_t *)scene->work_bo_map +
+                                  WORK_OFF_DUMMY_SCISSOR);
+      sc[0] = 0x7fff;
+      sc[1] = 0;
+      sc[2] = 0x7fff;
+      sc[3] = 0;
+
+      struct drm_pvr_ioctl_create_free_list_args fl_args = {
+         .free_list_gpu_addr = scene->fl_va,
+         .initial_num_pages = PVR_G10P_FL_PAGES,
+         .max_num_pages = PVR_G10P_FL_PAGES,
+         .grow_num_pages = 0,
+         .grow_threshold = 0,
+         .vm_context_handle = dev->vm_id,
+      };
+      if (drmIoctl(dev->fd, DRM_IOCTL_PVR_CREATE_FREE_LIST, &fl_args) != 0) {
+         fprintf(stderr, "agx_pvr: CREATE_FREE_LIST failed: %m\n");
+         goto err_cleanup;
+      }
+      scene->free_list_handle = fl_args.handle;
    }
 
-   if (pvr_create_and_map_bo(dev->fd, dev->vm_id, pvr->mlist_va,
-                             PVR_G10P_MLIST_BO_SIZE, DRM_PVR_BO_PM_FW_PROTECT,
-                             &pvr->mlist_bo_handle, NULL) != 0) {
-      fprintf(stderr, "agx_pvr: failed to allocate MList BO: %m\n");
-      goto err_fl_bo;
-   }
-
-   if (pvr_create_and_map_bo(dev->fd, dev->vm_id, pvr->work_va,
-                             PVR_G10P_WORK_BO_SIZE,
-                             DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS |
-                                DRM_PVR_BO_BYPASS_DEVICE_CACHE,
-                             &pvr->work_bo_handle, &pvr->work_bo_map) != 0) {
-      fprintf(stderr, "agx_pvr: failed to allocate work BO: %m\n");
-      goto err_mlist_bo;
-   }
-
-   /* Pre-populate full-target dummy scissor entry 0: {max_x, min_x, max_y, min_y} */
-   uint16_t *sc = (uint16_t *)((uint8_t *)pvr->work_bo_map +
-                               WORK_OFF_DUMMY_SCISSOR);
-   sc[0] = 0x7fff;
-   sc[1] = 0;
-   sc[2] = 0x7fff;
-   sc[3] = 0;
-
-   struct drm_pvr_ioctl_create_free_list_args fl_args = {
-      .free_list_gpu_addr = pvr->fl_va,
-      .initial_num_pages = PVR_G10P_FL_PAGES,
-      .max_num_pages = PVR_G10P_FL_PAGES,
-      .grow_num_pages = 0,
-      .grow_threshold = 0,
-      .vm_context_handle = dev->vm_id,
-   };
-   if (drmIoctl(dev->fd, DRM_IOCTL_PVR_CREATE_FREE_LIST, &fl_args) != 0) {
-      fprintf(stderr, "agx_pvr: CREATE_FREE_LIST failed: %m\n");
-      goto err_work_bo;
-   }
-   pvr->free_list_handle = fl_args.handle;
    simple_mtx_unlock(&pvr->lock);
    return true;
 
-err_work_bo:
-   pvr_unmap_and_close_bo(dev->fd, dev->vm_id, pvr->work_va,
-                          PVR_G10P_WORK_BO_SIZE, pvr->work_bo_handle,
-                          pvr->work_bo_map);
-   pvr->work_bo_handle = 0;
-   pvr->work_bo_map = NULL;
-err_mlist_bo:
-   pvr_unmap_and_close_bo(dev->fd, dev->vm_id, pvr->mlist_va,
-                          PVR_G10P_MLIST_BO_SIZE, pvr->mlist_bo_handle, NULL);
-   pvr->mlist_bo_handle = 0;
-err_fl_bo:
-   pvr_unmap_and_close_bo(dev->fd, dev->vm_id, pvr->fl_va, PVR_G10P_FL_BO_SIZE,
-                          pvr->fl_bo_handle, NULL);
-   pvr->fl_bo_handle = 0;
-err_unlock:
+err_cleanup:
+   for (unsigned s = 0; s < pvr->num_scenes; s++)
+      agx_pvr_destroy_scene_state(dev, &pvr->scenes[s]);
    simple_mtx_unlock(&pvr->lock);
    return false;
 }
@@ -471,23 +524,8 @@ agx_pvr_close_device(struct agx_device *dev)
       }
    }
 
-   if (pvr->free_list_handle) {
-      struct drm_pvr_ioctl_destroy_free_list_args dfl = {
-         .handle = pvr->free_list_handle,
-      };
-      drmIoctl(dev->fd, DRM_IOCTL_PVR_DESTROY_FREE_LIST, &dfl);
-   }
-
-   if (pvr->work_bo_handle)
-      pvr_unmap_and_close_bo(dev->fd, dev->vm_id, pvr->work_va,
-                             PVR_G10P_WORK_BO_SIZE, pvr->work_bo_handle,
-                             pvr->work_bo_map);
-   if (pvr->mlist_bo_handle)
-      pvr_unmap_and_close_bo(dev->fd, dev->vm_id, pvr->mlist_va,
-                             PVR_G10P_MLIST_BO_SIZE, pvr->mlist_bo_handle, NULL);
-   if (pvr->fl_bo_handle)
-      pvr_unmap_and_close_bo(dev->fd, dev->vm_id, pvr->fl_va, PVR_G10P_FL_BO_SIZE,
-                             pvr->fl_bo_handle, NULL);
+   for (unsigned s = 0; s < pvr->num_scenes; s++)
+      agx_pvr_destroy_scene_state(dev, &pvr->scenes[s]);
 
    if (dev->vm_id) {
       struct drm_pvr_ioctl_destroy_vm_context_args dvm = {.handle = dev->vm_id};
@@ -495,6 +533,10 @@ agx_pvr_close_device(struct agx_device *dev)
       dev->vm_id = 0;
    }
 
+   for (unsigned s = 0; s < pvr->num_scenes; s++) {
+      if (pvr->scenes[s].sync)
+         drmSyncobjDestroy(dev->fd, pvr->scenes[s].sync);
+   }
    if (pvr->last_sync)
       drmSyncobjDestroy(dev->fd, pvr->last_sync);
    simple_mtx_destroy(&pvr->submit_lock);
@@ -532,7 +574,7 @@ agx_pvr_create_command_queue(struct agx_device *dev,
       .type = DRM_PVR_CTX_TYPE_RENDER,
       .priority = pvr_prio,
       .vm_context_handle = dev->vm_id,
-      .callstack_addr = pvr->work_va + WORK_OFF_CSTACK,
+      .callstack_addr = pvr->scenes[0].work_va + WORK_OFF_CSTACK,
    };
    if (drmIoctl(dev->fd, DRM_IOCTL_PVR_CREATE_CONTEXT, &rctx) != 0) {
       fprintf(stderr, "agx_pvr: CREATE_CONTEXT(RENDER) failed: %m\n");
@@ -800,9 +842,10 @@ agx_pvr_bo_unbind_object(struct agx_device *dev, uint32_t object_handle)
 
 static uint32_t
 agx_pvr_get_hwrt(struct agx_device *dev, uint16_t width, uint16_t height,
-                 uint8_t samples, uint16_t layers)
+                 uint8_t samples, uint16_t layers, uint8_t scene)
 {
    struct agx_pvr_device *pvr = dev->pvr;
+   struct agx_pvr_scene *sc = &pvr->scenes[scene];
 
    if (!width)
       width = 1;
@@ -820,7 +863,7 @@ agx_pvr_get_hwrt(struct agx_device *dev, uint16_t width, uint16_t height,
    for (int i = 0; i < PVR_G10P_HWRT_CACHE_SIZE; i++) {
       struct agx_pvr_hwrt_entry *e = &pvr->hwrt_cache[i];
       if (e->valid && e->width == width && e->height == height &&
-          e->samples == samples && e->layers == layers) {
+          e->samples == samples && e->layers == layers && e->scene == scene) {
          e->last_used = ++pvr->hwrt_lru_seq;
          uint32_t handle = e->handle;
          simple_mtx_unlock(&pvr->lock);
@@ -843,7 +886,7 @@ agx_pvr_get_hwrt(struct agx_device *dev, uint16_t width, uint16_t height,
       pvr->hwrt_cache[lru_idx].valid = false;
    }
 
-   uint64_t base = pvr->work_va;
+   uint64_t base = sc->work_va;
    struct drm_pvr_ioctl_create_hwrt_dataset_args args = {
       .geom_data_args = {
          .tpc_dev_addr = base + WORK_OFF_TAIL,
@@ -854,17 +897,17 @@ agx_pvr_get_hwrt(struct agx_device *dev, uint16_t width, uint16_t height,
       },
       .rt_data_args = {
          {
-            .pm_mlist_dev_addr = pvr->mlist_va,
+            .pm_mlist_dev_addr = sc->mlist_va,
             .macrotile_array_dev_addr = base + WORK_OFF_MTILE,
             .region_header_dev_addr = base + WORK_OFF_RGN,
          },
          {
-            .pm_mlist_dev_addr = pvr->mlist_va,
+            .pm_mlist_dev_addr = sc->mlist_va,
             .macrotile_array_dev_addr = base + WORK_OFF_MTILE,
             .region_header_dev_addr = base + WORK_OFF_RGN,
          },
       },
-      .free_list_handles = {pvr->free_list_handle, pvr->free_list_handle},
+      .free_list_handles = {sc->free_list_handle, sc->free_list_handle},
       .width = width,
       .height = height,
       .samples = samples,
@@ -886,6 +929,7 @@ agx_pvr_get_hwrt(struct agx_device *dev, uint16_t width, uint16_t height,
       .height = height,
       .samples = samples,
       .layers = layers,
+      .scene = scene,
       .handle = args.handle,
       .last_used = ++pvr->hwrt_lru_seq,
    };
@@ -914,10 +958,10 @@ static void
 fill_g10p_render_streams(struct agx_device *dev,
                          const struct drm_asahi_cmd_render *c,
                          struct pvr_g10p_geom_stream *g,
-                         struct pvr_g10p_frag_stream *f)
+                         struct pvr_g10p_frag_stream *f, uint8_t scene)
 {
    struct agx_pvr_device *pvr = dev->pvr;
-   uint64_t base = pvr->work_va;
+   uint64_t base = pvr->scenes[scene].work_va;
 
    unsigned w = MAX2(c->width_px, 1u);
    unsigned h = MAX2(c->height_px, 1u);
@@ -1140,9 +1184,16 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       created_chains++;
    }
 
+   /* Serialize scene selection, syncobj wiring, and SUBMIT_JOBS ioctls so
+    * scene_seq and last_sync/scenes[s].sync stay in lockstep across threads.
+    */
+   simple_mtx_lock(&pvr->submit_lock);
+
    /* Second pass: build PowerVR jobs */
    cmd_ptr = (const uint8_t *)(uintptr_t)submit->cmdbuf;
    unsigned j = 0;
+   unsigned render_scene = 0;
+   bool has_render = false;
 
    while (cmd_ptr + sizeof(struct drm_asahi_cmd_header) <= cmd_end) {
       struct drm_asahi_cmd_header hdr;
@@ -1156,7 +1207,7 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          struct pvr_g10p_compute_stream *cs = &storage[j].stream.comp;
          cs->main_len = sizeof(*cs);
          cs->cdm_base = c.cdm_ctrl_stream_base;
-         cs->ctx_state = pvr->work_va + WORK_OFF_COMP_STATE;
+         cs->ctx_state = pvr->scenes[0].work_va + WORK_OFF_COMP_STATE;
 
          jobs[j] = (struct drm_pvr_job){
             .type = DRM_PVR_JOB_TYPE_COMPUTE,
@@ -1170,16 +1221,21 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          struct drm_asahi_cmd_render c = {0};
          memcpy(&c, cmd_ptr, MIN2(hdr.size, sizeof(c)));
 
+         unsigned s =
+            (pvr->num_scenes > 1) ? (pvr->scene_seq++ % pvr->num_scenes) : 0u;
+         render_scene = s;
+         has_render = true;
+
          uint32_t hwrt = agx_pvr_get_hwrt(dev, c.width_px, c.height_px,
-                                          c.samples, c.layers);
+                                          c.samples, c.layers, s);
          if (!hwrt) {
             ret = -ENOMEM;
-            goto out;
+            goto out_unlock;
          }
 
          struct pvr_g10p_geom_stream *gs = &storage[j].stream.geom;
          struct pvr_g10p_frag_stream *fs = &storage[j + 1].stream.frag;
-         fill_g10p_render_streams(dev, &c, gs, fs);
+         fill_g10p_render_streams(dev, &c, gs, fs, s);
 
          jobs[j] = (struct drm_pvr_job){
             .type = DRM_PVR_JOB_TYPE_GEOMETRY,
@@ -1204,25 +1260,37 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       cmd_ptr += hdr.size;
    }
 
-   /* Submissions are ordered on the GPU: the first job waits on last_sync and
-    * each job on the one before it, so the jobs still run one at a time, but
-    * the CPU no longer stalls on each of them. That leaves the previous
-    * submission's fences unfinished on the render-target object, which needs
-    * a kernel that reserves a fence slot per job (drm/imagination's Apple
-    * path); AGX_G10P_CPU_SYNC=1 restores the CPU waits for older kernels.
+   /* Submissions are ordered on the GPU: with a single scene, the first job
+    * waits on last_sync so passes run one at a time without CPU stalls. With
+    * AGX_G10P_SCENES=2, a pure (GEOM, FRAG) submission alternates between two
+    * independent parameter-buffer/free-list scenes: GEOM waits on its own
+    * scene's prior FRAG (overlapping the other scene's in-flight FRAG), while
+    * FRAG waits on both its GEOM and last_sync to preserve render-target order.
     */
    static int gpu_order = -1;
    if (gpu_order < 0)
       gpu_order = !debug_get_bool_option("AGX_G10P_CPU_SYNC", false);
+
+   bool pipelined_render = gpu_order && pvr->num_scenes > 1 && num_jobs == 2 &&
+                           jobs[0].type == DRM_PVR_JOB_TYPE_GEOMETRY &&
+                           jobs[1].type == DRM_PVR_JOB_TYPE_FRAGMENT;
 
    /* Wire sync ops: first job waits on in_syncs, chain between jobs, last signals out_syncs */
    const struct drm_asahi_sync *asahi_syncs =
       (const struct drm_asahi_sync *)(uintptr_t)submit->syncs;
 
    for (unsigned i = 0; i < num_jobs; i++) {
-      uint32_t n_in = (i == 0) ? submit->in_sync_count + gpu_order : 1;
-      /* The last job also signals last_sync */
-      uint32_t n_out = (i + 1 == num_jobs) ? submit->out_sync_count + 1 : 1;
+      uint32_t n_in = (i == 0) ? submit->in_sync_count + gpu_order
+                               : (pipelined_render ? 2u : 1u);
+      uint32_t extra_out = 1u; /* last_sync */
+      if (i + 1 == num_jobs) {
+         if (pipelined_render)
+            extra_out += 1u; /* scenes[render_scene].sync */
+         else if (pvr->num_scenes > 1 && has_render)
+            extra_out += pvr->num_scenes;
+      }
+      uint32_t n_out =
+         (i + 1 == num_jobs) ? submit->out_sync_count + extra_out : 1u;
       uint32_t total = n_in + n_out;
 
       if (!total)
@@ -1231,7 +1299,7 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       job_syncs[i] = calloc(total, sizeof(struct drm_pvr_sync_op));
       if (!job_syncs[i]) {
          ret = -ENOMEM;
-         goto out;
+         goto out_unlock;
       }
 
       unsigned k = 0;
@@ -1240,7 +1308,8 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             job_syncs[i][k++] = translate_sync_op(&asahi_syncs[s], false);
          if (gpu_order) {
             job_syncs[i][k++] = (struct drm_pvr_sync_op){
-               .handle = pvr->last_sync,
+               .handle = pipelined_render ? pvr->scenes[render_scene].sync
+                                          : pvr->last_sync,
                .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
                         DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
             };
@@ -1251,6 +1320,13 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
                      DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
          };
+         if (pipelined_render) {
+            job_syncs[i][k++] = (struct drm_pvr_sync_op){
+               .handle = pvr->last_sync,
+               .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
+                        DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
+            };
+         }
       }
 
       if (i + 1 == num_jobs) {
@@ -1263,6 +1339,21 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
                      DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
          };
+         if (pipelined_render) {
+            job_syncs[i][k++] = (struct drm_pvr_sync_op){
+               .handle = pvr->scenes[render_scene].sync,
+               .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
+                        DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
+            };
+         } else if (pvr->num_scenes > 1 && has_render) {
+            for (unsigned s = 0; s < pvr->num_scenes; s++) {
+               job_syncs[i][k++] = (struct drm_pvr_sync_op){
+                  .handle = pvr->scenes[s].sync,
+                  .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL |
+                           DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_SYNCOBJ,
+               };
+            }
+         }
       } else {
          job_syncs[i][k++] = (struct drm_pvr_sync_op){
             .handle = chain_syncs[i],
@@ -1283,7 +1374,6 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
     * concurrently with an in-flight render pass: the wait ops order them, or
     * with CPU syncs, a drain between batches.
     */
-   simple_mtx_lock(&pvr->submit_lock);
    if (!gpu_order) {
       drmSyncobjWait(dev->fd, &pvr->last_sync, 1, INT64_MAX,
                      DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
@@ -1318,6 +1408,8 @@ agx_pvr_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
 
       b += count;
    }
+
+out_unlock:
    simple_mtx_unlock(&pvr->submit_lock);
 
 out:
