@@ -225,49 +225,6 @@ g5p_ds_plane(const struct g5p_surface *s, VkImageAspectFlagBits aspect,
    return true;
 }
 
-static bool
-g5p_fill(const struct pvr_transfer_cmd *cmd, struct g5p_surface *dst, VkImageAspectFlags aspect)
-{
-   const VkRect2D *r = &cmd->scissor;
-   uint8_t packed[16] = { 0 };
-
-   if (aspect) {
-      for (unsigned y = 0; y < r->extent.height; y++) {
-         for (unsigned x = 0; x < r->extent.width; x++) {
-            uint8_t *to = g5p_element(dst, r->offset.x + x, r->offset.y + y);
-            if (!to) return false;
-            if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT)
-               util_format_pack_z_float(dst->format, to, &cmd->clear_color[0].f, 1);
-            else {
-               uint8_t value = cmd->clear_color[1].ui;
-               util_format_pack_s_8uint(dst->format, to, &value, 1);
-            }
-         }
-      }
-      return true;
-   }
-   if (util_format_is_pure_integer(dst->format))
-      util_format_pack_rgba(dst->format, packed,
-                            (const uint32_t[4]){ cmd->clear_color[0].ui, cmd->clear_color[1].ui,
-                                                 cmd->clear_color[2].ui, cmd->clear_color[3].ui },
-                            1);
-   else
-      util_format_pack_rgba(dst->format, packed,
-                            (const float[4]){ cmd->clear_color[0].f, cmd->clear_color[1].f, cmd->clear_color[2].f,
-                                              cmd->clear_color[3].f },
-                            1);
-   for (unsigned y = 0; y < r->extent.height; y++) {
-      for (unsigned x = 0; x < r->extent.width; x++) {
-         uint8_t *to = g5p_element(dst, r->offset.x + x, r->offset.y + y);
-
-         if (!to)
-            return false;
-         memcpy(to, packed, dst->cpp);
-      }
-   }
-   return true;
-}
-
 /* The uncompressed format util's ETC2/EAC decoder (_mesa_unpack_etc2_format())
  * writes for a compressed one: util_format has no unpack of ETC2/EAC (as our
  * ICD's g5p_transfer.c) */
@@ -588,6 +545,271 @@ g5p_convert(const struct pvr_rect_mapping *m, struct g5p_surface *src, struct g5
 }
 
 static bool
+g5p_fill(const struct pvr_transfer_cmd *cmd, struct g5p_surface *dst, VkImageAspectFlags aspect)
+{
+   const VkRect2D *r = &cmd->scissor;
+   uint8_t packed[16] = { 0 };
+
+   if (!r->extent.width || !r->extent.height)
+      return true;
+
+   if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT)
+      util_format_pack_z_float(dst->format, packed, &cmd->clear_color[0].f, 1);
+   else if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT)
+      packed[0] = cmd->clear_color[1].ui;
+   else if (util_format_is_pure_integer(dst->format))
+      util_format_pack_rgba(dst->format, packed,
+                            (const uint32_t[4]){ cmd->clear_color[0].ui, cmd->clear_color[1].ui,
+                                                 cmd->clear_color[2].ui, cmd->clear_color[3].ui },
+                            1);
+   else
+      util_format_pack_rgba(dst->format, packed,
+                            (const float[4]){ cmd->clear_color[0].f, cmd->clear_color[1].f, cmd->clear_color[2].f,
+                                              cmd->clear_color[3].f },
+                            1);
+
+   if (dst->width <= dst->twiddle_width && dst->height <= dst->twiddle_height && dst->cpp == dst->bpp) {
+      struct g5p_walk d;
+      size_t dcol[G5P_CONVERT_CHUNK];
+
+      if (!g5p_rect_bounded(dst, r))
+         return false;
+      g5p_walk_init(dst, &d);
+
+      if (!d.twiddled && dst->cpp == 1) {
+         for (unsigned y = 0; y < r->extent.height; y++)
+            memset(d.base + g5p_walk_y(&d, r->offset.y + y) + r->offset.x, packed[0], r->extent.width);
+         return true;
+      }
+
+      for (unsigned x = 0; x < r->extent.width; x += G5P_CONVERT_CHUNK) {
+         const unsigned n = MIN2(G5P_CONVERT_CHUNK, r->extent.width - x);
+
+         for (unsigned i = 0; i < n; i++)
+            dcol[i] = g5p_walk_x(&d, r->offset.x + x + i);
+         for (unsigned y = 0; y < r->extent.height; y++) {
+            uint8_t *drow = d.base + g5p_walk_y(&d, r->offset.y + y);
+
+            switch (dst->cpp) {
+            case 1:
+               for (unsigned i = 0; i < n; i++)
+                  memcpy(drow + dcol[i], packed, 1);
+               break;
+            case 2:
+               for (unsigned i = 0; i < n; i++)
+                  memcpy(drow + dcol[i], packed, 2);
+               break;
+            case 4:
+               for (unsigned i = 0; i < n; i++)
+                  memcpy(drow + dcol[i], packed, 4);
+               break;
+            case 8:
+               for (unsigned i = 0; i < n; i++)
+                  memcpy(drow + dcol[i], packed, 8);
+               break;
+            case 16:
+               for (unsigned i = 0; i < n; i++)
+                  memcpy(drow + dcol[i], packed, 16);
+               break;
+            default:
+               for (unsigned i = 0; i < n; i++)
+                  memcpy(drow + dcol[i], packed, dst->cpp);
+               break;
+            }
+         }
+      }
+      return true;
+   }
+
+   /* Interleaved depth/stencil clears touch only the selected component. */
+   for (unsigned y = 0; y < r->extent.height; y++) {
+      for (unsigned x = 0; x < r->extent.width; x++) {
+         uint8_t *to = g5p_element(dst, r->offset.x + x, r->offset.y + y);
+
+         if (!to)
+            return false;
+         memcpy(to, packed, dst->cpp);
+      }
+   }
+   return true;
+}
+
+static void
+g5p_copy_same_strip(const struct g5p_walk *s, const struct g5p_walk *d,
+                    unsigned ox, unsigned oy, unsigned dx, unsigned dy,
+                    unsigned w, unsigned h, bool flip_x, bool flip_y, unsigned bpp,
+                    unsigned x0, unsigned x1, unsigned y0, unsigned y1)
+{
+   size_t scol[G5P_CONVERT_CHUNK], dcol[G5P_CONVERT_CHUNK];
+
+   for (unsigned cx = x0; cx < x1; cx += G5P_CONVERT_CHUNK) {
+      const unsigned n = MIN2(G5P_CONVERT_CHUNK, x1 - cx);
+
+      for (unsigned i = 0; i < n; i++) {
+         scol[i] = g5p_walk_x(s, ox + (flip_x ? w - 1 - (cx + i) : cx + i));
+         dcol[i] = g5p_walk_x(d, dx + cx + i);
+      }
+      for (unsigned y = y0; y < y1; y++) {
+         const uint8_t *srow = s->base + g5p_walk_y(s, oy + (flip_y ? h - 1 - y : y));
+         uint8_t *drow = d->base + g5p_walk_y(d, dy + y);
+
+         switch (bpp) {
+         case 1:
+            for (unsigned i = 0; i < n; i++)
+               drow[dcol[i]] = srow[scol[i]];
+            break;
+         case 2:
+            for (unsigned i = 0; i < n; i++) {
+               uint16_t v;
+               memcpy(&v, srow + scol[i], 2);
+               memcpy(drow + dcol[i], &v, 2);
+            }
+            break;
+         case 4:
+            for (unsigned i = 0; i < n; i++) {
+               uint32_t v;
+               memcpy(&v, srow + scol[i], 4);
+               memcpy(drow + dcol[i], &v, 4);
+            }
+            break;
+         case 8:
+            for (unsigned i = 0; i < n; i++) {
+               uint64_t v;
+               memcpy(&v, srow + scol[i], 8);
+               memcpy(drow + dcol[i], &v, 8);
+            }
+            break;
+         case 16:
+            for (unsigned i = 0; i < n; i++) {
+               uint8_t v[16];
+               memcpy(v, srow + scol[i], 16);
+               memcpy(drow + dcol[i], v, 16);
+            }
+            break;
+         default:
+            for (unsigned i = 0; i < n; i++)
+               memcpy(drow + dcol[i], srow + scol[i], bpp);
+            break;
+         }
+      }
+   }
+}
+
+/* A 4x4 tile starts on a 64-byte boundary relative to the twiddled
+ * surface. Y occupies the even bits of the Morton index, X the odd. */
+static bool
+g5p_copy_same(const struct pvr_rect_mapping *m, struct g5p_surface *src, struct g5p_surface *dst)
+{
+   const unsigned w = m->dst_rect.extent.width, h = m->dst_rect.extent.height;
+   const unsigned ox = m->src_rect.offset.x, oy = m->src_rect.offset.y;
+   const unsigned dx = m->dst_rect.offset.x, dy = m->dst_rect.offset.y;
+   const unsigned bpp = dst->bpp;
+   struct g5p_walk s, d;
+
+   if (!g5p_rect_bounded(src, &m->src_rect) || !g5p_rect_bounded(dst, &m->dst_rect))
+      return false;
+   g5p_walk_init(src, &s);
+   g5p_walk_init(dst, &d);
+
+   if (!s.twiddled && d.twiddled && !m->flip_x && bpp == 4 && d.bits >= 2) {
+      const unsigned tx0 = align(dx, 4), tx1 = (dx + w) & ~3u;
+      const unsigned ty0 = align(dy, 4), ty1 = (dy + h) & ~3u;
+
+      if (tx0 < tx1 && ty0 < ty1) {
+         const size_t spitch = s.stride * 4;
+         size_t dcol_tile[G5P_CONVERT_CHUNK / 4];
+
+         g5p_copy_same_strip(&s, &d, ox, oy, dx, dy, w, h, false, m->flip_y, 4, 0, w, 0, ty0 - dy);
+         g5p_copy_same_strip(&s, &d, ox, oy, dx, dy, w, h, false, m->flip_y, 4, 0, w, ty1 - dy, h);
+         g5p_copy_same_strip(&s, &d, ox, oy, dx, dy, w, h, false, m->flip_y, 4, 0, tx0 - dx, ty0 - dy, ty1 - dy);
+         g5p_copy_same_strip(&s, &d, ox, oy, dx, dy, w, h, false, m->flip_y, 4, tx1 - dx, w, ty0 - dy, ty1 - dy);
+
+         for (unsigned bx0 = tx0; bx0 < tx1; bx0 += G5P_CONVERT_CHUNK) {
+            const unsigned bx1 = MIN2(tx1, bx0 + G5P_CONVERT_CHUNK);
+            const unsigned nt = (bx1 - bx0) / 4;
+
+            for (unsigned i = 0; i < nt; i++)
+               dcol_tile[i] = g5p_walk_x(&d, bx0 + i * 4);
+            for (unsigned ty = ty0; ty < ty1; ty += 4) {
+               const unsigned y_off = ty - dy;
+               const uint8_t *sr0 = s.base + (size_t)(oy + (m->flip_y ? h - 1 - (y_off + 0) : y_off + 0)) * spitch + (size_t)(ox + (bx0 - dx)) * 4;
+               const uint8_t *sr1 = s.base + (size_t)(oy + (m->flip_y ? h - 1 - (y_off + 1) : y_off + 1)) * spitch + (size_t)(ox + (bx0 - dx)) * 4;
+               const uint8_t *sr2 = s.base + (size_t)(oy + (m->flip_y ? h - 1 - (y_off + 2) : y_off + 2)) * spitch + (size_t)(ox + (bx0 - dx)) * 4;
+               const uint8_t *sr3 = s.base + (size_t)(oy + (m->flip_y ? h - 1 - (y_off + 3) : y_off + 3)) * spitch + (size_t)(ox + (bx0 - dx)) * 4;
+               uint8_t *drow = d.base + g5p_walk_y(&d, ty);
+
+               for (unsigned i = 0; i < nt; i++) {
+                  uint32_t r0[4], r1[4], r2[4], r3[4], out[16];
+                  const size_t sx_b = (size_t)i * 16;
+
+                  memcpy(r0, sr0 + sx_b, 16);
+                  memcpy(r1, sr1 + sx_b, 16);
+                  memcpy(r2, sr2 + sx_b, 16);
+                  memcpy(r3, sr3 + sx_b, 16);
+                  out[0]  = r0[0]; out[1]  = r1[0]; out[2]  = r0[1]; out[3]  = r1[1];
+                  out[4]  = r2[0]; out[5]  = r3[0]; out[6]  = r2[1]; out[7]  = r3[1];
+                  out[8]  = r0[2]; out[9]  = r1[2]; out[10] = r0[3]; out[11] = r1[3];
+                  out[12] = r2[2]; out[13] = r3[2]; out[14] = r2[3]; out[15] = r3[3];
+                  memcpy(drow + dcol_tile[i], out, 64);
+               }
+            }
+         }
+         return true;
+      }
+   } else if (s.twiddled && !d.twiddled && !m->flip_x && bpp == 4 && s.bits >= 2) {
+      const unsigned sx0 = align(ox, 4), sx1 = (ox + w) & ~3u;
+      const unsigned sy0 = align(oy, 4), sy1 = (oy + h) & ~3u;
+
+      if (sx0 < sx1 && sy0 < sy1) {
+         const size_t dpitch = d.stride * 4;
+         const unsigned dy0_rel = m->flip_y ? h - (sy1 - oy) : sy0 - oy;
+         const unsigned dy1_rel = m->flip_y ? h - (sy0 - oy) : sy1 - oy;
+         size_t scol_tile[G5P_CONVERT_CHUNK / 4];
+
+         g5p_copy_same_strip(&s, &d, ox, oy, dx, dy, w, h, false, m->flip_y, 4, 0, w, 0, dy0_rel);
+         g5p_copy_same_strip(&s, &d, ox, oy, dx, dy, w, h, false, m->flip_y, 4, 0, w, dy1_rel, h);
+         g5p_copy_same_strip(&s, &d, ox, oy, dx, dy, w, h, false, m->flip_y, 4, 0, sx0 - ox, dy0_rel, dy1_rel);
+         g5p_copy_same_strip(&s, &d, ox, oy, dx, dy, w, h, false, m->flip_y, 4, sx1 - ox, w, dy0_rel, dy1_rel);
+
+         for (unsigned bx0 = sx0; bx0 < sx1; bx0 += G5P_CONVERT_CHUNK) {
+            const unsigned bx1 = MIN2(sx1, bx0 + G5P_CONVERT_CHUNK);
+            const unsigned nt = (bx1 - bx0) / 4;
+
+            for (unsigned i = 0; i < nt; i++)
+               scol_tile[i] = g5p_walk_x(&s, bx0 + i * 4);
+            for (unsigned sy = sy0; sy < sy1; sy += 4) {
+               const unsigned y_off = sy - oy;
+               uint8_t *dr0 = d.base + (size_t)(dy + (m->flip_y ? h - 1 - (y_off + 0) : y_off + 0)) * dpitch + (size_t)(dx + (bx0 - ox)) * 4;
+               uint8_t *dr1 = d.base + (size_t)(dy + (m->flip_y ? h - 1 - (y_off + 1) : y_off + 1)) * dpitch + (size_t)(dx + (bx0 - ox)) * 4;
+               uint8_t *dr2 = d.base + (size_t)(dy + (m->flip_y ? h - 1 - (y_off + 2) : y_off + 2)) * dpitch + (size_t)(dx + (bx0 - ox)) * 4;
+               uint8_t *dr3 = d.base + (size_t)(dy + (m->flip_y ? h - 1 - (y_off + 3) : y_off + 3)) * dpitch + (size_t)(dx + (bx0 - ox)) * 4;
+               const uint8_t *srow = s.base + g5p_walk_y(&s, sy);
+
+               for (unsigned i = 0; i < nt; i++) {
+                  uint32_t in[16], r0[4], r1[4], r2[4], r3[4];
+                  const size_t dx_b = (size_t)i * 16;
+
+                  memcpy(in, srow + scol_tile[i], 64);
+                  r0[0] = in[0]; r0[1] = in[2]; r0[2] = in[8];  r0[3] = in[10];
+                  r1[0] = in[1]; r1[1] = in[3]; r1[2] = in[9];  r1[3] = in[11];
+                  r2[0] = in[4]; r2[1] = in[6]; r2[2] = in[12]; r2[3] = in[14];
+                  r3[0] = in[5]; r3[1] = in[7]; r3[2] = in[13]; r3[3] = in[15];
+                  memcpy(dr0 + dx_b, r0, 16);
+                  memcpy(dr1 + dx_b, r1, 16);
+                  memcpy(dr2 + dx_b, r2, 16);
+                  memcpy(dr3 + dx_b, r3, 16);
+               }
+            }
+         }
+         return true;
+      }
+   }
+
+   g5p_copy_same_strip(&s, &d, ox, oy, dx, dy, w, h, m->flip_x, m->flip_y, bpp, 0, w, 0, h);
+   return true;
+}
+
+static bool
 g5p_copy(const struct pvr_rect_mapping *mapping, struct g5p_surface *src, struct g5p_surface *dst, bool linear)
 {
    /* Rogue's blit builder keeps signed source deltas in VkExtent2D's
@@ -634,6 +856,12 @@ g5p_copy(const struct pvr_rect_mapping *mapping, struct g5p_surface *src, struct
       }
       return true;
    }
+
+   if (same && sw == dw && sh == dh &&
+       src->cpp == src->bpp && dst->cpp == dst->bpp && src->bpp == dst->bpp &&
+       src->width <= src->twiddle_width && src->height <= src->twiddle_height &&
+       dst->width <= dst->twiddle_width && dst->height <= dst->twiddle_height)
+      return g5p_copy_same(m, src, dst);
 
    /* A scaled linear blit filters. Integer and depth/stencil formats have no linear filter in
     * Vulkan, and an unscaled blit samples exactly at texel centres: both stay element copies. */
