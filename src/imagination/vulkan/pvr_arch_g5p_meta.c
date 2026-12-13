@@ -111,7 +111,7 @@ g5p_meta_image(const struct pvr_image *image, VkImageUsageFlags needed)
           image->vk.array_layers == 1 &&
           (mips ? image->memlayout == PVR_MEMLAYOUT_TWIDDLED :
                   image->memlayout == PVR_MEMLAYOUT_TWIDDLED || image->memlayout == PVR_MEMLAYOUT_LINEAR) &&
-          (image->vk.usage & needed) && g5p_meta_format(image->vk.format);
+          (!needed || (image->vk.usage & needed)) && g5p_meta_format(image->vk.format);
 }
 
 /* The smallest destination level drawn: the PBE captures are 64x64 and up,
@@ -119,26 +119,41 @@ g5p_meta_image(const struct pvr_image *image, VkImageUsageFlags needed)
  * job. */
 #define G5P_META_MIN_MIP_SIDE 32
 
-/* Whether the render of destination level `level` passes g5p_job_init()'s
- * colour target guard (64-byte base, same address expression) and is big
- * enough to be worth a render. Single-level images keep their old rule. */
+/* The TPU uses the base of a twiddled mip chain. The PBE addresses
+ * the destination level directly, including for single-level images. */
+static bool
+g5p_meta_src_level(const struct pvr_image *src, const VkImageSubresourceLayers *sub)
+{
+   const struct pvr_image_plane *plane = pvr_single_plane_const(src);
+   const struct pvr_mip_level *level = &plane->mip_levels[sub->mipLevel];
+   const uint64_t addr = pvr_image_addr(src).addr + plane->offset +
+                         sub->baseArrayLayer * plane->layer_size;
+
+   if (src->memlayout == PVR_MEMLAYOUT_LINEAR)
+      return !sub->mipLevel && !((addr + level->offset) % 16) && !(level->pitch % 16);
+   return !(addr % 64);
+}
+
 static bool
 g5p_meta_dst_level(const struct pvr_image *dst, const VkImageSubresourceLayers *sub)
 {
-   if (dst->vk.mip_levels == 1)
-      return true;
-
    const struct pvr_image_plane *plane = pvr_single_plane_const(dst);
    const struct pvr_mip_level *level = &plane->mip_levels[sub->mipLevel];
    const uint64_t addr = pvr_image_addr(dst).addr + plane->offset + level->offset +
                          sub->baseArrayLayer * plane->layer_size;
 
-   return !(addr % 64) && u_minify(dst->vk.extent.width, sub->mipLevel) >= G5P_META_MIN_MIP_SIDE &&
+   if (addr % 64)
+      return false;
+   if (dst->memlayout == PVR_MEMLAYOUT_LINEAR && (level->pitch % 16))
+      return false;
+   if (dst->vk.mip_levels == 1)
+      return true;
+   return u_minify(dst->vk.extent.width, sub->mipLevel) >= G5P_META_MIN_MIP_SIDE &&
           u_minify(dst->vk.extent.height, sub->mipLevel) >= G5P_META_MIN_MIP_SIDE;
 }
 
 static bool
-g5p_meta_blit_eligible(const struct pvr_cmd_buffer *cmd_buffer, const VkBlitImageInfo2 *info)
+g5p_meta_blit_eligible(const struct pvr_cmd_buffer *cmd_buffer, const VkBlitImageInfo2 *info, bool for_copy)
 {
    VK_FROM_HANDLE(pvr_image, src, info->srcImage);
    VK_FROM_HANDLE(pvr_image, dst, info->dstImage);
@@ -148,7 +163,10 @@ g5p_meta_blit_eligible(const struct pvr_cmd_buffer *cmd_buffer, const VkBlitImag
    /* a meta draw inside an active occlusion query would be counted */
    if (cmd_buffer->state.vis_test_enabled || cmd_buffer->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
       return false;
-   if (!g5p_meta_image(src, VK_IMAGE_USAGE_SAMPLED_BIT) || !g5p_meta_image(dst, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+   /* Internal copy views can sample and render transfer images even
+    * when the application did not request those uses. */
+   if (!g5p_meta_image(src, for_copy ? 0 : VK_IMAGE_USAGE_SAMPLED_BIT) ||
+       !g5p_meta_image(dst, for_copy ? 0 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
       return false;
    /* The A8 renders blits too: vk_meta's explicit level-0 sample becomes an implicit-level one of the one-level
     * view (meta_tex_2d(), pvr_g5p_nir.c), as the A8 fragment program has no explicit-level form. On the CPU a
@@ -167,7 +185,8 @@ g5p_meta_blit_eligible(const struct pvr_cmd_buffer *cmd_buffer, const VkBlitImag
           vk_image_subresource_layer_count(&src->vk, &r->srcSubresource) != 1 ||
           vk_image_subresource_layer_count(&dst->vk, &r->dstSubresource) != 1 ||
           r->srcOffsets[0].z != 0 || r->srcOffsets[1].z != 1 || r->dstOffsets[0].z != 0 ||
-          r->dstOffsets[1].z != 1 || !g5p_meta_dst_level(dst, &r->dstSubresource))
+          r->dstOffsets[1].z != 1 || !g5p_meta_src_level(src, &r->srcSubresource) ||
+          !g5p_meta_dst_level(dst, &r->dstSubresource))
          return false;
       /* On the A8 and A7 a one-level view of source level n > 0 reads that level only where it is the surface a
        * one-level image of its size would be (pvr_g4p_one_level_view(), pvr_arch_image.c); elsewhere it would read
@@ -270,10 +289,10 @@ PVR_PER_ARCH(g5p_meta_clear_color)(struct pvr_cmd_buffer *cmd_buffer, struct pvr
 }
 
 /* vkCmdBlitImage2 on the GPU, or false to keep it a CPU transfer */
-bool
-PVR_PER_ARCH(g5p_meta_blit)(struct pvr_cmd_buffer *cmd_buffer, const VkBlitImageInfo2 *info)
+static bool
+g5p_meta_blit_impl(struct pvr_cmd_buffer *cmd_buffer, const VkBlitImageInfo2 *info, bool for_copy)
 {
-   if (!g5p_meta_blit_eligible(cmd_buffer, info))
+   if (!g5p_meta_blit_eligible(cmd_buffer, info, for_copy))
       return false;
 
    struct g5p_meta_save *save = malloc(sizeof(*save));
@@ -315,6 +334,15 @@ PVR_PER_ARCH(g5p_meta_blit)(struct pvr_cmd_buffer *cmd_buffer, const VkBlitImage
    return true;
 }
 
+bool
+PVR_PER_ARCH(g5p_meta_blit)(struct pvr_cmd_buffer *cmd_buffer, const VkBlitImageInfo2 *info)
+{
+   return g5p_meta_blit_impl(cmd_buffer, info, false);
+}
+
+#define G5P_META_COPY_MIN_SIDE 32u
+#define G5P_META_COPY_MIN_PIXELS (128u * 128u)
+
 static bool g5p_meta_copy_enabled;
 
 static void
@@ -342,6 +370,11 @@ PVR_PER_ARCH(g5p_meta_copy)(struct pvr_cmd_buffer *cmd_buffer, const VkCopyImage
    for (uint32_t i = 0; i < info->regionCount; i++) {
       const VkImageCopy2 *r = &info->pRegions[i];
 
+      if (r->extent.width < G5P_META_COPY_MIN_SIDE ||
+          r->extent.height < G5P_META_COPY_MIN_SIDE ||
+          (uint64_t)r->extent.width * r->extent.height < G5P_META_COPY_MIN_PIXELS)
+         return false;
+
       regions[i] = (VkImageBlit2){
          .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
          .srcSubresource = r->srcSubresource,
@@ -366,5 +399,5 @@ PVR_PER_ARCH(g5p_meta_copy)(struct pvr_cmd_buffer *cmd_buffer, const VkCopyImage
       .filter = VK_FILTER_NEAREST,
    };
 
-   return PVR_PER_ARCH(g5p_meta_blit)(cmd_buffer, &blit);
+   return g5p_meta_blit_impl(cmd_buffer, &blit, true);
 }
