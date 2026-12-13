@@ -5529,11 +5529,14 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
     * through the texture unit and writes it back, and nothing in a pass makes
     * one fragment's write visible to a later overlapping fragment. Separate
     * draws are right, as each blended draw starts a new pass (below). So a
-    * blended draw of up to AGX_G10P_SPLIT_INST instances (default 128, 0 for
+    * blended draw of up to AGX_G10P_SPLIT_INST instances (default 16, 0 for
     * none) is drawn one instance at a time: WebRender draws a rounded box and
-    * its corner arcs, and Firefox's new-tab tiles all their corners, as
-    * instances of one draw (up to 100). Each instance costs a pass (about
-    * 0.5 ms), so draws of more instances, such as text runs, stay whole.
+    * its corner arcs as instances of one draw. Each instance costs a pass
+    * (about 0.5 ms), so draws of more instances, such as text runs, stay
+    * whole. With 128, enough for Firefox's new-tab tiles, which draw all
+    * their corners at once (up to 100), YouTube in Firefox ran 1,500 passes
+    * a second and stuttered; with 16 it runs 1,100 and plays smoothly, and
+    * the rounded buttons on the page stay right.
     * Draws to targets larger than AGX_G10P_SPLIT_MAXDIM (default 2047) in both
     * directions stay whole too: Firefox's rounded corners are drawn into its
     * 1024x512 picture tiles, while its 2048x2048 texture and clip atlases get
@@ -5561,7 +5564,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
        !ctx->streamout.num_targets) {
       static int max_instances = -1;
       if (max_instances < 0)
-         max_instances = debug_get_num_option("AGX_G10P_SPLIT_INST", 128);
+         max_instances = debug_get_num_option("AGX_G10P_SPLIT_INST", 16);
 
       unsigned reads =
          (ctx->stage[MESA_SHADER_FRAGMENT].shader->info.uses_fbfetch
