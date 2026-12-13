@@ -4501,6 +4501,12 @@ PVR_PER_ARCH(g9p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer, uint32_t 
             if (result != VK_SUCCESS)
                return result;
             state.uses_fbfetch = true;
+            /*
+             * The program reads the tile for the other targets' words. As an opaque
+             * draw those reads find nothing of what was drawn or loaded before it
+             * (as g9p_ds_clear() measured), so it is translucent.
+             */
+            dp.isp[1] |= ROGUE_TA_PASSTYPE_TRANSLUCENT << 24;
          } else if (g9p_clear_is_raw(format)) {
             g9p_pack_clear(format, colour->clearValue.color.float32, packed);
             colour_data = packed;
