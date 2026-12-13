@@ -666,6 +666,14 @@ agx_pack_instr_g10p(struct util_dynarray *emission, const agx_instr *I,
       return true;
    }
 
+   case AGX_OPCODE_THREADGROUP_BARRIER: {
+      /* G10P encodes threadgroup_barrier as 0x000d (G11/G13's 0x0068
+       * terminates the thread on G10P).
+       */
+      g10p_emit(emission, 0x000du, 2);
+      return true;
+   }
+
    case AGX_OPCODE_LD_TILE:
    case AGX_OPCODE_ST_TILE: {
       bool load = (I->op == AGX_OPCODE_LD_TILE);
