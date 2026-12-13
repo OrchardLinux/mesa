@@ -37,6 +37,7 @@
 #include "sgx_frame.h"
 
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -869,28 +870,115 @@ new_bo(struct sgx_frame *f, uint32_t size, uint32_t flags)
    return bo;
 }
 
+/* The first SGX_TMPL_EVENT_WORDS words of PATH, read with one bounded fread()
+ * (no size from ftell(), no allocation).  Returns 1 and sets EV; or, with EV
+ * untouched: 0 if PATH or a directory on it does not exist (ENOENT), 2 if a
+ * part of it that should be a directory is not (ENOTDIR), -1 if it is there
+ * but cannot be read, or is too short. */
+static int
+event_file(const char *path, uint32_t ev[SGX_TMPL_EVENT_WORDS])
+{
+   uint32_t words[SGX_TMPL_EVENT_WORDS];
+   size_t n;
+   FILE *fp;
+
+   if (!(fp = fopen(path, "rb")))
+      return errno == ENOENT ? 0 : errno == ENOTDIR ? 2 : -1;
+   n = fread(words, 1, sizeof(words), fp);
+   fclose(fp);
+   if (n != sizeof(words))
+      return -1;
+   memcpy(ev, words, sizeof(words));
+   return 1;
+}
+
+/* Without the device tree (a sandbox such as bwrap's, which leaves
+ * /sys/firmware out): the one event program installed under ROOT.  The
+ * system installs only its own board's directory; should there be several,
+ * any two that differ, and the board cannot be told: no program rather than
+ * another board's.  Everything named sgx543-<something> that is a directory
+ * must hold a readable gl-event.pds: an empty one could be the running
+ * board's, with its firmware incomplete, and then another board's program
+ * must not stand in.  Only a plain file with such a name (sgx543-note) is
+ * skipped.  EV is set only when the result is true. */
+static bool
+event_firmware_any(const char *root, uint32_t ev[SGX_TMPL_EVENT_WORDS])
+{
+   uint32_t first[SGX_TMPL_EVENT_WORDS], words[SGX_TMPL_EVENT_WORDS];
+   const char *why = NULL;
+   char path[512];
+   struct dirent *e;
+   unsigned found = 0;
+   DIR *d;
+
+   if (!(d = opendir(root)))
+      return false;
+   while (!why) {
+      int r;
+
+      /* readdir() returns NULL both at the end and on an error, and sets
+       * errno only for the error */
+      errno = 0;
+      if (!(e = readdir(d))) {
+         if (errno)
+            why = "the directory cannot be read to its end";
+         break;
+      }
+      if (strncmp(e->d_name, "sgx543-", 7) || !e->d_name[7])
+         continue;
+      if ((unsigned)snprintf(path, sizeof(path), "%s/%s/gl-event.pds", root,
+                             e->d_name) >= sizeof(path)) {
+         why = "a board's path is too long";
+         break;
+      }
+      r = event_file(path, found ? words : first);
+      if (r == 2)
+         continue;
+      if (r == 0)
+         why = "a board's directory has no gl-event.pds";
+      else if (r < 0)
+         why = "a gl-event.pds cannot be read, or is short";
+      else if (found && memcmp(words, first, sizeof(first)))
+         why = "the boards' event programs differ";
+      else
+         found++;
+   }
+   closedir(d);
+   if (why) {
+      mesa_logw("sgx: without the device tree, %s/sgx543-*/gl-event.pds "
+                "is not one board's event program: %s", root, why);
+      return false;
+   }
+   if (found)
+      memcpy(ev, first, sizeof(first));
+   return found > 0;
+}
+
 /* The board's own copy of the event program, as the system installs the
  * GPU firmware it extracts from the board's IPSW:
- * /lib/firmware/apple/sgx543-<board>/gl-event.pds, <board> from the device
- * tree's compatible ("apple,n42ap": n42). */
+ * ROOT/sgx543-<board>/gl-event.pds, <board> from the device tree's
+ * compatible ("apple,n42ap": n42).  When a sandbox hides the compatible
+ * (ENOENT, ENOTDIR, EACCES, EPERM), the one board's under ROOT. */
 static bool
-event_firmware(uint32_t ev[SGX_TMPL_EVENT_WORDS])
+event_firmware_at(const char *compatible, const char *root,
+                  uint32_t ev[SGX_TMPL_EVENT_WORDS])
 {
-   char compat[512], dir[128];
+   char compat[512], path[512];
    bool ok = false;
    size_t n = 0;
    FILE *fp;
 
-   if (!(fp = fopen("/sys/firmware/devicetree/base/compatible", "rb")))
+   if (!(fp = fopen(compatible, "rb"))) {
+      if (errno == ENOENT || errno == ENOTDIR || errno == EACCES || errno == EPERM)
+         return event_firmware_any(root, ev);
       return false;
+   }
    n = fread(compat, 1, sizeof(compat) - 1, fp);
    fclose(fp);
    compat[n] = '\0';
    for (size_t i = 0; i < n && !ok; i += strlen(compat + i) + 1) {
       const char *c = compat + i;
       size_t len = strlen(c);
-      uint8_t *img;
-      size_t size;
 
       if (strncmp(c, "apple,", 6) || len <= 6)
          continue;
@@ -898,16 +986,19 @@ event_firmware(uint32_t ev[SGX_TMPL_EVENT_WORDS])
       len -= 6;
       if (len > 2 && !strcmp(c + len - 2, "ap"))
          len -= 2;
-      snprintf(dir, sizeof(dir), "/lib/firmware/apple/sgx543-%.*s", (int)len, c);
-      if (!load_file(dir, "gl-event.pds", &img, &size))
+      if ((unsigned)snprintf(path, sizeof(path), "%s/sgx543-%.*s/gl-event.pds",
+                             root, (int)len, c) >= sizeof(path))
          continue;
-      if (size >= SGX_TMPL_EVENT_WORDS * 4) {
-         memcpy(ev, img, SGX_TMPL_EVENT_WORDS * 4);
-         ok = true;
-      }
-      free(img);
+      ok = event_file(path, ev) == 1;
    }
    return ok;
+}
+
+static bool
+event_firmware(uint32_t ev[SGX_TMPL_EVENT_WORDS])
+{
+   return event_firmware_at("/sys/firmware/devicetree/base/compatible",
+                            "/lib/firmware/apple", ev);
 }
 
 /* The one piece from elsewhere: the GL driver's event program for the 3D
