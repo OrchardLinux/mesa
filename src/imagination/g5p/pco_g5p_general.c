@@ -6305,7 +6305,7 @@ static void setup_inputs(struct gctx *c)
     * written), busy until their converts */
    c->busy |= raw_regs;
    if (raw_regs)
-      c->max_dword = MAX2(c->max_dword, util_last_bit(raw_regs));
+      c->max_dword = MAX2(c->max_dword, util_last_bit64(raw_regs));
    /* Vertex and instance index: DOUTW of the PDS input temp pair into the
     * dwords after the last fetched attribute (Apple: r0 / r1 without
     * attributes), vertex index first. */
