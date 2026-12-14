@@ -1061,13 +1061,40 @@ reads_view_index(nir_shader *nir)
  */
 #define G9P_MAX_INPUT_ATTACHMENTS 8
 
+/* gl_SampleID: the system value, as a variable (not lowered yet) or an intrinsic */
+static bool
+is_own_sample(nir_scalar s)
+{
+   if (!nir_scalar_is_intrinsic(s))
+      return false;
+   nir_intrinsic_instr *in = nir_def_as_intrinsic(s.def);
+
+   if (in->intrinsic == nir_intrinsic_load_sample_id)
+      return true;
+   if (in->intrinsic != nir_intrinsic_load_deref)
+      return false;
+   nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(in->src[0]));
+
+   return var && var->data.mode == nir_var_system_value &&
+          var->data.location == SYSTEM_VALUE_SAMPLE_ID;
+}
+
 static bool
 lower_input_attachment_fetch(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    const int8_t *target = data;
 
-   if (intr->intrinsic != nir_intrinsic_image_deref_input_attachment_load ||
-       nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_SUBPASS)
+   if (intr->intrinsic != nir_intrinsic_image_deref_input_attachment_load)
+      return false;
+   /*
+    * A multisampled one: only at the invocation's own sample (subpassLoad(i, gl_SampleID)),
+    * the tile's value of the sample the shader runs at
+    */
+   const bool ms = nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_SUBPASS_MS;
+
+   if (!ms && nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_SUBPASS)
+      return false;
+   if (ms && !is_own_sample(nir_scalar_resolved(intr->src[2].ssa, 0)))
       return false;
    /* not folded yet: the offset is a vector of the coordinate's channels */
    const nir_scalar ia = nir_scalar_resolved(intr->src[3].ssa, 0);
@@ -1089,6 +1116,8 @@ lower_input_attachment_fetch(nir_builder *b, nir_intrinsic_instr *intr, void *da
     * (pvr_arch_image.c)
     */
    if (target[index] < 0) {
+      if (ms)
+         return false;
       nir_tex_instr *tex = nir_tex_instr_create(b->shader, 3);
 
       tex->op = nir_texop_txf;
@@ -1116,6 +1145,8 @@ lower_input_attachment_fetch(nir_builder *b, nir_intrinsic_instr *intr, void *da
 
    nir_def_replace(&intr->def, v);
    b->shader->info.fs.uses_fbfetch_output = true;
+   if (ms)
+      b->shader->info.fs.uses_sample_shading = true;
    return true;
 }
 

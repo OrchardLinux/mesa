@@ -10294,6 +10294,9 @@ lower_sample_inputs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 static bool
 runs_per_sample(nir_shader *nir)
 {
+   /* also a read of the invocation's own sample that was lowered away (a subpassLoad at gl_SampleID) */
+   if (nir->info.fs.uses_sample_shading)
+      return true;
    if (BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_ID) ||
        BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_POS) ||
        BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_POS_OR_CENTER))
