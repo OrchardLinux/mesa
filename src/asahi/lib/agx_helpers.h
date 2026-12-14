@@ -237,13 +237,15 @@ agx_g11_osel(const struct agx_unlinked_uvs_layout *uvs, uint32_t fs_osel)
 {
    uint32_t osel = uvs->osel.opaque[0] | fs_osel | BITFIELD_BIT(16);
 
-   /* Clip distances need it too: the first plane is read from there.
+   /* With clip distances it is the end of the outputs instead: at the
+    * point size's word plus one, the plane after it there never clipped.
     *
-    * ponytail: only the first plane clips; where G11 reads the others is
-    * not known
+    * ponytail: points that write both a size and clip distances get the
+    * last plane as their size
     */
-   if (uvs->group_offs[UVS_LAYER_VIEWPORT] > uvs->group_offs[UVS_PSIZ] ||
-       uvs->size > uvs->group_offs[UVS_CLIP_DIST])
+   if (uvs->size > uvs->group_offs[UVS_CLIP_DIST])
+      osel |= uvs->size << 24;
+   else if (uvs->group_offs[UVS_LAYER_VIEWPORT] > uvs->group_offs[UVS_PSIZ])
       osel |= (uvs->group_offs[UVS_PSIZ] + 1) << 24;
 
    return osel;
