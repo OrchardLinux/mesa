@@ -256,7 +256,18 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
    if (handle->type == WINSYS_HANDLE_TYPE_KMS && dev->ro) {
       rsrc_debug(rsrc, "Get handle: %p (KMS RO)\n", rsrc);
 
-      if (!rsrc->scanout && dev->ro && (rsrc->base.bind & PIPE_BIND_SCANOUT)) {
+      /* A display without an IOMMU of its own (dumb buffers, the A12 class
+       * display pipe) cannot show a buffer of the GPU: a scanout buffer has
+       * to be the display's from its creation on. Making a dumb buffer here
+       * for an imported resource would hand out an empty buffer that nothing
+       * ever draws to: a compositor's direct scanout of a client's buffer
+       * came out black. Refuse, the compositor then composites.
+       */
+      bool ro_dumb = dev->ro->create_for_resource ==
+                     renderonly_create_kms_dumb_buffer_for_resource;
+
+      if (!rsrc->scanout && !ro_dumb &&
+          (rsrc->base.bind & PIPE_BIND_SCANOUT)) {
          rsrc->scanout =
             renderonly_scanout_for_resource(&rsrc->base, dev->ro, NULL);
       }
