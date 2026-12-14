@@ -956,6 +956,11 @@ struct agx_resource {
    /* Hardware backing */
    struct agx_bo *bo;
 
+   /* G11: a batch on this target had to restart for the tilebuffer copy, so
+    * later batches start with it (agx_batch_init)
+    */
+   bool g11_tib_hint;
+
    struct renderonly_scanout *scanout;
 
    BITSET_DECLARE(data_valid, PIPE_MAX_TEXTURE_LEVELS);

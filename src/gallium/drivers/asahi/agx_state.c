@@ -5648,6 +5648,12 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
 
       if (copied && !batch->g11_tib) {
          if (batch->draw) {
+            /* Later batches on these targets start with the copy */
+            for (unsigned i = 0; i < nr; ++i) {
+               if (batch->key.cbufs[i].texture)
+                  agx_resource(batch->key.cbufs[i].texture)->g11_tib_hint = true;
+            }
+
             agx_flush_batch_for_reason(ctx, batch, "G11 tilebuffer copy");
             batch = agx_get_batch(ctx);
          } else if (batch->initialized) {
