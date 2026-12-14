@@ -1820,6 +1820,28 @@ pvr_can_combine_with_render(const struct pvr_device_info *dev_info,
    if (ctx->hw_render && (ctx->hw_render->view_mask != subpass->view_mask))
       return false;
 
+   /*
+    * G9P: a pipeline's colour output j is the render's j-th colour surface
+    * (pvr_arch_g9p_gfx.c g9p_colour_surface()), not the subpass's attachment j. A
+    * subpass with other colour attachments than the render's first one would write
+    * over that one's attachments in the tile: it starts a render of its own, after
+    * which the earlier ones are in memory.
+    */
+   if (ctx->hw_render && ctx->hw_render->subpass_count &&
+       PVR_HAS_FEATURE(dev_info, apple_g9p)) {
+      const struct pvr_render_subpass *first = ctx->subpasses[0].input_subpass;
+
+      if (first->color_count != subpass->color_count)
+         return false;
+      for (uint32_t i = 0U; i < subpass->color_count; i++) {
+         if (first->color_attachments[i] != subpass->color_attachments[i] ||
+             (!first->resolve_attachments) != (!subpass->resolve_attachments) ||
+             (subpass->resolve_attachments &&
+              first->resolve_attachments[i] != subpass->resolve_attachments[i]))
+            return false;
+      }
+   }
+
    /* The hardware doesn't support replicating the stencil, so we need to store
     * the depth to memory if a stencil attachment is used as an input
     * attachment.
