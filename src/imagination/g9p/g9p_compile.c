@@ -9437,10 +9437,25 @@ lower_half_packing(nir_builder *b, nir_instr *instr, void *data)
       return false;
    nir_alu_instr *alu = nir_instr_as_alu(instr);
 
-   if (alu->op != nir_op_pack_half_2x16 && alu->op != nir_op_unpack_half_2x16)
+   if (alu->op != nir_op_pack_half_2x16 && alu->op != nir_op_unpack_half_2x16 &&
+       alu->op != nir_op_fquantize2f16)
       return false;
    b->cursor = nir_before_instr(instr);
    nir_def *src = nir_ssa_for_alu_src(b, alu, 0);
+
+   /* quantizeToF16(): through a half; values a half has no normal for are a signed 0 */
+   if (alu->op == nir_op_fquantize2f16) {
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+
+      for (unsigned c = 0; c < src->num_components; c++) {
+         nir_def *x = nir_channel(b, src, c);
+
+         comps[c] = nir_bcsel(b, nir_flt_imm(b, nir_fabs(b, x), 6.103515625e-05 /* 2^-14 */),
+                              nir_iand_imm(b, x, 0x80000000), half_to_f32(b, f32_to_half(b, x)));
+      }
+      nir_def_replace(&alu->def, nir_vec(b, comps, src->num_components));
+      return true;
+   }
 
    if (alu->op == nir_op_pack_half_2x16) {
       if (data) {
