@@ -2772,6 +2772,15 @@ buffer_addrs(struct pvr_cmd_buffer *cmd_buffer, unsigned n, const unsigned (*set
          if (result != VK_SUCCESS)
             return result;
          addrs[k] = vbo->dev_addr.addr;
+      } else if (binding & G9P_BINDING_DESCRIPTOR) {
+         /* a storage image's record (struct g9p_storage_image): the descriptor's own address */
+         const struct pvr_descriptor_set *ds = cs->gfx_desc_state.sets[set];
+         const unsigned element = (binding & ~G9P_BINDING_FLAGS) >> G9P_BINDING_ELEMENT_SHIFT;
+         const unsigned b = binding & BITFIELD_MASK(G9P_BINDING_ELEMENT_SHIFT);
+
+         if (ds && ds->layout && b < ds->layout->binding_count)
+            addrs[k] = ds->dev_addr.addr + ds->layout->bindings[b].offset +
+                       element * ds->layout->bindings[b].stride;
       } else if (binding & G9P_BINDING_ADDR) {
          /*
           * A fragment shader's load at a dynamic offset: a two-dword "buffer" holding the

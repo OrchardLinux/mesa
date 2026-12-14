@@ -8837,7 +8837,7 @@ spread_bits(nir_builder *b, nir_def *v)
 }
 
 /*
- * A10 compute storage images, as memory: each access reads the view's
+ * A10 storage images, as memory, in every stage: each access reads the view's
  * record from its descriptor (struct g9p_storage_image, at the slot of
  * G9P_BINDING_DESCRIPTOR), then loads, stores or an atomic on the texel's
  * raw words in the format the shader declares (storage_pack()).
@@ -9123,6 +9123,24 @@ g9p_compile_compute_bank0(nir_shader *nir, struct g9p_shader *out, bool robust, 
    return ok;
 }
 
+#define STORAGE_IMAGE_REFUSAL                                                                  \
+   "a storage image access without a format of RGBA channels of 8, 16 or 32 bits, or of an "   \
+   "image array by a computed index"
+
+/* Storage images as memory (lower_storage_image()): false when an access cannot be */
+static bool
+lower_storage_images(nir_shader *nir)
+{
+   bool failed = false;
+
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_storage_image, nir_metadata_none, &failed);
+   if (failed)
+      return false;
+   NIR_PASS(_, nir, nir_opt_dce);
+   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_image, NULL);
+   return true;
+}
+
 bool
 g9p_compile_compute(nir_shader *nir, struct g9p_shader *out, bool robust, void *mem_ctx)
 {
@@ -9133,17 +9151,8 @@ g9p_compile_compute(nir_shader *nir, struct g9p_shader *out, bool robust, void *
 
    memset(out, 0, sizeof(*out));
    lower_front(nir, robust);
-   {
-      bool failed = false;
-
-      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_storage_image, nir_metadata_none,
-               &failed);
-      if (failed)
-         return g9p_fail(out, "a storage image access without a format of RGBA channels of 8, 16 "
-                              "or 32 bits, or of an image array by a computed index");
-      NIR_PASS(_, nir, nir_opt_dce);
-      NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_image, NULL);
-   }
+   if (!lower_storage_images(nir))
+      return g9p_fail(out, STORAGE_IMAGE_REFUSAL);
    /*
     * Atomics on shared variables: the A10 has none for its shared memory, so such a
     * shader keeps its shared variables in memory, a region per workgroup, where the
@@ -9552,6 +9561,8 @@ g9p_compile_vertex(nir_shader *nir, const struct g9p_vertex_attrib *attribs,
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_opt_dce);
    lower_front(nir, robust);
+   if (!lower_storage_images(nir))
+      return g9p_fail(out, STORAGE_IMAGE_REFUSAL);
    if (frag_coord_slot >= 0)
       add_frag_coord_output(nir, frag_coord_slot, point_coord);
    lower_io(nir);
@@ -10201,6 +10212,8 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
    out->output_int = targets[0].integer;
    out->output_float = targets[0].is_float;
    lower_front(nir, false);
+   if (!lower_storage_images(nir))
+      return g9p_fail(out, STORAGE_IMAGE_REFUSAL);
    NIR_PASS(_, nir, discards_to_if);
    NIR_PASS(_, nir, discards_to_flag);
    NIR_PASS(_, nir, discards_to_end);

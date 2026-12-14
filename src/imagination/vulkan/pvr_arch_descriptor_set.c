@@ -316,7 +316,7 @@ write_storage_image(const struct pvr_descriptor_set *set,
 
    pvr_image_back_or_lose(pvr_image_view_get_image(image_view));
 
-   /* G9P: the record its compute shaders address the texels with */
+   /* G9P: the record its shaders address the texels with */
    if (PVR_HAS_FEATURE(dev_info, apple_g9p)) {
       struct g9p_storage_image rec;
 
