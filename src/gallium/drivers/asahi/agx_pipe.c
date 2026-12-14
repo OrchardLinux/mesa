@@ -516,6 +516,20 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
    struct agx_device *dev = agx_device(screen);
    struct agx_resource *nresource;
 
+   /*
+    * G11 blends multisampled targets through the texture unit, which does not
+    * see what an earlier primitive of the same draw wrote: overlapping blended
+    * primitives come out as garbage (WebGL canvases with antialias), and a
+    * tilebuffer copy for them wedges the GPU. ANGLE needs four samples for
+    * ES 3, so take the request and allocate a single sample.
+    */
+   struct pipe_resource single;
+   if (AGX_G11 && templ->nr_samples > 1 && !getenv("AGX_G11_MSAA")) {
+      single = *templ;
+      single.nr_samples = single.nr_storage_samples = 0;
+      templ = &single;
+   }
+
    nresource = CALLOC_STRUCT(agx_resource);
    if (!nresource)
       return NULL;
@@ -2049,6 +2063,16 @@ agx_init_shader_caps(struct pipe_screen *pscreen)
          caps->max_texture_samplers = PIPE_MAX_SAMPLERS;
       else
          caps->max_texture_samplers = 16;
+
+#if AGX_G11
+      /* Render targets take the two texture states after the shader's
+       * textures (texture and PBE). With 16 fragment textures a blend on a
+       * multisampled target read state 16 and the compiler aborted (Chrome's
+       * GPU process, WebGL with 16 samplers).
+       */
+      if (i == MESA_SHADER_FRAGMENT)
+         caps->max_texture_samplers = 14;
+#endif
 
       caps->max_sampler_views = PIPE_MAX_SHADER_SAMPLER_VIEWS;
 
