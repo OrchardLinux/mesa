@@ -541,6 +541,26 @@ agx_sync_writer(struct agx_context *ctx, struct agx_resource *rsrc,
    agx_flush_writer_except(ctx, rsrc, NULL, reason, true);
 }
 
+/*
+ * G11: the kernel has two renders in the firmware at once, so a batch's
+ * geometry (TA) job can run while the render before it is still shading. A
+ * texture the TA stages sample must be complete before that, so wait for a
+ * submitted writer. Fragment stages need nothing: 3D jobs run in order.
+ */
+void
+agx_batch_reads_ta(struct agx_batch *batch, struct agx_resource *rsrc)
+{
+   static int on = -1;
+
+   if (on < 0) {
+      const char *e = getenv("AGX_G11_TASYNC");
+      on = !e || atoi(e);
+   }
+
+   if (on && rsrc->base.screen)
+      agx_flush_writer_except(batch->ctx, rsrc, batch, "TA read", true);
+}
+
 void
 agx_batch_reads(struct agx_batch *batch, struct agx_resource *rsrc)
 {

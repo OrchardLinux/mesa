@@ -2988,6 +2988,8 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
 
       struct agx_resource *rsrc = tex->rsrc;
       agx_batch_reads(batch, tex->rsrc);
+      if (stage != MESA_SHADER_FRAGMENT)
+         agx_batch_reads_ta(batch, tex->rsrc);
 
       /* Re-emit state because the layout might have changed from under us.
        * TODO: optimize this somehow?
