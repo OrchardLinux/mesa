@@ -174,6 +174,7 @@ agx_pack_zls_control(struct agx_zls_control_packed *packed,
  * flat cost; firmware partial renders are the real fix
  */
 #define AGX_G11_HEAP_BUDGET   (6u << 20)
+#define AGX_G10P_HEAP_BUDGET  (12u << 20)
 #define AGX_G11_HEAP_INDIRECT (AGX_G11_HEAP_BUDGET / 64)
 
 /*
@@ -193,10 +194,16 @@ agx_g11_heap_cost(uint64_t vertices, unsigned outputs)
 
 /* Most vertices in one piece of a split draw, a multiple of 6 for any list */
 static inline uint32_t
-agx_g11_split_max(unsigned instances, unsigned outputs)
+agx_g11_split_max_budget(uint64_t budget, unsigned instances, unsigned outputs)
 {
    uint64_t per = agx_g11_heap_cost(MAX2(instances, 1), outputs);
-   return MAX2((AGX_G11_HEAP_BUDGET / 2) / per / 6 * 6, 6);
+   return MAX2((budget / 2) / per / 6 * 6, 6);
+}
+
+static inline uint32_t
+agx_g11_split_max(unsigned instances, unsigned outputs)
+{
+   return agx_g11_split_max_budget(AGX_G11_HEAP_BUDGET, instances, outputs);
 }
 
 /* G11 PBE strides keep the level count in the low bits */

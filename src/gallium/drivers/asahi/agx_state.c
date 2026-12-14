@@ -5499,6 +5499,11 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       return;
    }
 
+   uint64_t g11_heap_budget =
+      (AGX_G11 && agx_is_g10p(agx_device(ctx->base.screen)))
+         ? AGX_G10P_HEAP_BUDGET
+         : AGX_G11_HEAP_BUDGET;
+
    /* A draw too big for G11's tiler heap is split, see agx_g11_heap_cost */
    /* ctx->vs is only current once the VS is clean (it may be freed) */
    unsigned g11_outputs =
@@ -5508,7 +5513,9 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
         info->mode == MESA_PRIM_LINE_STRIP ||
         info->mode == MESA_PRIM_TRIANGLES ||
         info->mode == MESA_PRIM_TRIANGLE_STRIP)) {
-      uint32_t max = agx_g11_split_max(info->instance_count, g11_outputs);
+      uint32_t max = agx_g11_split_max_budget(g11_heap_budget,
+                                              info->instance_count,
+                                              g11_outputs);
 
       if (draws[0].count > max) {
          struct pipe_draw_start_count_bias d = draws[0];
@@ -5678,7 +5685,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
                  (DIV_ROUND_UP(maxy, 32) - miny / 32);
       }
 
-      if (batch->g11_heap_B && batch->g11_heap_B + cost > AGX_G11_HEAP_BUDGET) {
+      if (batch->g11_heap_B && batch->g11_heap_B + cost > g11_heap_budget) {
          agx_flush_batch_for_reason(ctx, batch, "G11 tiler heap");
          batch = agx_get_batch(ctx);
       }

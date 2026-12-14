@@ -49,9 +49,9 @@
 #define PVR_G10P_INTERNAL_VA  0x2400000000ull
 
 /* Internal PM / HWRT / scratch BO layout relative to PVR_G10P_INTERNAL_VA */
-#define PVR_G10P_FL_PAGES     1024u /* 4 MiB of PM pages */
+#define PVR_G10P_FL_PAGES     3072u /* 12 MiB of PM pages (fits in 16 KiB BO) */
 #define PVR_G10P_FL_VA_OFF    0x000000ull
-#define PVR_G10P_FL_BO_SIZE   0x004000ull /* 16 KiB (>= 1024 * 4 B) */
+#define PVR_G10P_FL_BO_SIZE   0x004000ull /* 16 KiB (>= 3072 * 4 B) */
 
 #define PVR_G10P_MLIST_VA_OFF  0x100000ull
 #define PVR_G10P_MLIST_BO_SIZE 0x040000ull /* 256 KiB PM-protected MList */
