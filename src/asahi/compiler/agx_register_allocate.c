@@ -1211,6 +1211,69 @@ g11_lower_sources(struct ra_ctx *rctx, agx_instr *I, BITSET_WORD *pinned)
 }
 
 /*
+ * With the register file full there is nowhere to evict to, but the range the
+ * destination was given past r31 is free: swap a low range with it. The high
+ * range must not hold a source of I (early-killed ones count as free but are
+ * still read).
+ */
+static unsigned
+g11_swap_range(struct ra_ctx *rctx, agx_instr *I, unsigned high, unsigned n,
+               const BITSET_WORD *pinned, struct util_dynarray *copies)
+{
+   BITSET_WORD *used = rctx->used_regs[RA_GPR];
+   unsigned top = MIN2(G11_LOW_REGS, rctx->bound[RA_GPR]);
+
+   agx_foreach_ssa_src(I, s) {
+      if (I->src[s].memory)
+         continue;
+
+      unsigned r = rctx->ssa_to_reg[I->src[s].value];
+      unsigned k = rctx->ncomps[I->src[s].value];
+      if (r < high + n && high < r + k)
+         return ~0;
+   }
+
+   for (unsigned base = 0; base + n <= top; base += n) {
+      if (base < reserved_size(rctx->shader) ||
+          BITSET_TEST_RANGE(pinned, base, base + n - 1))
+         continue;
+
+      unsigned vars[G11_LOW_REGS], nr = 0;
+      bool ok = true;
+
+      for (unsigned r = reserved_size(rctx->shader); r < base + n && ok; ++r) {
+         if (!BITSET_TEST(used, r))
+            continue;
+
+         unsigned var = rctx->reg_to_ssa[r];
+         unsigned k = rctx->ncomps[var];
+         if (r + k > base && (r < base || r + k > base + n))
+            ok = false;
+         else if (r >= base)
+            vars[nr++] = var;
+         r += k - 1;
+      }
+
+      if (!ok)
+         continue;
+
+      for (unsigned i = 0; i < nr; ++i) {
+         unsigned old = rctx->ssa_to_reg[vars[i]], k = rctx->ncomps[vars[i]];
+         unsigned home = high + (old - base);
+
+         insert_copy(rctx, copies, home, vars[i]);
+         BITSET_CLEAR_COUNT(used, old, k);
+         BITSET_SET_COUNT(used, home, k);
+         set_ssa_to_reg(rctx, vars[i], home);
+      }
+
+      return base;
+   }
+
+   return ~0;
+}
+
+/*
  * Pick a destination in r0-r31 for a G11 sample, freeing one if needed. With
  * sources killed early their registers count as free but are still read, so
  * then only an empty range will do: copies could land in them.
@@ -1223,8 +1286,14 @@ g11_low_dest(struct ra_ctx *rctx, agx_instr *I, unsigned reg, unsigned n,
       return reg;
 
    struct util_dynarray copies = UTIL_DYNARRAY_INIT;
+
+   BITSET_SET_COUNT(rctx->used_regs[RA_GPR], reg, n);
    unsigned low = g11_low_range(rctx, n, pinned, &copies,
                                 rctx->early_killed ? 0 : n);
+   BITSET_CLEAR_COUNT(rctx->used_regs[RA_GPR], reg, n);
+
+   if (low == ~0)
+      low = g11_swap_range(rctx, I, reg, n, pinned, &copies);
 
    g11_emit_copies(rctx, I, &copies);
 
@@ -1354,18 +1423,9 @@ agx_ra_assign_local(struct ra_ctx *rctx)
 
          unsigned reg = pick_regs(rctx, I, d);
 
-         if (g11_low && g11_low_operand(I, -1)) {
-            BITSET_SET_COUNT(rctx->used_regs[RA_GPR], reg,
-                             rctx->ncomps[I->dest[d].value]);
-            unsigned low = g11_low_dest(rctx, I, reg,
-                                        rctx->ncomps[I->dest[d].value], pinned);
-            BITSET_CLEAR_COUNT(rctx->used_regs[RA_GPR], reg,
-                               rctx->ncomps[I->dest[d].value]);
-            if (low != reg)
-               BITSET_CLEAR_COUNT(rctx->used_regs[RA_GPR], low,
-                                  rctx->ncomps[I->dest[d].value]);
-            reg = low;
-         }
+         if (g11_low && g11_low_operand(I, -1))
+            reg = g11_low_dest(rctx, I, reg, rctx->ncomps[I->dest[d].value],
+                               pinned);
 
          assign_regs(rctx, I->dest[d], reg);
       }
