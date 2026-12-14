@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <stdlib.h>
 #include <stdbool.h>
 #include "asahi/compiler/agx_compile.h"
 #include "asahi/layout/layout.h"
@@ -173,9 +174,18 @@ agx_pack_zls_control(struct agx_zls_control_packed *packed,
  * ponytail: a CPU estimate against a fixed budget, with indirect draws at a
  * flat cost; firmware partial renders are the real fix
  */
-#define AGX_G11_HEAP_BUDGET   (6u << 20)
+#define AGX_G11_HEAP_BUDGET_DEFAULT (6u << 20)
+
+/* The kernel's heap can be larger than 8 MB (A12Z: RN_BLOCKS).
+ * AGX_G11_HEAP_MB sets the budget in MB; without it the budget is three
+ * quarters of the kernel's heap (agx.rn_blocks), read when the device opens.
+ */
+uint64_t agx_g11_heap_budget(void);
+
+#define AGX_G11_HEAP_BUDGET   agx_g11_heap_budget()
 #define AGX_G10P_HEAP_BUDGET  (12u << 20)
-#define AGX_G11_HEAP_INDIRECT (AGX_G11_HEAP_BUDGET / 64)
+/* A flat cost, it does not grow with the heap */
+#define AGX_G11_HEAP_INDIRECT (AGX_G11_HEAP_BUDGET_DEFAULT / 64)
 
 /*
  * Each draw also takes heap per tile it touches, whatever its primitive

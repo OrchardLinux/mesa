@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "agx_helpers.h"
 #include "agx_device.h"
 #include <inttypes.h>
 #include "clc/asahi_clc.h"
@@ -508,9 +509,42 @@ agx_init_timestamps(struct agx_device *dev)
       dev->params.command_timestamp_frequency_hz / user_ts_gcd;
 }
 
+/*
+ * G11 tiler heap budget, see agx_helpers.h. Read once, when the device opens:
+ * a sandboxed GPU process cannot read sysfs later.
+ */
+uint64_t
+agx_g11_heap_budget(void)
+{
+   static uint64_t budget;
+
+   if (!budget) {
+      const char *e = getenv("AGX_G11_HEAP_MB");
+      uint64_t mb = e ? strtoull(e, NULL, 0) : 0;
+      unsigned blocks = 0;
+      FILE *f = mb ? NULL : fopen("/sys/module/agx/parameters/rn_blocks", "r");
+
+      if (f) {
+         if (fscanf(f, "%u", &blocks) != 1)
+            blocks = 0;
+         fclose(f);
+      }
+
+      /* 128K blocks; the default heap is 64 of them */
+      budget = mb ? (mb << 20)
+                  : blocks >= 64 ? ((uint64_t)blocks * 3 * 32 * 1024)
+                                 : AGX_G11_HEAP_BUDGET_DEFAULT;
+   }
+
+   return budget;
+}
+
 bool
 agx_open_device(void *memctx, struct agx_device *dev)
 {
+   if (AGX_G11)
+      agx_g11_heap_budget();
+
    dev->debug =
       debug_get_flags_option("ASAHI_MESA_DEBUG", agx_debug_options, 0);
 
