@@ -39,6 +39,7 @@
 #include "util/format/u_formats.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
+#include "util/u_debug.h"
 #include "util/u_prim.h"
 #include "vulkan/vulkan_core.h"
 #include "layout.h"
@@ -292,6 +293,23 @@ hk_g11_layer_cs(struct hk_cmd_buffer *cmd, unsigned layer)
    }
 
    return hk_cmd_buffer_get_cs(cmd, false /* compute */);
+}
+
+/*
+ * With G11 block stores, the tilebuffer copy is how fragments write their
+ * render targets: the end-of-tile program stores each tile once, where
+ * without it every fragment writes memory with an image store. So a render
+ * starts with the copy, as GL's batches do (agx_batch_init), instead of
+ * splitting at its first blend (hk_g11_tib_on), which loads and stores the
+ * whole target once more. AGX_G11_TIB=0 or 1 brings back the copy at the
+ * first read, for comparison.
+ */
+DEBUG_GET_ONCE_NUM_OPTION(g11_tib, "AGX_G11_TIB", 2)
+
+static bool
+hk_g11_tib_at_start(void)
+{
+   return agx_g11_blkst() && debug_get_option_g11_tib() >= 2;
 }
 
 static struct hk_bg_eot
@@ -733,11 +751,13 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
    /* G11 turns the tilebuffer copy on at the first read (hk_g11_tib_on).
     * Layered renders record every layer's stream up front and keep it, and
-    * so do renders that clear part of the image with draws.
+    * so do renders that clear part of the image with draws. With block
+    * stores the copy is on from the start, see hk_g11_tib_at_start.
     */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    render->g11_tib = !agx_is_g10p(&dev->dev) &&
-                     (render->g11_layers != 0 || incomplete_render_area);
+                     (hk_g11_tib_at_start() || render->g11_layers != 0 ||
+                      incomplete_render_area);
    if (!render->g11_tib)
       agx_tilebuffer_drop_g11_tib(&render->tilebuffer);
 
