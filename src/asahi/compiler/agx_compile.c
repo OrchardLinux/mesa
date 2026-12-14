@@ -3297,9 +3297,22 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
     * A G11 preamble that samples drops a triangle now and then (dEQP-GLES3
     * uniform_api struct_in_array sampler2D_samplerCube_both, 9 in 100
     * runs), so shaders with textures get none either.
+    *
+    * A vertex shader's preamble that runs in a TA job while a 3D job of the
+    * same VM is shading gives that 3D job wrong fragment inputs for a band
+    * of tiles (RUN523: Chrome's video quad over a translucent layer, the
+    * kernel runs the next render's TA beside the 3D). So only compute
+    * shaders keep preambles; compute jobs never run beside a render.
+    * AGX_G11_VS_PREAMBLE=1 brings the vertex ones back for testing.
     */
+   static int g11_vs_preamble = -1;
+   if (g11_vs_preamble < 0) {
+      const char *e = getenv("AGX_G11_VS_PREAMBLE");
+      g11_vs_preamble = e && atoi(e);
+   }
    bool g11_no_preamble =
       AGX_G11 && (nir->info.stage == MESA_SHADER_FRAGMENT ||
+                  (nir->info.stage != MESA_SHADER_COMPUTE && !g11_vs_preamble) ||
                   agx_g11_has_textures(nir));
 
    if (preamble_size && !g11_no_preamble &&
