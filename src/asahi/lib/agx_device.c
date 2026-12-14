@@ -26,6 +26,8 @@
 #include "libagx_shaders.h"
 
 #include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
 #include <xf86drm.h>
 #include "drm-uapi/dma-buf.h"
 #include "util/blob.h"
@@ -578,8 +580,24 @@ agx_open_device(void *memctx, struct agx_device *dev)
       snprintf(dev->name, sizeof(dev->name), "Apple A11 (G10%c %02X)",
                dev->params.gpu_variant, dev->params.gpu_revision);
    } else if (dev->params.gpu_generation == 11) {
-      snprintf(dev->name, sizeof(dev->name), "Apple A12 (G11%c %02X)",
-               dev->params.gpu_variant, dev->params.gpu_revision);
+      /* The A12X/A12Z's G11G runs on the A12 driver, which reports a G11P:
+       * tell them apart by the machine's device tree.
+       */
+      char compat[256] = {0};
+      bool t8027 = false;
+      FILE *dt = fopen("/proc/device-tree/compatible", "r");
+      if (dt) {
+         size_t len = fread(compat, 1, sizeof(compat) - 1, dt);
+         fclose(dt);
+         for (size_t i = 0; i < len; i += strlen(compat + i) + 1)
+            t8027 |= !strcmp(compat + i, "apple,t8027");
+      }
+      if (t8027 || dev->params.gpu_variant == 'G')
+         snprintf(dev->name, sizeof(dev->name), "Apple A12X/A12Z (G11G %02X)",
+                  dev->params.gpu_revision);
+      else
+         snprintf(dev->name, sizeof(dev->name), "Apple A12 (G11%c %02X)",
+                  dev->params.gpu_variant, dev->params.gpu_revision);
    } else {
       snprintf(dev->name, sizeof(dev->name), "Apple M%d%s (G%d%c %02X)",
                dev->params.gpu_generation - 12, variant,
