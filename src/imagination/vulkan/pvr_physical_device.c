@@ -254,7 +254,9 @@ static void pvr_physical_device_get_supported_features(
       /* Vulkan 1.0 */
       .robustBufferAccess = true,
       .fullDrawIndexUint32 = true,
-      .imageCubeArray = true,
+      /* The Apple A7 to A10X GPUs have no cube arrays (Metal offers them from the A11) */
+      .imageCubeArray = !PVR_HAS_FEATURE(dev_info, apple_g9p) &&
+                        !PVR_HAS_FEATURE(dev_info, apple_g5p),
       .independentBlend = true,
       .geometryShader = false,
       .tessellationShader = false,
