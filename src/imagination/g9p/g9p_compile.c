@@ -7591,7 +7591,7 @@ g9p_lower_cubes_seamful(nir_shader *nir, bool mag_at_half)
  * coordinates; the layer of an array stays a layer index)
  */
 /*
- * A9: a 1D image is a 2D one of height 1 (pvr_arch_g5p_tex.c: a 1D view is a
+ * A 1D image is a 2D one of height 1 (pvr_arch_g5p_tex.c, g9p_pack_view_plane(): a 1D view is a
  * 2D view, a 1D array view a 2D array view), so a 1D load or store takes
  * y = 0, and a 1D array's layer moves from y to z.
  */
@@ -7975,13 +7975,12 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
          .lower_txs_lod = true,
          .lower_txd = stage == MESA_SHADER_VERTEX || (stage == MESA_SHADER_COMPUTE && !out->a9),
          .lower_txd_cb = lower_txd_to_level,
-         /* A9: 1D textures are 2D ones of height 1 (lower_image_1d()) */
-         .lower_1d = out->a9,
+         /* 1D textures are 2D ones of height 1 (lower_image_1d()) */
+         .lower_1d = true,
       };
 
       NIR_PASS(_, nir, nir_lower_tex, &tex);
-      if (out->a9)
-         NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_image_1d, nir_metadata_control_flow, NULL);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_image_1d, nir_metadata_control_flow, NULL);
       if (stage == MESA_SHADER_VERTEX || (stage == MESA_SHADER_COMPUTE && !out->a9)) {
          /* after the gradients became levels above */
          const nir_lower_tex_options offsets = {

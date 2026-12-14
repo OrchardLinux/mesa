@@ -4565,7 +4565,9 @@ g9p_pack_view_plane(const struct pvr_image_view *iview, unsigned p, uint64_t wor
       d[2] = (uint32_t)(base >> 1) | (iview->vk.base_mip_level + iview->vk.level_count - 1) |
              (image->vk.mip_levels > 1 ? 0x10 : 0);
       d[3] = (uint32_t)(base >> 33);
+      /* a 1D array view is a 2D array of height 1, as the compiler samples it (lower_1d) */
       if (iview->vk.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY ||
+          iview->vk.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY ||
           iview->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
           iview->vk.view_type == VK_IMAGE_VIEW_TYPE_3D) {
          const bool cube = iview->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE;
