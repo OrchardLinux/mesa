@@ -743,7 +743,9 @@ hk_cmd_buffer_end_graphics_cs(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (cs && cs->stats.cmds == 0 && !cmd->state.gfx.render.g11_layers) {
       cmd->current_cs.gfx = cs;
       hk_optimize_empty_vdm(cmd);
-   } else if (cs && cs->stats.cmds == 0 && !cs->cr.process_empty_tiles) {
+   } else if (cs && cs->stats.cmds == 0 && !cs->cr.process_empty_tiles &&
+              !cs->timestamp.end.handle) {
+      /* A layer outside the view mask; one with a timestamp still runs */
       list_del(&cs->node);
       hk_cs_destroy(cs);
    } else if (cs) {
