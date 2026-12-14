@@ -2262,7 +2262,18 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
 
    caps->max_vertex_element_src_offset = 0xffff;
 
-   caps->texture_transfer_modes = PIPE_TEXTURE_TRANSFER_BLIT;
+   /*
+    * G11 (A12Z): texture up- and downloads through the CPU. A blit based
+    * transfer is a render pass of its own; WebRender uploads several small
+    * data textures per frame and paid one GPU job for each (RUN525).
+    * AGX_G11_BLIT_TRANSFER=1 brings the blits back for testing.
+    */
+   {
+      const char *e = getenv("AGX_G11_BLIT_TRANSFER");
+      bool blit = !AGX_G11 || (e && atoi(e));
+
+      caps->texture_transfer_modes = blit ? PIPE_TEXTURE_TRANSFER_BLIT : 0;
+   }
    caps->device_type = PIPE_DEVICE_TYPE_INTEGRATED_GPU;
 
    caps->shader_group_vote = true;
