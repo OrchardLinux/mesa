@@ -1056,7 +1056,7 @@ reads_view_index(nir_shader *nir)
  * reads and converts it). Skia's dst reads (uDstTextureInput, a render pass whose one
  * attachment is input 0 and colour 0) and ANGLE's framebuffer fetch are of this kind; without
  * it their pipelines failed and Chromium's GPU process went down (the omnibox popup's blends).
- * Other input attachments (another subpass's output, depth/stencil) stay unsupported.
+ * Other input attachments (another subpass's output) are read from memory at the pixel.
  * data: the colour target of each input attachment index, -1 for none.
  */
 #define G9P_MAX_INPUT_ATTACHMENTS 8
@@ -1080,9 +1080,30 @@ lower_input_attachment_fetch(nir_builder *b, nir_intrinsic_instr *intr, void *da
       return false;
    const unsigned index = nir_intrinsic_base(intr) + nir_scalar_as_uint(ia);
 
-   if (index >= G9P_MAX_INPUT_ATTACHMENTS || target[index] < 0)
+   if (index >= G9P_MAX_INPUT_ATTACHMENTS)
       return false;
    b->cursor = nir_before_instr(&intr->instr);
+   /*
+    * Another subpass's output: it is in memory (each subpass its own render), so a texel
+    * fetch of the view at this pixel, its descriptor's state the view's sample state
+    * (pvr_arch_image.c)
+    */
+   if (target[index] < 0) {
+      nir_tex_instr *tex = nir_tex_instr_create(b->shader, 3);
+
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_intrinsic_dest_type(intr);
+      tex->coord_components = 2;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, intr->src[0].ssa);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                        nir_f2i32(b, nir_trim_vector(b, nir_load_frag_coord(b), 2)));
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(b, &tex->instr);
+      nir_def_replace(&intr->def, nir_trim_vector(b, &tex->def, intr->def.num_components));
+      return true;
+   }
    nir_io_semantics sem = {
       .location = FRAG_RESULT_DATA0 + target[index],
       .num_slots = 1,
