@@ -5808,6 +5808,106 @@ spill_slot(const struct g9p_home_range *homed, unsigned num_homed, unsigned star
  * (VK_EXT_pipeline_robustness), whose bounds checks cost a vertex shader
  * registers and time (Phong through Zink: 16 -> 20 registers, half the frame rate)
  */
+/*
+ * Subgroups of one invocation, as the device reports (subgroupSize 1, as on the A9): every
+ * subgroup operation is the invocation's own value, a ballot its own bit
+ */
+static bool
+lower_subgroup_of_one(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   nir_def *v = NULL;
+
+   b->cursor = nir_before_instr(&in->instr);
+   switch (in->intrinsic) {
+   case nir_intrinsic_load_subgroup_size:
+   case nir_intrinsic_load_subgroup_eq_mask:
+   case nir_intrinsic_load_subgroup_ge_mask:
+   case nir_intrinsic_load_subgroup_le_mask:
+   case nir_intrinsic_ballot: {
+      nir_def *bit = in->intrinsic == nir_intrinsic_ballot
+                        ? nir_b2iN(b, in->src[0].ssa, in->def.bit_size)
+                        : nir_imm_intN_t(b, 1, in->def.bit_size);
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+
+      for (unsigned c = 0; c < in->def.num_components; c++)
+         comps[c] = c ? nir_imm_intN_t(b, 0, in->def.bit_size) : bit;
+      v = nir_vec(b, comps, in->def.num_components);
+      break;
+   }
+   case nir_intrinsic_load_subgroup_gt_mask:
+   case nir_intrinsic_load_subgroup_lt_mask:
+   case nir_intrinsic_load_subgroup_invocation:
+   case nir_intrinsic_first_invocation:
+   case nir_intrinsic_last_invocation:
+      v = nir_imm_zero(b, in->def.num_components, in->def.bit_size);
+      break;
+   case nir_intrinsic_load_subgroup_id:
+      v = nir_u2uN(b, nir_load_local_invocation_index(b), in->def.bit_size);
+      break;
+   case nir_intrinsic_load_num_subgroups: {
+      nir_def *size = nir_load_workgroup_size(b);
+
+      v = nir_u2uN(b, nir_imul(b, nir_imul(b, nir_channel(b, size, 0), nir_channel(b, size, 1)),
+                               nir_channel(b, size, 2)), in->def.bit_size);
+      break;
+   }
+   case nir_intrinsic_elect:
+   case nir_intrinsic_vote_feq:
+   case nir_intrinsic_vote_ieq:
+      v = nir_imm_true(b);
+      break;
+   case nir_intrinsic_inverse_ballot:
+      v = nir_i2b(b, nir_iand_imm(b, nir_channel(b, in->src[0].ssa, 0), 1));
+      break;
+   case nir_intrinsic_ballot_bitfield_extract:
+      v = nir_i2b(b, nir_iand(b, nir_channel(b, in->src[0].ssa, 0),
+                              nir_bcsel(b, nir_ieq_imm(b, in->src[1].ssa, 0),
+                                        nir_imm_intN_t(b, 1, in->src[0].ssa->bit_size),
+                                        nir_imm_intN_t(b, 0, in->src[0].ssa->bit_size))));
+      break;
+   case nir_intrinsic_ballot_bit_count_reduce:
+   case nir_intrinsic_ballot_bit_count_inclusive:
+      v = nir_u2uN(b, nir_iand_imm(b, nir_channel(b, in->src[0].ssa, 0), 1), in->def.bit_size);
+      break;
+   case nir_intrinsic_ballot_bit_count_exclusive:
+      v = nir_imm_intN_t(b, 0, in->def.bit_size);
+      break;
+   case nir_intrinsic_ballot_find_lsb:
+   case nir_intrinsic_ballot_find_msb:
+      v = nir_bcsel(b, nir_i2b(b, nir_iand_imm(b, nir_channel(b, in->src[0].ssa, 0), 1)),
+                    nir_imm_intN_t(b, 0, in->def.bit_size),
+                    nir_imm_intN_t(b, -1, in->def.bit_size));
+      break;
+   case nir_intrinsic_vote_any:
+   case nir_intrinsic_vote_all:
+   case nir_intrinsic_read_invocation:
+   case nir_intrinsic_read_first_invocation:
+   case nir_intrinsic_shuffle:
+   case nir_intrinsic_shuffle_xor:
+   case nir_intrinsic_shuffle_up:
+   case nir_intrinsic_shuffle_down:
+   case nir_intrinsic_rotate:
+   case nir_intrinsic_reduce:
+   case nir_intrinsic_inclusive_scan:
+      v = in->src[0].ssa;
+      break;
+   case nir_intrinsic_exclusive_scan: {
+      const nir_const_value id =
+         nir_alu_binop_identity(nir_intrinsic_reduction_op(in), in->def.bit_size);
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+
+      for (unsigned c = 0; c < in->def.num_components; c++)
+         comps[c] = nir_build_imm(b, 1, in->def.bit_size, &id);
+      v = nir_vec(b, comps, in->def.num_components);
+      break;
+   }
+   default:
+      return false;
+   }
+   nir_def_replace(&in->def, v);
+   return true;
+}
+
 static void
 lower_front(nir_shader *nir, bool robust)
 {
@@ -5826,6 +5926,8 @@ lower_front(nir_shader *nir, bool robust)
             nir_var_function_temp | nir_var_shader_in | nir_var_shader_out, UINT32_MAX);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_lower_system_values);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_subgroup_of_one, nir_metadata_control_flow,
+            NULL);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo | nir_var_mem_ubo,
             nir_address_format_32bit_index_offset);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
@@ -9191,6 +9293,8 @@ g9p_compile_compute(nir_shader *nir, struct g9p_shader *out, bool robust, void *
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_task_barrier, nir_metadata_none, &tasks);
    }
    NIR_PASS(_, nir, nir_lower_compute_system_values, &csv);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_subgroup_of_one, nir_metadata_control_flow,
+            NULL);
 
    nir_shader *saved_nir = nir_shader_clone(mem_ctx, nir);
    const struct g9p_shader saved = *out;
