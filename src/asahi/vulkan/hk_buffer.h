@@ -52,9 +52,18 @@ hk_buffer_addr_range(bool g10p, const struct hk_buffer *buffer, uint64_t offset,
                                     .range = 0};
    }
 
+   /* An empty range at the end of the buffer: zero page as well, the G11
+    * bounds check reads offset 0 of whatever the base is.
+    */
+   uint64_t size = vk_buffer_range(&buffer->vk, offset, range);
+   if (size == 0) {
+      return (struct hk_addr_range){.addr = AGX_ZERO_PAGE_ADDRESS_FOR(g10p),
+                                    .range = 0};
+   }
+
    return (struct hk_addr_range){
       .addr = hk_buffer_address(buffer, offset, read_only),
-      .range = vk_buffer_range(&buffer->vk, offset, range),
+      .range = size,
    };
 }
 

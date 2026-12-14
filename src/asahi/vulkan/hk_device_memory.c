@@ -186,8 +186,11 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    if (p_atomic_read(&heap->used) > heap->size)
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
+   /* G11: 64 bytes of padding, so that a bounds check that falls back to
+    * offset 0 of a range shorter than the load stays inside the mapping.
+    */
    const uint64_t aligned_size =
-      align64(pAllocateInfo->allocationSize, alignment);
+      align64(pAllocateInfo->allocationSize + (AGX_G11 ? 64 : 0), alignment);
 
    mem = vk_device_memory_create(&dev->vk, pAllocateInfo, pAllocator,
                                  sizeof(*mem));

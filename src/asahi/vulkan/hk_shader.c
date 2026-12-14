@@ -418,11 +418,14 @@ bound_offset(nir_builder *b, nir_def *valid, nir_scalar offset)
 struct lower_load_global_ctx {
    bool soft_fault;
    uint64_t zero_page;
+
+   /* G11: out of bounds loads only have to stay inside mapped memory */
+   bool g11_fast_bounds;
 };
 
 static void
 lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr,
-                          uint64_t zero_page)
+                          uint64_t zero_page, bool fast)
 {
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *base = intr->src[0].ssa;
@@ -430,8 +433,14 @@ lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr,
 
    /* Bounds check compatibly with the hardware address mode */
    nir_def *valid = check_in_bounds(b, intr);
-   base = nir_bcsel(b, valid, base, nir_imm_int64(b, zero_page));
-   offset = bound_offset(b, valid, nir_scalar_resolved(offset, 0));
+   if (!fast)
+      base = nir_bcsel(b, valid, base, nir_imm_int64(b, zero_page));
+
+   /* With the base kept, a constant offset has to be clamped as well */
+   if (fast && nir_scalar_is_const(nir_scalar_resolved(offset, 0)))
+      offset = nir_bcsel(b, valid, offset, nir_imm_int(b, 0));
+   else
+      offset = bound_offset(b, valid, nir_scalar_resolved(offset, 0));
 
    enum gl_access_qualifier access = nir_intrinsic_access(intr);
 
@@ -475,7 +484,8 @@ lower_load_global_constant_offset_instr(nir_builder *b,
        (intrin->intrinsic == nir_intrinsic_load_global_constant_bounded &&
         !ctx->soft_fault)) {
 
-      lower_load_global_bounded(b, intrin, ctx->zero_page);
+      lower_load_global_bounded(b, intrin, ctx->zero_page,
+                                ctx->g11_fast_bounds);
       return true;
    }
 
@@ -1310,6 +1320,17 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
       rs = &vk_robustness_disabled;
    }
 
+   /* G11: out of bounds loads only have to stay inside mapped memory, unless
+    * the application wants zeroes. AGX_G11_BOUNDS=full for the exact check.
+    */
+   const char *g11_bounds = getenv("AGX_G11_BOUNDS");
+   bool g11_fast_bounds =
+      AGX_G11 && !(g11_bounds && !strcmp(g11_bounds, "full")) &&
+      rs->storage_buffers !=
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT &&
+      rs->uniform_buffers !=
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT;
+
    rs = hk_robustness(rs);
 
    const nir_opt_access_options access_options = {
@@ -1430,6 +1451,7 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    struct lower_load_global_ctx load_global_ctx = {
       .soft_fault = agx_has_soft_fault(&dev->dev),
       .zero_page = agx_zero_page_address(&dev->dev),
+      .g11_fast_bounds = g11_fast_bounds,
    };
    NIR_PASS(_, nir, nir_shader_intrinsics_pass,
             lower_load_global_constant_offset_instr, nir_metadata_none,
