@@ -10,7 +10,8 @@ The driver is conformant to Vulkan 1.2 on `BXM-4-64
 <https://www.khronos.org/conformance/adopters/conformant-products#submission_981>`__,
 but **not yet on other GPUs and Vulkan versions**, so it requires exporting
 ``PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1`` to the environment for GPUs that aren't
-conformant to any Vulkan version before running any Vulkan content.
+conformant to any Vulkan version before running any Vulkan content. The Apple
+GPUs (A7 to A10X) need no such variable.
 
 The following hardware is currently in active development:
 

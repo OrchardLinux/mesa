@@ -1226,6 +1226,16 @@ static bool pvr_device_is_conformant(const struct pvr_device_info *info)
    return false;
 }
 
+/* The Apple GPUs (A7 to A10X) are not conformant either, but they need no
+ * PVR_I_WANT_A_BROKEN_VULKAN_DRIVER: on these tablets the whole desktop draws
+ * on this driver through Zink, so an app that picks Vulkan itself (a browser,
+ * GTK) gets it too, as it would on any other desktop.
+ */
+static bool pvr_device_is_apple(const struct pvr_device_info *info)
+{
+   return PVR_HAS_FEATURE(info, apple_g9p) || PVR_HAS_FEATURE(info, apple_g5p);
+}
+
 
 
 static inline uint64_t
@@ -1321,7 +1331,8 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
       goto err_pvr_winsys_destroy;
 
    if (!pvr_device_is_conformant(&pdevice->dev_info)) {
-      if (!os_get_option("PVR_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
+      if (!pvr_device_is_apple(&pdevice->dev_info) &&
+          !os_get_option("PVR_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
          result = vk_errorf(instance,
                             VK_ERROR_INCOMPATIBLE_DRIVER,
                             "WARNING: powervr is not a conformant Vulkan "
