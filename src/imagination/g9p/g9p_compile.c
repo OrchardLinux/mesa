@@ -9227,7 +9227,65 @@ g9p_compile_compute_bank0(nir_shader *nir, struct g9p_shader *out, bool robust, 
 
 #define STORAGE_IMAGE_REFUSAL                                                                  \
    "a storage image access without a format of RGBA channels of 8, 16 or 32 bits, or of an "   \
-   "image array by a computed index"
+   "image array of more than 32 by a computed index"
+
+/*
+ * An image array indexed by a computed index: an if-tree over its elements, each access
+ * with a constant index, as lower_storage_image() takes them (an index past the array
+ * reaches the last element)
+ */
+static nir_def *
+image_element_tree(nir_builder *b, nir_intrinsic_instr *in, nir_deref_instr *parent,
+                   nir_def *index, unsigned lo, unsigned hi)
+{
+   if (hi - lo == 1) {
+      nir_intrinsic_instr *copy = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &in->instr));
+
+      nir_builder_instr_insert(b, &copy->instr);
+      nir_src_rewrite(&copy->src[0], &nir_build_deref_array_imm(b, parent, lo)->def);
+      return nir_intrinsic_infos[in->intrinsic].has_dest ? &copy->def : NULL;
+   }
+   const unsigned mid = lo + (hi - lo) / 2;
+
+   nir_push_if(b, nir_ult_imm(b, index, mid));
+   nir_def *low = image_element_tree(b, in, parent, index, lo, mid);
+   nir_push_else(b, NULL);
+   nir_def *high = image_element_tree(b, in, parent, index, mid, hi);
+   nir_pop_if(b, NULL);
+   return low ? nir_if_phi(b, low, high) : NULL;
+}
+
+static bool
+lower_image_array_index(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   switch (in->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_size:
+   case nir_intrinsic_image_deref_samples:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+      break;
+   default:
+      return false;
+   }
+   nir_deref_instr *deref = nir_src_as_deref(in->src[0]);
+
+   if (!deref || deref->deref_type != nir_deref_type_array || nir_src_is_const(deref->arr.index))
+      return false;
+   nir_deref_instr *parent = nir_deref_instr_parent(deref);
+   const unsigned n = glsl_get_length(parent->type);
+
+   if (parent->deref_type != nir_deref_type_var || n < 2 || n > 32)
+      return false;
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def *v = image_element_tree(b, in, parent, deref->arr.index.ssa, 0, n);
+
+   if (v)
+      nir_def_rewrite_uses(&in->def, v);
+   nir_instr_remove(&in->instr);
+   return true;
+}
 
 /* Storage images as memory (lower_storage_image()): false when an access cannot be */
 static bool
@@ -9235,6 +9293,7 @@ lower_storage_images(nir_shader *nir)
 {
    bool failed = false;
 
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_image_array_index, nir_metadata_none, NULL);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_storage_image, nir_metadata_none, &failed);
    if (failed)
       return false;
