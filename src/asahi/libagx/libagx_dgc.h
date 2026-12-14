@@ -533,6 +533,12 @@ agx_vdm_terminate(GLOBAL uint32_t *out)
 static inline GLOBAL uint32_t *
 agx_cdm_jump(GLOBAL uint32_t *out, uint64_t target)
 {
+#if AGX_G11
+   /* G11 has the block type in bits 31:30 as PowerVR Rogue does: link is 1 */
+   out[0] = (1u << 30) | (uint32_t)((target >> 32) & 0xff);
+   out[1] = (uint32_t)target;
+   return out + 2;
+#endif
    agx_push(out, CDM_STREAM_LINK, cfg) {
       cfg.target_lo = target & BITFIELD_MASK(32);
       cfg.target_hi = target >> 32;

@@ -76,6 +76,22 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
    return VK_SUCCESS;
 }
 
+/*
+ * G11: link the compute control streams of a submit that follow each other
+ * into one firmware job, see queue_submit().
+ */
+static bool
+hk_g11_cdm_merge(void)
+{
+   static int on = -1;
+
+   if (on < 0) {
+      const char *e = getenv("AGX_G11_CDM_MERGE");
+      on = !e || atoi(e);
+   }
+   return AGX_G11 && on;
+}
+
 static void
 asahi_fill_cdm_command(struct hk_device *dev, struct hk_cs *cs,
                        struct drm_asahi_cmd_compute *cmd)
@@ -818,6 +834,9 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    struct util_dynarray payload = UTIL_DYNARRAY_INIT;
 
    unsigned nr_vdm = 0, nr_cdm = 0;
+   struct hk_cs *prev_cdm = NULL;
+   size_t prev_off = 0;
+   unsigned run = 0;
 
    for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
       struct hk_cmd_buffer *cmdbuf =
@@ -842,9 +861,44 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
 
             struct drm_asahi_cmd_compute cmd;
             asahi_fill_cdm_command(dev, cs, &cmd);
+
+            if (hk_g11_cdm_merge() && !cs->stream_linked) {
+               /* A link may be left here from an earlier submit */
+               agx_cdm_terminate((uint32_t *)((uint8_t *)cs->current -
+                                              AGX_CDM_STREAM_TERMINATE_LENGTH));
+
+               if (prev_cdm && !prev_cdm->timestamp.end.handle && run < 32) {
+                  struct drm_asahi_cmd_compute *p =
+                     (void *)((uint8_t *)payload.data + prev_off);
+
+                  agx_cdm_jump((uint32_t *)((uint8_t *)prev_cdm->current -
+                                            AGX_CDM_STREAM_TERMINATE_LENGTH),
+                               cs->addr);
+                  p->cdm_ctrl_stream_end = cmd.cdm_ctrl_stream_end;
+                  p->ts.end = cmd.ts.end;
+                  if (cmd.sampler_heap) {
+                     p->sampler_heap = cmd.sampler_heap;
+                     p->sampler_count = cmd.sampler_count;
+                  }
+                  if (cmd.helper.binary) {
+                     p->helper.data = cmd.helper.data;
+                     p->helper.cfg |= cmd.helper.cfg;
+                     p->helper.binary = cmd.helper.binary;
+                  }
+                  /* no command of its own: take the header back */
+                  payload.size -= sizeof(header);
+                  prev_cdm = cs;
+                  run++;
+                  continue;
+               }
+               prev_cdm = cs;
+               prev_off = payload.size;
+               run = 1;
+            }
             util_dynarray_append(&payload, cmd);
             nr_cdm++;
          } else {
+            prev_cdm = NULL;
             assert(cs->type == HK_CS_VDM);
             perf_debug(cmdbuf, "%u: Submitting VDM with %u API draws, %u draws",
                        i, cs->stats.calls, cs->stats.cmds);
@@ -858,6 +912,8 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
          }
       }
    }
+
+   command_count = nr_vdm + nr_cdm;
 
    if (dev->dev.debug & AGX_DBG_TRACE) {
       agxdecode_drm_cmdbuf(dev->dev.agxdecode, &dev->dev.params, &payload,
