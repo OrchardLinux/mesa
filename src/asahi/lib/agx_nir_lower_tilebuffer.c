@@ -464,11 +464,12 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       /* Background reloads (fb_fetch_output, agx_bg_eot.c) only fill G11's
        * tilebuffer: writing memory back would race the draws.
        */
-      if (tib->spilled[rt] && !(tib->g11_tib[rt] && sem.fb_fetch_output)) {
+      if (tib->spilled[rt] &&
+          !(tib->g11_tib[rt] && (sem.fb_fetch_output || agx_g11_blkst()))) {
          store_memory(b, ctx->bindless_base, tib->nr_samples, logical_format,
                       rt, value, ctx->write_samples);
          ctx->any_memory_stores = true;
-      } else {
+      } else if (!tib->g11_tib[rt]) {
          store_tilebuffer(b, tib, format, logical_format, rt, value,
                           ctx->write_samples, write_mask);
       }

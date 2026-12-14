@@ -172,7 +172,8 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
        * Skip them. If blits are needed with spilled render targets, other parts
        * of the driver need to implement them.
        */
-      if (key->tib.spilled[rt])
+      if (key->tib.spilled[rt] &&
+          !(key->tib.g11_tib[rt] && agx_g11_blkst()))
          continue;
 
       assert(key->op[rt] == AGX_EOT_STORE);

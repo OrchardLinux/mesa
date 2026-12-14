@@ -5740,7 +5740,8 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       if (need_rt_flush) {
          agx_flush_batch_for_reason(ctx, batch, "G11 render target read");
          batch = agx_get_batch(ctx);
-         batch->g11_tib = copied != 0;
+         batch->g11_tib = copied != 0 || (agx_g11_blkst() &&
+                                          !agx_is_g10p(agx_device(ctx->base.screen)));
       }
 
       uint64_t cost =

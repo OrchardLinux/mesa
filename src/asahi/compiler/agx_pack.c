@@ -1248,6 +1248,32 @@ agx_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
       assert_register_is_aligned(I, offset);
       unsigned R = offset.value;
 
+      if (AGX_G11) {
+         /*
+          * Apple's end-of-tile programs (AGXMetalA12.bundle/ds.g11p, eot_uber):
+          * the image write opcode 0x31 with bit 6 for a block, six bytes. The
+          * register with the tilebuffer offset in 16-bit halves at 15:10, the
+          * PBE state at 23:20 and 35:32, the tilebuffer format at 31:28, 0x1
+          * at 27:24 and 0x14 in byte 5. Layered targets set bit 7 and take
+          * the layer register at 19:16 and 39:36. Bits 9:8 are 1, and 2 for
+          * what is probably multisampling.
+          */
+         pack_assert(I, Tt == 0 && U == 0 && T < 256 && R < 64);
+         uint64_t raw = 0x71 | (1 << 8) | ((uint64_t)R << 10) |
+                        ((uint64_t)(T & 0xf) << 20) | (1 << 24) |
+                        ((uint64_t)F << 28) | ((uint64_t)(T >> 4) << 32) |
+                        ((uint64_t)0x14 << 40);
+
+         if (I->explicit_coords) {
+            pack_assert(I, C < 256);
+            raw |= 0x80 | ((uint64_t)(C & 0xf) << 16) |
+                   ((uint64_t)(C >> 4) << 36);
+         }
+
+         memcpy(util_dynarray_grow_bytes(emission, 1, 6), &raw, 6);
+         break;
+      }
+
       bool unk1 = true;
 
       /* This bit has weird behaviour with the interaction of the texture state

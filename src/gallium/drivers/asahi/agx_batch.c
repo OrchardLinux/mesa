@@ -137,6 +137,8 @@ agx_batch_init(struct agx_context *ctx,
       if (mode < 0) {
          const char *e = getenv("AGX_G11_TIB");
          mode = e ? atoi(e) : 1;
+         if (agx_g11_blkst())
+            mode = 2;
       }
 
       /* 0 never, 1 targets that needed it before, 2 always. The A11 keeps

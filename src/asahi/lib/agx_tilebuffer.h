@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <stdlib.h>
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -94,6 +95,24 @@ agx_g11_tib_size_B(const struct agx_tilebuffer_layout *layout)
    }
 
    return 0;
+}
+
+/*
+ * G11: write tilebuffer render targets to memory in the end-of-tile program
+ * with block stores (Apple's eot_uber, ds.g11p) instead of an image write per
+ * fragment. On by default, AGX_G11_BLKST=0 turns it off.
+ */
+static inline bool
+agx_g11_blkst(void)
+{
+   static int on = -1;
+
+   if (on < 0) {
+      const char *e = getenv("AGX_G11_BLKST");
+      on = !e || atoi(e);
+   }
+
+   return AGX_G11 && on;
 }
 
 /* G11: whether every render target is also in the tilebuffer */
