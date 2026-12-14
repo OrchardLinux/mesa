@@ -7929,6 +7929,43 @@ lower_ms_array(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
+/*
+ * A texel buffer is a linear 2D image over the buffer, its elements in rows as wide as the
+ * image (pvr_arch_g9p_gfx.c g9p_pack_buffer_view()): a fetch of element x reads
+ * (x % width, x / width), and lower_txf() then reads 0 past the last row. Its size is
+ * width x rows.
+ */
+static bool
+lower_texel_buffer(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_BUF ||
+       (tex->op != nir_texop_txf && tex->op != nir_texop_txs))
+      return false;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   if (tex->op == nir_texop_txs) {
+      const unsigned comps = tex->def.num_components;
+
+      tex->def.num_components = 2;
+      b->cursor = nir_after_instr(&tex->instr);
+      nir_def *n = nir_imul(b, nir_channel(b, &tex->def, 0), nir_channel(b, &tex->def, 1));
+
+      nir_def_rewrite_uses_after(&tex->def, nir_pad_vector_imm_int(b, n, 1, comps));
+      return true;
+   }
+   const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+
+   if (ci < 0)
+      return false;
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *x = nir_channel(b, tex->src[ci].src.ssa, 0);
+   nir_def *w = nir_channel(b, nir_get_texture_size(b, tex), 0);
+
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_src_rewrite(&tex->src[ci].src, nir_vec2(b, nir_umod(b, x, w), nir_udiv(b, x, w)));
+   tex->coord_components = 2;
+   return true;
+}
+
 static bool
 lower_txf(nir_builder *b, nir_tex_instr *tex, void *data)
 {
@@ -8097,6 +8134,8 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
       /* A9 compute reads texels with the sampler's read form and the fetch sampler (g9p_a9_tex.h) */
       if (!out->a9)
          NIR_PASS(_, nir, nir_shader_tex_pass, lower_ms_array, nir_metadata_control_flow, NULL);
+      if (!out->a9)
+         NIR_PASS(_, nir, nir_shader_tex_pass, lower_texel_buffer, nir_metadata_control_flow, NULL);
       if (!(out->a9 && stage == MESA_SHADER_COMPUTE))
       NIR_PASS(_, nir, nir_shader_tex_pass, lower_txf, nir_metadata_control_flow,
                stage == MESA_SHADER_COMPUTE && !out->a9 ? nir : NULL);
@@ -9007,7 +9046,7 @@ lower_storage_image(nir_builder *b, nir_intrinsic_instr *in, void *data)
       unsigned k = 0;
 
       size[k++] = w;
-      if (dim != GLSL_SAMPLER_DIM_1D)
+      if (dim != GLSL_SAMPLER_DIM_1D && dim != GLSL_SAMPLER_DIM_BUF)
          size[k++] = h;
       if (dim == GLSL_SAMPLER_DIM_3D || array)
          size[k++] = dim == GLSL_SAMPLER_DIM_CUBE ? nir_udiv_imm(b, n, 6) : n;
@@ -9033,7 +9072,9 @@ lower_storage_image(nir_builder *b, nir_intrinsic_instr *in, void *data)
 
    nir_def *c = in->src[1].ssa;
    nir_def *x = nir_channel(b, c, 0);
-   nir_def *y = dim == GLSL_SAMPLER_DIM_1D ? nir_imm_int(b, 0) : nir_channel(b, c, 1);
+   /* a texel buffer: one row of its elements (its record, pvr_arch_descriptor_set.c) */
+   nir_def *y = dim == GLSL_SAMPLER_DIM_1D || dim == GLSL_SAMPLER_DIM_BUF ? nir_imm_int(b, 0)
+                                                                          : nir_channel(b, c, 1);
    /* layers (3D slices, cube faces): only when there are any, for fewer live values */
    const bool layered = array || dim == GLSL_SAMPLER_DIM_3D || dim == GLSL_SAMPLER_DIM_CUBE;
    nir_def *z = dim == GLSL_SAMPLER_DIM_1D && array ? nir_channel(b, c, 1) : nir_channel(b, c, 2);

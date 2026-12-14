@@ -440,6 +440,21 @@ PVR_PER_ARCH(CreateBufferView)(VkDevice _device,
       }
    }
 
+   /* the A10: its own linear image state over the buffer (g9p_pack_buffer_view()) */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p)) {
+      uint64_t words[2];
+
+      memset(&bview->image_state, 0, sizeof(bview->image_state));
+      if (!pvr_arch_g9p_pack_buffer_view(bview->vk.format, info.addr.addr, bview->vk.elements,
+                                         words)) {
+         result = vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
+         goto err_vk_buffer_view_destroy;
+      }
+      memcpy(bview->image_state.words, words, sizeof(words));
+      *pView = pvr_buffer_view_to_handle(bview);
+      return VK_SUCCESS;
+   }
+
    result = pvr_arch_pack_tex_state(device, &info, &bview->image_state);
    if (result != VK_SUCCESS)
       goto err_vk_buffer_view_destroy;

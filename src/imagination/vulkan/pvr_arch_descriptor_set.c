@@ -369,6 +369,33 @@ write_buffer_view(const struct pvr_descriptor_set *set,
    if (is_texel_buffer && buffer_view->vk.buffer)
       container_of(buffer_view->vk.buffer, struct pvr_buffer, vk)->g9p_gpu_written = true;
 
+   /*
+    * G9P: a uniform texel buffer's descriptor is its sample state
+    * (g9p_pack_buffer_view()); a storage one's the record its shaders address the
+    * texels with (struct g9p_storage_image), one row of its elements
+    */
+   if (PVR_HAS_FEATURE(dev_info, apple_g9p)) {
+      if (is_texel_buffer) {
+         struct g9p_storage_image rec = {
+            .base = container_of(buffer_view->vk.buffer, struct pvr_buffer, vk)->dev_addr.addr +
+                    buffer_view->vk.offset,
+            .row_bytes = buffer_view->vk.range,
+            .layer_stride = buffer_view->vk.range,
+            .width = buffer_view->vk.elements,
+            .height = 1,
+            .layers = 1,
+         };
+
+         static_assert(sizeof(rec) <= sizeof(struct pvr_image_descriptor),
+                       "a storage texel buffer's record fits its descriptor");
+         memset(desc_mapping, 0, sizeof(struct pvr_image_descriptor));
+         memcpy(desc_mapping, &rec, sizeof(rec));
+      } else {
+         memcpy(desc_mapping, &buffer_view_state, sizeof(buffer_view_state));
+      }
+      return;
+   }
+
    if (is_texel_buffer && !PVR_G5P_NATIVE_STORAGE(dev_info) &&
        !PVR_HAS_FEATURE(dev_info, tpu_extended_integer_lookup)) {
       struct ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1 word1;

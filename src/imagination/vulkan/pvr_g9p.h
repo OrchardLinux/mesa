@@ -235,6 +235,8 @@ void PVR_PER_ARCH(g9p_xfb_free)(struct pvr_cmd_buffer *cmd_buffer);
 
 struct pvr_image_view;
 void PVR_PER_ARCH(g9p_pack_image_view)(const struct pvr_image_view *iview, uint64_t words[2]);
+bool PVR_PER_ARCH(g9p_pack_buffer_view)(VkFormat format, uint64_t addr, uint32_t elements,
+                                        uint64_t words[2]);
 struct g9p_storage_image;
 void PVR_PER_ARCH(g9p_storage_image_record)(const struct pvr_image_view *iview,
                                             struct g9p_storage_image *rec);
@@ -280,6 +282,7 @@ bool PVR_PER_ARCH(g9p_meta_resolve)(struct pvr_cmd_buffer *cmd_buffer, struct pv
 #   define pvr_arch_g9p_meta_upload PVR_PER_ARCH(g9p_meta_upload)
 #   define pvr_arch_g9p_meta_resolve PVR_PER_ARCH(g9p_meta_resolve)
 #   define pvr_arch_g9p_pack_image_view PVR_PER_ARCH(g9p_pack_image_view)
+#   define pvr_arch_g9p_pack_buffer_view PVR_PER_ARCH(g9p_pack_buffer_view)
 #   define pvr_arch_g9p_pack_image_view_plane PVR_PER_ARCH(g9p_pack_image_view_plane)
 #   define pvr_arch_g9p_pack_ms_array_view PVR_PER_ARCH(g9p_pack_ms_array_view)
 #   define pvr_arch_g9p_pack_sampler PVR_PER_ARCH(g9p_pack_sampler)

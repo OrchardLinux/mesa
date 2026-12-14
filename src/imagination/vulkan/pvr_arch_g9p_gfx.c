@@ -4654,6 +4654,39 @@ g9p_pack_view_plane(const struct pvr_image_view *iview, unsigned p, uint64_t wor
    words[1] = d[2] | (uint64_t)d[3] << 32;
 }
 
+/*
+ * A texel buffer's sample state: a linear 2D image over the buffer, one row of its
+ * elements up to G9P_TEXEL_ROW of them, else rows of G9P_TEXEL_ROW (the compiler folds the
+ * element index by the image's width, lower_texel_buffer()). The layout of
+ * g9p_pack_view_plane()'s linear images, with the format's own channel selectors. False
+ * for a format the texture unit does not read.
+ */
+#define G9P_TEXEL_ROW 16384u
+
+bool
+PVR_PER_ARCH(g9p_pack_buffer_view)(VkFormat format, uint64_t addr, uint32_t elements,
+                                   uint64_t words[2])
+{
+   const uint32_t fmt = g9p_image_format(format);
+   const uint32_t cpp = vk_format_get_blocksize(format);
+   const uint32_t w = MIN2(MAX2(elements, 1u), G9P_TEXEL_ROW);
+   const uint32_t h = DIV_ROUND_UP(MAX2(elements, 1u), w);
+   const uint32_t pitch = ALIGN_POT(w * cpp, 64);
+   uint32_t d[4];
+
+   if (!fmt)
+      return false;
+   d[0] = (fmt & (0xfffu << 15)) | (fmt & 0x7fe0) | 0x02 | (w - 1) << 27;
+   d[1] = (w - 1) >> 5 | (h - 1) << 9;
+   d[2] = (uint32_t)(addr >> 1);
+   d[3] = (uint32_t)(addr >> 33) | (pitch / 64 - 1) << 15;
+   if (vk_format_is_srgb(format))
+      d[3] |= BITFIELD_BIT(13);
+   words[0] = d[0] | (uint64_t)d[1] << 32;
+   words[1] = d[2] | (uint64_t)d[3] << 32;
+   return true;
+}
+
 void
 PVR_PER_ARCH(g9p_pack_image_view)(const struct pvr_image_view *iview, uint64_t words[2])
 {
