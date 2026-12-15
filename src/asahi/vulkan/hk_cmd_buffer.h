@@ -112,6 +112,7 @@ struct hk_root_descriptor_table {
       } draw;
       struct {
          uint64_t group_count_addr;
+         uint64_t scratch_base;
          uint32_t base_group[3];
       } cs;
    };
