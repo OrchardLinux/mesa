@@ -49,9 +49,9 @@
 #define PVR_G10P_INTERNAL_VA  0x2400000000ull
 
 /* Internal PM / HWRT / scratch BO layout relative to PVR_G10P_INTERNAL_VA */
-#define PVR_G10P_FL_PAGES     3072u /* 12 MiB of PM pages (fits in 16 KiB BO) */
+#define PVR_G10P_FL_PAGES     8192u /* 32 MiB of PM pages (fits in 32 KiB BO) */
 #define PVR_G10P_FL_VA_OFF    0x000000ull
-#define PVR_G10P_FL_BO_SIZE   0x004000ull /* 16 KiB (>= 3072 * 4 B) */
+#define PVR_G10P_FL_BO_SIZE   0x008000ull /* 32 KiB (>= 8192 * 4 B) */
 
 #define PVR_G10P_MLIST_VA_OFF  0x100000ull
 #define PVR_G10P_MLIST_BO_SIZE 0x040000ull /* 256 KiB PM-protected MList */
@@ -63,16 +63,17 @@
 #define WORK_OFF_MTILE        0x000000ull /* 64 KiB */
 #define WORK_OFF_VHEAP        0x010000ull /* 64 KiB */
 #define WORK_OFF_UNITS        0x020000ull /* 3 * 32 KiB = 96 KiB */
+#define WORK_OFF_FRAG_UNITS   0x038000ull /* 3 * 32 KiB = 96 KiB */
 #define WORK_UNIT_STRIDE      0x008000ull
 #define WORK_UNIT_SIZE_ENC    1ull
 #define WORK_OFF_RGN          0x050000ull /* 256 KiB */
 #define WORK_OFF_TAIL         0x090000ull /* 128 KiB */
 #define WORK_TAIL_SIZE        0x020000u
-#define WORK_OFF_FL38         0x0b0000ull /* 16 KiB */
-#define WORK_OFF_FL58         0x0b4000ull /* 16 KiB */
-#define WORK_OFF_CSTACK       0x0b8000ull /* 64 KiB */
-#define WORK_OFF_COMP_STATE   0x0c8000ull /* 16 KiB */
-#define WORK_OFF_DUMMY_SCISSOR 0x0cc000ull /* 16 KiB */
+#define WORK_OFF_FL38         0x0b0000ull /* 128 KiB (matches fl +0x54 = 0x20000) */
+#define WORK_OFF_FL58         0x0d0000ull /* 128 KiB */
+#define WORK_OFF_CSTACK       0x0f0000ull /* 64 KiB */
+#define WORK_OFF_COMP_STATE   0x100000ull /* 16 KiB */
+#define WORK_OFF_DUMMY_SCISSOR 0x104000ull /* 16 KiB */
 
 #define PVR_G10P_MAX_SCENES      2u
 #define PVR_G10P_SCENE_VA_STRIDE 0x400000ull /* 4 MiB per scene (fl + mlist + work) */
@@ -1081,6 +1082,10 @@ fill_g10p_render_streams(struct agx_device *dev,
    f->r_15358 = 0x1fu;
    f->r_10038 =
       (c->flags & DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES) ? 0x10000ull : 0ull;
+   for (unsigned i = 0; i < 3; i++) {
+      f->units[i] = (base + WORK_OFF_FRAG_UNITS + i * WORK_UNIT_STRIDE) |
+                    (WORK_UNIT_SIZE_ENC << 1) | 1ull;
+   }
 }
 
 static struct drm_pvr_sync_op
