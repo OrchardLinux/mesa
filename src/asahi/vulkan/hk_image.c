@@ -767,6 +767,7 @@ hk_map_tiling(struct hk_device *dev, const VkImageCreateInfo *info,
 
       if (AGX_G11 && info->mipLevels == 1 && info->samples == 1 &&
           info->imageType == VK_IMAGE_TYPE_2D &&
+          (!agx_is_g10p(&dev->dev) || info->arrayLayers == 1) &&
           !(info->flags & (VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
                            VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) &&
           !vk_format_is_depth_or_stencil(info->format) &&
