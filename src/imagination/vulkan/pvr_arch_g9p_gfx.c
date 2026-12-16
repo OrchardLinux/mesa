@@ -634,6 +634,7 @@ PVR_PER_ARCH(g9p_gfx_device_finish)(struct pvr_device *device)
       pvr_bo_suballoc_free(p->cached[i].usc);
       pvr_bo_suballoc_free(p->cached[i].kick.pvr_bo);
    }
+   free(p->cached);
    simple_mtx_destroy(&p->cached_lock);
    for (unsigned o = 0; o < G9P_OUTPUT_COUNT; o++) {
       pvr_bo_suballoc_free(p->load_usc[o]);
@@ -672,9 +673,20 @@ g9p_cached_kick(struct pvr_device *device, uint64_t key, struct g9p_code *c, uns
          return VK_SUCCESS;
       }
    }
-   if (p->num_cached == ARRAY_SIZE(p->cached)) {
-      simple_mtx_unlock(&p->cached_lock);
-      return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY, "G9P: too many multi-target programs");
+   /*
+    * The key has the size of a loaded target (g9p_background_mrt()), so a device that
+    * renders to many sizes needs many: 128 ran out in a long dEQP run
+    */
+   if (p->num_cached == p->max_cached) {
+      const unsigned max = MAX2(2 * p->max_cached, 64);
+      struct g9p_cached_program *grown = realloc(p->cached, max * sizeof(*grown));
+
+      if (!grown) {
+         simple_mtx_unlock(&p->cached_lock);
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      p->cached = grown;
+      p->max_cached = max;
    }
    e = &p->cached[p->num_cached];
    e->key = key;
