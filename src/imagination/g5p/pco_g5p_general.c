@@ -2176,15 +2176,18 @@ static bool dyn_ubo_offset(nir_intrinsic_instr *in, struct ref *idx, unsigned *s
       r = resolve_plain(a->src[1 - s].src.ssa, a->src[1 - s].swizzle[r.comp]);
    }
    nir_alu_instr *a = alu_of(r.def);
-   if (a && (a->op == nir_op_ishl || a->op == nir_op_imul) &&
-       eval_offset(a->src[1].src.ssa, a->src[1].swizzle[r.comp], &x)) {
+   /* the shift's amount is src[1]; an imul's constant factor may be either source */
+   unsigned k = !a || (a->op != nir_op_ishl && a->op != nir_op_imul) ? 2 :
+                eval_offset(a->src[1].src.ssa, a->src[1].swizzle[r.comp], &x) ? 1 :
+                a->op == nir_op_imul && eval_offset(a->src[0].src.ssa, a->src[0].swizzle[r.comp], &x) ? 0 : 2;
+   if (k != 2) {
       if (a->op == nir_op_imul) {
          if (!util_is_power_of_two_nonzero(x))
             return false;
          x = util_logbase2(x);
       }
       *shift = x;
-      r = resolve_plain(a->src[0].src.ssa, a->src[0].swizzle[r.comp]);
+      r = resolve_plain(a->src[1 - k].src.ssa, a->src[1 - k].swizzle[r.comp]);
    }
    *idx = r;
    return true;
@@ -2196,9 +2199,31 @@ static bool dyn_offset_alu(nir_alu_instr *a)
 {
    if (a->op != nir_op_iadd && a->op != nir_op_ishl && a->op != nir_op_imul)
       return false;
+   if (a->op != nir_op_iadd) {
+      /* only a constant shift or a constant power-of-two factor (dyn_ubo_offset()); a shift by a register or a
+       * multiplication by a non-power of two is the index itself, which the load reads from a register */
+      uint32_t x;
+      const bool c1 = eval_offset(a->src[1].src.ssa, a->src[1].swizzle[0], &x) &&
+                      (a->op == nir_op_ishl || util_is_power_of_two_nonzero(x));
+      const bool c0 = a->op == nir_op_imul && eval_offset(a->src[0].src.ssa, a->src[0].swizzle[0], &x) &&
+                      util_is_power_of_two_nonzero(x);
+      if (!c1 && !c0)
+         return false;
+   } else {
+      /* only an iadd of a constant (the base dyn_ubo_offset() peels off) */
+      uint32_t x;
+      if (!eval_offset(a->src[0].src.ssa, a->src[0].swizzle[0], &x) &&
+          !eval_offset(a->src[1].src.ssa, a->src[1].swizzle[0], &x))
+         return false;
+   }
    bool any = false;
    nir_foreach_use(u, &a->def) {
       nir_instr *i = nir_src_use_instr(u);
+      /* below a shift or a factor it is the index (dyn_ubo_offset() stops there), which the load reads from a
+       * register: Skia's looping colorizer, (pos + 4 * chunk) << 4 */
+      if (i->type == nir_instr_type_alu && a->op == nir_op_iadd &&
+          (nir_instr_as_alu(i)->op == nir_op_ishl || nir_instr_as_alu(i)->op == nir_op_imul))
+         return false;
       if (i->type == nir_instr_type_alu && dyn_offset_alu(nir_instr_as_alu(i))) {
          any = true;
          continue;
@@ -2211,6 +2236,71 @@ static bool dyn_offset_alu(nir_alu_instr *a)
       any = true;
    }
    return any && !nir_def_used_by_if(&a->def);
+}
+
+static bool clamped_index(struct ref ix, unsigned shift);
+
+/* The byte size of the UBO block a load reads (pvr_g5p_nir.c ubo_block_bytes()): through the descriptor load to
+ * the resource index, then the block variable of that set and binding; 0 when unknown. */
+static unsigned ubo_block_size(nir_shader *shader, nir_def *d)
+{
+   for (unsigned guard = 0; guard < 8; guard++) {
+      nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(d, 0));
+      if (!nir_scalar_is_intrinsic(s))
+         return 0;
+      nir_intrinsic_instr *in = nir_def_as_intrinsic(s.def);
+      if (in->intrinsic == nir_intrinsic_load_vulkan_descriptor) {
+         d = in->src[0].ssa;
+         continue;
+      }
+      if (in->intrinsic != nir_intrinsic_vulkan_resource_index || !nir_src_is_const(in->src[0]) ||
+          nir_src_as_uint(in->src[0]))
+         return 0;
+      nir_foreach_variable_with_modes (var, shader, nir_var_mem_ubo) {
+         if (var->data.descriptor_set == nir_intrinsic_desc_set(in) && var->data.binding == nir_intrinsic_binding(in))
+            return glsl_get_explicit_size(glsl_without_array(var->type), false);
+      }
+      return 0;
+   }
+   return 0;
+}
+
+/* After the last nir_opt_shrink_vectors(): a register-indexed vec2/vec3/vec4 UBO load the addressing has no
+ * form for. Witnessed are 16-byte loads of a vec4 element (shift 4, 16-aligned base; a vec2/vec3 at its start
+ * loads it whole) and 4-byte scalar loads. The ICD splits vec2/vec3 loads before (pvr_g5p_nir.c
+ * split_dyn_ubo()), but a vec4 read whose .w is unused is shrunk here into a vec3, and unrolling can leave its
+ * index already scaled (Skia's thresholds[chunk].xyz on the A9: "3 x 32-bit at shift 0, base 16"): one scalar
+ * load per component at offset + 4k.
+ *
+ * A fragment load must read inside its block whatever the index (add_shift does not sign-extend, emit_dyn_ubo()).
+ * The ICD clamps the index (clamp_dyn_ubo()), but unrolling and nir_opt_algebraic can fold that umin into the
+ * index arithmetic until no bound is provable (Skia's looping colorizer: chunk = (low + high) / 2 of a binary
+ * search). Such a load is clamped again here on its byte offset, per scalar: umin(offset + 4k, block size - 4). */
+static bool split_dyn_ubo_late(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   const unsigned n = in->def.num_components;
+   struct ref ix;
+   unsigned shift;
+   uint32_t base;
+   if (!dyn_ubo_load(in) || in->def.bit_size != 32 || !dyn_ubo_offset(in, &ix, &shift, &base))
+      return false;
+   const bool reclamp = b->shader->info.stage == MESA_SHADER_FRAGMENT && !clamped_index(ix, shift);
+   if (!reclamp && (n == 1 || (shift == 4 && !(base % 16))))
+      return false;
+   const unsigned size = reclamp ? ubo_block_size(b->shader, in->src[0].ssa) : 0;
+   if (reclamp && size < 4)
+      return false; /* refused by name in emit_dyn_ubo() */
+   b->cursor = nir_before_instr(&in->instr);
+   nir_def *comp[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned k = 0; k < n; k++) {
+      nir_def *off = nir_iadd_imm(b, in->src[1].ssa, 4 * k);
+      if (reclamp)
+         off = nir_umin(b, off, nir_imm_int(b, size - 4));
+      comp[k] = nir_load_ubo(b, 1, 32, in->src[0].ssa, off, .access = nir_intrinsic_access(in), .align_mul = 4,
+                             .align_offset = 0, .range_base = 0, .range = ~0u);
+   }
+   nir_def_replace(&in->def, nir_vec(b, comp, n));
+   return true;
 }
 
 /* A texture or sampler deref: its variable and the array element it reads.
@@ -4680,9 +4770,9 @@ bool pco_g5p_fuse_ffma(void)
  * block; or nir_opt_algebraic removed that umin because the index is
  * already proven to be at most `last` (x & 3 into uvec4[4]). The second form
  * is accepted only with a proven bound inside the largest UBO
- * (maxUniformBufferRange 64 KiB = 4096 elements of 16 bytes), never a
- * wild 32-bit index. */
-static bool clamped_index(struct ref ix)
+ * (maxUniformBufferRange 64 KiB = 4096 elements of 16 bytes at shift 4, 65536
+ * bytes at shift 0), never a wild 32-bit index. */
+static bool clamped_index(struct ref ix, unsigned shift)
 {
    nir_alu_instr *a = alu_of(ix.def);
    if (a && a->op == nir_op_umin &&
@@ -4693,7 +4783,7 @@ static bool clamped_index(struct ref ix)
    struct hash_table *ht = _mesa_pointer_hash_table_create(NULL);
    uint32_t bound = nir_unsigned_upper_bound(shader, ht, nir_get_scalar(ix.def, ix.comp));
    _mesa_hash_table_destroy(ht, NULL);
-   return bound < 4096;
+   return bound < (65536u >> shift);
 }
 
 static void emit_vs_addr_load(struct gctx *c, unsigned dst, unsigned bytes, unsigned pair, const char *what)
@@ -4779,7 +4869,7 @@ static void emit_dyn_ubo(struct gctx *c, nir_intrinsic_instr *in)
     * block (robust access). An index the clamp could not bound is refused. */
    if (!c->vs && !pco_g5p_fs_dyn_ubo())
       refuse(c, "register-indexed UBO load");
-   if (!c->vs && !clamped_index(ix))
+   if (!c->vs && !clamped_index(ix, shift))
       refuse(c, "register-indexed UBO load with an index not clamped to its block (a negative index would "
                 "fault: add_shift does not sign-extend)");
    unsigned common = 0;
@@ -6207,6 +6297,12 @@ static void vs_converts(struct gctx *c, struct vs_convert *cv, unsigned n)
          /* a dword fetched above r31 (sorted last, after the low converts freed their registers): moved into a
           * register first (Apple's vertex OR form, g5p_usc_vs_or_wide()), its converts then read it there */
          const unsigned hi = cv[i].reg, lo = alloc_reg(c, -1);
+         /* Apple's converts read a half of bank 1 only: a bank-0 source (bank 1 full) encodes, but converted garbage
+          * on the A9 (Skia's colour at r32). pvr_g5p_vertex_nir.c converts 8/16-bit dwords above r31 in NIR; an f16
+          * one still lands here. */
+         if (!vbank(c, lo))
+            refuse(c, "vertex input r%u: %s convert of a dword above r31 with bank 1 full (no bank-0 convert source)",
+                   hi, cv[i].fmt == PCO_G5P_VSF_F16 ? "an f16" : "an 8/16-bit");
          put(c, raw, g5p_usc_vs_or_wide(raw, H(c, lo), vbank(c, lo), hi, 0, hi, 0), "move a vertex input from above r31");
          for (unsigned k = i; k < n && cv[k].reg == hi; k++)
             cv[k].reg = lo;
@@ -7915,6 +8011,7 @@ static bool lower(nir_shader *nir, bool preserve_cf)
    if (g5p_usc_g4p)
       NIR_PASS(_, nir, nir_shader_alu_pass, lower_a8_sincos_instr, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_opt_shrink_vectors, true);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, split_dyn_ubo_late, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_opt_dce);
    if (nir->info.stage == MESA_SHADER_VERTEX)
       NIR_PASS(_, nir, sink_vs_stores);
