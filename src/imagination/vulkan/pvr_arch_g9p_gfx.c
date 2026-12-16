@@ -1713,6 +1713,14 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
                            !(vk_state->cb->attachments[t].write_mask & 0xf);
          targets[t].write_mask = vk_state->cb->attachments[t].write_mask;
       }
+      /* alpha to one: on every float or normalized target, by the pipeline or the draw */
+      const uint8_t alpha_one =
+         vk_state->ms && BITSET_TEST(vk_state->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE)
+            ? G9P_ALPHA_ONE_DYNAMIC
+         : vk_state->ms && vk_state->ms->alpha_to_one_enable ? G9P_ALPHA_ONE
+                                                             : 0;
+      for (unsigned t = 0; t < G9P_MAX_TARGETS; t++)
+         targets[t].alpha_one = targets[t].present && !targets[t].integer ? alpha_one : 0;
       /* no attachment: as for BGRA8, the first target's programs stay valid */
       bool any_target = false;
       for (unsigned t = 0; t < G9P_MAX_TARGETS; t++)
@@ -2789,7 +2797,8 @@ buffer_addrs(struct pvr_cmd_buffer *cmd_buffer, unsigned n, const unsigned (*set
          addrs[k] = obo->dev_addr.addr;
       } else if (set == G9P_COVERAGE) {
          const struct vk_dynamic_graphics_state *dyn = &cmd_buffer->vk.dynamic_graphics_state;
-         const uint32_t block[2] = { dyn->ms.sample_mask, dyn->ms.alpha_to_coverage_enable };
+         const uint32_t block[3] = { dyn->ms.sample_mask, dyn->ms.alpha_to_coverage_enable,
+                                     dyn->ms.alpha_to_one_enable };
          struct pvr_suballoc_bo *cbo;
 
          result = pvr_arch_cmd_buffer_upload_general(cmd_buffer, block, sizeof(block), &cbo);
