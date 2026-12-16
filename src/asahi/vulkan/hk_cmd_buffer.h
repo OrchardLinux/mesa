@@ -387,6 +387,11 @@ struct hk_cs {
    /* Whether there is more than just the root chunk */
    bool stream_linked;
 
+   /* Per-32x32-tile read/write masks for G10P blend hazard tracking */
+   uint64_t g10p_write_tiles[64];
+   uint64_t g10p_read_tiles[64];
+   bool g10p_tiles_all;
+
    /* Estimated G11 tiler heap use, see agx_g11_heap_cost */
    uint64_t g11_heap_B;
 
