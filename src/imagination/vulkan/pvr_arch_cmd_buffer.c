@@ -5104,6 +5104,13 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
+   /*
+    * A dynamic render kept open for merging (an earlier pass's resolve by vk_meta) ends
+    * before this pass takes over the render state. Ended later, by this pass's first
+    * sub-command, its teardown freed this pass's attachments and clear values.
+    */
+   pvr_arch_g9p_merge_flush(cmd_buffer);
+
    assert(!state->render_pass_info.pass);
    assert(cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY);
 
