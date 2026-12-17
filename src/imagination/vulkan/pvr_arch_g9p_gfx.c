@@ -1094,8 +1094,7 @@ lower_input_attachment_fetch(nir_builder *b, nir_intrinsic_instr *intr, void *da
 
    if (!ms && nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_SUBPASS)
       return false;
-   if (ms && !is_own_sample(nir_scalar_resolved(intr->src[2].ssa, 0)))
-      return false;
+   const bool own_sample = ms && is_own_sample(nir_scalar_resolved(intr->src[2].ssa, 0));
    /* not folded yet: the offset is a vector of the coordinate's channels */
    const nir_scalar ia = nir_scalar_resolved(intr->src[3].ssa, 0);
    const nir_scalar dx = nir_scalar_resolved(intr->src[1].ssa, 0);
@@ -1115,24 +1114,30 @@ lower_input_attachment_fetch(nir_builder *b, nir_intrinsic_instr *intr, void *da
     * fetch of the view at this pixel, its descriptor's state the view's sample state
     * (pvr_arch_image.c)
     */
+   /*
+    * A multisampled one there: a multisample fetch at the sample the shader names, any
+    * sample of the pixel
+    */
    if (target[index] < 0) {
-      if (ms)
-         return false;
       nir_tex_instr *tex = nir_tex_instr_create(b->shader, 3);
 
-      tex->op = nir_texop_txf;
-      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->op = ms ? nir_texop_txf_ms : nir_texop_txf;
+      tex->sampler_dim = ms ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D;
       tex->dest_type = nir_intrinsic_dest_type(intr);
       tex->coord_components = 2;
       tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, intr->src[0].ssa);
       tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord,
                                         nir_f2i32(b, nir_trim_vector(b, nir_load_frag_coord(b), 2)));
-      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
+      tex->src[2] = ms ? nir_tex_src_for_ssa(nir_tex_src_ms_index, intr->src[2].ssa)
+                       : nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
       nir_def_init(&tex->instr, &tex->def, 4, 32);
       nir_builder_instr_insert(b, &tex->instr);
       nir_def_replace(&intr->def, nir_trim_vector(b, &tex->def, intr->def.num_components));
       return true;
    }
+   /* in the tile only the sample the shader runs at */
+   if (ms && !own_sample)
+      return false;
    nir_io_semantics sem = {
       .location = FRAG_RESULT_DATA0 + target[index],
       .num_slots = 1,
