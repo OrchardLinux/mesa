@@ -323,9 +323,37 @@ PVR_PER_ARCH(g3_cmd_dispatch)(struct pvr_cmd_buffer *cmd, struct pvr_sub_cmd_com
  * wait for it (Zink's transfer-stage barriers name the transfer stage, which no A7 job has). Copies of separate
  * memory recorded one after another share a job (pvr_copy_batch.h).
  */
-/* PVR_G3_COPY_BATCH=0: a job for every copy. PVR_G3_COPY_WGS: the most workgroups a copy is split over (1 = one) */
+/* Measured on the J85: a 1536x2048 copy takes 64 ms in 2 workgroups, 28 in 4, 21 in 16 and 27 in 64; a 48x48 one is
+ * fastest in 1 or 2 */
+#define G3_COPY_WORKGROUPS 16
+#define G3_COPY_WORKGROUP_DWORDS 2048
+
+/* PVR_G3_COPY_BATCH=0: a job for every copy. PVR_G3_COPY_WGS: the most workgroups a copy is split over (1 = one).
+ * PVR_G3_COPY_BURST: dwords per ld and st of the dword kernel (1, 2, 4, 8 or 16; 0 = the fastest measured).
+ * PVR_G3_COPY_LANES: log2 of its lanes side by side in a row (-1 = by the region's shape) */
 DEBUG_GET_ONCE_BOOL_OPTION(g3_copy_batch, "PVR_G3_COPY_BATCH", true)
-DEBUG_GET_ONCE_NUM_OPTION(g3_copy_wgs, "PVR_G3_COPY_WGS", G3_MAX_WORKGROUPS)
+DEBUG_GET_ONCE_NUM_OPTION(g3_copy_wgs, "PVR_G3_COPY_WGS", G3_COPY_WORKGROUPS)
+DEBUG_GET_ONCE_NUM_OPTION(g3_copy_burst, "PVR_G3_COPY_BURST", 0)
+DEBUG_GET_ONCE_NUM_OPTION(g3_copy_lanes, "PVR_G3_COPY_LANES", -1)
+
+static unsigned
+g3_copy_burst(bool fill)
+{
+   const int64_t burst = debug_get_option_g3_copy_burst();
+   if (burst <= 0)
+      return fill ? 16 : 8;
+   return 1u << util_logbase2(MIN2(burst, 16));
+}
+
+/* As many lanes side by side as the row has bursts for (or dwords, below one burst): the others take the rows after it */
+static unsigned
+g3_copy_lanes(uint32_t width, unsigned burst)
+{
+   const int64_t forced = debug_get_option_g3_copy_lanes();
+   if (forced >= 0)
+      return MIN2(forced, 5);
+   return MIN2(util_logbase2_ceil(width >= burst ? width / burst : width), 5);
+}
 
 static VkResult
 g3_copy_program(struct pvr_device *device, bool fill, bool bytes, const struct g3_program **out,
@@ -341,7 +369,8 @@ g3_copy_program(struct pvr_device *device, bool fill, bool bytes, const struct g
       if (!p) {
          result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
       } else if (bytes ? !g3_build_copy_bytes(device->pdevice->pco_ctx, p, fill)
-                       : !g3_build_copy(device->pdevice->pco_ctx, p, NULL, getenv("PVR_G3_COPY_BYPASS") != NULL, fill)) {
+                       : !g3_build_copy(device->pdevice->pco_ctx, p, NULL, getenv("PVR_G3_COPY_BYPASS") != NULL, fill,
+                                        g3_copy_burst(fill))) {
          mesa_logw("pvr/g3: the A7 %s kernel: %s", bytes ? "byte copy" : "copy", p->refusal);
          result = vk_errorf(device, VK_ERROR_UNKNOWN, "A7 copy kernel: %s", p->refusal);
          vk_free(&device->vk.alloc, p);
@@ -443,7 +472,7 @@ g3_cmd_copy2d(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, uint32_t w
    p->pool[G3_COPY_SRC_PITCH] = src_pitch;
    p->pool[G3_COPY_DST_PITCH] = dst_pitch;
    p->pool[G3_COPY_FILL] = value;
-   p->pool[G3_COPY_MODE] = fill;
+   p->pool[G3_COPY_LANES] = 5;
    if (fill) {
       /* the kernel still loads (and discards) the source: let it read the destination */
       p->pool[G3_COPY_SRC_LO] = (uint32_t)dst;
@@ -456,7 +485,8 @@ g3_cmd_copy2d(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, uint32_t w
    if (getenv("PVR_G3_COPY_IMM") && !bytes) {
       uint32_t imm[G3_COPY_PARAMS];
       memcpy(imm, p->pool, sizeof(imm));
-      if (!g3_build_copy(cmd->device->pdevice->pco_ctx, p, imm, getenv("PVR_G3_COPY_BYPASS") != NULL, fill)) {
+      if (!g3_build_copy(cmd->device->pdevice->pco_ctx, p, imm, getenv("PVR_G3_COPY_BYPASS") != NULL, fill,
+                         g3_copy_burst(fill))) {
          mesa_logw("pvr/g3: the copy kernel with constants: %s", p->refusal);
          free(p);
          return vk_errorf(cmd, VK_ERROR_UNKNOWN, "A7 copy kernel (constants)");
@@ -478,8 +508,7 @@ g3_cmd_copy2d(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, uint32_t w
    uint32_t wgs = 1;
    if (!bytes && !getenv("PVR_G3_COPY_IMM")) {
       const uint32_t max_wgs = CLAMP(debug_get_option_g3_copy_wgs(), 1, G3_MAX_WORKGROUPS);
-      /* at least 4 rows a workgroup: a workgroup's PDS data costs about what a few rows do */
-      wgs = MIN2(max_wgs, DIV_ROUND_UP(height, 4));
+      wgs = MIN3(max_wgs, height, DIV_ROUND_UP((uint64_t)width_bytes / 4 * height, G3_COPY_WORKGROUP_DWORDS));
       if (wgs > 1) {
          p->band_rows = DIV_ROUND_UP(height, wgs);
          wgs = DIV_ROUND_UP(height, p->band_rows);
@@ -489,6 +518,9 @@ g3_cmd_copy2d(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, uint32_t w
          p->band_rows = 0;
       }
    }
+
+   if (!bytes && !getenv("PVR_G3_COPY_IMM"))
+      p->pool[G3_COPY_LANES] = g3_copy_lanes(width_bytes / 4, g3_copy_burst(fill));
 
    const struct pvr_copy_rows dst_rows = { dst, dst_pitch, width_bytes, height };
    const struct pvr_copy_rows src_rows = fill ? dst_rows

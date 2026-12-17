@@ -150,11 +150,12 @@ bool g3_compile_pco(void *pco_ctx, struct nir_shader *nir, struct g3_program *ou
 /* The A7's transfer kernel (g3_pco.c): its parameters, pool entries 0..G3_COPY_PARAMS-1 */
 enum {
    G3_COPY_SRC_LO, G3_COPY_SRC_HI, G3_COPY_DST_LO, G3_COPY_DST_HI, G3_COPY_WIDTH /* dwords */, G3_COPY_HEIGHT,
-   G3_COPY_SRC_PITCH /* bytes */, G3_COPY_DST_PITCH, G3_COPY_FILL, G3_COPY_MODE /* 0 copy, 1 fill */,
+   G3_COPY_SRC_PITCH /* bytes */, G3_COPY_DST_PITCH, G3_COPY_FILL, G3_COPY_LANES /* log2 of the lanes side by side in a row */,
    G3_COPY_PARAMS
 };
 bool g3_nir_lower_ne(struct nir_shader *nir);
-bool g3_build_copy(void *pco_ctx, struct g3_program *out, const uint32_t *imm, bool bypass, bool fill_only);
+bool g3_build_copy(void *pco_ctx, struct g3_program *out, const uint32_t *imm, bool bypass, bool fill_only,
+                   unsigned burst);
 bool g3_build_copy_bytes(void *pco_ctx, struct g3_program *out, bool fill_only);
 const struct spirv_to_nir_options *g3_pco_spirv_options(void);
 const struct nir_shader_compiler_options *g3_pco_nir_options(void);
