@@ -229,7 +229,15 @@ struct g9p_target {
    bool overflow;
    /* R5G6B5: the PBE keeps floor(v * 2^bits), the shader rounds for it (lower_rgb565_output()) */
    bool rgb565;
+   /*
+    * Alpha to one: G9P_ALPHA_ONE writes alpha 1 always, G9P_ALPHA_ONE_DYNAMIC when word 2 of
+    * the G9P_COVERAGE block is set (lower_alpha_to_one())
+    */
+   uint8_t alpha_one;
 };
+
+#define G9P_ALPHA_ONE         1
+#define G9P_ALPHA_ONE_DYNAMIC 2
 
 struct g9p_shader {
    mesa_shader_stage stage;
@@ -366,7 +374,8 @@ bool g9p_compile_vertex(nir_shader *nir, const struct g9p_vertex_attrib *attribs
  */
 /*
  * A multisampled pipeline: the fragment program writes its coverage from the draw's
- * sample mask and alpha to coverage, the block of G9P_COVERAGE (binding 0: mask, enable)
+ * sample mask and alpha to coverage, the block of G9P_COVERAGE (binding 0: mask, enable,
+ * alpha to one)
  */
 struct g9p_coverage {
    bool dynamic;

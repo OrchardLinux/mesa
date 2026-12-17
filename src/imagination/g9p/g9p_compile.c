@@ -6156,6 +6156,46 @@ lower_coverage(nir_shader *nir, const struct g9p_coverage *coverage)
    nir->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
 }
 
+/*
+ * Alpha to one: a target's alpha written as 1 (g9p_target.alpha_one), after lower_coverage()
+ * has read the shader's alpha for alpha to coverage. With the state dynamic, word 2 of the
+ * G9P_COVERAGE block says whether it is on.
+ */
+static bool
+lower_alpha_to_one(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct g9p_target *targets = data;
+
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+   const unsigned loc = nir_intrinsic_io_semantics(intr).location;
+   const unsigned t = loc == FRAG_RESULT_COLOR ? 0 : loc - FRAG_RESULT_DATA0;
+
+   if ((loc != FRAG_RESULT_COLOR && (loc < FRAG_RESULT_DATA0 || t >= G9P_MAX_TARGETS)) ||
+       !targets[t].alpha_one || targets[t].integer)
+      return false;
+   const unsigned first = nir_intrinsic_component(intr);
+   nir_def *v = intr->src[0].ssa;
+
+   if (first > 3 || 3 >= first + v->num_components ||
+       !(nir_intrinsic_write_mask(intr) >> (3 - first) & 1))
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *a = nir_channel(b, v, 3 - first);
+   nir_def *one = nir_imm_floatN_t(b, 1.0, v->bit_size);
+
+   if (targets[t].alpha_one == G9P_ALPHA_ONE_DYNAMIC) {
+      nir_def *index = nir_vulkan_resource_index(b, 2, 32, nir_imm_int(b, 0), .desc_set = G9P_COVERAGE,
+                                                 .binding = 0,
+                                                 .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+      nir_def *on = nir_load_ubo(b, 1, 32, index, nir_imm_int(b, 8), .align_mul = 4, .range = 12);
+
+      one = nir_bcsel(b, nir_ine_imm(b, on, 0), one, a);
+   }
+   nir_src_rewrite(&intr->src[0], nir_vector_insert_imm(b, v, one, 3 - first));
+   return true;
+}
+
 /* The last attempt at a vertex shader: in program order, every load at its use */
 static thread_local bool g9p_no_schedule;
 /*
@@ -10467,6 +10507,8 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_overflow_target, nir_metadata_control_flow, (void *)targets);
    if (coverage && coverage->writes)
       lower_coverage(nir, coverage);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_alpha_to_one, nir_metadata_control_flow,
+            (void *)targets);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_keep_target, nir_metadata_control_flow, out);
    out->native_blend_kind = blend ? native_blend_kind(blend, &out->native_keep_alpha)
                                   : G9P_BLEND_NONE;
