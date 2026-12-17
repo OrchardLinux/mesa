@@ -42,7 +42,9 @@
 #include "vk_format.h"
 #include "vk_physical_device.h"
 
+#include "pvr_device.h"
 #include "pvr_g5p_ds.h"
+#include "pvr_g5p_hooks.h"
 #include "pvr_g5p_msaa.h"
 #include "pvr_g5p_tex.h"
 #include "pvr_image.h"
@@ -110,7 +112,9 @@ pvr_g5p_image_layout(struct pvr_image *image, unsigned stride_align)
    struct pvr_image_plane *plane = &image->planes[0];
    const VkDeviceSize alignment = image->alignment;
 
-   const bool is3d = image->vk.image_type == VK_IMAGE_TYPE_3D && image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED;
+   /* the A7 reads Rogue's 3D order, so its 3D images keep upstream's layout (J85: every texel of 17 sizes and their
+    * levels) */
+   const bool is3d = PVR_G5P_IMAGE_IS_SLICED_3D(image);
 
    if (image->plane_count != 1 || (image->vk.image_type != VK_IMAGE_TYPE_2D && !is3d) ||
        image->vk.samples != VK_SAMPLE_COUNT_1_BIT || vk_format_is_depth_or_stencil(image->vk.format) ||

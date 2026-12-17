@@ -11,7 +11,29 @@
 #include <stdint.h>
 #include <vulkan/vulkan_core.h>
 
+#include "util/macros.h"
+#include "util/u_math.h"
+
 #include "pvr_macros.h"
+
+/* The index of a texel in a 3D level of w x h x d texels, powers of two of at least 4: blocks of 4x4x4 in the order
+ * y, x, z, each of four 4x4 tiles (J85; upstream's usclib_twiddle3d()). The sum of its values for x, y and z alone. */
+static inline uint32_t
+pvr_g3_twiddle3d(uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uint32_t d)
+{
+   const unsigned xb = util_logbase2(w), yb = util_logbase2(h), zb = util_logbase2(d);
+   uint32_t at = (y & 1) | (x & 1) << 1 | (y & 2) << 1 | (x & 2) << 2 | (z & 3) << 4;
+
+   for (unsigned i = 2, n = 6; i < MAX3(xb, yb, zb); i++) {
+      if (i < yb)
+         at |= (y >> i & 1) << n++;
+      if (i < xb)
+         at |= (x >> i & 1) << n++;
+      if (i < zb)
+         at |= (z >> i & 1) << n++;
+   }
+   return at;
+}
 
 struct pvr_device;
 struct pvr_compute_pipeline;

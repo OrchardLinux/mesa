@@ -39,6 +39,7 @@
 #include "pvr_cmd_buffer.h"
 #include "pvr_device.h"
 #include "pvr_g5p_layout.h"
+#include "pvr_g3_compute.h"
 #include "pvr_g5p_ds.h"
 #include "pvr_g9p.h"
 #include "pvr_image.h"
@@ -54,6 +55,7 @@ struct g5p_surface {
    enum pipe_format format;
    unsigned bpp, cpp, component_offset, stride, width, height;
    unsigned twiddle_width, twiddle_height;
+   unsigned twiddle_depth, z; /* a slice of an A7 3D level (pvr_g3_twiddle3d()); twiddle_depth 0: any other surface */
    bool twiddled, blocks; /* blocks: a compressed surface addressed in texels */
    const struct pvr_image *image;
    VkImageAspectFlags aspects;
@@ -107,6 +109,22 @@ g5p_surface_init(struct pvr_device *device, const struct pvr_transfer_cmd_surfac
    out->image = s->g5p_image;
    out->aspects = s->g5p_aspect;
    out->image_offset = s->g5p_image ? s->dev_addr.addr - pvr_image_addr_peek(s->g5p_image).addr - pvr_single_plane_const(s->g5p_image)->offset : 0;
+   out->twiddle_depth = 0;
+   out->z = 0;
+   if (s->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED && s->g5p_image) {
+      const struct pvr_image_plane *plane = pvr_single_plane_const(s->g5p_image);
+      const struct pvr_mip_level *level = plane->mip_levels;
+
+      while (level < &plane->mip_levels[s->g5p_image->vk.mip_levels] && level->offset != out->image_offset)
+         level++;
+      if (level == &plane->mip_levels[s->g5p_image->vk.mip_levels])
+         return G5P_WHY("no level of the 3D image starts at byte %" PRIu64, out->image_offset);
+      out->twiddled = true;
+      out->twiddle_width = level->pitch / out->bpp;
+      out->twiddle_height = level->height_pitch;
+      out->twiddle_depth = level->size / level->pitch / level->height_pitch;
+      out->z = MIN2((unsigned)s->z_position, s->depth - 1);
+   }
    if (!out->base)
       return G5P_WHY("no CPU mapping of a tracked memory binding covers %#" PRIx64, s->dev_addr.addr);
    return true;
@@ -137,6 +155,8 @@ g5p_twiddle2d(unsigned x, unsigned y, unsigned w, unsigned h)
 static size_t
 g5p_offset(const struct g5p_surface *s, unsigned x, unsigned y)
 {
+   if (s->twiddle_depth)
+      return (size_t)pvr_g3_twiddle3d(x, y, s->z, s->twiddle_width, s->twiddle_height, s->twiddle_depth) * s->bpp;
    if (s->twiddled)
       return (size_t)g5p_twiddle2d(x, y, s->twiddle_width, s->twiddle_height) * s->bpp;
    return ((size_t)y * s->stride + x) * s->bpp;
@@ -449,6 +469,7 @@ struct g5p_walk {
    size_t bpp, stride;
    unsigned bits, mask;
    bool twiddled;
+   const struct g5p_surface *slice; /* of an A7 3D level */
 };
 
 static void
@@ -458,6 +479,7 @@ g5p_walk_init(const struct g5p_surface *s, struct g5p_walk *w)
    w->bpp = s->bpp;
    w->stride = s->stride;
    w->twiddled = s->twiddled;
+   w->slice = s->twiddle_depth ? s : NULL;
    w->bits = util_logbase2_ceil(MAX2(MIN2(s->twiddle_width, s->twiddle_height), 1));
    w->mask = (1u << w->bits) - 1;
 }
@@ -468,6 +490,9 @@ g5p_walk_init(const struct g5p_surface *s, struct g5p_walk *w)
 static inline size_t
 g5p_walk_x(const struct g5p_walk *w, unsigned x)
 {
+   if (w->slice)
+      return (size_t)pvr_g3_twiddle3d(x, 0, 0, w->slice->twiddle_width, w->slice->twiddle_height,
+                                      w->slice->twiddle_depth) * w->bpp;
    if (w->twiddled)
       return (size_t)((g5p_spread(x & w->mask) << 1) | ((x & ~w->mask) << w->bits)) * w->bpp;
    return (size_t)x * w->bpp;
@@ -476,6 +501,9 @@ g5p_walk_x(const struct g5p_walk *w, unsigned x)
 static inline size_t
 g5p_walk_y(const struct g5p_walk *w, unsigned y)
 {
+   if (w->slice)
+      return (size_t)pvr_g3_twiddle3d(0, y, w->slice->z, w->slice->twiddle_width, w->slice->twiddle_height,
+                                      w->slice->twiddle_depth) * w->bpp;
    if (w->twiddled)
       return (size_t)(g5p_spread(y & w->mask) | ((y & ~w->mask) << w->bits)) * w->bpp;
    return (size_t)y * w->stride * w->bpp;

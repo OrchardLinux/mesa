@@ -262,7 +262,12 @@ PVR_PER_ARCH(g3_cmd_dispatch)(struct pvr_cmd_buffer *cmd, struct pvr_sub_cmd_com
 
    for (uint32_t g = 0; g < group_count[0]; g++) {
       const struct g3_program *pg = p;
-      if (band) {
+      if (band && p->band_table) {
+         const uint32_t y0 = g * p->band_rows, height = p->pool[G3_TABLE_COPY_HEIGHT];
+         band->pool[G3_TABLE_COPY_ROWS_LO] = p->pool[G3_TABLE_COPY_ROWS_LO] + y0 * 8;
+         band->pool[G3_TABLE_COPY_HEIGHT] = y0 < height ? MIN2(p->band_rows, height - y0) : 0;
+         pg = band;
+      } else if (band) {
          const uint32_t y0 = g * p->band_rows, height = p->pool[G3_COPY_HEIGHT];
          const uint64_t src = (p->pool[G3_COPY_SRC_LO] | (uint64_t)p->pool[G3_COPY_SRC_HI] << 32) +
                               (uint64_t)y0 * p->pool[G3_COPY_SRC_PITCH];
@@ -317,11 +322,11 @@ PVR_PER_ARCH(g3_cmd_dispatch)(struct pvr_cmd_buffer *cmd, struct pvr_sub_cmd_com
 /* ---- transfers on the A7 (vkCmdCopy*, vkCmdFillBuffer, vkCmdUpdateBuffer, vkCmdClearColorImage, 1:1 blits) ----
  *
  * The A8's transfer programs are Apple-agx1 code, so on the A7 every transfer is a compute job of the A7's copy
- * kernel (g3/g3_pco.c g3_build_copy(): 32 lanes copy or fill a 2D region of dwords). Images are linear on the A7
- * (pvr_image.c), so a region is rows of bytes at the image's pitch. Regions whose rows are not whole dwords are
- * refused. An event barrier before the job waits for every earlier job, and one after it makes every later job
- * wait for it (Zink's transfer-stage barriers name the transfer stage, which no A7 job has). Copies of separate
- * memory recorded one after another share a job (pvr_copy_batch.h).
+ * kernel (g3/g3_pco.c g3_build_copy(): 32 lanes copy or fill a 2D region of dwords). Most images are linear on the
+ * A7 (pvr_image.c), so a region is rows of bytes at the image's pitch; the twiddled 3D and cube ones have a kernel of
+ * their own (g3_cmd_copy_table()). An event barrier before the job waits for every earlier job, and one after it
+ * makes every later job wait for it (Zink's transfer-stage barriers name the transfer stage, which no A7 job has).
+ * Copies of separate memory recorded one after another share a job (pvr_copy_batch.h).
  */
 /* Measured on the J85: a 1536x2048 copy takes 64 ms in 2 workgroups, 28 in 4, 21 in 16 and 27 in 64; a 48x48 one is
  * fastest in 1 or 2 */
@@ -355,23 +360,30 @@ g3_copy_lanes(uint32_t width, unsigned burst)
    return MIN2(util_logbase2_ceil(width >= burst ? width / burst : width), 5);
 }
 
+enum g3_copy_kernel {
+   G3_KERNEL_COPY, G3_KERNEL_FILL, G3_KERNEL_COPY_BYTES, G3_KERNEL_FILL_BYTES, G3_KERNEL_TABLE, G3_KERNEL_TABLE_BYTES,
+};
+
 static VkResult
-g3_copy_program(struct pvr_device *device, bool fill, bool bytes, const struct g3_program **out,
+g3_copy_program(struct pvr_device *device, enum g3_copy_kernel i, const struct g3_program **out,
                 struct pvr_suballoc_bo **bo)
 {
-   const unsigned i = fill + 2 * bytes;
    struct pvr_g5p_device *g = device->g5p;
+   void *pco = device->pdevice->pco_ctx;
+   const bool fill = i == G3_KERNEL_FILL || i == G3_KERNEL_FILL_BYTES;
    VkResult result = VK_SUCCESS;
 
+   STATIC_ASSERT(ARRAY_SIZE(g->a7_copy) == G3_KERNEL_TABLE_BYTES + 1);
    simple_mtx_lock(&g->clear_lock);
    if (!g->a7_copy[i]) {
       struct g3_program *p = vk_zalloc(&device->vk.alloc, sizeof(*p), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
       if (!p) {
          result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-      } else if (bytes ? !g3_build_copy_bytes(device->pdevice->pco_ctx, p, fill)
-                       : !g3_build_copy(device->pdevice->pco_ctx, p, NULL, getenv("PVR_G3_COPY_BYPASS") != NULL, fill,
-                                        g3_copy_burst(fill))) {
-         mesa_logw("pvr/g3: the A7 %s kernel: %s", bytes ? "byte copy" : "copy", p->refusal);
+      } else if (i >= G3_KERNEL_TABLE ? !g3_build_copy_table(pco, p, i == G3_KERNEL_TABLE)
+                 : i >= G3_KERNEL_COPY_BYTES
+                    ? !g3_build_copy_bytes(pco, p, fill)
+                    : !g3_build_copy(pco, p, NULL, getenv("PVR_G3_COPY_BYPASS") != NULL, fill, g3_copy_burst(fill))) {
+         mesa_logw("pvr/g3: the A7 copy kernel %u: %s", i, p->refusal);
          result = vk_errorf(device, VK_ERROR_UNKNOWN, "A7 copy kernel: %s", p->refusal);
          vk_free(&device->vk.alloc, p);
       } else {
@@ -430,6 +442,20 @@ g3_copy_batch_begin(struct pvr_cmd_buffer *cmd, const struct pvr_copy_rows *src,
    return VK_SUCCESS;
 }
 
+static VkResult
+g3_copy_dispatch(struct pvr_cmd_buffer *cmd, struct g3_program *p, struct pvr_suballoc_bo *bo, uint32_t wgs)
+{
+   const struct pvr_compute_pipeline *saved = cmd->state.compute_pipeline;
+   struct pvr_compute_pipeline pipeline = { .g3 = p, .g9p.shader_bo = bo };
+
+   cmd->state.compute_pipeline = &pipeline;
+   const VkResult result =
+      PVR_PER_ARCH(g3_cmd_dispatch)(cmd, &cmd->state.current_sub_cmd->compute, 0, (const uint32_t[3]){ 0, 0, 0 },
+                                    (const uint32_t[3]){ wgs, 1, 1 });
+   cmd->state.compute_pipeline = saved;
+   return result;
+}
+
 /* one 2D dword copy (fill: mode 1) */
 static VkResult
 g3_cmd_copy2d(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, uint32_t width_bytes, uint32_t height,
@@ -456,7 +482,7 @@ g3_cmd_copy2d(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, uint32_t w
 
    const struct g3_program *proto;
    struct pvr_suballoc_bo *bo;
-   VkResult result = g3_copy_program(cmd->device, fill, bytes, &proto, &bo);
+   VkResult result = g3_copy_program(cmd->device, (bytes ? G3_KERNEL_COPY_BYTES : G3_KERNEL_COPY) + fill, &proto, &bo);
    if (result != VK_SUCCESS)
       return result;
    struct g3_program *p = malloc(sizeof(*p));
@@ -534,37 +560,260 @@ g3_cmd_copy2d(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, uint32_t w
               cmd->state.copy_batch.count);
       fflush(stderr);
    }
-   if (result == VK_SUCCESS) {
-      struct pvr_compute_pipeline fake = { 0 };
-      const struct pvr_compute_pipeline *saved = cmd->state.compute_pipeline;
-      fake.g3 = p;
-      fake.g9p.shader_bo = bo;
-      cmd->state.compute_pipeline = &fake;
-      result = PVR_PER_ARCH(g3_cmd_dispatch)(cmd, &cmd->state.current_sub_cmd->compute, 0,
-                                             (const uint32_t[3]){ 0, 0, 0 }, (const uint32_t[3]){ wgs, 1, 1 });
-      cmd->state.compute_pipeline = saved;
-   }
+   if (result == VK_SUCCESS)
+      result = g3_copy_dispatch(cmd, p, bo, wgs);
    free(p);
    return result;
 }
 
-/* a linear image's subresource: the address of texel (x, y) of layer `layer` and its row pitch in bytes */
-static VkResult
-g3_image_texel(struct pvr_cmd_buffer *cmd, const struct pvr_image *image, VkImageAspectFlags aspect,
-               uint32_t level, uint32_t layer, VkOffset3D o, uint64_t *addr, uint32_t *pitch, uint32_t *bpp)
+/* One side of a copy of texels: a buffer, or a level of an image */
+struct g3_texels {
+   uint64_t base;
+   uint32_t bpp, pitch;
+   uint64_t slice;                      /* bytes from one slice or layer to the next (not of a twiddled 3D level) */
+   enum pvr_memlayout layout;
+   uint32_t w, h, d;                    /* a twiddled level's sides */
+   VkOffset3D o;                        /* z: the slice or layer */
+};
+
+/* The index of a texel in a twiddled level, the sum of its values for x, y and z alone */
+static uint32_t
+g3_twiddle(const struct g3_texels *t, uint32_t x, uint32_t y, uint32_t z)
 {
-   if (image->memlayout != PVR_MEMLAYOUT_LINEAR || o.z || vk_format_is_compressed(image->vk.format) ||
-       vk_format_is_depth_or_stencil(image->vk.format) || image->plane_count != 1)
-      return vk_errorf(cmd, VK_ERROR_FEATURE_NOT_PRESENT,
-                       "A7 transfer: a %s image (linear single-plane 2D colour images only)",
+   if (t->layout == PVR_MEMLAYOUT_3DTWIDDLED)
+      return pvr_g3_twiddle3d(x, y, z, t->w, t->h, t->d);
+
+   const unsigned xb = util_logbase2(t->w), yb = util_logbase2(t->h);
+   uint32_t at = 0;
+   for (unsigned i = 0, n = 0; i < MAX2(xb, yb); i++) {
+      if (i < yb)
+         at |= (y >> i & 1) << n++;
+      if (i < xb)
+         at |= (x >> i & 1) << n++;
+   }
+   return at;
+}
+
+static uint64_t
+g3_texel_row(const struct g3_texels *t, uint32_t y, uint32_t z)
+{
+   if (t->layout == PVR_MEMLAYOUT_LINEAR)
+      return (t->o.z + z) * t->slice + (uint64_t)(t->o.y + y) * t->pitch;
+   if (t->layout == PVR_MEMLAYOUT_3DTWIDDLED)
+      return (uint64_t)g3_twiddle(t, 0, t->o.y + y, t->o.z + z) * t->bpp;
+   return (t->o.z + z) * t->slice + (uint64_t)g3_twiddle(t, 0, t->o.y + y, 0) * t->bpp;
+}
+
+static uint64_t
+g3_texel_col(const struct g3_texels *t, uint32_t x)
+{
+   return (uint64_t)(t->layout == PVR_MEMLAYOUT_LINEAR ? t->o.x + x : g3_twiddle(t, t->o.x + x, 0, 0)) * t->bpp;
+}
+
+static VkResult
+g3_image_texels(struct pvr_cmd_buffer *cmd, const struct pvr_image *image, const VkImageSubresourceLayers *sub,
+                VkOffset3D o, struct g3_texels *t)
+{
+   if (vk_format_is_compressed(image->vk.format) || vk_format_is_depth_or_stencil(image->vk.format) ||
+       image->plane_count != 1)
+      return vk_errorf(cmd, VK_ERROR_FEATURE_NOT_PRESENT, "A7 transfer: a %s image (single-plane colour images only)",
                        vk_Format_to_str(image->vk.format));
    const struct pvr_image_plane *plane = pvr_single_plane_const(image);
-   const struct pvr_mip_level *l = &plane->mip_levels[level];
-   *bpp = vk_format_get_blocksize(image->vk.format);
-   *pitch = l->pitch;
-   *addr = pvr_image_addr(image).addr + plane->offset + l->offset + (uint64_t)layer * plane->layer_size +
-           (uint64_t)o.y * l->pitch + (uint64_t)o.x * *bpp;
+   const struct pvr_mip_level *l = &plane->mip_levels[sub->mipLevel];
+   const bool is3d = image->vk.image_type == VK_IMAGE_TYPE_3D;
+
+   *t = (struct g3_texels){
+      .base = pvr_image_addr(image).addr + plane->offset + l->offset,
+      .bpp = vk_format_get_blocksize(image->vk.format),
+      .pitch = l->pitch,
+      .slice = is3d ? (uint64_t)l->pitch * l->height_pitch : plane->layer_size,
+      .layout = image->memlayout,
+      .w = l->pitch / vk_format_get_blocksize(image->vk.format),
+      .h = l->height_pitch,
+      .d = is3d ? l->size / l->pitch / l->height_pitch : 1,
+      .o = { o.x, o.y, is3d ? o.z : sub->baseArrayLayer },
+   };
    return VK_SUCCESS;
+}
+
+/* A dispatch's rows are few enough for its tables and its time */
+#define G3_TABLE_COPY_ROWS 4096
+#define G3_TABLE_COPY_ELEMENTS (1u << 20)
+
+/*
+ * rows x columns elements (dwords, or 8- or 16-bit texels), element (r, c) from src + rows[r][0] + cols[c][0] to
+ * dst + rows[r][1] + cols[c][1]. Two 8- or 16-bit elements of one job must not share a destination dword: both
+ * tables are then of entries whose destination offsets are the same modulo 4.
+ */
+static VkResult
+g3_cmd_copy_table(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, unsigned element,
+                  const uint32_t (*rows)[2], uint32_t num_rows, const uint32_t (*cols)[2], uint32_t num_cols)
+{
+   if (!num_rows || !num_cols)
+      return VK_SUCCESS;
+
+   uint32_t first[2] = { UINT32_MAX, UINT32_MAX }, last[2] = { 0, 0 }, first_col[2] = { UINT32_MAX, UINT32_MAX },
+            last_col[2] = { 0, 0 };
+   for (unsigned i = 0; i < 2; i++) {
+      for (uint32_t r = 0; r < num_rows; r++) {
+         first[i] = MIN2(first[i], rows[r][i]);
+         last[i] = MAX2(last[i], rows[r][i]);
+      }
+      for (uint32_t c = 0; c < num_cols; c++) {
+         first_col[i] = MIN2(first_col[i], cols[c][i]);
+         last_col[i] = MAX2(last_col[i], cols[c][i]);
+      }
+   }
+   const struct pvr_copy_rows from = { src + first[0] + first_col[0], 0,
+                                       last[0] - first[0] + last_col[0] - first_col[0] + element, 1 };
+   const struct pvr_copy_rows to = { dst + first[1] + first_col[1], 0,
+                                     last[1] - first[1] + last_col[1] - first_col[1] + element, 1 };
+   /* the kernel adds offsets to the lower words only */
+   if (src >> 32 != (from.addr + from.width) >> 32 || dst >> 32 != (to.addr + to.width) >> 32)
+      return vk_errorf(cmd, VK_ERROR_FEATURE_NOT_PRESENT, "A7 transfer: a region across a 4 GiB boundary");
+
+   const struct g3_program *proto;
+   struct pvr_suballoc_bo *bo, *tables;
+   VkResult result = g3_copy_program(cmd->device, element == 4 ? G3_KERNEL_TABLE : G3_KERNEL_TABLE_BYTES, &proto, &bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   const uint32_t rows_size = num_rows * sizeof(*rows), cols_size = num_cols * sizeof(*cols);
+   uint8_t *data = malloc(rows_size + cols_size);
+   struct g3_program *p = malloc(sizeof(*p));
+   if (!data || !p) {
+      free(data);
+      free(p);
+      return vk_error(cmd, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   memcpy(data, rows, rows_size);
+   memcpy(data + rows_size, cols, cols_size);
+   result = pvr_arch_cmd_buffer_upload_general(cmd, data, rows_size + cols_size, &tables);
+   free(data);
+   if (result != VK_SUCCESS) {
+      free(p);
+      return result;
+   }
+   const uint64_t at = tables->dev_addr.addr;
+   if (at >> 32 != (at + rows_size + cols_size) >> 32) {
+      free(p);
+      return vk_errorf(cmd, VK_ERROR_FEATURE_NOT_PRESENT, "A7 transfer: a table across a 4 GiB boundary");
+   }
+
+   memcpy(p, proto, sizeof(*p));
+   p->pool[G3_TABLE_COPY_SRC_LO] = (uint32_t)src;
+   p->pool[G3_TABLE_COPY_SRC_HI] = (uint32_t)(src >> 32);
+   p->pool[G3_TABLE_COPY_DST_LO] = (uint32_t)dst;
+   p->pool[G3_TABLE_COPY_DST_HI] = (uint32_t)(dst >> 32);
+   p->pool[G3_TABLE_COPY_WIDTH] = num_cols;
+   p->pool[G3_TABLE_COPY_HEIGHT] = num_rows;
+   p->pool[G3_TABLE_COPY_ROWS_LO] = (uint32_t)at;
+   p->pool[G3_TABLE_COPY_COLS_LO] = (uint32_t)at + rows_size;
+   p->pool[G3_TABLE_COPY_TABLES_HI] = (uint32_t)(at >> 32);
+   p->pool[G3_TABLE_COPY_LANES] = g3_copy_lanes(num_cols, 1);
+   if (element < 4)
+      p->pool[G3_TABLE_COPY_MASK] = BITFIELD_MASK(8 * element);
+
+   uint32_t wgs = MIN3(CLAMP(debug_get_option_g3_copy_wgs(), 1, G3_MAX_WORKGROUPS), num_rows,
+                       DIV_ROUND_UP((uint64_t)num_rows * num_cols, G3_COPY_WORKGROUP_DWORDS));
+   if (wgs > 1) {
+      p->band_table = true;
+      p->band_rows = DIV_ROUND_UP(num_rows, wgs);
+      wgs = DIV_ROUND_UP(num_rows, p->band_rows);
+   }
+
+   result = g3_copy_batch_begin(cmd, &from, &to, wgs);
+   if (getenv("PVR_G3_LOG_COPY")) {
+      fprintf(stderr, "pvr/g3 table copy: src 0x%" PRIx64 " dst 0x%" PRIx64 " %ux%u of %u batch %u\n", src, dst,
+              num_cols, num_rows, element, cmd->state.copy_batch.count);
+      fflush(stderr);
+   }
+   if (result == VK_SUCCESS)
+      result = g3_copy_dispatch(cmd, p, bo, wgs);
+   free(p);
+   return result;
+}
+
+/* The entries of a table whose destination offsets are k modulo 4 */
+static uint32_t
+g3_table_class(const uint32_t (*all)[2], uint32_t n, unsigned k, uint32_t (*out)[2])
+{
+   uint32_t count = 0;
+   for (uint32_t i = 0; i < n; i++) {
+      if (all[i][1] % 4 == k)
+         memcpy(out[count++], all[i], sizeof(*out));
+   }
+   return count;
+}
+
+/* w x h x d texels (d: slices or layers) between two sides, at least one of them twiddled */
+static VkResult
+g3_cmd_copy_twiddled(struct pvr_cmd_buffer *cmd, const struct g3_texels *src, const struct g3_texels *dst, uint32_t w,
+                     uint32_t h, uint32_t d)
+{
+   const unsigned bpp = src->bpp;
+   if (bpp > 2 && bpp % 4)
+      return vk_errorf(cmd, VK_ERROR_FEATURE_NOT_PRESENT, "A7 twiddled copy of %u bytes a texel", bpp);
+   const unsigned element = MIN2(bpp, 4), per_texel = bpp / element;
+   const uint32_t num_cols = w * per_texel;
+   const uint32_t max_rows = CLAMP(G3_TABLE_COPY_ELEMENTS / num_cols, 1, G3_TABLE_COPY_ROWS);
+   uint32_t(*cols)[2] = malloc(2 * (num_cols + max_rows) * sizeof(*cols));
+   if (!cols)
+      return vk_error(cmd, VK_ERROR_OUT_OF_HOST_MEMORY);
+   uint32_t(*rows)[2] = cols + num_cols, (*some_cols)[2] = rows + max_rows, (*some_rows)[2] = some_cols + num_cols;
+   VkResult result = VK_SUCCESS;
+
+   for (uint32_t x = 0; x < w; x++) {
+      for (unsigned i = 0; i < per_texel; i++) {
+         cols[x * per_texel + i][0] = g3_texel_col(src, x) + i * element;
+         cols[x * per_texel + i][1] = g3_texel_col(dst, x) + i * element;
+      }
+   }
+   for (uint64_t r = 0, total = (uint64_t)h * d; r < total && result == VK_SUCCESS;) {
+      const uint64_t src_row = g3_texel_row(src, r % h, r / h), dst_row = g3_texel_row(dst, r % h, r / h);
+      /* offsets from the first row's slice: a 3D level's are within it, a layer's are not */
+      const uint64_t src_base = src->layout == PVR_MEMLAYOUT_LINEAR ? src_row & ~3ull : 0;
+      const uint64_t dst_base = dst->layout == PVR_MEMLAYOUT_LINEAR ? dst_row & ~3ull : 0;
+      uint32_t n = 0;
+
+      for (; n < max_rows && r < total; n++, r++) {
+         const uint64_t s = g3_texel_row(src, r % h, r / h) - src_base, t = g3_texel_row(dst, r % h, r / h) - dst_base;
+         if ((s | t) >> 32) {
+            free(cols);
+            return vk_errorf(cmd, VK_ERROR_FEATURE_NOT_PRESENT, "A7 twiddled copy: a row past 4 GiB");
+         }
+         rows[n][0] = s;
+         rows[n][1] = t;
+      }
+      const uint64_t sa = src->base + src_base, da = dst->base + dst_base;
+      if (element == 4) {
+         result = g3_cmd_copy_table(cmd, sa, da, 4, rows, n, cols, num_cols);
+         continue;
+      }
+      for (unsigned i = 0; i < 4; i++) {
+         const uint32_t some_n = g3_table_class(rows, n, i, some_rows);
+         for (unsigned k = 0; some_n && k < 4 && result == VK_SUCCESS; k++)
+            result = g3_cmd_copy_table(cmd, sa, da, element, some_rows, some_n, some_cols,
+                                       g3_table_class(cols, num_cols, k, some_cols));
+      }
+   }
+   free(cols);
+   return result;
+}
+
+static VkResult
+g3_cmd_copy_texels(struct pvr_cmd_buffer *cmd, const struct g3_texels *src, const struct g3_texels *dst, VkExtent3D e)
+{
+   VkResult result = VK_SUCCESS;
+   if (!e.width || !e.height || !e.depth)
+      return VK_SUCCESS;
+   if (src->layout != PVR_MEMLAYOUT_LINEAR || dst->layout != PVR_MEMLAYOUT_LINEAR)
+      return g3_cmd_copy_twiddled(cmd, src, dst, e.width, e.height, e.depth);
+   for (uint32_t z = 0; z < e.depth && result == VK_SUCCESS; z++)
+      result = g3_cmd_copy2d(cmd, src->base + g3_texel_row(src, 0, z) + g3_texel_col(src, 0),
+                             dst->base + g3_texel_row(dst, 0, z) + g3_texel_col(dst, 0), e.width * src->bpp, e.height,
+                             src->pitch, dst->pitch, false, 0);
+   return result;
 }
 
 static void
@@ -583,21 +832,21 @@ PVR_PER_ARCH(g3_copy_buffer_image)(struct pvr_cmd_buffer *cmd, const struct pvr_
 {
    VkResult result = VK_SUCCESS;
    for (uint32_t i = 0; i < count && result == VK_SUCCESS; i++) {
-      for (uint32_t l = 0; l < vk_image_subresource_layer_count(&image->vk, &r[i].imageSubresource) &&
-                           result == VK_SUCCESS; l++) {
-         uint64_t ia;
-         uint32_t pitch, bpp;
-         result = g3_image_texel(cmd, image, r[i].imageSubresource.aspectMask, r[i].imageSubresource.mipLevel,
-                                 r[i].imageSubresource.baseArrayLayer + l, r[i].imageOffset, &ia, &pitch, &bpp);
-         if (result != VK_SUCCESS)
-            break;
-         const uint32_t rl = r[i].bufferRowLength ? r[i].bufferRowLength : r[i].imageExtent.width;
-         const uint32_t ih = r[i].bufferImageHeight ? r[i].bufferImageHeight : r[i].imageExtent.height;
-         const uint64_t ba = buffer->dev_addr.addr + r[i].bufferOffset + (uint64_t)l * rl * ih * bpp;
-         const uint32_t w = r[i].imageExtent.width * bpp, h = r[i].imageExtent.height * r[i].imageExtent.depth;
-         result = to_image ? g3_cmd_copy2d(cmd, ba, ia, w, h, rl * bpp, pitch, false, 0)
-                           : g3_cmd_copy2d(cmd, ia, ba, w, h, pitch, rl * bpp, false, 0);
-      }
+      VkExtent3D e = r[i].imageExtent;
+      struct g3_texels texels;
+      result = g3_image_texels(cmd, image, &r[i].imageSubresource, r[i].imageOffset, &texels);
+      if (result != VK_SUCCESS)
+         break;
+      const uint32_t pitch = (r[i].bufferRowLength ? r[i].bufferRowLength : e.width) * texels.bpp;
+      const struct g3_texels rows = {
+         .base = buffer->dev_addr.addr + r[i].bufferOffset,
+         .bpp = texels.bpp,
+         .pitch = pitch,
+         .slice = (uint64_t)pitch * (r[i].bufferImageHeight ? r[i].bufferImageHeight : e.height),
+         .layout = PVR_MEMLAYOUT_LINEAR,
+      };
+      e.depth = MAX2(e.depth, vk_image_subresource_layer_count(&image->vk, &r[i].imageSubresource));
+      result = to_image ? g3_cmd_copy_texels(cmd, &rows, &texels, e) : g3_cmd_copy_texels(cmd, &texels, &rows, e);
    }
    if (result != VK_SUCCESS && count)
       mesa_logw("pvr/g3: the copy: %s, %ux%u at (%d, %d), buffer offset %" PRIu64 " row length %u",
@@ -612,21 +861,19 @@ PVR_PER_ARCH(g3_copy_image)(struct pvr_cmd_buffer *cmd, const struct pvr_image *
 {
    VkResult result = VK_SUCCESS;
    for (uint32_t i = 0; i < count && result == VK_SUCCESS; i++) {
-      const uint32_t layers = vk_image_subresource_layer_count(&src->vk, &r[i].srcSubresource);
-      for (uint32_t l = 0; l < layers && result == VK_SUCCESS; l++) {
-         uint64_t sa, da;
-         uint32_t sp, dp, sb, db;
-         result = g3_image_texel(cmd, src, r[i].srcSubresource.aspectMask, r[i].srcSubresource.mipLevel,
-                                 r[i].srcSubresource.baseArrayLayer + l, r[i].srcOffset, &sa, &sp, &sb);
-         if (result == VK_SUCCESS)
-            result = g3_image_texel(cmd, dst, r[i].dstSubresource.aspectMask, r[i].dstSubresource.mipLevel,
-                                    r[i].dstSubresource.baseArrayLayer + l, r[i].dstOffset, &da, &dp, &db);
-         if (result == VK_SUCCESS && sb != db)
-            result = vk_errorf(cmd, VK_ERROR_FEATURE_NOT_PRESENT, "A7 image copy between %u and %u bytes a texel",
-                               sb, db);
-         if (result == VK_SUCCESS)
-            result = g3_cmd_copy2d(cmd, sa, da, r[i].extent.width * sb, r[i].extent.height, sp, dp, false, 0);
-      }
+      VkExtent3D e = r[i].extent;
+      struct g3_texels from, to;
+      result = g3_image_texels(cmd, src, &r[i].srcSubresource, r[i].srcOffset, &from);
+      if (result == VK_SUCCESS)
+         result = g3_image_texels(cmd, dst, &r[i].dstSubresource, r[i].dstOffset, &to);
+      if (result == VK_SUCCESS && from.bpp != to.bpp)
+         result = vk_errorf(cmd, VK_ERROR_FEATURE_NOT_PRESENT, "A7 image copy between %u and %u bytes a texel",
+                            from.bpp, to.bpp);
+      /* slices of a 3D image may be layers of the other */
+      if (src->vk.image_type != VK_IMAGE_TYPE_3D)
+         e.depth = vk_image_subresource_layer_count(&src->vk, &r[i].srcSubresource);
+      if (result == VK_SUCCESS)
+         result = g3_cmd_copy_texels(cmd, &from, &to, e);
    }
    g3_transfer_error(cmd, "vkCmdCopyImage2", result);
 }
@@ -680,14 +927,20 @@ PVR_PER_ARCH(g3_clear_color_image)(struct pvr_cmd_buffer *cmd, const struct pvr_
       const uint32_t layers = vk_image_subresource_layer_count(&image->vk, &ranges[i]);
       for (uint32_t m = 0; m < levels && result == VK_SUCCESS; m++) {
          const uint32_t level = ranges[i].baseMipLevel + m;
-         const uint32_t w = u_minify(image->vk.extent.width, level), h = u_minify(image->vk.extent.height, level);
-         for (uint32_t l = 0; l < layers && result == VK_SUCCESS; l++) {
-            uint64_t a;
-            uint32_t pitch, bpp;
-            result = g3_image_texel(cmd, image, ranges[i].aspectMask, level, ranges[i].baseArrayLayer + l,
-                                    (VkOffset3D){ 0, 0, 0 }, &a, &pitch, &bpp);
-            if (result == VK_SUCCESS)
-               result = g3_cmd_copy2d(cmd, a, a, w * bs, h, pitch, pitch, true, word);
+         const bool is3d = image->vk.image_type == VK_IMAGE_TYPE_3D;
+         const uint32_t slices = is3d ? u_minify(image->vk.extent.depth, level) : layers;
+         const VkImageSubresourceLayers sub = { ranges[i].aspectMask, level, ranges[i].baseArrayLayer, layers };
+         struct g3_texels t;
+         result = g3_image_texels(cmd, image, &sub, (VkOffset3D){ 0, 0, 0 }, &t);
+         if (result != VK_SUCCESS)
+            break;
+         /* a twiddled level whole, with its padding */
+         const bool twiddled = t.layout != PVR_MEMLAYOUT_LINEAR;
+         const uint32_t w = twiddled ? t.w : u_minify(image->vk.extent.width, level);
+         const uint32_t h = twiddled ? t.h : u_minify(image->vk.extent.height, level);
+         for (uint32_t z = 0; z < (is3d && twiddled ? t.d : slices) && result == VK_SUCCESS; z++) {
+            const uint64_t a = t.base + (t.o.z + z) * t.slice;
+            result = g3_cmd_copy2d(cmd, a, a, w * bs, h, t.pitch, t.pitch, true, word);
          }
       }
    }

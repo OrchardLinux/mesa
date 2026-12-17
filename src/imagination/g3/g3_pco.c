@@ -810,3 +810,73 @@ g3_build_copy_bytes(void *pco_ctx, struct g3_program *out, bool fill_only)
    out->num_params = G3_COPY_PARAMS;
    return g3_compile_pco(pco_ctx, b.shader, out);
 }
+
+/*
+ * The A7's copies to and from twiddled images: element x of row y is at rows[y] + cols[x] in the source and in the
+ * destination, from tables the CPU fills, so the kernel knows no layout. Elements are dwords, or with a
+ * read-modify-write 8 or 16 bits; a job then holds one element of any destination dword (pvr_arch_g3_compute.c
+ * g3_cmd_copy_table()).
+ */
+bool
+g3_build_copy_table(void *pco_ctx, struct g3_program *out, bool dwords)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, g3_pco_nir_options(), "a7-copy-table");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+#define P(i) nir_load_vtxin_pco(&b, 1, nir_imm_int(&b, G3_PCO_BUFFER0 + (i)))
+   nir_def *src_lo = P(G3_TABLE_COPY_SRC_LO), *src_hi = P(G3_TABLE_COPY_SRC_HI);
+   nir_def *dst_lo = P(G3_TABLE_COPY_DST_LO), *dst_hi = P(G3_TABLE_COPY_DST_HI);
+   nir_def *w = P(G3_TABLE_COPY_WIDTH), *h = P(G3_TABLE_COPY_HEIGHT);
+   nir_def *rows_lo = P(G3_TABLE_COPY_ROWS_LO), *cols_lo = P(G3_TABLE_COPY_COLS_LO);
+   nir_def *tables_hi = P(G3_TABLE_COPY_TABLES_HI), *shift = P(G3_TABLE_COPY_LANES);
+   nir_def *mask = dwords ? NULL : P(G3_TABLE_COPY_MASK);
+#undef P
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *cols = nir_ishl(&b, nir_imm_int(&b, 1), shift);
+   nir_def *rows = nir_ushr(&b, nir_imm_int(&b, 32), shift);
+   nir_def *col = nir_iand(&b, lane, nir_iadd_imm(&b, cols, -1));
+   nir_variable *yv = nir_local_variable_create(b.impl, glsl_uint_type(), "y");
+   nir_variable *xv = nir_local_variable_create(b.impl, glsl_uint_type(), "x");
+   nir_store_var(&b, yv, nir_ushr(&b, lane, shift), 1);
+   nir_push_loop(&b);
+   {
+      nir_def *y = nir_load_var(&b, yv);
+      nir_break_if(&b, nir_uge(&b, y, h));
+      nir_def *row = nir_load_global_2x32(&b, 2, 32,
+                                          nir_vec2(&b, nir_iadd(&b, rows_lo, nir_imul_imm(&b, y, 8)), tables_hi));
+      nir_def *src_row = nir_iadd(&b, src_lo, nir_channel(&b, row, 0));
+      nir_def *dst_row = nir_iadd(&b, dst_lo, nir_channel(&b, row, 1));
+      nir_store_var(&b, xv, col, 1);
+      nir_push_loop(&b);
+      {
+         nir_def *x = nir_load_var(&b, xv);
+         nir_break_if(&b, nir_uge(&b, x, w));
+         nir_def *at = nir_load_global_2x32(&b, 2, 32,
+                                            nir_vec2(&b, nir_iadd(&b, cols_lo, nir_imul_imm(&b, x, 8)), tables_hi));
+         nir_def *src = nir_iadd(&b, src_row, nir_channel(&b, at, 0));
+         nir_def *dst = nir_iadd(&b, dst_row, nir_channel(&b, at, 1));
+         if (dwords) {
+            nir_def *v = nir_load_global_2x32(&b, 1, 32, nir_vec2(&b, src, src_hi));
+            nir_store_global_2x32(&b, v, nir_vec2(&b, dst, dst_hi), .write_mask = 1);
+         } else {
+            nir_def *src_shift = nir_ishl_imm(&b, nir_iand_imm(&b, src, 3), 3);
+            nir_def *dst_shift = nir_ishl_imm(&b, nir_iand_imm(&b, dst, 3), 3);
+            nir_def *dst_dword = nir_vec2(&b, al4(&b, dst), dst_hi);
+            nir_def *v = nir_load_global_2x32(&b, 1, 32, nir_vec2(&b, al4(&b, src), src_hi));
+            v = nir_iand(&b, nir_ushr(&b, v, src_shift), mask);
+            nir_def *old = nir_load_global_2x32(&b, 1, 32, dst_dword);
+            nir_def *kept = nir_isub(&b, old, nir_iand(&b, old, nir_ishl(&b, mask, dst_shift)));
+            nir_store_global_2x32(&b, nir_iadd(&b, kept, nir_ishl(&b, v, dst_shift)), dst_dword, .write_mask = 1);
+         }
+         nir_store_var(&b, xv, nir_iadd(&b, x, cols), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_store_var(&b, yv, nir_iadd(&b, y, rows), 1);
+   }
+   nir_pop_loop(&b, NULL);
+   nir_lower_vars_to_ssa(b.shader);
+   memset(out, 0, sizeof(*out));
+   out->num_params = G3_TABLE_COPY_PARAMS;
+   return g3_compile_pco(pco_ctx, b.shader, out);
+}
