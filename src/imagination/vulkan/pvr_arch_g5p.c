@@ -870,6 +870,18 @@ PVR_PER_ARCH(g5p_a7_dump)(const char *what, const void *code, unsigned size, uns
    mesa_logi("pvr/g3: %s usc (%u temps) %s", what, temps, hex);
 }
 
+/* A skipped tile is neither loaded nor stored: a depth/stencil clear or resolve must reach every tile */
+static bool
+g5p_ds_needs_empty_tiles(const struct pvr_renderpass_hwsetup_render *hw_render)
+{
+   return hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED &&
+          (hw_render->depth_init == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+           hw_render->stencil_init == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+           hw_render->ds_attach_resolve_idx != VK_ATTACHMENT_UNUSED ||
+           hw_render->depth_resolve_mode != VK_RESOLVE_MODE_NONE ||
+           hw_render->stencil_resolve_mode != VK_RESOLVE_MODE_NONE);
+}
+
 static VkResult
 g5p_a7_clear(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwsetup_render *hw_render,
              struct pvr_render_job *job)
@@ -903,7 +915,7 @@ g5p_a7_clear(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwse
    if (load) {
       g->targets = 1;
       g->samples = 1;
-      g->skip_empty_tiles = false;
+      g->skip_empty_tiles = !g5p_ds_needs_empty_tiles(hw_render) && !getenv("G5P_ALL_TILES");
       g->a7_clear = true;
       g->a7_load = true; /* g->background: upstream's load op, pvr_arch_cmd_buffer.c */
       if (getenv("PVR_G3_DUMP"))
@@ -1767,13 +1779,7 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
       keep |= hw_render->color_init[i].op == VK_ATTACHMENT_LOAD_OP_CLEAR;
    for (unsigned i = 0; i < hw_render->eot_surface_count; i++)
       keep |= hw_render->eot_surfaces[i].need_resolve;
-   if (hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED) {
-      keep |= hw_render->depth_init == VK_ATTACHMENT_LOAD_OP_CLEAR ||
-              hw_render->stencil_init == VK_ATTACHMENT_LOAD_OP_CLEAR ||
-              hw_render->ds_attach_resolve_idx != VK_ATTACHMENT_UNUSED ||
-              hw_render->depth_resolve_mode != VK_RESOLVE_MODE_NONE ||
-              hw_render->stencil_resolve_mode != VK_RESOLVE_MODE_NONE;
-   }
+   keep |= g5p_ds_needs_empty_tiles(hw_render);
    g->skip_empty_tiles = !keep;
    g->load_background = load;
    g->partial_area = partial;
@@ -1959,10 +1965,11 @@ PVR_PER_ARCH(g5p_frag_stream)(const struct pvr_device *device, const struct pvr_
    /* ISP_CTL: kernel K1 reads only bit 17, keeping its other bits and MSAA form.
     * Older kernels ignore this field and continue processing every tile.
     */
-   /* The A8's kernel writes its own ISP_CTL (3D record +0x3c8, PROCESS_EMPTY_TILES set): this word stays 0 on the
-    * A8 until a kernel reads bit 17 from it for the A8 too. */
+   /* The A7 and A8 have their own base word, and 0 processes every tile. The A8X's kernel path writes its own word
+    * and refuses this one. */
    if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p))
-      g5p_put32(&s, 0);
+      g5p_put32(&s, g->skip_empty_tiles && !PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_isp_zls_pixels)
+                       ? 0x0001700f : 0);
    else
       g5p_put32(&s, 0x0021000f | (g->skip_empty_tiles ? 0 : 1u << 17));
    g5p_put32(&s, 0); /* EVENT_PIXEL_PDS_INFO: in the extension's end-of-tile words */
