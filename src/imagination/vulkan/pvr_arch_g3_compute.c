@@ -320,8 +320,13 @@ PVR_PER_ARCH(g3_cmd_dispatch)(struct pvr_cmd_buffer *cmd, struct pvr_sub_cmd_com
  * kernel (g3/g3_pco.c g3_build_copy(): 32 lanes copy or fill a 2D region of dwords). Images are linear on the A7
  * (pvr_image.c), so a region is rows of bytes at the image's pitch. Regions whose rows are not whole dwords are
  * refused. An event barrier before the job waits for every earlier job, and one after it makes every later job
- * wait for it (Zink's transfer-stage barriers name the transfer stage, which no A7 job has).
+ * wait for it (Zink's transfer-stage barriers name the transfer stage, which no A7 job has). Copies of separate
+ * memory recorded one after another share a job (pvr_copy_batch.h).
  */
+/* PVR_G3_COPY_BATCH=0: a job for every copy. PVR_G3_COPY_WGS: the most workgroups a copy is split over (1 = one) */
+DEBUG_GET_ONCE_BOOL_OPTION(g3_copy_batch, "PVR_G3_COPY_BATCH", true)
+DEBUG_GET_ONCE_NUM_OPTION(g3_copy_wgs, "PVR_G3_COPY_WGS", G3_MAX_WORKGROUPS)
+
 static VkResult
 g3_copy_program(struct pvr_device *device, bool fill, bool bytes, const struct g3_program **out,
                 struct pvr_suballoc_bo **bo)
@@ -370,22 +375,39 @@ g3_barrier(struct pvr_cmd_buffer *cmd, uint32_t wait_for, uint32_t wait_at)
    return pvr_arch_cmd_buffer_end_sub_cmd(cmd);
 }
 
-#define G3_ALL_STAGES (PVR_PIPELINE_STAGE_ALL_GRAPHICS_BITS | PVR_PIPELINE_STAGE_TRANSFER_BIT | \
-                       PVR_PIPELINE_STAGE_COMPUTE_BIT)
+/* The batch's kernel records, its end of pass and the terminate fit one 4 KiB control stream block */
+#define G3_COPY_BATCH_KERNELS 128
 
-/* one 2D dword copy (fill: mode 1) as its own compute job */
+/* Open a compute job for the copy, or keep the one open for the copies before it */
+static VkResult
+g3_copy_batch_begin(struct pvr_cmd_buffer *cmd, const struct pvr_copy_rows *src, const struct pvr_copy_rows *dst,
+                    unsigned kernels)
+{
+   struct pvr_copy_batch *batch = &cmd->state.copy_batch;
+
+   if (!debug_get_option_g3_copy_batch() ||
+       !pvr_copy_batch_fits(batch, src, dst, kernels, G3_COPY_BATCH_KERNELS)) {
+      VkResult result = g3_barrier(cmd, PVR_PIPELINE_STAGE_ALL_BITS | PVR_PIPELINE_STAGE_QUERY_BIT,
+                                   PVR_PIPELINE_STAGE_COMPUTE_BIT);
+      if (result == VK_SUCCESS)
+         result = pvr_arch_cmd_buffer_start_sub_cmd(cmd, PVR_SUB_CMD_TYPE_COMPUTE);
+      if (result != VK_SUCCESS)
+         return result;
+      pvr_copy_batch_open(batch);
+      for (uint32_t i = 0; i < ARRAY_SIZE(cmd->state.barriers_needed); i++)
+         cmd->state.barriers_needed[i] |= PVR_PIPELINE_STAGE_TRANSFER_BIT | PVR_PIPELINE_STAGE_COMPUTE_BIT;
+   }
+   pvr_copy_batch_add(batch, src, dst, kernels);
+   return VK_SUCCESS;
+}
+
+/* one 2D dword copy (fill: mode 1) */
 static VkResult
 g3_cmd_copy2d(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, uint32_t width_bytes, uint32_t height,
               uint32_t src_pitch, uint32_t dst_pitch, bool fill, uint32_t value)
 {
    if (!width_bytes || !height)
       return VK_SUCCESS;
-   /* diagnostics: PVR_G3_LOG_COPY=1 logs every A7 copy/fill job as it is recorded (which one hangs) */
-   if (getenv("PVR_G3_LOG_COPY")) {
-      fprintf(stderr, "pvr/g3 copy: %s src 0x%" PRIx64 " dst 0x%" PRIx64 " %ux%u pitch %u/%u value 0x%x\n",
-              fill ? "fill" : "copy", src, dst, width_bytes, height, src_pitch, dst_pitch, value);
-      fflush(stderr);
-   }
    /* rows that are not whole aligned dwords (8/16-bit texels, sub-rectangles): the byte-granular kernel */
    const bool bytes = width_bytes % 4 || (!fill && src % 4) || dst % 4 || (!fill && src_pitch % 4) || dst_pitch % 4;
    /* rows whose edge dwords the kernel writes with a read-modify-write must not share a dword with a row it runs
@@ -430,8 +452,7 @@ g3_cmd_copy2d(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, uint32_t w
    }
 
    /* diagnostics (overlay 13): PVR_G3_COPY_IMM=1 compiles the kernel with this copy's parameters as constants
-    * and uploads it (no parameter registers); PVR_G3_COPY_NOBARRIER=1 leaves out the event barriers */
-   const bool nobarrier = getenv("PVR_G3_COPY_NOBARRIER") != NULL;
+    * and uploads it (no parameter registers) */
    if (getenv("PVR_G3_COPY_IMM") && !bytes) {
       uint32_t imm[G3_COPY_PARAMS];
       memcpy(imm, p->pool, sizeof(imm));
@@ -452,45 +473,46 @@ g3_cmd_copy2d(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, uint32_t w
          g3_dump_bytes("copy (constants) usc", p->code, p->code_size);
    }
 
-   result = nobarrier ? VK_SUCCESS : g3_barrier(cmd, G3_ALL_STAGES, PVR_PIPELINE_STAGE_COMPUTE_BIT);
-   if (result == VK_SUCCESS)
-      result = pvr_arch_cmd_buffer_start_sub_cmd(cmd, PVR_SUB_CMD_TYPE_COMPUTE);
+   /* Dword rows share no dword, so workgroups can take bands of rows at the same time: one workgroup copied
+    * a 1536x2048 surface in ~350 ms. The byte kernel's edge read-modify-writes stay in one workgroup. */
+   uint32_t wgs = 1;
+   if (!bytes && !getenv("PVR_G3_COPY_IMM")) {
+      const uint32_t max_wgs = CLAMP(debug_get_option_g3_copy_wgs(), 1, G3_MAX_WORKGROUPS);
+      /* at least 4 rows a workgroup: a workgroup's PDS data costs about what a few rows do */
+      wgs = MIN2(max_wgs, DIV_ROUND_UP(height, 4));
+      if (wgs > 1) {
+         p->band_rows = DIV_ROUND_UP(height, wgs);
+         wgs = DIV_ROUND_UP(height, p->band_rows);
+      }
+      if (wgs <= 1) {
+         wgs = 1;
+         p->band_rows = 0;
+      }
+   }
+
+   const struct pvr_copy_rows dst_rows = { dst, dst_pitch, width_bytes, height };
+   const struct pvr_copy_rows src_rows = fill ? dst_rows
+                                              : (struct pvr_copy_rows){ src, src_pitch, width_bytes, height };
+   result = g3_copy_batch_begin(cmd, &src_rows, &dst_rows, wgs);
+   /* diagnostics: PVR_G3_LOG_COPY=1 logs every A7 copy/fill as it is recorded (which one hangs) and its place in
+    * its job */
+   if (getenv("PVR_G3_LOG_COPY")) {
+      fprintf(stderr, "pvr/g3 copy: %s src 0x%" PRIx64 " dst 0x%" PRIx64 " %ux%u pitch %u/%u value 0x%x batch %u\n",
+              fill ? "fill" : "copy", src, dst, width_bytes, height, src_pitch, dst_pitch, value,
+              cmd->state.copy_batch.count);
+      fflush(stderr);
+   }
    if (result == VK_SUCCESS) {
       struct pvr_compute_pipeline fake = { 0 };
       const struct pvr_compute_pipeline *saved = cmd->state.compute_pipeline;
       fake.g3 = p;
       fake.g9p.shader_bo = bo;
       cmd->state.compute_pipeline = &fake;
-      /* Dword rows share no dword, so workgroups can take bands of rows at the same time: one workgroup copied
-       * a 1536x2048 surface in ~350 ms. The byte kernel's edge read-modify-writes stay in one workgroup.
-       * PVR_G3_COPY_WGS: the most workgroups (1 = one, as before; default G3_MAX_WORKGROUPS) */
-      uint32_t wgs = 1;
-      if (!bytes && !getenv("PVR_G3_COPY_IMM")) {
-         const uint32_t max_wgs = CLAMP(debug_get_num_option("PVR_G3_COPY_WGS", G3_MAX_WORKGROUPS), 1,
-                                        G3_MAX_WORKGROUPS);
-         /* at least 4 rows a workgroup: a workgroup's PDS data costs about what a few rows do */
-         wgs = MIN2(max_wgs, DIV_ROUND_UP(height, 4));
-         if (wgs > 1) {
-            p->band_rows = DIV_ROUND_UP(height, wgs);
-            wgs = DIV_ROUND_UP(height, p->band_rows);
-         }
-         if (wgs <= 1) {
-            wgs = 1;
-            p->band_rows = 0;
-         }
-      }
       result = PVR_PER_ARCH(g3_cmd_dispatch)(cmd, &cmd->state.current_sub_cmd->compute, 0,
                                              (const uint32_t[3]){ 0, 0, 0 }, (const uint32_t[3]){ wgs, 1, 1 });
       cmd->state.compute_pipeline = saved;
-      if (result == VK_SUCCESS)
-         result = pvr_arch_cmd_buffer_end_sub_cmd(cmd);
    }
    free(p);
-   if (result == VK_SUCCESS && !nobarrier)
-      result = g3_barrier(cmd, PVR_PIPELINE_STAGE_COMPUTE_BIT, G3_ALL_STAGES);
-   if (result == VK_SUCCESS)
-      for (uint32_t i = 0; i < ARRAY_SIZE(cmd->state.barriers_needed); i++)
-         cmd->state.barriers_needed[i] |= PVR_PIPELINE_STAGE_TRANSFER_BIT | PVR_PIPELINE_STAGE_COMPUTE_BIT;
    return result;
 }
 
