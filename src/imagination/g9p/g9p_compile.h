@@ -23,8 +23,12 @@
  * Common-store buffer slots per shader; a vertex binding takes two (its
  * address and stride), and Zink gives each attribute its own binding
  */
-/* A buffer slot's binding: the array element above the binding number */
-#define G9P_BINDING_ELEMENT_SHIFT 8
+/*
+ * A buffer slot's binding: the array element above the binding number. Zink numbers
+ * a stage's storage images from 32 per stage, and with compact descriptors past its
+ * samplers too, so a fragment shader's images are at bindings 288 to 319
+ */
+#define G9P_BINDING_ELEMENT_SHIFT 10
 /* On a slot's binding: the buffer's size (the descriptor's dword 2), not its address */
 #define G9P_BINDING_SIZE (1u << 30)
 /*
