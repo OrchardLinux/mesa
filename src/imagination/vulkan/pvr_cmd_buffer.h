@@ -18,6 +18,7 @@
 
 #include "pvr_clear_fold.h"
 #include "pvr_common.h"
+#include "pvr_copy_batch.h"
 #include "util/ralloc.h"
 #include "pvr_framebuffer.h"
 #include "pvr_geom_hazard.h"
@@ -587,6 +588,9 @@ struct pvr_cmd_buffer_state {
    struct pvr_render_pass_info render_pass_info;
 
    struct pvr_sub_cmd *current_sub_cmd;
+
+   /* open: current_sub_cmd is the batch's compute job */
+   struct pvr_copy_batch copy_batch;
 
    /*
     * G9P: a dynamic render ended but kept open (pvr_g9p_merge_*()): the next

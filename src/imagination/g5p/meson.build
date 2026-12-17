@@ -99,4 +99,12 @@ if with_tests
     install : false,
   )
   test('g5p-derivative-encodings', g5p_derivative_encodings_test, timeout : 60)
+
+  g5p_copy_batch_test = executable(
+    'g5p-copy-batch-test',
+    files('tests/copy-batch.c'),
+    include_directories : [include_directories('../vulkan')],
+    install : false,
+  )
+  test('g5p-copy-batch', g5p_copy_batch_test, timeout : 60)
 endif

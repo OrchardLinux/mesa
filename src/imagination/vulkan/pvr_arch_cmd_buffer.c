@@ -3227,6 +3227,13 @@ g5p_log_skipped_render(const struct pvr_cmd_buffer *cmd_buffer, const struct pvr
       mesa_logw("%s", text);
 }
 
+static VkResult
+pvr_cmd_buffer_insert_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
+                                    uint32_t src_stage_mask,
+                                    uint32_t dst_stage_mask,
+                                    bool geom_precise,
+                                    uint32_t geom_src_stage_mask);
+
 VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
 {
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
@@ -3249,6 +3256,9 @@ VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
       state->current_sub_cmd = NULL;
       return VK_SUCCESS;
    }
+
+   const bool copy_batch = state->copy_batch.open;
+   state->copy_batch.open = false;
 
    switch (sub_cmd->type) {
    case PVR_SUB_CMD_TYPE_GRAPHICS: {
@@ -3402,6 +3412,15 @@ VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
    }
 
    state->current_sub_cmd = NULL;
+
+   /* the barriers recorded while the batch was open (CmdPipelineBarrier2()) */
+   if (copy_batch)
+      return pvr_cmd_buffer_insert_barrier_event(cmd_buffer,
+                                                 PVR_PIPELINE_STAGE_COMPUTE_BIT,
+                                                 PVR_PIPELINE_STAGE_ALL_BITS |
+                                                    PVR_PIPELINE_STAGE_QUERY_BIT,
+                                                 false,
+                                                 0U);
 
    /* pvr_cmd_buffer_process_deferred_clears() must be called with a NULL
     * current_sub_cmd.
@@ -3598,7 +3617,7 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
 
    /* TODO: Add proper support for joining consecutive event sub_cmd? */
    if (state->current_sub_cmd) {
-      if (state->current_sub_cmd->type == type) {
+      if (state->current_sub_cmd->type == type && !state->copy_batch.open) {
          /* Continue adding to the current sub command. */
          return VK_SUCCESS;
       }
@@ -12017,6 +12036,9 @@ void PVR_PER_ARCH(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    pvr_clear_fold_note_barriers(cmd_buffer, pDependencyInfo);
+   /* ordered by the batch's own barriers (pvr_copy_batch.h) */
+   if (cmd_buffer->state.copy_batch.open)
+      return;
    /*
     * A render kept open for merging: a global barrier from
     * attachment writes to fragment-stage reads or attachment accesses is

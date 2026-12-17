@@ -318,10 +318,11 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
          const VkImageBlit2 *r = &pBlitImageInfo->pRegions[i];
          const int sw = r->srcOffsets[1].x - r->srcOffsets[0].x, sh = r->srcOffsets[1].y - r->srcOffsets[0].y;
          const int dw = r->dstOffsets[1].x - r->dstOffsets[0].x, dh = r->dstOffsets[1].y - r->dstOffsets[0].y;
-         ok = sw == dw && sh == dh && sw > 0 && sh > 0;
+         const int sd = r->srcOffsets[1].z - r->srcOffsets[0].z, dd = r->dstOffsets[1].z - r->dstOffsets[0].z;
+         ok = sw == dw && sh == dh && sd == dd && sw > 0 && sh > 0 && sd > 0;
          c[i] = (VkImageCopy2){ .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2, .srcSubresource = r->srcSubresource,
                                 .srcOffset = r->srcOffsets[0], .dstSubresource = r->dstSubresource,
-                                .dstOffset = r->dstOffsets[0], .extent = { sw, sh, 1 } };
+                                .dstOffset = r->dstOffsets[0], .extent = { sw, sh, sd } };
       }
       if (ok) {
          PVR_PER_ARCH(g3_copy_image)(cmd_buffer, src, dst, pBlitImageInfo->regionCount, c);

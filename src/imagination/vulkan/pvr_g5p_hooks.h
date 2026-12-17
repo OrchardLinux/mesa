@@ -130,7 +130,7 @@
       return;                                                            \
    }
 
-/* A G5P 3D image is a 2D array of its slices (pvr_g5p_image_layout(); it
+/* A G5P 3D image but the A7's is a 2D array of its slices (pvr_g5p_image_layout(); it
  * keeps memlayout 3DTWIDDLED for upstream's view setup).
  *
  * pvr_image.c, pvr_get_image_subresource_layout(): a level's next slice is
@@ -140,6 +140,9 @@
    (PVR_HAS_FEATURE(&container_of((image)->vk.base.device, struct pvr_device, \
                                   vk)->pdevice->dev_info,                   \
                     apple_g5p) &&                                           \
+    !PVR_HAS_FEATURE(&container_of((image)->vk.base.device,                  \
+                                   struct pvr_device, vk)->pdevice->dev_info, \
+                     apple_g3) &&                                           \
     (image)->vk.image_type == VK_IMAGE_TYPE_3D &&                            \
     (image)->memlayout == PVR_MEMLAYOUT_3DTWIDDLED)
 #define PVR_G5P_HOOK_slice_pitch(image, layout)                               \

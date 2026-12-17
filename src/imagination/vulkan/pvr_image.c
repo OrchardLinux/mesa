@@ -59,9 +59,12 @@ static void pvr_image_init_memlayout(const struct pvr_device *device,
       if (image->vk.wsi_legacy_scanout ||
           vk_format_get_ycbcr_info(image->vk.format))
          image->memlayout = PVR_MEMLAYOUT_LINEAR;
-      /* the A7: every image linear. Its transfers are compute copies of rows (pvr_arch_g3_compute.c), and the PBE
-       * stores linear targets right (J71: gclear, gtri). */
-      else if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3))
+      /* the A7: images linear, whose transfers are compute copies of rows (pvr_arch_g3_compute.c) and which the PBE
+       * stores right (J71: gclear, gtri), but for the 3D and cube images, which the TPU samples twiddled only */
+      else if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3) &&
+               (vk_format_is_depth_or_stencil(image->vk.format) ||
+                (image->vk.image_type != VK_IMAGE_TYPE_3D &&
+                 !(image->vk.create_flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT))))
          image->memlayout = PVR_MEMLAYOUT_LINEAR;
       /*
        * G9P: single-level 2D colour images linear. Their uploads (a
