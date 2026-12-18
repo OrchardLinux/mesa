@@ -490,7 +490,8 @@ hk_GetPhysicalDeviceImageFormatProperties2(
    /* G11 keeps multisampled colour as a layer per sample (hk_g11_ms_layers),
     * which shaders cannot store to
     */
-   if ((!AGX_G11 || !(pImageFormatInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT)) &&
+   if ((!agx_is_g10p(&pdev->dev) || getenv("AGX_G11_MSAA")) &&
+       (!AGX_G11 || !(pImageFormatInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT)) &&
        pImageFormatInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
        pImageFormatInfo->type == VK_IMAGE_TYPE_2D && ycbcr_info == NULL &&
        (features & (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
@@ -944,6 +945,7 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       image->planes[plane].layout = (struct ail_layout){
          .tiling = hk_map_tiling(dev, pCreateInfo, image->vk.drm_format_mod),
          .compressed = compressed,
+         .g10p_twiddled = agx_is_g10p(&dev->dev),
          .mipmapped_z = pCreateInfo->imageType == VK_IMAGE_TYPE_3D,
          .format = hk_format_to_pipe_format(format),
 
