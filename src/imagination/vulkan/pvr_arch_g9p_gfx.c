@@ -904,12 +904,6 @@ g9p_render_groups(const struct pvr_render_pass_info *info, const struct pvr_rend
 
       if (a < 0)
          continue;
-      /* past four targets: one group, the ones past four go to memory (g9p_overflow_targets()) */
-      if (j >= G9P_MAX_HW_TARGETS) {
-         for (unsigned g = 0; g < G9P_MAX_GROUPS; g++)
-            masks[g] = g ? 0 : BITFIELD_MASK(G9P_MAX_TARGETS);
-         return 1;
-      }
       outputs[j] = g9p_format_output(g9p_attachment_format(info, a));
       present |= BITFIELD_BIT(j);
    }
@@ -1538,6 +1532,17 @@ g9p_group_of(const struct g9p_target *all, const struct pvr_g9p_graphics_state *
  * Two groups' fragment programs take the same uniforms, textures and varyings and run
  * as the same pass type: a draw's state words serve both but for the kick
  */
+/* g9p_pass_type() of a fragment program by itself */
+static unsigned
+g9p_shader_pass_type(const struct g9p_shader *fs)
+{
+   if (fs->writes_depth)
+      return 5u;
+   if (fs->uses_fbfetch && !fs->writes_coverage && !(fs->punch_fbfetch && fs->uses_discard))
+      return 1u;
+   return fs->uses_discard ? 4u : 0u;
+}
+
 static bool
 g9p_same_interface(const struct g9p_shader *a, const struct g9p_shader *b)
 {
@@ -1790,11 +1795,12 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
          }
          state->num_groups = g9p_target_groups(outputs, present, state->group_targets);
          if (state->num_groups > 1 &&
-             (g9p_writes_memory(fs_nir) || vs_xfb || vs_views[1] || getenv("G9P_NO_GROUPS") ||
-              (present >> G9P_MAX_HW_TARGETS)))
+             (g9p_writes_memory(fs_nir) || vs_xfb || vs_views[1] || getenv("G9P_NO_GROUPS")))
             state->num_groups = 1;
       }
       nir_shader *fs_all = state->num_groups > 1 ? nir_shader_clone(mem_ctx, fs_nir) : NULL;
+      /* the groups' tile reads and discards together, for the pass type (g9p_pass_type()) */
+      struct { bool uses_fbfetch, uses_discard; } fs_union = { false, false };
 
       result = compile_stage(device, fs_nir, fs_info, NULL, slot, false,
                              blend_options(vk_state, &blend) ? &blend : NULL, coverage_ptr,
@@ -1812,12 +1818,31 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
             result = VK_SUCCESS;
             break;
          }
-         if (!g9p_same_interface(&fs, gs)) {
+         /*
+          * The groups share the draw's state words and uploads, so their programs' interfaces.
+          * Tile reads (a group's blending or colour mask) may differ when neither discards to
+          * the punch-through pass: an opaque program runs in a translucent pass as well. A
+          * group that reads no buffers (another group's blend constants) needs none uploaded.
+          */
+         struct g9p_shader like = *gs;
+
+         if (g9p_shader_pass_type(&fs) <= 1 && g9p_shader_pass_type(gs) <= 1) {
+            like.uses_fbfetch = fs.uses_fbfetch;
+            like.uses_discard = fs.uses_discard;
+            like.punch_fbfetch = fs.punch_fbfetch;
+         }
+         if (!like.num_buffers) {
+            like.num_buffers = fs.num_buffers;
+            memcpy(like.buffers, fs.buffers, sizeof(like.buffers));
+         }
+         if (!g9p_same_interface(&fs, &like)) {
             if (getenv("G9P_PASSLOG"))
                fprintf(stderr, "g9p: target group %u's program differs: no groups\n", g);
             state->num_groups = 1;
             break;
          }
+         fs_union.uses_fbfetch |= gs->uses_fbfetch;
+         fs_union.uses_discard |= gs->uses_discard;
          if (result == VK_SUCCESS)
             result = pvr_gpu_upload_usc(device, gs->code, gs->code_size, 64, &state->fs_group_bo[g]);
          if (result == VK_SUCCESS)
@@ -1837,6 +1862,9 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
          result = compile_stage(device, fs_all, fs_info, NULL, slot, false,
                                 blend_options(vk_state, &blend) ? &blend : NULL, coverage_ptr, targets,
                                 zs_attachment, &fs, false, robust, mem_ctx);
+      } else if (state->num_groups > 1) {
+         fs.uses_fbfetch |= fs_union.uses_fbfetch;
+         fs.uses_discard |= fs_union.uses_discard;
       }
       if (result == VK_SUCCESS)
          result = compile_stage(device, vs_nir, vs_info, attribs,
