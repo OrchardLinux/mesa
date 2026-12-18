@@ -188,7 +188,8 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
       c->layers = 1;
 
    c->ppp_multisamplectl = cs->ppp_multisamplectl;
-   c->sample_size_B = cs->tib.sample_size_B;
+   c->sample_size_B =
+      AGX_G11 ? agx_g11_tib_size_B(&cs->tib) : cs->tib.sample_size_B;
 
    float tan_60 = 1.732051f;
    c->isp_merge_upper_x = fui(tan_60 / cs->cr.width);
