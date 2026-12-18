@@ -266,50 +266,58 @@ g9p_output_words(enum g9p_output output)
 /* Groups of targets, at most one a target (G9P_MAX_TARGETS) */
 #define G9P_MAX_GROUPS 4
 
+/* The targets an end of tile stores at most (the image state words it has room for) */
+#define G9P_GROUP_TARGETS 4
+
 /*
- * More words than a pixel holds: the targets in groups of at most G9P_PIXEL_WORDS
- * words, in order, each group rendered by itself (the draws of the render again for
- * each). Returns how many groups, 1 when the targets fit; @masks gets each one's
- * targets. Every caller with the same outputs gets the same groups.
+ * More words than a pixel holds, or more targets than an end of tile stores: the
+ * targets in groups of at most G9P_PIXEL_WORDS words and G9P_GROUP_TARGETS targets, in
+ * order, each group rendered by itself (the draws of the render again for each).
+ * Returns how many groups, 1 when the targets fit; @masks gets each one's targets.
+ * Every caller with the same outputs gets the same groups.
  */
 static inline unsigned
 g9p_target_groups(const enum g9p_output *outputs, unsigned present, unsigned masks[G9P_MAX_GROUPS])
 {
-   unsigned n = 0, words = 0;
+   unsigned n = 0, words = 0, targets = 0;
 
    for (unsigned g = 0; g < G9P_MAX_GROUPS; g++)
       masks[g] = 0;
-   for (unsigned t = 0; t < G9P_MAX_GROUPS; t++) {
+   for (unsigned t = 0; t < 8; t++) {
       const unsigned w = g9p_output_words(outputs[t]);
 
       if (!(present >> t & 1))
          continue;
-      if (words + w > G9P_PIXEL_WORDS && masks[n]) {
+      if ((words + w > G9P_PIXEL_WORDS || targets == G9P_GROUP_TARGETS) && masks[n]) {
          n++;
          words = 0;
+         targets = 0;
       }
       masks[n] |= 1u << t;
       words += w;
+      targets++;
    }
    return n + 1;
 }
 
 /*
- * The targets past what a pixel holds: the fragment program writes these to memory itself.
- * Only 32-bit channels, which need no packing and don't blend; four targets of the others
- * always fit. Largest first, from the last target: every caller gets the same answer.
- * @present: the targets there are
+ * The targets past what a pixel holds, where the draws can't run once per target group
+ * (g9p_target_groups()): the fragment program writes these to memory itself. Past the
+ * four an end of tile stores, then the largest 32-bit channels, which need no packing
+ * and don't blend, from the last target: every caller gets the same answer. Only targets
+ * of 32-bit channels are right in memory. @present: the targets there are
  */
 static inline unsigned
 g9p_overflow_targets(const enum g9p_output *outputs, unsigned present)
 {
    static const enum g9p_output order[] = { G9P_OUTPUT_RAW4, G9P_OUTPUT_RAW2, G9P_OUTPUT_RAW1 };
-   unsigned total = 0, mask = 0;
+   unsigned total = 0, mask = 0, count = 0;
 
    for (unsigned t = 0; t < 8; t++)
       total += present >> t & 1 ? g9p_output_words(outputs[t]) : 0;
-   for (unsigned t = 4; t < 8; t++) {
-      if (present >> t & 1) {
+   /* past the targets an end of tile stores */
+   for (unsigned t = 0; t < 8; t++) {
+      if ((present >> t & 1) && count++ >= G9P_GROUP_TARGETS) {
          mask |= 1u << t;
          total -= g9p_output_words(outputs[t]);
       }
