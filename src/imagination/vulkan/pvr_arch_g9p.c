@@ -414,6 +414,7 @@ PVR_PER_ARCH(g9p_storage_image_record)(const struct pvr_image_view *iview,
 VkResult
 PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
                                struct pvr_sub_cmd_compute *sub_cmd,
+                               const uint32_t base_group[static 3],
                                const uint32_t group_count[static 3],
                                uint64_t indirect)
 {
@@ -488,6 +489,12 @@ PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
          /* gl_NumWorkGroups: x and y in binding 0's slot, z in binding 1's */
          uniforms[2 * k] = group_count[state->buffers[k].binding ? 2 : 0];
          uniforms[2 * k + 1] = state->buffers[k].binding ? 0 : group_count[1];
+      }
+      if (state->buffers[k].set == G9P_BASE_WORKGROUP) {
+         /* vkCmdDispatchBase()'s base group, laid out as gl_NumWorkGroups */
+         uniforms[2 * k] = base_group[state->buffers[k].binding ? 2 : 0];
+         uniforms[2 * k + 1] = state->buffers[k].binding ? 0 : base_group[1];
+         from_uniforms[k] = true;
       }
       if (state->buffers[k].set == G9P_BARRIER_COUNTERS) {
          const uint64_t addr = g9p_barrier_counters(cmd_buffer->device);

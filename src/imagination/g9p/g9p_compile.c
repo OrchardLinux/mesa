@@ -4203,10 +4203,13 @@ emit_intrinsic(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
       g9p_wait(ctx->c);
       return true;
 
-   case nir_intrinsic_load_num_workgroups: {
+   case nir_intrinsic_load_num_workgroups:
+   case nir_intrinsic_load_base_workgroup_id: {
       /* common-store dwords the dispatch fills (pvr_arch_g9p.c): x, y in one slot, z in another */
-      const int xy = g9p_buffer_slot(ctx->out, G9P_NUM_WORKGROUPS, 0);
-      const int z = g9p_buffer_slot(ctx->out, G9P_NUM_WORKGROUPS, 1);
+      const unsigned set = intr->intrinsic == nir_intrinsic_load_num_workgroups ?
+                           G9P_NUM_WORKGROUPS : G9P_BASE_WORKGROUP;
+      const int xy = g9p_buffer_slot(ctx->out, set, 0);
+      const int z = g9p_buffer_slot(ctx->out, set, 1);
       int zero = const_reg(ctx, 0);
 
       zero = zero < 0 ? zero : low_reg(ctx, zero);
@@ -9522,6 +9525,7 @@ g9p_compile_compute(nir_shader *nir, struct g9p_shader *out, bool robust, void *
    const nir_lower_compute_system_values_options csv = {
       .lower_cs_local_id_to_index = true,
       .global_id_is_32bit = true,
+      .has_base_workgroup_id = true,
    };
 
    memset(out, 0, sizeof(*out));
