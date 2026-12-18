@@ -714,7 +714,10 @@ static unsigned g9p_render_groups(const struct pvr_render_pass_info *info,
                                   const struct pvr_renderpass_hwsetup_render *hw,
                                   unsigned masks[G9P_MAX_GROUPS]);
 static VkFormat g9p_attachment_format(const struct pvr_render_pass_info *info, unsigned idx);
-static int g9p_colour_surface(const struct pvr_renderpass_hwsetup_render *hw, unsigned j);
+static int g9p_colour_attachment(const struct pvr_render_pass_info *info,
+                                 const struct pvr_renderpass_hwsetup_render *hw, unsigned j);
+static int g9p_colour_surface(const struct pvr_render_pass_info *info,
+                              const struct pvr_renderpass_hwsetup_render *hw, unsigned j);
 
 /*
  * The end-of-tile surfaces of a render the fragment program writes to memory
@@ -737,14 +740,18 @@ g9p_hw_overflow(const struct pvr_render_pass_info *info, const struct pvr_render
       return 0;
 
    for (unsigned j = 0; j < 8; j++) {
-      surface[j] = g9p_colour_surface(hw, j);
-      if (surface[j] < 0)
-         break;
-      outputs[j] = g9p_format_output(g9p_attachment_format(info, hw->eot_surfaces[surface[j]].attachment_idx));
+      const int a = g9p_colour_attachment(info, hw, j);
+
+      surface[j] = g9p_colour_surface(info, hw, j);
+      if (a < 0)
+         continue;
+      outputs[j] = g9p_format_output(g9p_attachment_format(info, a));
       present |= BITFIELD_BIT(j);
    }
-   u_foreach_bit (j, g9p_overflow_targets(outputs, present))
-      mask |= BITFIELD_BIT(surface[j]);
+   u_foreach_bit (j, g9p_overflow_targets(outputs, present)) {
+      if (surface[j] >= 0)
+         mask |= BITFIELD_BIT(surface[j]);
+   }
    return mask;
 }
 
@@ -837,12 +844,44 @@ g9p_words_surface(const struct pvr_renderpass_hwsetup_render *hw, unsigned t)
    return t;
 }
 
-/* Colour attachment @j's end-of-tile surface: the j-th that is not a resolve, or -1 */
+/* Colour attachment @j's index in the render's attachments, or -1 when it is unused */
 static int
-g9p_colour_surface(const struct pvr_renderpass_hwsetup_render *hw, unsigned j)
+g9p_colour_attachment(const struct pvr_render_pass_info *info,
+                      const struct pvr_renderpass_hwsetup_render *hw, unsigned j)
 {
-   for (unsigned t = 0; hw && t < hw->eot_surface_count; t++) {
-      if (!hw->eot_surfaces[t].need_resolve && j-- == 0)
+   uint32_t a = VK_ATTACHMENT_UNUSED;
+
+   if (info && info->dr_info) {
+      if (j < info->dr_info->color_attachment_count)
+         a = info->dr_info->color_attachments[j].index_color;
+   } else if (info && info->pass && info->subpass_idx < info->pass->subpass_count) {
+      const struct pvr_render_subpass *sp = &info->pass->subpasses[info->subpass_idx];
+
+      if (j < sp->color_count)
+         a = sp->color_attachments[j];
+   } else {
+      /* no map (a secondary command buffer): the j-th surface's */
+      for (unsigned t = 0; hw && t < hw->eot_surface_count; t++) {
+         if (!hw->eot_surfaces[t].need_resolve && j-- == 0)
+            return hw->eot_surfaces[t].attachment_idx;
+      }
+   }
+   return a == VK_ATTACHMENT_UNUSED ? -1 : (int)a;
+}
+
+/*
+ * Colour attachment @j's end-of-tile surface, or -1. A pipeline numbers its targets by
+ * colour attachment, and an unused attachment or one that is not stored has no surface,
+ * so the j-th surface is not always target j's.
+ */
+static int
+g9p_colour_surface(const struct pvr_render_pass_info *info,
+                   const struct pvr_renderpass_hwsetup_render *hw, unsigned j)
+{
+   const int a = g9p_colour_attachment(info, hw, j);
+
+   for (unsigned t = 0; a >= 0 && hw && t < hw->eot_surface_count; t++) {
+      if (!hw->eot_surfaces[t].need_resolve && hw->eot_surfaces[t].attachment_idx == (uint32_t)a)
          return t;
    }
    return -1;
@@ -861,17 +900,17 @@ g9p_render_groups(const struct pvr_render_pass_info *info, const struct pvr_rend
    unsigned present = 0;
 
    for (unsigned j = 0; hw && j < G9P_MAX_TARGETS; j++) {
-      const int t = g9p_colour_surface(hw, j);
+      const int a = g9p_colour_attachment(info, hw, j);
 
-      if (t < 0)
-         break;
+      if (a < 0)
+         continue;
       /* past four targets: one group, the ones past four go to memory (g9p_overflow_targets()) */
       if (j >= G9P_MAX_HW_TARGETS) {
          for (unsigned g = 0; g < G9P_MAX_GROUPS; g++)
             masks[g] = g ? 0 : BITFIELD_MASK(G9P_MAX_TARGETS);
          return 1;
       }
-      outputs[j] = g9p_format_output(g9p_attachment_format(info, hw->eot_surfaces[t].attachment_idx));
+      outputs[j] = g9p_format_output(g9p_attachment_format(info, a));
       present |= BITFIELD_BIT(j);
    }
    const unsigned n = g9p_target_groups(outputs, present, masks);
@@ -887,12 +926,12 @@ g9p_group_words(const struct pvr_render_pass_info *info, const struct pvr_render
    unsigned words = 0;
 
    for (unsigned j = 0; hw && j < MIN2(upto, G9P_MAX_TARGETS); j++) {
-      const int t = g9p_colour_surface(hw, j);
+      const int a = g9p_colour_attachment(info, hw, j);
 
-      if (t < 0)
-         break;
+      if (a < 0)
+         continue;
       if (mask >> j & 1)
-         words += g9p_output_words(g9p_format_output(g9p_attachment_format(info, hw->eot_surfaces[t].attachment_idx)));
+         words += g9p_output_words(g9p_format_output(g9p_attachment_format(info, a)));
    }
    return words;
 }
@@ -2785,8 +2824,11 @@ buffer_addrs(struct pvr_cmd_buffer *cmd_buffer, unsigned n, const unsigned (*set
       } else if (set == G9P_OVERFLOW_TARGETS) {
          const struct pvr_render_pass_info *info = &cs->render_pass_info;
          const struct pvr_renderpass_hwsetup_render *hw = g9p_current_hw_render(info);
-         const int surface = g9p_colour_surface(hw, binding);
-         const struct pvr_image_view *v = info->attachments[hw->eot_surfaces[surface >= 0 ? surface : binding].attachment_idx];
+         const int a = g9p_colour_attachment(info, hw, binding);
+
+         if (a < 0)
+            return vk_error(cmd_buffer, VK_ERROR_UNKNOWN);
+         const struct pvr_image_view *v = info->attachments[a];
          const struct pvr_image *im = pvr_image_view_get_image(v);
          const struct pvr_image_plane *pl = pvr_single_plane_const(im);
          const uint64_t addr = pvr_image_addr(im).addr + pl->offset + pl->mip_levels[v->vk.base_mip_level].offset +
@@ -4492,7 +4534,7 @@ PVR_PER_ARCH(g9p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer, uint32_t 
    {
       const struct pvr_renderpass_hwsetup_render *hw = g9p_current_hw_render(info);
 
-      const int surface = g9p_colour_surface(hw, colour->colorAttachment);
+      const int surface = g9p_colour_surface(info, hw, colour->colorAttachment);
 
       if (surface >= 0 && (g9p_hw_overflow(info, hw) >> surface & 1)) {
          g9p_fill_target(cmd_buffer, info->attachments[hw->eot_surfaces[surface].attachment_idx],
@@ -5120,9 +5162,9 @@ PVR_PER_ARCH(g9p_job_init)(struct pvr_cmd_buffer *cmd_buffer,
          const unsigned s = g9p_words_surface(hw_render, t);
          unsigned j = 0;
 
-         for (unsigned k = 0; k < s; k++)
-            j += !hw_render->eot_surfaces[k].need_resolve;
-         if (masks[g] >> j & 1)
+         while (j < G9P_MAX_TARGETS && g9p_colour_surface(info, hw_render, j) != (int)s)
+            j++;
+         if (j < G9P_MAX_TARGETS && (masks[g] >> j & 1))
             eot[part.eot_surface_count++] = hw_render->eot_surfaces[t];
       }
       for (unsigned i = 0; i < hw_render->color_init_count && part.color_init_count < ARRAY_SIZE(init); i++) {
