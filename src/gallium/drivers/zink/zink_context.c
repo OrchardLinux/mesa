@@ -3734,6 +3734,13 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
             zink_resource_reference(&ctx->fb_resolve[i], NULL);
             continue;
          }
+         if (zink_is_swapchain(res)) {
+            /* acquire before zink_batch_resource_usage_set(): it reads the acquired image index */
+            if (!zink_kopper_acquire(ctx, res, UINT64_MAX)) {
+               zink_resource_reference(&ctx->fb_resolve[i], NULL);
+               return 0;
+            }
+         }
          zink_batch_resource_usage_set(ctx->bs, res, true, false);
          bool is_depth = util_format_is_depth_or_stencil(res->base.b.format);
          enum pipe_format format = res->base.b.format;
@@ -3748,12 +3755,6 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
             .first_layer = ctx->dynamic_fb.tc_info.resolve_geometry.z,
             .last_layer = ctx->dynamic_fb.tc_info.resolve_geometry.depth - 1,
          };
-         if (zink_is_swapchain(res)) {
-            if (!zink_kopper_acquire(ctx, res, UINT64_MAX)) {
-               zink_resource_reference(&ctx->fb_resolve[i], NULL);
-               return 0;
-            }
-         }
          VkImageViewCreateInfo ivci = create_ivci(screen, res, &tmpl, ctx->dynamic_fb.info.layerCount > 1 ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D);
          struct zink_surface *surf = zink_get_surface(ctx, &tmpl, &ivci);
          VkImageLayout layout = is_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
