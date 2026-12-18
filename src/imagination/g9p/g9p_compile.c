@@ -4573,11 +4573,13 @@ only_block(struct exec_list *list)
    return nir_cf_node_as_block(exec_node_data(nir_cf_node, exec_list_get_head(list), node));
 }
 
-/* A branch that ends by breaking out of the innermost loop */
+/* A branch that ends by breaking out of the innermost loop, after any control flow of its own */
 static bool
 ends_with_break(struct exec_list *list)
 {
-   nir_block *block = only_block(list);
+   nir_cf_node *tail = exec_list_is_empty(list) ? NULL :
+      exec_node_data(nir_cf_node, exec_list_get_tail(list), node);
+   nir_block *block = tail && tail->type == nir_cf_node_block ? nir_cf_node_as_block(tail) : NULL;
    nir_instr *instr = block ? nir_block_last_instr(block) : NULL;
 
    return instr && instr->type == nir_instr_type_jump &&
@@ -4733,8 +4735,20 @@ emit_if(struct g9p_ctx *ctx, nir_if *nif)
     *   every lane still active took the other branch, which runs inline;
     * - otherwise both branches run under their mask level, and after the
     *   pop the lanes that took the breaking branch leave (compared again;
-    *   the operands stay live, see walk_liveness()).
+    *   the operands stay live, see walk_liveness()). The break itself
+    *   emits nothing (emit_instr()), so when both branches end with one,
+    *   the lanes of each side leave.
     */
+   if (ends_with_break(&nif->then_list) && ends_with_break(&nif->else_list)) {
+      if (!emit_if_else(ctx, nif, sense))
+         return false;
+      for (unsigned side = 0; side < 2; side++) {
+         if (!emit_branch_cmp(ctx, nif, &sense) || !emit_break(ctx, side ? !sense : sense))
+            return false;
+      }
+      release_condition(ctx, nif);
+      return true;
+   }
    for (unsigned side = 0; side < 2; side++) {
       struct exec_list *taken = side ? &nif->else_list : &nif->then_list;
       struct exec_list *other = side ? &nif->then_list : &nif->else_list;
@@ -4744,7 +4758,7 @@ emit_if(struct g9p_ctx *ctx, nir_if *nif)
 
       if (!ends_with_break(taken))
          continue;
-      if (nir_block_first_instr(block) == nir_block_last_instr(block)) {
+      if (block && nir_block_first_instr(block) == nir_block_last_instr(block)) {
          if (!emit_break(ctx, when_passed))
             return false;
          G9P_A9_EMPTY_BREAK_BEFORE(ctx, side);
