@@ -4982,6 +4982,136 @@ writes_frag_depth(nir_shader *nir)
    return false;
 }
 
+/*
+ * Derivatives before the samples: a fragment program's last sample lets helper pixels go
+ * (helper_samples_end()), and a derivative after it then reads the neighbours of a quad that
+ * leaves the primitive from lanes already gone: dotted lines along every triangle edge. Skia's
+ * distance-field text takes dFdx() of an interpolated coordinate after its sample (big text
+ * in Ladybird). A derivative whose operands come from no sample moves, with those operands, to
+ * before the block's first sample, where every lane still runs. One whose operand is a sample's
+ * result stays where it is.
+ */
+static bool
+is_derivative(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_ddx: case nir_intrinsic_ddx_fine: case nir_intrinsic_ddx_coarse:
+   case nir_intrinsic_ddy: case nir_intrinsic_ddy_fine: case nir_intrinsic_ddy_coarse:
+      return true;
+   default:
+      return false;
+   }
+}
+
+struct move_state {
+   nir_block *block;
+   BITSET_WORD *after;
+   nir_instr *sample;
+   unsigned depth;
+};
+
+static bool movable_operand(nir_instr *instr, struct move_state *m);
+
+static bool
+movable_src(nir_src *src, void *data)
+{
+   struct move_state *m = data;
+
+   return movable_operand(nir_def_instr(src->ssa), m);
+}
+
+/* @instr, in the block after its first sample (marked in after), reads no sample and has no effect */
+static bool
+movable_operand(nir_instr *instr, struct move_state *m)
+{
+   nir_block *block = m->block;
+   BITSET_WORD *after = m->after;
+   const unsigned depth = m->depth;
+
+   if (instr->block != block || !BITSET_TEST(after, instr->index))
+      return true; /* already before the sample */
+   if (depth > 32)
+      return false;
+   switch (instr->type) {
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+      return true;
+   case nir_instr_type_alu:
+      break;
+   case nir_instr_type_intrinsic: {
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+      if (!is_derivative(instr) &&
+          !(nir_intrinsic_infos[intr->intrinsic].flags & NIR_INTRINSIC_CAN_REORDER))
+         return false;
+      break;
+   }
+   default:
+      return false;
+   }
+   m->depth++;
+   const bool movable = nir_foreach_src(instr, movable_src, m);
+   m->depth--;
+   return movable;
+}
+
+static bool move_before(nir_instr *instr, struct move_state *m);
+
+static bool
+move_src_before(nir_src *src, void *data)
+{
+   return move_before(nir_def_instr(src->ssa), data);
+}
+
+/* @instr and its operands, those after the sample, to right before it, operands first */
+static bool
+move_before(nir_instr *instr, struct move_state *m)
+{
+   if (instr->block != m->block || !BITSET_TEST(m->after, instr->index))
+      return true;
+   nir_foreach_src(instr, move_src_before, m);
+   nir_instr_move(nir_before_instr(m->sample), instr);
+   BITSET_CLEAR(m->after, instr->index);
+   return true;
+}
+
+static bool
+derivatives_before_samples(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   bool progress = false;
+
+   if (!impl || nir->info.stage != MESA_SHADER_FRAGMENT)
+      return false;
+   const unsigned num_instrs = nir_index_instrs(impl);
+   BITSET_WORD *after = rzalloc_array(NULL, BITSET_WORD, BITSET_WORDS(num_instrs + 1));
+
+   nir_foreach_block(block, impl) {
+      nir_instr *sample = NULL;
+
+      nir_foreach_instr(instr, block) {
+         if (!sample && instr->type == nir_instr_type_tex)
+            sample = instr;
+         if (sample)
+            BITSET_SET(after, instr->index);
+      }
+      if (!sample)
+         continue;
+      struct move_state m = { block, after, sample, 0 };
+
+      nir_foreach_instr_safe(instr, block) {
+         if (is_derivative(instr) && BITSET_TEST(after, instr->index) && movable_operand(instr, &m)) {
+            move_before(instr, &m);
+            progress = true;
+         }
+      }
+   }
+   ralloc_free(after);
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
 /* One code generation with the mask stack in @st */
 static bool
 generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
@@ -8285,6 +8415,9 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
             _mesa_set_add(divergent_ifs, nif);
       }
    }
+   /* after the scheduling above: it moves values next to their uses, past the samples */
+   if (stage == MESA_SHADER_FRAGMENT && !getenv("G9P_LATE_DERIVATIVES"))
+      NIR_PASS(_, nir, derivatives_before_samples);
    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
    if (ctx.flush_outputs && stage == MESA_SHADER_VERTEX &&
        !(nir->xfb_info && nir->xfb_info->buffers_written))
