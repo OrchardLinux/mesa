@@ -1431,8 +1431,15 @@ hk_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
 }
 
 static bool
-hk_copy_requires_gfx(struct hk_image *img)
+hk_copy_requires_gfx(struct hk_device *dev, struct hk_image *img)
 {
+   /* G10P (A11) compute image stores are broken (see Gallium's
+    * asahi_compute_blit_supported); copy into uncompressed images with
+    * graphics draws instead.
+    */
+   if (agx_is_g10p(&dev->dev) && !vk_format_is_compressed(img->vk.format))
+      return true;
+
    return img->vk.samples > 1 && img->planes[0].layout.compressed;
 }
 
@@ -1451,7 +1458,7 @@ hk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_image, dst_image, pCopyBufferToImageInfo->dstImage);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   bool gfx = hk_copy_requires_gfx(dst_image);
+   bool gfx = hk_copy_requires_gfx(dev, dst_image);
    VkPipelineBindPoint bind_point = hk_bind_point(gfx);
 
    struct hk_meta_save save;
@@ -1492,7 +1499,7 @@ hk_CmdCopyImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_image, src_image, pCopyImageInfo->srcImage);
    VK_FROM_HANDLE(hk_image, dst_image, pCopyImageInfo->dstImage);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   bool gfx = hk_copy_requires_gfx(dst_image);
+   bool gfx = hk_copy_requires_gfx(dev, dst_image);
    VkPipelineBindPoint bind_point = hk_bind_point(gfx);
 
    /* G11 multisampled colour is linear with a layer per sample

@@ -597,8 +597,18 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
          if (msaa)
             cfg.samples = agx_translate_sample_count(image->vk.samples);
 
+         /* The A11 (G10P) writes its GPU-tiled images (fully twiddled, see
+          * ail_layout::g10p_twiddled) through the twiddled layout, one level
+          * at a time: with the GPU layout its writes fault, and with more than
+          * one level they come out altered (sRGB-encoded).
+          */
+         bool g10p_tiled =
+            agx_is_g10p(&dev->dev) && layout->tiling != AIL_TILING_LINEAR;
+         if (g10p_tiled)
+            cfg.layout = AGX_LAYOUT_TWIDDLED;
+
          /* G11 image writes take level 0, so point at the level itself */
-         if (AGX_G11 && cfg.level) {
+         if ((AGX_G11 && cfg.level) || g10p_tiled) {
             cfg.buffer += ail_get_level_offset_B(layout, cfg.level);
             cfg.width = u_minify(cfg.width, cfg.level);
             cfg.height = u_minify(cfg.height, cfg.level);

@@ -1075,6 +1075,7 @@ agx_emit_local_store(agx_builder *b, nir_intrinsic_instr *instr)
 static void
 agx_emit_load_scratch(agx_builder *b, agx_index dst, nir_intrinsic_instr *instr)
 {
+   assert(!AGX_G11 && "G11 has no stack instructions");
    agx_index offset = agx_src_index(&instr->src[0]);
    enum agx_format format = format_for_bitsize(instr->def.bit_size);
    unsigned nr = instr->def.num_components;
@@ -1088,6 +1089,7 @@ agx_emit_load_scratch(agx_builder *b, agx_index dst, nir_intrinsic_instr *instr)
 static void
 agx_emit_store_scratch(agx_builder *b, nir_intrinsic_instr *instr)
 {
+   assert(!AGX_G11 && "G11 has no stack instructions");
    agx_index value = agx_recollect_vector(b, instr->src[0]);
    agx_index offset = agx_src_index(&instr->src[1]);
    enum agx_format format = format_for_bitsize(nir_src_bit_size(instr->src[0]));
@@ -4110,9 +4112,11 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
    /* Optimize scratch access for silly internal CL shaders */
    if (nir->info.internal) {
       NIR_PASS(_, nir, nir_lower_scratch_to_var);
-      NIR_PASS(_, nir, nir_lower_vars_to_scratch, 256,
-               glsl_get_natural_size_align_bytes,
-               glsl_get_natural_size_align_bytes);
+      if (!AGX_G11) {
+         NIR_PASS(_, nir, nir_lower_vars_to_scratch, 256,
+                  glsl_get_natural_size_align_bytes,
+                  glsl_get_natural_size_align_bytes);
+      }
       NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
                nir_var_function_temp, ~0);
    }
@@ -4144,8 +4148,14 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
             nir_metadata_control_flow, key);
 
    info->push_count = key->reserved_preamble;
-   /* G10P does not support G13's USC_PRESHADER (0x38) control word for user shaders. */
-   bool allow_preamble = !key->secondary && (!key->dev.g10p || nir->info.internal);
+   /* G10P does not support G13's USC_PRESHADER (0x38) control word.
+    * Keep preambles enabled only for precompiled libagx shaders built by
+    * asahi_clc with promote_textures=true (e.g. libagx_decompress); disable
+    * them for all Honeykrisp/Gallium user and vk_meta internal shaders.
+    */
+   bool allow_preamble =
+      !key->secondary &&
+      (!key->dev.g10p || (nir->info.internal && key->promote_textures));
    agx_optimize_nir(
       nir, key->dev.soft_fault, allow_preamble ? &info->push_count : NULL,
       (!allow_preamble || !key->promote_textures) ? NULL

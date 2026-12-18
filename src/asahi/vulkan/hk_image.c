@@ -766,6 +766,7 @@ hk_map_tiling(struct hk_device *dev, const VkImageCreateInfo *info,
 
       if (AGX_G11 && info->mipLevels == 1 && info->samples == 1 &&
           info->imageType == VK_IMAGE_TYPE_2D &&
+          (!agx_is_g10p(&dev->dev) || info->arrayLayers == 1) &&
           !(info->flags & (VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
                            VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) &&
           !vk_format_is_depth_or_stencil(info->format) &&
@@ -944,6 +945,7 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       image->planes[plane].layout = (struct ail_layout){
          .tiling = hk_map_tiling(dev, pCreateInfo, image->vk.drm_format_mod),
          .compressed = compressed,
+         .g10p_twiddled = agx_is_g10p(&dev->dev),
          .mipmapped_z = pCreateInfo->imageType == VK_IMAGE_TYPE_3D,
          .format = hk_format_to_pipe_format(format),
 

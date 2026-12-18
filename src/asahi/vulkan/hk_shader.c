@@ -1694,6 +1694,64 @@ hk_g11_lower_handles(nir_builder *b, nir_instr *instr, void *data)
 
    return true;
 }
+
+/* G11 has no hardware stack instructions; lower compute scratch to a per-thread
+ * global memory buffer allocated at dispatch time (mirrors Gallium's
+ * lower_scratch_to_global in agx_state.c).
+ */
+static bool
+hk_g11_lower_scratch_to_global(nir_builder *b, nir_intrinsic_instr *intr,
+                               void *data)
+{
+   unsigned stride = *(unsigned *)data;
+   bool store = intr->intrinsic == nir_intrinsic_store_scratch;
+
+   if (!store && intr->intrinsic != nir_intrinsic_load_scratch)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   nir_def *root = nir_load_root_agx(b);
+   nir_def *group_count_ptr = nir_load_global_constant(
+      b, 1, 64,
+      nir_iadd_imm(b, root, hk_root_descriptor_offset(cs.group_count_addr)),
+      .align_mul = 8, .access = ACCESS_CAN_SPECULATE);
+   nir_def *num_wg = nir_load_global_constant(b, 3, 32, group_count_ptr,
+                                              .align_mul = 4,
+                                              .access = ACCESS_CAN_SPECULATE);
+   nir_def *scratch_base = nir_load_global_constant(
+      b, 1, 64,
+      nir_iadd_imm(b, root, hk_root_descriptor_offset(cs.scratch_base)),
+      .align_mul = 8, .access = ACCESS_CAN_SPECULATE);
+
+   /* Hardware 0-based thread position in the grid (excludes baseGroup). */
+   nir_def *id = nir_load_global_invocation_id(b, 32);
+   nir_def *size = nir_imul(b, num_wg, nir_load_workgroup_size(b));
+   nir_def *index = nir_iadd(
+      b, nir_channel(b, id, 0),
+      nir_imul(b, nir_channel(b, size, 0),
+               nir_iadd(b, nir_channel(b, id, 1),
+                        nir_imul(b, nir_channel(b, size, 1),
+                                 nir_channel(b, id, 2)))));
+   nir_def *offset = nir_iadd(b, nir_imul_imm(b, index, stride),
+                              intr->src[store ? 1 : 0].ssa);
+   nir_def *addr = nir_iadd(b, scratch_base, nir_u2u64(b, offset));
+
+   if (store) {
+      nir_store_global(b, intr->src[0].ssa, addr,
+                       .write_mask = nir_intrinsic_write_mask(intr),
+                       .align_mul = nir_intrinsic_align_mul(intr),
+                       .align_offset = nir_intrinsic_align_offset(intr));
+      nir_instr_remove(&intr->instr);
+   } else {
+      nir_def_replace(&intr->def,
+                      nir_load_global(b, intr->def.num_components,
+                                      intr->def.bit_size, addr,
+                                      .align_mul = nir_intrinsic_align_mul(intr),
+                                      .align_offset = nir_intrinsic_align_offset(intr)));
+   }
+   return true;
+}
 #endif
 
 static bool
@@ -1790,6 +1848,16 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
 
       /* Discards must be lowering before lowering MSAA to handle discards */
       NIR_PASS(_, nir, agx_nir_lower_discard_zs_emit);
+
+      /* Match Gallium (agx_state.c): on A11 (G10P), sample_mask does not kill
+       * samples and with depth it rejects everything. Force early tests so
+       * discard masks the colour stores in the epilog instead.
+       */
+      if (agx_is_g10p(&dev->dev) && nir->info.fs.uses_discard &&
+          !(nir->info.outputs_written & (BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
+                                         BITFIELD64_BIT(FRAG_RESULT_STENCIL))))
+         nir->info.fs.early_fragment_tests = true;
+
       NIR_PASS(_, nir, agx_nir_lower_fs_output_to_epilog,
                &shader->info.fs.epilog_key);
       NIR_PASS(_, nir, agx_nir_lower_sample_mask);
@@ -1872,6 +1940,14 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
    /* Spilled render targets follow the shader's textures */
    if (sw_stage == MESA_SHADER_FRAGMENT)
       shader->info.fs.epilog_key.rt_spill_base = shader->info.g11_nr_tex;
+
+   if (nir->info.stage == MESA_SHADER_COMPUTE && nir->scratch_size) {
+      shader->info.g11_global_scratch_B = align(nir->scratch_size, 16);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+               hk_g11_lower_scratch_to_global, nir_metadata_control_flow,
+               &shader->info.g11_global_scratch_B);
+      nir->scratch_size = 0;
+   }
 #endif
 
    /* XXX: rename */
