@@ -8140,14 +8140,29 @@ static bool
 lower_txf(nir_builder *b, nir_tex_instr *tex, void *data)
 {
    /* a multisampled texture's fetch and size: emit_txf_ms() and its state's own size */
-   const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
-   const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   const int oi = nir_tex_instr_src_index(tex, nir_tex_src_offset);
    const unsigned n = tex->coord_components - tex->is_array;
    nir_def *lod, *size, *coord, *comps[4];
 
    if (tex->op != nir_texop_txf || tex->sampler_dim == GLSL_SAMPLER_DIM_MS || ci < 0)
       return false;
    b->cursor = nir_before_instr(&tex->instr);
+   /*
+    * texelFetchOffset: the offset is part of the texel's coordinate, which the bounds
+    * below test (a coordinate outside the level can fetch a texel inside it)
+    */
+   if (oi >= 0) {
+      nir_def *c = tex->src[ci].src.ssa, *off = tex->src[oi].src.ssa;
+
+      for (unsigned i = 0; i < tex->coord_components; i++)
+         comps[i] = i < n && i < off->num_components ?
+                    nir_iadd(b, nir_channel(b, c, i), nir_channel(b, off, i)) : nir_channel(b, c, i);
+      nir_src_rewrite(&tex->src[ci].src, nir_vec(b, comps, tex->coord_components));
+      nir_tex_instr_remove_src(tex, oi);
+      ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   }
+   const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
    lod = li >= 0 ? tex->src[li].src.ssa : nir_imm_int(b, 0);
    size = nir_get_texture_size(b, tex);
    /* the same slot as the fetch (texture_slot()), not one more per texture */
