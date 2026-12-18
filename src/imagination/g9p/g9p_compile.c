@@ -10645,10 +10645,15 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_keep_target, nir_metadata_control_flow, out);
    out->native_blend_kind = blend ? native_blend_kind(blend, &out->native_keep_alpha)
                                   : G9P_BLEND_NONE;
-   out->native_blend = out->native_blend_kind != G9P_BLEND_NONE &&
+   /* the hardware blends target 0 alone (blend->rt[0]): not a target group's program past it */
+   bool other_targets = false;
+
+   for (unsigned t = 1; t < G9P_MAX_TARGETS; t++)
+      other_targets |= targets[t].present;
+   out->native_blend = out->native_blend_kind != G9P_BLEND_NONE && targets[0].present &&
                        out->output == G9P_OUTPUT_HALF2 &&
-                       !out->output_float && !targets[1].present && !targets[2].present &&
-                       !targets[3].present && !targets[0].rgb565 && !getenv("G9P_NO_NATIVE_BLEND");
+                       !out->output_float && !other_targets &&
+                       !targets[0].rgb565 && !getenv("G9P_NO_NATIVE_BLEND");
    if (blend && !out->native_blend && getenv("G9P_PASSLOG")) {
       const nir_lower_blend_rt *rt = &blend->rt[0];
 
