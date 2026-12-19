@@ -4246,12 +4246,109 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
          g11_fs = cmd->state.gfx.linked[MESA_SHADER_FRAGMENT];
       }
 
-      if (cs && cs->stats.calls && g11_fs && g11_fs->b.reads_tib &&
-          !agx_g11_tib_all(&cmd->state.gfx.render.tilebuffer)) {
+      bool g10p = agx_is_g10p(&hk_cmd_buffer_device(cmd)->dev);
+      bool does_read = g11_fs && g11_fs->b.reads_tib;
+      bool need_split = false;
+      bool tiles_fit = false, has_tiles = false;
+      unsigned tx0 = 0, tx1 = 0, ty0 = 0, ty1 = 0;
+      uint64_t row_mask = 0;
+
+      if (cs && !agx_g11_tib_all(&cmd->state.gfx.render.tilebuffer)) {
+         if (g10p) {
+            struct hk_rendering_state *render = &cmd->state.gfx.render;
+            struct vk_dynamic_graphics_state *vp_dyn =
+               &cmd->vk.dynamic_graphics_state;
+            bool does_write = render->color_att_count > 0;
+
+            tiles_fit = render->cr.width <= 2048 && render->cr.height <= 2048 &&
+                        render->color_att_count <= 1 &&
+                        vp_dyn->vp.viewport_count == 1 &&
+                        !cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY];
+            if (tiles_fit) {
+               const VkViewport *vp = &vp_dyn->vp.viewports[0];
+               int minx = (int)floorf(MIN2(vp->x, vp->x + vp->width));
+               int miny = (int)floorf(MIN2(vp->y, vp->y + vp->height));
+               int maxx = (int)ceilf(MAX2(vp->x, vp->x + vp->width));
+               int maxy = (int)ceilf(MAX2(vp->y, vp->y + vp->height));
+
+               minx = MAX2(minx, 0);
+               miny = MAX2(miny, 0);
+               maxx = MIN2(maxx, (int)render->cr.width);
+               maxy = MIN2(maxy, (int)render->cr.height);
+               if (vp_dyn->vp.scissor_count >= 1) {
+                  const VkRect2D *s = &vp_dyn->vp.scissors[0];
+                  minx = MAX2(minx, s->offset.x);
+                  miny = MAX2(miny, s->offset.y);
+                  maxx = MIN2(maxx, s->offset.x + (int)s->extent.width);
+                  maxy = MIN2(maxy, s->offset.y + (int)s->extent.height);
+               }
+               if (maxx > minx && maxy > miny) {
+                  has_tiles = true;
+                  tx0 = (unsigned)minx / 32;
+                  tx1 = MIN2(DIV_ROUND_UP((unsigned)maxx, 32), 64u);
+                  ty0 = (unsigned)miny / 32;
+                  ty1 = MIN2(DIV_ROUND_UP((unsigned)maxy, 32), 64u);
+                  unsigned w = tx1 - tx0;
+                  row_mask = (w >= 64) ? ~0ull : (BITFIELD64_MASK(w) << tx0);
+               }
+            }
+
+            if (does_read && (cs->stats.calls || cs->cr.process_empty_tiles)) {
+               if (cs->cr.process_empty_tiles || cs->g10p_tiles_all ||
+                   !tiles_fit) {
+                  need_split = true;
+               } else if (has_tiles) {
+                  for (unsigned ty = ty0; ty < ty1; ++ty) {
+                     if (cs->g10p_write_tiles[ty] & row_mask) {
+                        need_split = true;
+                        break;
+                     }
+                  }
+               }
+            } else if (does_write && cs->stats.calls) {
+               if (cs->g10p_tiles_all || !tiles_fit) {
+                  for (unsigned ty = 0; ty < 64; ++ty) {
+                     if (cs->g10p_read_tiles[ty]) {
+                        need_split = true;
+                        break;
+                     }
+                  }
+               } else if (has_tiles) {
+                  for (unsigned ty = ty0; ty < ty1; ++ty) {
+                     if (cs->g10p_read_tiles[ty] & row_mask) {
+                        need_split = true;
+                        break;
+                     }
+                  }
+               }
+            }
+         } else if (cs->stats.calls && does_read) {
+            need_split = true;
+         }
+      }
+
+      if (need_split) {
          perf_debug(cmd, "Splitting control stream for a G11 blend");
          hk_cmd_buffer_end_graphics(cmd);
          hk_g11_heap_reserve(cmd, draw);
          cs = hk_flush_gfx_state(cmd, draw_id, draw);
+         g11_fs = cmd->state.gfx.linked[MESA_SHADER_FRAGMENT];
+         does_read = g11_fs && g11_fs->b.reads_tib;
+      }
+
+      if (g10p && cs && !agx_g11_tib_all(&cmd->state.gfx.render.tilebuffer)) {
+         bool does_write = cmd->state.gfx.render.color_att_count > 0;
+         if (!tiles_fit) {
+            if (does_write || does_read)
+               cs->g10p_tiles_all = true;
+         } else if (has_tiles) {
+            for (unsigned ty = ty0; ty < ty1; ++ty) {
+               if (does_write)
+                  cs->g10p_write_tiles[ty] |= row_mask;
+               if (does_read)
+                  cs->g10p_read_tiles[ty] |= row_mask;
+            }
+         }
       }
 #endif
       /* If we failed to allocate a control stream, we've already lost the

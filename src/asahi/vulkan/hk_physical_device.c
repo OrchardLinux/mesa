@@ -687,9 +687,15 @@ hk_get_device_properties(const struct agx_device *dev,
                          const struct hk_instance *instance,
                          struct vk_properties *properties)
 {
-   /* Note: update nir_shader_compiler_options.max_samples when changing this. */
+   /* Note: update nir_shader_compiler_options.max_samples when changing this.
+    * Mirror Gallium (agx_pipe.c): disable MSAA by default on A11 (G10P), where
+    * multisampled tilebuffer copies wedge the 3D pipe; AGX_G11_MSAA opts in.
+    */
    const VkSampleCountFlagBits sample_counts =
-      VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
+      (agx_is_g10p(dev) && !getenv("AGX_G11_MSAA"))
+         ? VK_SAMPLE_COUNT_1_BIT
+         : (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT |
+            VK_SAMPLE_COUNT_4_BIT);
 
    uint64_t os_page_size = 16384;
    os_get_page_size(&os_page_size);

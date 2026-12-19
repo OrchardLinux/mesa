@@ -126,6 +126,7 @@ struct hk_shader_info {
       uint8_t set;
    } g11_tex[HK_G11_MAX_TEXTURES], g11_samp[HK_G11_MAX_SAMPLERS];
    uint8_t g11_nr_tex, g11_nr_samp;
+   unsigned g11_global_scratch_B;
 
    /* XXX: is there a less goofy way to do this? I really don't want dynamic
     * allocation here.

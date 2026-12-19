@@ -125,6 +125,19 @@ dispatch(struct hk_cmd_buffer *cmd, struct agx_grid grid)
       grid.count[2] *= local_size.z;
    }
 
+   if (AGX_G11 && s->info.g11_global_scratch_B) {
+      assert(!agx_is_indirect(grid) && "no G11 scratch for indirect");
+      if (!agx_is_indirect(grid)) {
+         uint64_t size = (uint64_t)grid.count[0] * grid.count[1] *
+                         grid.count[2] * s->info.g11_global_scratch_B;
+         cmd->state.cs.descriptors.root.cs.scratch_base =
+            size ? hk_pool_alloc(cmd, size, 64).gpu : 0;
+      } else {
+         mesa_loge("G11: indirect compute dispatch with scratch unsupported");
+         cmd->state.cs.descriptors.root.cs.scratch_base = 0;
+      }
+   }
+
    hk_dispatch_with_local_size(cmd, cs, s, grid, local_size);
    cs->stats.calls++;
 }
