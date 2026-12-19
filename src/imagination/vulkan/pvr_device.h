@@ -158,12 +158,16 @@ struct pvr_device {
          struct pvr_suballoc_bo *eot_mrt_usc[5][16];
          struct pvr_suballoc_bo *eot_mrt_ms_usc[5][16];
          simple_mtx_t cached_lock;
+         /*
+          * As many as the device has used: an entry stays as long as the device, since
+          * recorded command buffers point at its code
+          */
          struct g9p_cached_program {
             uint64_t key;
             struct pvr_suballoc_bo *usc;
             struct pvr_pds_upload kick;
-         } cached[128];
-         unsigned num_cached;
+         } *cached;
+         unsigned num_cached, max_cached;
          /* kick bundles (data, code at +0x20) */
          struct pvr_pds_upload clear_kick, vdm_end;
          /* code only: HALT, one DMA (data per use), the end of tile */
