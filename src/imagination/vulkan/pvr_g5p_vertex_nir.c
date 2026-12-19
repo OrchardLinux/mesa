@@ -313,6 +313,38 @@ struct rewrite {
    const unsigned *base;
 };
 
+/* Packed register reg's dword as it was fetched, a plain 32-bit input (above r31: the backend's move at each use) */
+static nir_def *
+raw_dword(nir_builder *b, unsigned reg)
+{
+   return nir_load_input(b, 1, 32, nir_imm_int(b, 0), .base = reg / 4, .component = reg % 4,
+                         .dest_type = nir_type_uint32,
+                         .io_semantics = (nir_io_semantics){ .location = VERT_ATTRIB_GENERIC0 + reg / 4,
+                                                             .num_slots = 1 });
+}
+
+/* bits of word from shift up, sign-extended or zero-extended */
+static nir_def *
+raw_field(nir_builder *b, nir_def *word, unsigned shift, unsigned bits, bool is_signed)
+{
+   return is_signed ? nir_ishr_imm(b, nir_ishl_imm(b, word, 32 - shift - bits), 32 - bits)
+                    : nir_iand_imm(b, nir_ushr_imm(b, word, shift), BITFIELD_MASK(bits));
+}
+
+/* a bits-wide integer field to float: scaled as it is, normalized to [0, 1] or [-1, 1] */
+static nir_def *
+field_to_float(nir_builder *b, nir_def *v, unsigned bits, bool is_signed, bool normalized)
+{
+   v = is_signed ? nir_i2f32(b, v) : nir_u2f32(b, v);
+   if (normalized) {
+      unsigned max = (1u << (bits - (is_signed ? 1 : 0))) - 1;
+      v = nir_fmul_imm(b, v, 1.0f / max);
+      if (is_signed)
+         v = nir_fmax(b, v, nir_imm_float(b, -1.0f));
+   }
+   return v;
+}
+
 /* A load of location L, components first.., from the packed registers:
  * one dword each, at virtual location reg / 4, component reg % 4; the
  * components past the format are (0, 0, 0, 1) */
@@ -340,44 +372,36 @@ rewrite_load(nir_builder *b, nir_intrinsic_instr *in, void *data)
          /* the component's bytes in the attribute's fetched dwords */
          const unsigned at = lead + f.bytes * f.swizzle[comp], reg = rw->base[loc] + at / 4;
          const unsigned shift = 8 * (at % 4), bits = 8 * f.bytes;
-         nir_def *word = nir_load_input(b, 1, 32, nir_imm_int(b, 0), .base = reg / 4,
-                                       .component = reg % 4, .dest_type = nir_type_uint32,
-                                       .io_semantics = (nir_io_semantics){
-                                          .location = VERT_ATTRIB_GENERIC0 + reg / 4, .num_slots = 1 });
          const bool is_signed = vk_format_description(rw->l->vi->attributes[loc].format)->channel[0].type ==
                                 UTIL_FORMAT_TYPE_SIGNED;
-         c[k] = is_signed ? nir_ishr_imm(b, nir_ishl_imm(b, word, 32 - shift - bits), 32 - bits)
-                          : nir_iand_imm(b, nir_ushr_imm(b, word, shift), BITFIELD_MASK(bits));
+         c[k] = raw_field(b, raw_dword(b, reg), shift, bits, is_signed);
          continue;
       }
       if (f.packed_1010102) {
-         unsigned reg = rw->base[loc];
-         nir_def *word = nir_load_input(b, 1, 32, nir_imm_int(b, 0), .base = reg / 4,
-                                       .component = reg % 4, .dest_type = nir_type_uint32,
-                                       .io_semantics = (nir_io_semantics){
-                                          .location = VERT_ATTRIB_GENERIC0 + reg / 4, .num_slots = 1 });
          const struct util_format_description *d = vk_format_description(rw->l->vi->attributes[loc].format);
          unsigned channel = f.swizzle[comp], bits = channel == 3 ? 2 : 10;
          unsigned shift = channel == 3 ? 30 : 10 * channel;
          const struct util_format_channel_description *ch = &d->channel[channel];
          bool is_signed = ch->type == UTIL_FORMAT_TYPE_SIGNED;
-         nir_def *v = is_signed ? nir_ishr_imm(b, nir_ishl_imm(b, word, 32 - shift - bits), 32 - bits) :
-                                  nir_iand_imm(b, nir_ushr_imm(b, word, shift), BITFIELD_MASK(bits));
-         if (!ch->pure_integer) {
-            v = is_signed ? nir_i2f32(b, v) : nir_u2f32(b, v);
-            if (ch->normalized) {
-               unsigned max = (1u << (bits - (is_signed ? 1 : 0))) - 1;
-               v = nir_fmul_imm(b, v, 1.0f / max);
-               if (is_signed)
-                  v = nir_fmax(b, v, nir_imm_float(b, -1.0f));
-            }
-         }
-         c[k] = v;
+         nir_def *v = raw_field(b, raw_dword(b, rw->base[loc]), shift, bits, is_signed);
+         c[k] = ch->pure_integer ? v : field_to_float(b, v, bits, is_signed, ch->normalized);
          continue;
       }
       /* the component's byte in the fetched dwords; a converted one names
        * its format and byte in the load's base */
       const unsigned at = lead + f.bytes * f.swizzle[comp], reg = rw->base[loc] + at / 4;
+      /* a converted 8/16-bit integer component in a dword fetched above r31: the dword read raw (a move at each
+       * use, as 32-bit inputs there) and converted in NIR. Apple's convert reads a half of bank 1 (r0..r31) only;
+       * moved down into bank 0 (Skia's FillRRectOp: 32 dwords of vec4s, then its R8G8B8A8_UNORM colour at r32) it
+       * encodes but converts garbage on the A9. f16 stays converted (no NIR half unpack in the backend). */
+      if (f.convert >= 0 && f.convert != PCO_G5P_VSF_F16 && reg >= PVR_G5P_VERTEX_INPUT_DWORDS) {
+         const struct util_format_channel_description *ch =
+            &vk_format_description(rw->l->vi->attributes[loc].format)->channel[0];
+         const bool is_signed = ch->type == UTIL_FORMAT_TYPE_SIGNED;
+         nir_def *v = raw_field(b, raw_dword(b, reg), 8 * (at % 4), 8 * f.bytes, is_signed);
+         c[k] = field_to_float(b, v, 8 * f.bytes, is_signed, ch->normalized);
+         continue;
+      }
       /* a 32-bit component off dwords (an attribute at an unaligned offset): the two dwords it straddles,
        * funnel-shifted (the binding itself is dword-aligned, pvr_arch_g5p_gfx.c g5p_realign_binding()) */
       if (f.convert < 0 && at % 4) {
