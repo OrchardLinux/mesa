@@ -6061,6 +6061,76 @@ lower_subgroup_of_one(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+/*
+ * A texture of an array indexed by a value only known when the shader runs (GLES 3.1
+ * dynamically uniform indexing): an if-tree over the array's elements, each sampling one
+ * with a constant index, as texture_key() takes them (an index past the array reaches the
+ * last element). A separate sampler of an array by the same index follows it.
+ */
+static nir_def *
+tex_element_tree(nir_builder *b, nir_tex_instr *tex, int ti, int si, nir_deref_instr *tparent,
+                 nir_deref_instr *sparent, nir_def *index, unsigned lo, unsigned hi)
+{
+   if (hi - lo == 1) {
+      /* the derefs before the copy that uses them */
+      nir_deref_instr *t = nir_build_deref_array_imm(b, tparent, lo);
+      nir_deref_instr *s = si >= 0 && sparent ? nir_build_deref_array_imm(b, sparent, lo) : NULL;
+      nir_tex_instr *copy = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+
+      /* not in the shader yet, so its sources are in no use lists */
+      copy->src[ti].src = nir_src_for_ssa(&t->def);
+      if (s)
+         copy->src[si].src = nir_src_for_ssa(&s->def);
+      nir_builder_instr_insert(b, &copy->instr);
+      return &copy->def;
+   }
+   const unsigned mid = lo + (hi - lo) / 2;
+
+   nir_push_if(b, nir_ult_imm(b, index, mid));
+   nir_def *low = tex_element_tree(b, tex, ti, si, tparent, sparent, index, lo, mid);
+   nir_push_else(b, NULL);
+   nir_def *high = tex_element_tree(b, tex, ti, si, tparent, sparent, index, mid, hi);
+   nir_pop_if(b, NULL);
+   return nir_if_phi(b, low, high);
+}
+
+static bool
+lower_tex_array_index(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   const int ti = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   const int si = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+
+   if (ti < 0)
+      return false;
+   nir_deref_instr *deref = nir_src_as_deref(tex->src[ti].src);
+
+   if (!deref || deref->deref_type != nir_deref_type_array || nir_src_is_const(deref->arr.index))
+      return false;
+   nir_deref_instr *parent = nir_deref_instr_parent(deref);
+   const unsigned n = glsl_get_length(parent->type);
+
+   if (parent->deref_type != nir_deref_type_var || n < 2 || n > 32)
+      return false;
+   nir_deref_instr *sparent = NULL;
+
+   if (si >= 0) {
+      nir_deref_instr *sd = nir_src_as_deref(tex->src[si].src);
+
+      /* the same deref (a combined sampler), or another array's element by the same index */
+      if (sd && sd->deref_type == nir_deref_type_array && sd->arr.index.ssa == deref->arr.index.ssa &&
+          nir_deref_instr_parent(sd)->deref_type == nir_deref_type_var)
+         sparent = nir_deref_instr_parent(sd);
+      else if (sd != deref && sd && sd->deref_type == nir_deref_type_array)
+         return false;
+   }
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *v = tex_element_tree(b, tex, ti, si, parent, sparent, deref->arr.index.ssa, 0, n);
+
+   nir_def_rewrite_uses(&tex->def, v);
+   nir_instr_remove(&tex->instr);
+   return true;
+}
+
 static void
 lower_front(nir_shader *nir, bool robust)
 {
@@ -6079,6 +6149,7 @@ lower_front(nir_shader *nir, bool robust)
             nir_var_function_temp | nir_var_shader_in | nir_var_shader_out, UINT32_MAX);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_lower_system_values);
+   NIR_PASS(_, nir, nir_shader_tex_pass, lower_tex_array_index, nir_metadata_none, NULL);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_subgroup_of_one, nir_metadata_control_flow,
             NULL);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo | nir_var_mem_ubo,
@@ -9491,10 +9562,13 @@ image_element_tree(nir_builder *b, nir_intrinsic_instr *in, nir_deref_instr *par
                    nir_def *index, unsigned lo, unsigned hi)
 {
    if (hi - lo == 1) {
+      /* the deref before the copy that uses it */
+      nir_deref_instr *element = nir_build_deref_array_imm(b, parent, lo);
       nir_intrinsic_instr *copy = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &in->instr));
 
+      /* not in the shader yet, so its sources are in no use lists */
+      copy->src[0] = nir_src_for_ssa(&element->def);
       nir_builder_instr_insert(b, &copy->instr);
-      nir_src_rewrite(&copy->src[0], &nir_build_deref_array_imm(b, parent, lo)->def);
       return nir_intrinsic_infos[in->intrinsic].has_dest ? &copy->def : NULL;
    }
    const unsigned mid = lo + (hi - lo) / 2;
