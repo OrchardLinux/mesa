@@ -5470,6 +5470,14 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
        * shader made whole 8x8 groups or tiles take the rasterized depth instead, at
        * random, even when no lane discarded (comet's depth rebuild, cs/gen_deepvar.mjs).
        */
+      /*
+       * The coverage before the depth: the depth word is tested and written with the
+       * coverage the fragment has then, so a mask after it reached only the colour.
+       * Measured: alpha to coverage that dropped every sample of a fragment writing its
+       * depth still wrote that depth and the stencil, and no colour was stored.
+       */
+      if (ctx->frag_mask >= 0)
+         G9P_EMIT(ctx->c, 0x6104, 2 * ctx->frag_mask);
       if (ctx->disc_reg >= 0 && ctx->frag_depth >= 0) {
          g9p_cmp_imm(ctx->c, G9P_UGT, ctx->disc_reg, 0);
          g9p_push_if(ctx->c, ctx->st, true);
@@ -5478,8 +5486,6 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
       } else if (ctx->frag_depth >= 0) {
          G9P_EMIT(ctx->c, 0x2104, 2 * ctx->frag_depth);
       }
-      if (ctx->frag_mask >= 0)
-         G9P_EMIT(ctx->c, 0x6104, 2 * ctx->frag_mask);
       if (colour) {
          /* unwritten components: 0 */
          for (unsigned i = 0; i < 4 * G9P_MAX_TARGETS; i++) {
