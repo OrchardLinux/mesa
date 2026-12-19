@@ -10615,6 +10615,8 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
    lower_front(nir, false);
    if (!lower_storage_images(nir))
       return g9p_fail(out, STORAGE_IMAGE_REFUSAL);
+   /* the image atomics are storage-buffer atomics now, which fragment code does as lower_fs_atomic() */
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_fs_atomic, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, discards_to_if);
    NIR_PASS(_, nir, discards_to_flag);
    NIR_PASS(_, nir, discards_to_end);
