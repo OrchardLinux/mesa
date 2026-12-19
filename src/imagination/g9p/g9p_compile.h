@@ -152,6 +152,8 @@ g9p_fs_buf_base(unsigned n)
 #define G9P_MAX_TG_BYTES (511 * 16)
 /* Compute: gl_NumWorkGroups, x and y in binding 0's slot, z in binding 1's (filled per dispatch) */
 #define G9P_NUM_WORKGROUPS (~22u)
+/* Compute: vkCmdDispatchBase()'s base group, x and y in binding 0's slot, z in binding 1's (filled per dispatch) */
+#define G9P_BASE_WORKGROUP (~28u)
 /* Device-backed workgroup memory, binding 0. */
 #define G9P_SHARED_SPILL (~24u)
 /* A9 image atomics (g9p_a9_compute.h): a storage image's base address, and the address of its

@@ -130,6 +130,7 @@ bool PVR_PER_ARCH(g9p_buffers_robust)(const struct pvr_device *device, const voi
 
 VkResult PVR_PER_ARCH(g9p_cmd_dispatch)(struct pvr_cmd_buffer *cmd_buffer,
                                         struct pvr_sub_cmd_compute *sub_cmd,
+                                        const uint32_t base_group[static 3],
                                         const uint32_t group_count[static 3],
                                         uint64_t indirect);
 /* The group counts of a compute job's indirect dispatches, from their arguments */
