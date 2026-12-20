@@ -955,7 +955,8 @@ g5p_a7_clear(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwse
    const bool bg_nop = getenv("PVR_G3_A7_BG") && !strcmp(getenv("PVR_G3_A7_BG"), "nop");
    const void *code = bg_nop ? (const void *)nop_end : pco_shader_binary_data(clear);
    const unsigned size = bg_nop ? sizeof(nop_end) : pco_shader_binary_size(clear);
-   VkResult result = pvr_gpu_upload_usc(device, code, size, 64, &usc);
+   VkResult result =
+      pvr_suballoc_upload_usc(pvr_cmd_suballocator(device, &device->suballoc_usc), code, size, 64, &usc);
    const unsigned temps = pco_shader_data(clear)->common.temps;
    if (getenv("PVR_G3_DUMP"))
       pvr_g5p_a7_dump("clear", code, size, temps);

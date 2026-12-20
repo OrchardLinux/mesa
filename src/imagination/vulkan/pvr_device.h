@@ -426,6 +426,26 @@ VkResult pvr_gpu_upload_usc(struct pvr_device *device,
                             uint64_t code_alignment,
                             struct pvr_suballoc_bo **const pvr_bo_out);
 
+VkResult pvr_suballoc_upload(struct pvr_suballocator *allocator,
+                             const void *data,
+                             size_t size,
+                             uint64_t alignment,
+                             struct pvr_suballoc_bo **const pvr_bo_out);
+VkResult pvr_suballoc_upload_pds(struct pvr_suballocator *allocator,
+                                 const uint32_t *data,
+                                 uint32_t data_size_dwords,
+                                 uint32_t data_alignment,
+                                 const uint32_t *code,
+                                 uint32_t code_size_dwords,
+                                 uint32_t code_alignment,
+                                 uint64_t min_alignment,
+                                 struct pvr_pds_upload *const pds_upload_out);
+VkResult pvr_suballoc_upload_usc(struct pvr_suballocator *allocator,
+                                 const void *code,
+                                 size_t code_size,
+                                 uint64_t code_alignment,
+                                 struct pvr_suballoc_bo **const pvr_bo_out);
+
 void pvr_rstate_entry_add(struct pvr_device *device,
                           struct pvr_render_state *rstate);
 
