@@ -258,8 +258,8 @@ sgx_rt_block3d(const struct sgx_rt *rt, const uint32_t va[SGX_RT_NBUF], uint32_t
    /* the state buffer from the TA's base, in 16 bytes; bits 29:24 are the
     * GL driver's */
    blk[0x88 / 4] = (blk[0x88 / 4] & 0x3f000000) | (va[SGX_RT_STATE] - SGX_RT_TA_BASE) >> 4;
-   blk[sgx_rt_blk_off(rt->rc2, 0x10c) / 4] = va[SGX_RT_DETAILS];
-   blk[sgx_rt_blk_off(rt->rc2, 0x110) / 4] = va[SGX_RT_DETAILS] + SGX_RT_DETAILS_ENTRY(rt->rc2);
+   blk[sgx_rt_blk_off(rt->rc2, rt->sgx554, 0x10c) / 4] = va[SGX_RT_DETAILS];
+   blk[sgx_rt_blk_off(rt->rc2, rt->sgx554, 0x110) / 4] = va[SGX_RT_DETAILS] + SGX_RT_DETAILS_ENTRY(rt->rc2);
 }
 
 void

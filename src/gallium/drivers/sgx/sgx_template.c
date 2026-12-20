@@ -333,11 +333,15 @@ sgx_tmpl_block3d(const struct sgx_tmpl *t, uint32_t *blk)
    b[0x104 / 4] = 0x4000;            /* w17 */
    b[0x144 / 4] = 0x1800000;
 
-   memset(blk, 0, SGX_RT_BLOCK_SIZE(t->rc2));
+   memset(blk, 0, SGX_RT_BLOCK_SIZE(t->rc2, t->sgx554));
    for (unsigned i = 0; i < SGX_TMPL_BLOCK_SIZE / 4; i++)
-      blk[sgx_rt_blk_off(t->rc2, 4 * i) / 4] = b[i];
+      blk[sgx_rt_blk_off(t->rc2, t->sgx554, 4 * i) / 4] = b[i];
    /* the A6 GL driver's w37, new, for register 0x4cc beside w36's 0x4c8:
     * GL's 0x88 like w36 (flight sgx2d1, 2026-11-29: sgx2d draws with it) */
-   if (t->rc2)
+   if (t->sgx554) {
+      blk[0x8c / 4] = 0;
+      blk[0x94 / 4] = 0x88;
+   } else if (t->rc2) {
       blk[0x8c / 4] = 0x88;
+   }
 }

@@ -1114,6 +1114,7 @@ build_frame(struct sgx_frame *f, const char *dir)
    t.w = t.fb_w;
    t.h = t.fb_h;
    t.rc2 = dev->rc2;
+   t.sgx554 = dev->sgx554;
 
    pds = (uint32_t *)(gl->map + BUILT_PDS);
    state = (uint32_t *)(gl->map + BUILT_STATE);
@@ -1568,6 +1569,7 @@ rt_set(struct sgx_frame *f, unsigned w, unsigned h)
    s->bo = NULL;
    if (!blk || !sgx_rt_layout_rc2(&s->rt, w, h, MAX2(f->dev->num_cores, 1), f->dev->rc2))
       return NULL;
+   s->rt.sgx554 = f->dev->sgx554;
    for (unsigned i = 0; i < SGX_RT_NBUF; i++)
       size += align(s->rt.size[i], 4096);
    size += BLOCK_SIZE;
@@ -1598,7 +1600,7 @@ rt_set(struct sgx_frame *f, unsigned w, unsigned h)
                (uint32_t *)(s->bo->map + (s->va[SGX_RT_STATE] - va)));
    memset(s->bo->map + (s->blk_va - va), 0, BLOCK_SIZE);
    memcpy(s->bo->map + (s->blk_va - va), blk,
-          f->built ? SGX_RT_BLOCK_SIZE(f->dev->rc2) : BLOCK_SIZE);
+          f->built ? SGX_RT_BLOCK_SIZE(f->dev->rc2, f->dev->sgx554) : BLOCK_SIZE);
    sgx_rt_block3d(&s->rt, s->va, (uint32_t *)(s->bo->map + (s->blk_va - va)));
    s->used = ++f->rt_clock;
    f->rt_last = s;
@@ -1694,15 +1696,15 @@ kick(struct sgx_frame *f, const struct sgx_frame_target *t, float depth,
     * programs the render's (M27); the TA command's background program and
     * stream too */
    if (o) {
-      const unsigned bs = SGX_RT_BLOCK_SIZE(f->dev->rc2);
+      const unsigned bs = SGX_RT_BLOCK_SIZE(f->dev->rc2, f->dev->sgx554);
       uint8_t *b = arena_alloc(f, bs, 64, &blk_va);
 
       if (!b)
          return -ENOMEM;
       memcpy(b, blk, bs);
       blk = b;
-      ((uint32_t *)blk)[sgx_rt_blk_off(f->dev->rc2, 0x98) / 4] = o->pds;
-      ((uint32_t *)blk)[sgx_rt_blk_off(f->dev->rc2, 0xfc) / 4] = o->pds;
+      ((uint32_t *)blk)[sgx_rt_blk_off(f->dev->rc2, f->dev->sgx554, 0x98) / 4] = o->pds;
+      ((uint32_t *)blk)[sgx_rt_blk_off(f->dev->rc2, f->dev->sgx554, 0xfc) / 4] = o->pds;
    }
    sgx_rt_ta_cmd(&s->rt, s->va, blk_va, cmd);
    if (o) {

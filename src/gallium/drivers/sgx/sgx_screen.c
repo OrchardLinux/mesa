@@ -100,6 +100,8 @@ sgx_screen_destroy(struct pipe_screen *pscreen)
 static const char *
 sgx_get_name(struct pipe_screen *pscreen)
 {
+   if (sgx_screen(pscreen)->dev.sgx554)
+      return "PowerVR SGX554MP4";
    /* the A5's MP2, the A6's MP3, the A5X's MP4 (the kernel counts the cores) */
    switch (sgx_screen(pscreen)->dev.num_cores) {
    case 3:
@@ -419,7 +421,7 @@ sgx_init_screen_caps(struct pipe_screen *pscreen)
    caps->clip_planes = 0;
    caps->point_size_fixed = false;
    caps->vendor_id = 0x1010;   /* Imagination */
-   caps->device_id = 0x0543;
+   caps->device_id = sgx_screen(pscreen)->dev.sgx554 ? 0x0554 : 0x0543;
    caps->video_memory = 0;
    caps->min_line_width = caps->min_line_width_aa = 1;
    caps->min_point_size = caps->min_point_size_aa = 1;
@@ -489,13 +491,13 @@ sgx_screen_create(int fd, const struct pipe_screen_config *config, struct render
    /* Without the template frame nothing would be drawn: refuse the device,
     * so that the loader and the desktop fall back to drawing on the CPU. */
    if (!screen->frame) {
-      mesa_logw("sgx: SGX543MP%u without its template frame; not using the GPU",
-                screen->dev.num_cores);
+      mesa_logw("sgx: %sMP%u without its template frame; not using the GPU",
+                screen->dev.sgx554 ? "SGX554" : "SGX543", screen->dev.num_cores);
       sgx_screen_destroy(&screen->base);
       return NULL;
    }
 
-   mesa_logi("sgx: SGX543MP%u rev %u.%u.%u", screen->dev.num_cores,
+   mesa_logi("sgx: %sMP%u rev %u.%u.%u", screen->dev.sgx554 ? "SGX554" : "SGX543", screen->dev.num_cores,
              (screen->dev.core_rev >> 16) & 0xff, (screen->dev.core_rev >> 8) & 0xff,
              screen->dev.core_rev & 0xff);
    return &screen->base;
