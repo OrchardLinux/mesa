@@ -74,6 +74,11 @@ static thread_local bool g9p_quiet_run;
  * same refusal.
  */
 static thread_local bool g9p_hopeless;
+/*
+ * A fragment shader reading more buffer dwords than its operands reach: every buffer
+ * load through the buffer's address instead (g9p_compile_fragment()'s last attempt)
+ */
+static thread_local bool g9p_fs_too_many_dwords, g9p_fs_mem_loads;
 
 static bool
 g9p_fail(struct g9p_shader *out, const char *fmt, ...)
@@ -2195,7 +2200,8 @@ emit_mem(struct g9p_ctx *ctx, nir_intrinsic_instr *intr, int slot, nir_scalar of
       const unsigned byte = base + (nir_scalar_is_const(offset) ? nir_scalar_as_uint(offset) : 0);
       int zero;
 
-      if (!value && (!nir_scalar_is_const(offset) || byte / 4 >= G9P_FS_BUF_DWORDS) &&
+      if (!value && (!nir_scalar_is_const(offset) || byte / 4 >= G9P_FS_BUF_DWORDS ||
+                     g9p_fs_mem_loads) &&
           !(byte % 4)) {
          /*
           * A dynamic offset (WebGPU/Tint's clamped array indexing): a memory load through the
@@ -9081,6 +9087,7 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
          }
          if (span > 512) {
             g9p_hopeless = true;
+            g9p_fs_too_many_dwords = true;
             g9p_quiet = false;
             g9p_fail(out, "fragment shader reads %u dwords of buffers in %u runs", span, runs);
             return backend_failure(out, &ctx);
@@ -10848,6 +10855,7 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
     * above: the fewer registers, the more instances run at once
     */
    g9p_hopeless = false;
+   g9p_fs_too_many_dwords = false;
    for (unsigned homes = 0; homes < 3; homes++) {
       g9p_no_homes = !homes;
       g9p_max_homes = homes == 1 ? 32 : 92;
@@ -10869,6 +10877,29 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
 refused:
    g9p_no_schedule = g9p_no_homes = g9p_quiet = false;
    g9p_max_homes = 92;
+   /*
+    * Too many buffer dwords for the operands: the loads from memory instead, slower but
+    * not bound by the 512 operand dwords (dEQP ubo instance arrays of 2 level structs
+    * read 583)
+    */
+   if (g9p_fs_too_many_dwords && !g9p_fs_mem_loads) {
+      bool ok = false;
+
+      g9p_fs_too_many_dwords = false;
+      g9p_hopeless = false;
+      g9p_fs_mem_loads = true;
+      for (unsigned i = 0; !ok && i < 3; i++) {
+         g9p_no_schedule = i == 2;
+         ok = compile_back(nir_shader_clone(mem_ctx, attempt[i]), out, MESA_SHADER_FRAGMENT, NULL,
+                           frag_coord_slot, i > 0, false, mem_ctx, false, false);
+      }
+      g9p_fs_mem_loads = false;
+      g9p_no_schedule = false;
+      g9p_hopeless = false;
+      if (ok)
+         return true;
+   }
+   g9p_fs_too_many_dwords = false;
    /* a refusal no attempt can avoid stops the pressure attempt too */
    if (!nir->info.writes_memory && !g9p_hopeless) {
       if (compile_back(copy3, out, MESA_SHADER_FRAGMENT, NULL, frag_coord_slot,
