@@ -1300,7 +1300,8 @@ compile_stage(struct pvr_device *device, nir_shader *nir,
    if (targets)
       memcpy(key_args.targets, targets, sizeof(key_args.targets));
    struct disk_cache *dcache = device->pdevice->vk.disk_cache;
-   const bool keyed = !capture && g9p_cache_key(dcache, nir, &key_args,
+   /* the cache key has no buffer layout (g9p_set_vertex_buffers()) */
+   const bool keyed = !capture && !g9p_vertex_buffers_set() && g9p_cache_key(dcache, nir, &key_args,
                                                 /* fragment shaders: no buffer bounds to drop */
                                                 stage->stage != VK_SHADER_STAGE_VERTEX_BIT || robust,
                                                 key);
@@ -1334,6 +1335,63 @@ compile_stage(struct pvr_device *device, nir_shader *nir,
                        "G9P: %s shader not supported by the backend yet",
                        stage->stage == VK_SHADER_STAGE_VERTEX_BIT ? "vertex" : "fragment");
    return VK_SUCCESS;
+}
+
+/*
+ * Multiview: each view's vertex program has the view index as a constant, so a
+ * uniform it indexes (u_color[gl_ViewID_OVR]) is read at different dwords, and
+ * a view's buffers can differ in size or order from view 0's, which the draw
+ * uploads. When they differ, every view is compiled again from the same
+ * buffers: view 0's in its order, then any only another view reads, each as
+ * large as the largest view reads it.
+ */
+static VkResult
+views_share_buffers(struct pvr_device *device, nir_shader *const nirs[PVR_MAX_MULTIVIEW],
+                    const VkPipelineShaderStageCreateInfo *vs_info,
+                    const struct g9p_vertex_attrib *attribs, int frag_coord_slot,
+                    bool point_coord, struct g9p_shader *vs,
+                    struct g9p_shader vs_view[PVR_MAX_MULTIVIEW], bool point_size, bool robust,
+                    void *mem_ctx)
+{
+   struct g9p_shader layout = { 0 };
+   bool same = true;
+
+   layout.num_buffers = vs->num_buffers;
+   memcpy(layout.buffers, vs->buffers, sizeof(layout.buffers));
+   for (unsigned v = 1; v < PVR_MAX_MULTIVIEW; v++) {
+      const struct g9p_shader *o = &vs_view[v];
+
+      same &= o->num_buffers == vs->num_buffers;
+      for (unsigned k = 0; k < o->num_buffers; k++) {
+         const int slot = g9p_buffer_slot(&layout, o->buffers[k].set, o->buffers[k].binding);
+
+         if (slot < 0)
+            return g9p_error(device, "G9P: multiview buffers past %u", G9P_MAX_BUFFERS);
+         same &= slot == (int)k && o->buffers[k].dwords == vs->buffers[k].dwords;
+         layout.buffers[slot].dwords = MAX2(layout.buffers[slot].dwords, o->buffers[k].dwords);
+      }
+   }
+   if (same)
+      return VK_SUCCESS;
+
+   VkResult result = VK_SUCCESS;
+
+   g9p_set_vertex_buffers(&layout);
+   for (unsigned v = 0; result == VK_SUCCESS && v < PVR_MAX_MULTIVIEW; v++) {
+      struct g9p_shader *o = v ? &vs_view[v] : vs;
+
+      result = compile_stage(device, nir_shader_clone(mem_ctx, nirs[v]), vs_info, attribs,
+                             frag_coord_slot, point_coord, NULL, NULL, NULL, false, o, point_size,
+                             robust, mem_ctx);
+      if (result == VK_SUCCESS &&
+          (o->num_buffers != layout.num_buffers ||
+           memcmp(o->buffers, layout.buffers, layout.num_buffers * sizeof(layout.buffers[0]))))
+         result = g9p_error(device, "G9P: multiview view %u buffers differ", v);
+   }
+   g9p_set_vertex_buffers(NULL);
+   for (unsigned v = 1; result == VK_SUCCESS && v < PVR_MAX_MULTIVIEW; v++)
+      vs->num_regs = MAX2(vs->num_regs, vs_view[v].num_regs);
+   return result;
 }
 
 /*
@@ -1612,6 +1670,8 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
    struct g9p_shader vs, fs = { 0 };
    /* multiview: the vertex shader per view, views past the first (view_index_constant()) */
    nir_shader *vs_views[PVR_MAX_MULTIVIEW] = { 0 };
+   /* their NIR before compiling, for views_share_buffers() */
+   nir_shader *vs_nir_views[PVR_MAX_MULTIVIEW] = { 0 };
    struct g9p_shader vs_view[PVR_MAX_MULTIVIEW];
    const nir_xfb_info *vs_xfb = NULL;
    static unsigned next_id;
@@ -1878,6 +1938,8 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
          fs.uses_fbfetch |= fs_union.uses_fbfetch;
          fs.uses_discard |= fs_union.uses_discard;
       }
+      for (unsigned v = 0; vs_views[1] && v < PVR_MAX_MULTIVIEW; v++)
+         vs_nir_views[v] = nir_shader_clone(mem_ctx, vs_views[v]);
       if (result == VK_SUCCESS)
          result = compile_stage(device, vs_nir, vs_info, attribs,
                                 fs.uses_frag_coord ? (int)slot : -1, fs.uses_point_coord, NULL, NULL, NULL, false, &vs,
@@ -1889,6 +1951,10 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
          if (result == VK_SUCCESS)
             vs.num_regs = MAX2(vs.num_regs, vs_view[v].num_regs);
       }
+      if (result == VK_SUCCESS && vs_views[1])
+         result = views_share_buffers(device, vs_nir_views, vs_info, attribs,
+                                      fs.uses_frag_coord ? (int)slot : -1, fs.uses_point_coord,
+                                      &vs, vs_view, point_size, robust, mem_ctx);
    }
    if (result != VK_SUCCESS)
       goto out;

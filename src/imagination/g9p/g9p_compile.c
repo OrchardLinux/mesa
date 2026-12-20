@@ -67,6 +67,20 @@ const char *g9p_a9_last_refusal(void)
 static thread_local bool g9p_quiet;
 /* a whole run of attempts another run follows (g9p_compile_vertex()'s first): quiet too */
 static thread_local bool g9p_quiet_run;
+/* multiview: the buffers every view's vertex program starts from (g9p_set_vertex_buffers()) */
+static thread_local const struct g9p_shader *g9p_vertex_buffers;
+
+void
+g9p_set_vertex_buffers(const struct g9p_shader *layout)
+{
+   g9p_vertex_buffers = layout;
+}
+
+bool
+g9p_vertex_buffers_set(void)
+{
+   return g9p_vertex_buffers != NULL;
+}
 /*
  * A refusal no other attempt can avoid (the same buffer dwords are read whatever the
  * registers): the attempts stop. The many-stop gradient colorizer of Skia took nine
@@ -5164,6 +5178,12 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
    for (unsigned k = 0; k < G9P_MAX_BUFFERS; k++)
       ctx->prev_dwords[k] = k < ctx->out->num_buffers ? ctx->out->buffers[k].dwords : 0;
    ctx->out->num_buffers = 0;
+   if (g9p_vertex_buffers && ctx->stage == MESA_SHADER_VERTEX) {
+      /* the slots and sizes of the layout, which this program's reads only grow */
+      ctx->out->num_buffers = g9p_vertex_buffers->num_buffers;
+      memcpy(ctx->out->buffers, g9p_vertex_buffers->buffers,
+             g9p_vertex_buffers->num_buffers * sizeof(ctx->out->buffers[0]));
+   }
    ctx->out->uses_workgroup_id = false;
    ctx->out->num_varyings = 0;
    /* varyings the shader does not read are iterated with perspective */
