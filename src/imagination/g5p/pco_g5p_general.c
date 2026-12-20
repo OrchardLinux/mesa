@@ -901,6 +901,23 @@ static bool plain_tex(const nir_tex_instr *t)
    return true;
 }
 
+/* The A8's bias sample (g5p_usc_g4p_tex_bias, sample_g4p()): a 2D float sample with an LOD bias, coordinates and
+ * the bias only */
+static bool a8_bias_tex(const nir_tex_instr *t)
+{
+   if (!g5p_usc_g4p || !g5p_usc_g4p_tex_bias || t->op != nir_texop_txb || t->sampler_dim != GLSL_SAMPLER_DIM_2D ||
+       t->is_array || t->is_shadow || t->def.num_components != 4 ||
+       nir_alu_type_get_base_type(t->dest_type) != nir_type_float ||
+       (t->backend_flags & ~PCO_G5P_TEX_SAMPLER_BIAS)) /* the sampler's bias variant is a txb like the shader's */
+      return false;
+   for (unsigned i = 0; i < t->num_srcs; i++)
+      if (t->src[i].src_type != nir_tex_src_coord && t->src[i].src_type != nir_tex_src_bias &&
+          t->src[i].src_type != nir_tex_src_texture_deref && t->src[i].src_type != nir_tex_src_sampler_deref)
+         return false;
+   const int bi = nir_tex_instr_src_index(t, nir_tex_src_bias);
+   return bi >= 0 && t->src[bi].src.ssa->bit_size == 32;
+}
+
 /* The A8's cube sample (sample_g4p()): an implicit-LOD float sample of a cube, not an array, no compare */
 static bool a8_cube_tex(const nir_tex_instr *t)
 {
@@ -1440,7 +1457,7 @@ static void scan_cf(struct gctx *c, struct exec_list *list, struct unsupported *
             nir_tex_instr *t = nir_instr_as_tex(ins);
             const char *why = c->vs ? (g5p_usc_g4p && g5p_usc_g4p_vtex_apple && !size_query(t) ? a8_vs_tex_refusal(t) :
                                        g5p_vtex_qualified() ? vs_qualified_tex_refusal(t) : !g5p_vtex_probe() ? "vertex stage" : vs_tex_refusal(t)) :
-                              plain_tex(t) || a8_lod_tex(t) ? NULL : tex_shape_refusal(t, true, t->sampler_dim == GLSL_SAMPLER_DIM_3D, true);
+                              plain_tex(t) || a8_lod_tex(t) || a8_bias_tex(t) ? NULL : tex_shape_refusal(t, true, t->sampler_dim == GLSL_SAMPLER_DIM_3D, true);
             if (why) {
                snprintf(buf, sizeof(buf), "tex(op %u, dim %u%s%s): %s", t->op, t->sampler_dim,
                         t->is_array ? ", array" : "", t->is_shadow ? ", shadow" : "", why);
@@ -6196,7 +6213,8 @@ static void emit_tex(struct gctx *c, nir_tex_instr *t)
       return;
    }
    const bool txl = !c->vs && a8_lod_tex(t);
-   if (c->vs || (!plain_tex(t) && !txl)) {
+   const bool bias = !c->vs && a8_bias_tex(t);
+   if (c->vs || (!plain_tex(t) && !txl && !bias)) {
       emit_tex_ext(c, t);
       return;
    }
@@ -6208,11 +6226,25 @@ static void emit_tex(struct gctx *c, nir_tex_instr *t)
    if (c->key && c->key->ms_own_sample) {
       if (txl)
          refuse(c, "A8 explicit-level sample with per-sample shading");
+      if (bias)
+         refuse(c, "A8 bias sample with per-sample shading");
       emit_tex_ms_own_sample(c, t, b, narrow);
       return;
    }
    const bool lod_reg = (t->backend_flags & G5P_TEX_LOD_REG) || txl;
-   if (lod_reg) {
+   if (bias) {
+      /* Apple's tex_bias sample (g5p_tex.bias_reg): the coordinate and the f32 bias in a run of three */
+      nir_def *cd = nir_get_tex_src(t, nir_tex_src_coord), *bd = nir_get_tex_src(t, nir_tex_src_bias);
+      struct ref x = resolve_value(c, cd, 0), y = resolve_value(c, cd, 1), bv = resolve_value(c, bd, 0);
+      unsigned xr = reg_of(c, x, "texture coordinate"), yr = reg_of(c, y, "texture coordinate");
+      unsigned br = reg_of(c, bv, "texture bias");
+      coord = alloc_run(c, 3, "texture coordinate and bias");
+      put(c, raw, g5p_usc_move(raw, 2 * coord, 2 * xr, 0, vgrp(c, x), 1), "coordinate x");
+      put(c, raw, g5p_usc_move(raw, 2 * coord + 2, 2 * yr, 0, vgrp(c, y), 1), "coordinate y");
+      put(c, raw, g5p_usc_move(raw, 2 * coord + 4, 2 * br, 0, vgrp(c, bv), 1), "bias (f32)");
+      c->scratch |= BITFIELD64_RANGE(coord, 3);
+      c->p->evidence |= PCO_G5P_EV_TEX_COMPUTED;
+   } else if (lod_reg) {
       /* Apple's explicit level (g5p_tex.lod_reg): the coordinate and the f32 level in a run of three */
       nir_def *cd = nir_get_tex_src(t, nir_tex_src_coord);
       struct ref x = resolve_value(c, cd, 0), y = resolve_value(c, cd, 1);
@@ -6276,7 +6308,7 @@ static void emit_tex(struct gctx *c, nir_tex_instr *t)
    struct g5p_tex s = {.image_qword = c->a8_slots ? b->image : b->image / 2, .a8_slots = c->a8_slots, .sampler_qword = g5p_usc_g4p ? b->sampler : b->sampler / 2, .coord_dword = coord,
                        .coord_control = true, .dim = G5P_TEX_2D, .narrow = narrow,
                        .read_flag = (t->backend_flags & G5P_TEX_FETCH) && (g5p_usc_g4p_texfetch == 2 || lod_reg),
-                       .lod_reg = lod_reg};
+                       .lod_reg = lod_reg, .bias_reg = bias};
    unsigned dst = 0;
    if (!narrow) {
       dst = alloc_run(c, 4, "texture result");
@@ -6297,7 +6329,7 @@ static void emit_tex(struct gctx *c, nir_tex_instr *t)
              nir_tex_instr_src_index(t, nir_tex_src_offset) >= 0 ? " offset" : "",
              nir_tex_instr_src_index(t, nir_tex_src_comparator) >= 0 ? " compare" : "", narrow ? "narrow" : "32-bit");
    put(c, raw, tex_n, "texture sample");
-   c->tex_coord_pending |= BITFIELD64_RANGE(coord, lod_reg ? 3 : 2);
+   c->tex_coord_pending |= BITFIELD64_RANGE(coord, (lod_reg || bias) ? 3 : 2);
    c->tex_pending |= BITFIELD64_RANGE(dst, 4);
    c->tex_batch++;
    c->tex_batch_image = b->image;

@@ -20,6 +20,7 @@ bool g5p_usc_g4p_fge_swap;
 bool g5p_usc_g4p_pos_iter;
 bool g5p_usc_g4p_r8_load;
 bool g5p_usc_g4p_cube_alu;
+bool g5p_usc_g4p_tex_bias;
 bool g5p_usc_g4p_cube_slots;
 
 const char *const g5p_binop_name[G5P_BIN_COUNT] = {"fadd", "fmul", "iadd", "imul", "and", "or", "xor", "ishr",
@@ -1177,7 +1178,11 @@ static unsigned sample_g4p(uint8_t *out, const struct g5p_tex *t)
     * heap 0x1_02328000 + 0x8814: the iterated coordinate in r0..r1, r2 = r0 * 4.0, then
     * 1a 59 00 41 00 01 a8 09 00 01 00 80): byte 6 mode 2, byte 7 0x09, byte 10 0. 2D only. */
    CHECK(!t->lod_reg || t->dim == G5P_TEX_2D, "A8 explicit-level sample captured for 2D only");
-   const uint8_t lod_mode = t->lod_reg ? 2 << 4 : 0, lod_byte7 = t->lod_reg ? 0x09 : 0x01;
+   /* the bias sample (g5p_tex.bias_reg): mode 1, the bias in the register after the coordinate, as the level above */
+   CHECK(!t->bias_reg || (t->dim == G5P_TEX_2D && !t->lod_reg && !t->read_flag && !t->vtx),
+         "A8 bias sample: 2D, not a read, not with an explicit level");
+   const uint8_t lod_mode = t->lod_reg ? 2 << 4 : t->bias_reg ? 1 << 4 : 0,
+                 lod_byte7 = (t->lod_reg || t->bias_reg) ? 0x09 : 0x01;
    /* The A8's multi-image sample, Apple's form (iOS 12.4, AGXMetalA8's programs sampling two to seven textures
     * with one shared sampler or one per texture, captured with a8-passcap; USC heap 0x1_002cc000 +
     * 0x8a08..0x97dc): byte 4 is the image's common dword * 2, and the sampler's four-dword common slot S
@@ -1229,6 +1234,7 @@ static unsigned sample_g4p(uint8_t *out, const struct g5p_tex *t)
    if (t->image_qword != 0 || t->sampler_qword > 7 || (t->sampler_qword & 1)) {
       CHECK(g5p_usc_g4p_a9_forms, "A8 sample captured only with the image descriptor at common qword 0");
       CHECK(!t->lod_reg, "A8 explicit-level sample: no A9 form");
+      CHECK(!t->bias_reg, "A8 bias sample: no A9 form");
       CHECK(t->dim == G5P_TEX_2D, "A8 sample in another image slot: the A9 form is taken for 2D only");
       CHECK(!(t->sampler_qword & 1), "A8 sample in another image slot: the sampler must start a qword");
       struct g5p_tex a9 = *t;
@@ -1251,7 +1257,7 @@ static unsigned sample_g4p(uint8_t *out, const struct g5p_tex *t)
     * and bit 0 by its 0x3000 sample (89), neither decoded, so an odd dword could alias a flag */
    CHECK(!(t->sampler_qword & 1), "A8 sample: odd sampler dword (byte 6 bit 1 is set by Apple's undecoded array sample)");
    CHECK(t->coord_dword <= 31 && !(t->dst_half & 1) && t->dst_half < 64, "A8 sample: coordinate/destination range");
-   const uint8_t mode = t->dim == G5P_TEX_CUBE ? 4 : t->lod_reg ? 2 : 0;
+   const uint8_t mode = t->dim == G5P_TEX_CUBE ? 4 : t->lod_reg ? 2 : t->bias_reg ? 1 : 0;
    const uint8_t raw[12] = {0x1a, t->narrow ? 0x59 : 0x79, (uint8_t)t->dst_half, 0x41, 0x00, 0x01,
                             (uint8_t)(0x80 | mode << 4 | t->sampler_qword << 1 | (t->read_flag ? 4 : 0)),
                             lod_byte7, (uint8_t)(t->coord_dword << 1), 0x01, 0x00, 0x80};
