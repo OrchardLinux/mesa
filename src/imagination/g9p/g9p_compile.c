@@ -10553,6 +10553,23 @@ moved(nir_builder *b, nir_deref_instr *deref, nir_def *d)
    return nir_ffma(b, nir_ddy_fine(b, nir_load_deref(b, deref)), nir_channel(b, d, 1), v);
 }
 
+/*
+ * Whether a pixel started as a helper: no register for it is known, so it
+ * reads false. Demotes are tracked by nir_lower_is_helper_invocation(), so
+ * gl_HelperInvocation is true after one. A helper pixel of a quad reads
+ * false as well, which shows only in a derivative of a value that depends
+ * on it, since helper pixels write nothing.
+ */
+static bool
+helper_invocation_false(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_helper_invocation)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_imm_false(b));
+   return true;
+}
+
 static bool
 lower_sample_inputs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -10724,6 +10741,9 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
       return g9p_fail(out, STORAGE_IMAGE_REFUSAL);
    /* the image atomics are storage-buffer atomics now, which fragment code does as lower_fs_atomic() */
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_fs_atomic, nir_metadata_control_flow, NULL);
+   /* gl_HelperInvocation: true after a demote (before the discards become hardware ones) */
+   NIR_PASS(_, nir, nir_lower_is_helper_invocation);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, helper_invocation_false, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, discards_to_if);
    NIR_PASS(_, nir, discards_to_flag);
    NIR_PASS(_, nir, discards_to_end);
