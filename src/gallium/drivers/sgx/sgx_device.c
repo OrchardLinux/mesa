@@ -57,7 +57,8 @@ sgx_device_init(struct sgx_device *dev, int fd)
    /* the A6's SGX543MP3 is revision 2.1.3, the A5's MP2 1.2.2: the kernel
     * loads each one's own microkernel, and the render target data, the 3D
     * block and iOS's payload are laid out as each one's kext has them */
-   dev->rc2 = (dev->core_rev >> 16 & 0xff) >= 2;
+   dev->sgx554 = (dev->core_id >> 16) == 0x011a;
+   dev->rc2 = dev->sgx554 || (dev->core_rev >> 16 & 0xff) >= 2;
    dev->va_start = sgx_device_param(dev, APPLE_SGX_PARAM_VA_START);
    dev->va_end = sgx_device_param(dev, APPLE_SGX_PARAM_VA_END);
    dev->code_base = sgx_device_param(dev, APPLE_SGX_PARAM_CODE_BASE);

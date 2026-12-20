@@ -41,7 +41,7 @@ enum sgx_tmpl_prog {
 #define SGX_TMPL_IDX_COUNT   8192
 #define SGX_TMPL_CMD_SIZE    0x120
 #define SGX_TMPL_BLOCK_SIZE  0x160   /* the A5's; the A6's is 0x168 (SGX_RT_BLOCK_SIZE) */
-#define SGX_TMPL_BLOCK_MAX   0x168
+#define SGX_TMPL_BLOCK_MAX   0x174
 
 struct sgx_tmpl {
    uint32_t code_base;              /* USE code base 3 */
@@ -53,6 +53,7 @@ struct sgx_tmpl {
    uint32_t fb, fb_w, fb_h, fb_stride;   /* the background's first target, pixels */
    unsigned w, h;                   /* the screen: the stream's tail covers its tiles */
    bool rc2;                        /* the A6's kext: its 3D block (sgx_rt.h) */
+   bool sgx554;                     /* the A6X's kext: its 3D block (sgx_rt.h) */
 };
 
 /* a program's instructions (len returned), for it at code index 'at' (its

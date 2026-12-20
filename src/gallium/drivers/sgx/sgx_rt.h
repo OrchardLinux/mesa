@@ -34,6 +34,7 @@ enum sgx_rt_buf {
 struct sgx_rt {
    uint32_t w, h, ncores;
    bool rc2;                         /* the A6's kext (SGXDriver543RC2, S5L8950X) */
+   bool sgx554;                      /* the A6X's kext (SGXDriver554, S5L8955X) */
    uint32_t tiles_x, tiles_y;        /* 32 x 32 pixels */
    bool big;                         /* a side over 2048 */
    uint32_t mt_w, mt_h;              /* a macrotile's tiles, multiples of 4 */
@@ -57,11 +58,17 @@ bool sgx_rt_layout_rc2(struct sgx_rt *rt, unsigned w, unsigned h, unsigned ncore
 /* the 3D register block: where the A5's word at OFF is on this layout,
  * and its size */
 static inline unsigned
-sgx_rt_blk_off(bool rc2, unsigned off)
+sgx_rt_blk_off(bool rc2, bool sgx554, unsigned off)
 {
-   return !rc2 || off < 0x8c ? off : off < 0xfc ? off + 4 : off + 8;
+   if (!rc2)
+      return off;
+   if (off < 0x8c)
+      return off;
+   if (off < 0xfc)
+      return off + 4;
+   return off + (sgx554 ? 0x14u : 8u);
 }
-#define SGX_RT_BLOCK_SIZE(rc2) ((rc2) ? 0x168u : 0x160u)
+#define SGX_RT_BLOCK_SIZE(rc2, sgx554) ((sgx554) ? 0x174u : (rc2) ? 0x168u : 0x160u)
 /* the render details' entry 0 (entry 1 is 0x84 bytes on) */
 #define SGX_RT_DETAILS_ENTRY(rc2) ((rc2) ? 0x18u : 0x20u)
 
