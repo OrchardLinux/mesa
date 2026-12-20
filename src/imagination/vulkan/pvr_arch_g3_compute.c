@@ -518,7 +518,8 @@ g3_cmd_copy2d(struct pvr_cmd_buffer *cmd, uint64_t src, uint64_t dst, uint32_t w
          return vk_errorf(cmd, VK_ERROR_UNKNOWN, "A7 copy kernel (constants)");
       }
       struct pvr_suballoc_bo *ibo;
-      result = pvr_gpu_upload_usc(cmd->device, p->code, p->code_size, 64, &ibo);
+      result = pvr_suballoc_upload_usc(pvr_cmd_suballocator(cmd->device, &cmd->device->suballoc_usc), p->code,
+                                       p->code_size, 64, &ibo);
       if (result != VK_SUCCESS) {
          free(p);
          return result;

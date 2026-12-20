@@ -1101,7 +1101,8 @@ upload_cdm_task(struct pvr_cmd_buffer *cmd, bool fenced, struct pvr_pds_upload *
       at += g5p_usc_special(usc + at, false);
    at += g5p_usc_special(usc + at, true);
    struct pvr_suballoc_bo *bo;
-   VkResult r = pvr_gpu_upload_usc(cmd->device, usc, ALIGN_POT(at, 64), 64, &bo);
+   VkResult r = pvr_suballoc_upload_usc(pvr_cmd_suballocator(cmd->device, &cmd->device->suballoc_usc), usc,
+                                        ALIGN_POT(at, 64), 64, &bo);
    if (r != VK_SUCCESS) return r;
    list_add(&bo->link, &cmd->bo_list);
    uint32_t data[4] = {usc_offset(cmd->device, bo), 0x10, 0, 0};
@@ -1151,7 +1152,8 @@ upload_end_barrier(struct pvr_cmd_buffer *cmd, struct pvr_pds_upload *out)
    if (!at)
       return vk_errorf(cmd, VK_ERROR_UNKNOWN, "G5P end-of-pass helper: %s", g5p_usc_error);
    struct pvr_suballoc_bo *bo, *source;
-   VkResult r = pvr_gpu_upload_usc(cmd->device, usc, ALIGN_POT(at, 64), 64, &bo);
+   VkResult r = pvr_suballoc_upload_usc(pvr_cmd_suballocator(cmd->device, &cmd->device->suballoc_usc), usc,
+                                        ALIGN_POT(at, 64), 64, &bo);
    if (r != VK_SUCCESS) return r;
    list_add(&bo->link, &cmd->bo_list);
    const uint32_t words[G5P_END_BARRIER_SOURCE_DWORDS] = {
@@ -1209,7 +1211,8 @@ g5p_compute_end_pass_g4p(struct pvr_cmd_buffer *cmd, struct pvr_sub_cmd_compute 
       at += g5p_usc_special(usc + at, true);
    }
    struct pvr_suballoc_bo *bo;
-   VkResult r = pvr_gpu_upload_usc(cmd->device, usc, ALIGN_POT(at, 64), 64, &bo);
+   VkResult r = pvr_suballoc_upload_usc(pvr_cmd_suballocator(cmd->device, &cmd->device->suballoc_usc), usc,
+                                        ALIGN_POT(at, 64), 64, &bo);
    if (r != VK_SUCCESS) return r;
    list_add(&bo->link, &cmd->bo_list);
    uint32_t kdata[4] = {usc_offset(cmd->device, bo), 0x10, 0, 0};

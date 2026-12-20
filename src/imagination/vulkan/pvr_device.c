@@ -929,30 +929,17 @@ void pvr_DestroyBuffer(VkDevice _device,
    vk_buffer_destroy(&device->vk, pAllocator, &buffer->vk);
 }
 
-VkResult pvr_gpu_upload(struct pvr_device *device,
-                        struct pvr_winsys_heap *heap,
-                        const void *data,
-                        size_t size,
-                        uint64_t alignment,
-                        struct pvr_suballoc_bo **const pvr_bo_out)
+VkResult pvr_suballoc_upload(struct pvr_suballocator *allocator,
+                             const void *data,
+                             size_t size,
+                             uint64_t alignment,
+                             struct pvr_suballoc_bo **const pvr_bo_out)
 {
    struct pvr_suballoc_bo *suballoc_bo = NULL;
-   struct pvr_suballocator *allocator;
    VkResult result;
    void *map;
 
    assert(size > 0);
-
-   if (heap == device->heaps.general_heap)
-      allocator = &device->suballoc_general;
-   else if (heap == device->heaps.pds_heap)
-      allocator = &device->suballoc_pds;
-   else if (heap == device->heaps.transfer_frag_heap)
-      allocator = &device->suballoc_transfer;
-   else if (heap == device->heaps.usc_heap)
-      allocator = &device->suballoc_usc;
-   else
-      UNREACHABLE("Unknown heap type");
 
    result = pvr_bo_suballoc(allocator, size, alignment, false, &suballoc_bo);
    if (result != VK_SUCCESS)
@@ -967,11 +954,34 @@ VkResult pvr_gpu_upload(struct pvr_device *device,
    return VK_SUCCESS;
 }
 
-VkResult pvr_gpu_upload_usc(struct pvr_device *device,
-                            const void *code,
-                            size_t code_size,
-                            uint64_t code_alignment,
-                            struct pvr_suballoc_bo **const pvr_bo_out)
+VkResult pvr_gpu_upload(struct pvr_device *device,
+                        struct pvr_winsys_heap *heap,
+                        const void *data,
+                        size_t size,
+                        uint64_t alignment,
+                        struct pvr_suballoc_bo **const pvr_bo_out)
+{
+   struct pvr_suballocator *allocator;
+
+   if (heap == device->heaps.general_heap)
+      allocator = &device->suballoc_general;
+   else if (heap == device->heaps.pds_heap)
+      allocator = &device->suballoc_pds;
+   else if (heap == device->heaps.transfer_frag_heap)
+      allocator = &device->suballoc_transfer;
+   else if (heap == device->heaps.usc_heap)
+      allocator = &device->suballoc_usc;
+   else
+      UNREACHABLE("Unknown heap type");
+
+   return pvr_suballoc_upload(allocator, data, size, alignment, pvr_bo_out);
+}
+
+VkResult pvr_suballoc_upload_usc(struct pvr_suballocator *allocator,
+                                 const void *code,
+                                 size_t code_size,
+                                 uint64_t code_alignment,
+                                 struct pvr_suballoc_bo **const pvr_bo_out)
 {
    struct pvr_suballoc_bo *suballoc_bo = NULL;
    VkResult result;
@@ -983,7 +993,7 @@ VkResult pvr_gpu_upload_usc(struct pvr_device *device,
     * instruction to prevent reading off the end of a page into a potentially
     * unallocated page.
     */
-   result = pvr_bo_suballoc(&device->suballoc_usc,
+   result = pvr_bo_suballoc(allocator,
                             code_size + ROGUE_MAX_INSTR_BYTES,
                             code_alignment,
                             false,
@@ -999,11 +1009,24 @@ VkResult pvr_gpu_upload_usc(struct pvr_device *device,
    return VK_SUCCESS;
 }
 
+VkResult pvr_gpu_upload_usc(struct pvr_device *device,
+                            const void *code,
+                            size_t code_size,
+                            uint64_t code_alignment,
+                            struct pvr_suballoc_bo **const pvr_bo_out)
+{
+   return pvr_suballoc_upload_usc(&device->suballoc_usc,
+                                  code,
+                                  code_size,
+                                  code_alignment,
+                                  pvr_bo_out);
+}
+
 /**
  * \brief Upload PDS program data and code segments from host memory to device
  * memory.
  *
- * \param[in] device            Logical device pointer.
+ * \param[in] allocator         PDS heap sub-allocator to upload to.
  * \param[in] data              Pointer to PDS data segment to upload.
  * \param[in] data_size_dwords  Size of PDS data segment in dwords.
  * \param[in] data_alignment    Required alignment of the PDS data segment in
@@ -1018,15 +1041,15 @@ VkResult pvr_gpu_upload_usc(struct pvr_device *device,
  *                              uploaded PDS program.
  * \return VK_SUCCESS on success, or error code otherwise.
  */
-VkResult pvr_gpu_upload_pds(struct pvr_device *device,
-                            const uint32_t *data,
-                            uint32_t data_size_dwords,
-                            uint32_t data_alignment,
-                            const uint32_t *code,
-                            uint32_t code_size_dwords,
-                            uint32_t code_alignment,
-                            uint64_t min_alignment,
-                            struct pvr_pds_upload *const pds_upload_out)
+VkResult pvr_suballoc_upload_pds(struct pvr_suballocator *allocator,
+                                 const uint32_t *data,
+                                 uint32_t data_size_dwords,
+                                 uint32_t data_alignment,
+                                 const uint32_t *code,
+                                 uint32_t code_size_dwords,
+                                 uint32_t code_alignment,
+                                 uint64_t min_alignment,
+                                 struct pvr_pds_upload *const pds_upload_out)
 {
    /* All alignment and sizes below are in bytes. */
    const size_t data_size = PVR_DW_TO_BYTES(data_size_dwords);
@@ -1044,7 +1067,7 @@ VkResult pvr_gpu_upload_pds(struct pvr_device *device,
    assert(!code || (code_size_dwords != 0 && code_alignment != 0));
    assert(!data || (data_size_dwords != 0 && data_alignment != 0));
 
-   result = pvr_bo_suballoc(&device->suballoc_pds,
+   result = pvr_bo_suballoc(allocator,
                             bo_size,
                             bo_alignment,
                             true,
@@ -1058,7 +1081,7 @@ VkResult pvr_gpu_upload_pds(struct pvr_device *device,
       memcpy(map, data, data_size);
 
       pds_upload_out->data_offset = pds_upload_out->pvr_bo->dev_addr.addr -
-                                    device->heaps.pds_heap->base_addr.addr;
+                                    allocator->heap->base_addr.addr;
 
       /* Store data size in dwords. */
       assert(data_aligned_size % 4 == 0);
@@ -1073,7 +1096,7 @@ VkResult pvr_gpu_upload_pds(struct pvr_device *device,
 
       pds_upload_out->code_offset =
          (pds_upload_out->pvr_bo->dev_addr.addr + code_offset) -
-         device->heaps.pds_heap->base_addr.addr;
+         allocator->heap->base_addr.addr;
 
       /* Store code size in dwords. */
       assert(code_aligned_size % 4 == 0);
@@ -1084,6 +1107,27 @@ VkResult pvr_gpu_upload_pds(struct pvr_device *device,
    }
 
    return VK_SUCCESS;
+}
+
+VkResult pvr_gpu_upload_pds(struct pvr_device *device,
+                            const uint32_t *data,
+                            uint32_t data_size_dwords,
+                            uint32_t data_alignment,
+                            const uint32_t *code,
+                            uint32_t code_size_dwords,
+                            uint32_t code_alignment,
+                            uint64_t min_alignment,
+                            struct pvr_pds_upload *const pds_upload_out)
+{
+   return pvr_suballoc_upload_pds(&device->suballoc_pds,
+                                  data,
+                                  data_size_dwords,
+                                  data_alignment,
+                                  code,
+                                  code_size_dwords,
+                                  code_alignment,
+                                  min_alignment,
+                                  pds_upload_out);
 }
 
 void pvr_render_targets_fini(struct pvr_render_target *render_targets,
