@@ -2282,7 +2282,7 @@ render(struct sgx_frame *f, struct sgx_resource *rt, const struct sgx_frame_layo
    }
 
    /* the draw: index count, the index buffer (0, 1, 2, ...) */
-   *v++ = vdm4(4, f->consts0); *v++ = 0x1000e102;
+   *v++ = vdm4(4, f->consts0); *v++ = f->dev->sgx554 ? 0x1001e102u : 0x1000e102u;
    *v++ = vdm4(4, p0);         *v++ = 0x12022206;
    *v++ = 0x81c00000 | nverts; *v++ = f->idx; *v++ = 0x70000000; *v++ = 0x003fffff;
    *v++ = vdm4(l ? vdm_fetch_tag(l->nvaryings) : f->fetch_tag, fb); *v++ = fetch_word;
@@ -2619,9 +2619,11 @@ sgx_frame_render(struct sgx_frame *f, const struct sgx_frame_target *t,
          }
          /* (the data rows in 31:27, as the state's PDS pointers have them) */
          *v++ = vdm4(4, ub_at);
-         *v++ = ub_rows << 27 | 0x0000e100 | DIV_ROUND_UP(d->vs->nuniforms, 4);
+         *v++ = ub_rows << 27 | (f->dev->sgx554 ? 0x0001e100u : 0x0000e100u) |
+                DIV_ROUND_UP(d->vs->nuniforms, 4);
       } else {
-         *v++ = vdm4(4, f->consts0); *v++ = 0x1000e102;
+         *v++ = vdm4(4, f->consts0);
+         *v++ = f->dev->sgx554 ? 0x1001e102u : 0x1000e102u;
       }
       *v++ = vdm4(4, state_at + DRAW_PROG); *v++ = 0x12022206;
       /* (the primitive in bits 27:24: 1 triangles, 5 lines -- iOS's) */
