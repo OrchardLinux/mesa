@@ -4244,6 +4244,7 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
       list_inithead(&screen->buffer_objs.buckets[i]);
    simple_mtx_init(&screen->active_batch_states_lock, mtx_plain);
    simple_mtx_init(&screen->dt_lock, mtx_plain);
+   simple_mtx_init(&screen->program_prune_lock, mtx_plain);
 
    util_idalloc_mt_init_tc(&screen->buffer_ids);
 

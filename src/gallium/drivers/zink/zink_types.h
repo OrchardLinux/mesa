@@ -1592,6 +1592,9 @@ struct zink_screen {
    struct set mesh_pipeline_libs[2];
    simple_mtx_t mesh_pipeline_libs_lock[2];
 
+   /* a shader being freed and a context being destroyed both take programs out of shaders */
+   simple_mtx_t program_prune_lock;
+
    simple_mtx_t ralloc_lock;
    struct hash_table desc_set_layouts[ZINK_DESCRIPTOR_BASE_TYPES];
    simple_mtx_t desc_pool_keys_lock;

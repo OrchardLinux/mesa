@@ -6107,8 +6107,12 @@ zink_gfx_shader_free(struct zink_screen *screen, struct zink_shader *shader)
    assert(shader->info.stage != MESA_SHADER_COMPUTE);
    util_queue_fence_wait(&shader->precompile.fence);
 
-   /* if the shader is still precompiling, the program set must be pruned under lock */
+   /* if the shader is still precompiling, the program set must be pruned under lock;
+    * a context being destroyed takes its programs out of the same sets
+    */
+   simple_mtx_lock(&screen->program_prune_lock);
    while (gfx_shader_prune(screen, shader));
+   simple_mtx_unlock(&screen->program_prune_lock);
 
    while (util_dynarray_contains(&shader->pipeline_libs, struct zink_gfx_lib_cache*)) {
       struct zink_gfx_lib_cache *libs = util_dynarray_pop(&shader->pipeline_libs, struct zink_gfx_lib_cache*);
