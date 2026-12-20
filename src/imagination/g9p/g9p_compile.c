@@ -8075,12 +8075,130 @@ lower_subpass_load(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 /*
- * textureGather (tg4) of 2D textures and arrays: the four texels of the
+ * textureGather (tg4) of 2D textures and arrays (cubes in lower_tg4_cube()): the four texels of the
  * bilinear footprint, each sampled at its centre at level 0, in the order
  * (i0, j1), (i1, j1), (i1, j0), (i0, j0). The sampler's wrap applies to
  * texels outside the level, a linear filter at a texel's centre reads that
  * texel alone, and a shadow sampler compares each one.
  */
+/*
+ * The face of a cube direction (0 to 5 for +x -x +y -y +z -z) and its face
+ * coordinates s, t in [0, 1], from the major axis.
+ */
+static void
+cube_face_coords(nir_builder *b, nir_def *dir, nir_def **face, nir_def **s, nir_def **t)
+{
+   nir_def *x = nir_channel(b, dir, 0), *y = nir_channel(b, dir, 1), *z = nir_channel(b, dir, 2);
+   nir_def *ax = nir_fabs(b, x), *ay = nir_fabs(b, y), *az = nir_fabs(b, z);
+   nir_def *is_x = nir_iand(b, nir_fge(b, ax, ay), nir_fge(b, ax, az));
+   nir_def *is_y = nir_iand(b, nir_inot(b, is_x), nir_fge(b, ay, az));
+   nir_def *xpos = nir_fge_imm(b, x, 0.0f), *ypos = nir_fge_imm(b, y, 0.0f);
+   nir_def *zpos = nir_fge_imm(b, z, 0.0f);
+
+   *face = nir_bcsel(b, is_x, nir_b2i32(b, nir_inot(b, xpos)),
+                     nir_bcsel(b, is_y, nir_iadd_imm(b, nir_b2i32(b, nir_inot(b, ypos)), 2),
+                               nir_iadd_imm(b, nir_b2i32(b, nir_inot(b, zpos)), 4)));
+   nir_def *ma = nir_bcsel(b, is_x, ax, nir_bcsel(b, is_y, ay, az));
+   nir_def *sc = nir_bcsel(b, is_x, nir_bcsel(b, xpos, nir_fneg(b, z), z),
+                           nir_bcsel(b, is_y, x, nir_bcsel(b, zpos, x, nir_fneg(b, x))));
+   nir_def *tc = nir_bcsel(b, is_x, nir_fneg(b, y),
+                           nir_bcsel(b, is_y, nir_bcsel(b, ypos, z, nir_fneg(b, z)),
+                                     nir_fneg(b, y)));
+   *s = nir_fmul_imm(b, nir_fadd_imm(b, nir_fdiv(b, sc, ma), 1.0f), 0.5f);
+   *t = nir_fmul_imm(b, nir_fadd_imm(b, nir_fdiv(b, tc, ma), 1.0f), 0.5f);
+}
+
+/* The direction through face coordinates sc, tc in [-1, 1] of a face. */
+static nir_def *
+cube_face_dir(nir_builder *b, nir_def *face, nir_def *sc, nir_def *tc)
+{
+   nir_def *one = nir_imm_float(b, 1.0f), *mone = nir_imm_float(b, -1.0f);
+   nir_def *nsc = nir_fneg(b, sc), *ntc = nir_fneg(b, tc);
+   nir_def *d[6] = {
+      nir_vec3(b, one, ntc, nsc), nir_vec3(b, mone, ntc, sc), nir_vec3(b, sc, one, tc),
+      nir_vec3(b, sc, mone, ntc), nir_vec3(b, sc, ntc, one), nir_vec3(b, nsc, ntc, mone),
+   };
+   nir_def *r = d[5];
+
+   for (int f = 4; f >= 0; f--)
+      r = nir_bcsel(b, nir_ieq_imm(b, face, f), d[f], r);
+   return r;
+}
+
+/*
+ * textureGather of a cube (or cube array): the four texels of the footprint
+ * on the face the direction points at, in the 2D order. A texel past the
+ * face's edge is on the neighbouring face: its centre's direction picks that
+ * face, and is moved to the centre of the texel it lands in there, so the
+ * level 0 sample reads that texel alone under a linear filter. At a corner
+ * of the cube the texel past both edges is one of the two corner texels.
+ */
+static bool
+lower_tg4_cube(nir_builder *b, nir_tex_instr *tex)
+{
+   static const int corner[4][2] = { { 0, 1 }, { 1, 1 }, { 1, 0 }, { 0, 0 } };
+   const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+
+   if (nir_tex_instr_has_explicit_tg4_offsets(tex) ||
+       nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0)
+      return false;
+   b->cursor = nir_before_instr(&tex->instr);
+
+   nir_def *coord = tex->src[ci].src.ssa;
+   nir_def *n = nir_i2f32(b, nir_channel(b, nir_get_texture_size(b, tex), 0));
+   nir_def *face, *s, *t;
+   nir_def *texel[4];
+
+   cube_face_coords(b, nir_trim_vector(b, coord, 3), &face, &s, &t);
+   nir_def *i0 = nir_ffloor(b, nir_fadd_imm(b, nir_fmul(b, s, n), -0.5f));
+   nir_def *j0 = nir_ffloor(b, nir_fadd_imm(b, nir_fmul(b, t, n), -0.5f));
+
+   for (unsigned k = 0; k < 4; k++) {
+      nir_def *cs = nir_fadd_imm(b, i0, corner[k][0] + 0.5f);
+      nir_def *ct = nir_fadd_imm(b, j0, corner[k][1] + 0.5f);
+      nir_def *dir = cube_face_dir(b, face, nir_fadd_imm(b, nir_fdiv(b, nir_fmul_imm(b, cs, 2.0f), n), -1.0f),
+                                   nir_fadd_imm(b, nir_fdiv(b, nir_fmul_imm(b, ct, 2.0f), n), -1.0f));
+      nir_def *f2, *s2, *t2;
+
+      /* the face that texel is on, and the centre of the texel there */
+      cube_face_coords(b, dir, &f2, &s2, &t2);
+      s2 = nir_fadd_imm(b, nir_ffloor(b, nir_fmin(b, nir_fmul(b, s2, n), nir_fadd_imm(b, n, -0.5f))), 0.5f);
+      t2 = nir_fadd_imm(b, nir_ffloor(b, nir_fmin(b, nir_fmul(b, t2, n), nir_fadd_imm(b, n, -0.5f))), 0.5f);
+      dir = cube_face_dir(b, f2, nir_fadd_imm(b, nir_fdiv(b, nir_fmul_imm(b, s2, 2.0f), n), -1.0f),
+                          nir_fadd_imm(b, nir_fdiv(b, nir_fmul_imm(b, t2, 2.0f), n), -1.0f));
+
+      nir_def *comps[4] = { nir_channel(b, dir, 0), nir_channel(b, dir, 1), nir_channel(b, dir, 2),
+                            tex->is_array ? nir_channel(b, coord, 3) : NULL };
+      nir_tex_instr *q = nir_tex_instr_create(b->shader, tex->num_srcs + 1);
+      unsigned m = 0;
+
+      for (unsigned i = 0; i < tex->num_srcs; i++) {
+         if (tex->src[i].src_type == nir_tex_src_coord)
+            continue;
+         q->src[m].src_type = tex->src[i].src_type;
+         q->src[m++].src = nir_src_for_ssa(tex->src[i].src.ssa);
+      }
+      q->src[m].src_type = nir_tex_src_coord;
+      q->src[m++].src = nir_src_for_ssa(nir_vec(b, comps, tex->is_array ? 4 : 3));
+      q->src[m].src_type = nir_tex_src_lod;
+      q->src[m++].src = nir_src_for_ssa(nir_imm_float(b, 0.0f));
+      q->num_srcs = m;
+      q->op = nir_texop_txl;
+      q->sampler_dim = GLSL_SAMPLER_DIM_CUBE;
+      q->is_array = tex->is_array;
+      q->is_shadow = tex->is_shadow;
+      q->coord_components = tex->is_array ? 4 : 3;
+      q->dest_type = tex->dest_type;
+      q->texture_index = tex->texture_index;
+      q->sampler_index = tex->sampler_index;
+      nir_def_init(&q->instr, &q->def, 4, tex->def.bit_size);
+      nir_builder_instr_insert(b, &q->instr);
+      texel[k] = nir_channel(b, &q->def, tex->is_shadow ? 0 : tex->component);
+   }
+   nir_def_replace(&tex->def, nir_vec(b, texel, 4));
+   return true;
+}
+
 static bool
 lower_tg4(nir_builder *b, nir_tex_instr *tex, void *data)
 {
@@ -8088,7 +8206,11 @@ lower_tg4(nir_builder *b, nir_tex_instr *tex, void *data)
    const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    const int oi = nir_tex_instr_src_index(tex, nir_tex_src_offset);
 
-   if (tex->op != nir_texop_tg4 || tex->sampler_dim != GLSL_SAMPLER_DIM_2D || ci < 0)
+   if (tex->op != nir_texop_tg4 || ci < 0)
+      return false;
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
+      return lower_tg4_cube(b, tex);
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D)
       return false;
    b->cursor = nir_before_instr(&tex->instr);
 
