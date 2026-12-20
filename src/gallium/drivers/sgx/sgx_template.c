@@ -285,7 +285,7 @@ sgx_tmpl_ta_cmd(const struct sgx_tmpl *t, uint32_t vdm, uint32_t pb, uint32_t *c
    c[0x08 / 4] = (t->pds + 0x100 - 0x80000000u) >> 4;   /* its PDS program */
    c[0x0c / 4] = 0x0801e000;                           /* its info word */
    c[0x10 / 4] = tag5(t->pds + 0x120);                 /* its pixel program */
-   c[0x14 / 4] = 0x0c000000;
+   c[0x14 / 4] = t->sgx554 ? 0x10000000u : 0x0c000000u;
    c[0x20 / 4] = 1;
    c[0x28 / 4] = pb;
    c[0x64 / 4] = 1;

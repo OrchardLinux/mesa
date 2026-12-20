@@ -1794,8 +1794,9 @@ kick(struct sgx_frame *f, const struct sgx_frame_target *t, float depth,
 static uint32_t
 eot_program(struct sgx_frame *f, const struct sgx_eot *want)
 {
+   const uint32_t pbe0 = f->dev->sgx554 ? ((want->pbe & ~0x00010000u) | 0x00008000u) : want->pbe;
    const uint32_t pbe[6] = {
-      want->pbe, want->va, want->stride / want->bytes / 2 - 1, 0, want->r4,
+      pbe0, want->va, want->stride / want->bytes / 2 - 1, 0, want->r4,
       (want->h - 1) << 12 | (want->w - 1),
    };
    uint64_t prog[11];
