@@ -1368,7 +1368,10 @@ host_image_surface(struct pvr_device *device, const struct pvr_image *image,
    out->width = MAX2(image->vk.extent.width >> sub->mipLevel, 1);
    out->height = MAX2(image->vk.extent.height >> sub->mipLevel, 1);
    out->twiddled = image->memlayout == PVR_MEMLAYOUT_TWIDDLED;
-   out->stencil_offset = 0;
+   /* D32F_S8's stencil plane, from this level and layer of the depth (pvr_g9p_stencil_offset()) */
+   out->stencil_offset = image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT
+                            ? pvr_g9p_stencil_offset(image, s.mipLevel, s.arrayLayer) - info.offset
+                            : 0;
    surface_samples(out, image->vk.samples);
    return out->base != NULL;
 }
@@ -1418,9 +1421,6 @@ host_copy(struct pvr_device *device, const struct pvr_image *image, bool to_imag
       if (image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
          const bool depth = sub->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT;
          const unsigned size = depth ? 4 : 1;
-
-         if (!depth && (image->vk.mip_levels > 1 || image->vk.array_layers > 1))
-            continue; /* stencil planes only of single level images */
 
          const size_t row = (size_t)(row_length ? row_length : extent->width) * size;
          const size_t slice = row * (image_height ? image_height : extent->height);

@@ -4724,14 +4724,16 @@ g9p_pack_view_plane(const struct pvr_image_view *iview, unsigned p, uint64_t wor
                                       : iview->vk.format;
    const VkComponentMapping identity = { 0 };
    const VkComponentMapping *sw = ycbcr ? &identity : &iview->vk.swizzle;
-   /* D32F_S8's stencil aspect: the plane after the depth, bytes (g9p_ds_stencil_offset()) */
+   /* D32F_S8's stencil aspect: the plane after the depth, as R8 (pvr_g9p_stencil_offset()) */
    const bool stencil_plane = image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
                               iview->vk.aspects == VK_IMAGE_ASPECT_STENCIL_BIT;
-   const uint64_t plane_offset =
-      stencil_plane ? image->total_size / 2 : 0;
    uint32_t fmt = g9p_image_format(stencil_plane ? VK_FORMAT_R8_UINT : view_format);
    const bool linear = image->memlayout == PVR_MEMLAYOUT_LINEAR;
-   const uint64_t addr = pvr_image_addr(image).addr + plane->offset + plane_offset +
+   const uint64_t addr =
+      stencil_plane ? pvr_image_addr(image).addr +
+                         pvr_g9p_stencil_offset(image, iview->vk.base_mip_level,
+                                                iview->vk.base_array_layer)
+                    : pvr_image_addr(image).addr + plane->offset +
                          plane->mip_levels[iview->vk.base_mip_level].offset +
                          iview->vk.base_array_layer * plane->layer_size;
    const uint32_t w = ycbcr ? DIV_ROUND_UP(iview->vk.extent.width, ycbcr->planes[p].denominator_scales[0])
@@ -4775,7 +4777,10 @@ g9p_pack_view_plane(const struct pvr_image_view *iview, unsigned p, uint64_t wor
        * layout in bits 0-2 (2 2D, 3 2D array, 6 cube), layers - 1 at bit 111,
        * bit 125 when the layer stride is rounded to 16 KiB rather than 64 bytes.
        */
-      const uint64_t base = pvr_image_addr(image).addr + plane->offset + plane_offset +
+      const uint64_t base =
+         stencil_plane ? pvr_image_addr(image).addr +
+                            pvr_g9p_stencil_offset(image, 0, iview->vk.base_array_layer)
+                       : pvr_image_addr(image).addr + plane->offset +
                             iview->vk.base_array_layer * plane->layer_size;
       const uint32_t w0 = image->vk.extent.width, h0 = image->vk.extent.height;
 
@@ -4807,7 +4812,7 @@ g9p_pack_view_plane(const struct pvr_image_view *iview, unsigned p, uint64_t wor
             d[3] |= (image->vk.extent.depth - 1) << 15;
          else if (!cube)
             d[3] |= (iview->vk.layer_count - 1) << 15;
-         if (plane->layer_size >= 16384)
+         if ((stencil_plane ? plane->g9p_stencil_layer_size : plane->layer_size) >= 16384)
             d[3] |= BITFIELD_BIT(29);
       }
    } else {
@@ -5763,15 +5768,6 @@ g9p_ds_addr(const struct pvr_render_job *job)
           iview->vk.base_array_layer * pl->layer_size;
 }
 
-/* The stencil plane's offset in a D32F_S8 image: the second half, after the depth's whole chain */
-static uint64_t
-g9p_ds_stencil_offset(const struct pvr_image *img)
-{
-   return img->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT
-             ? img->total_size / 2
-             : 0;
-}
-
 
 /* The ZLS words of a render's depth/stencil attachment, or false for D32F alone */
 static bool
@@ -5806,8 +5802,13 @@ g9p_ds_zls(const struct pvr_render_job *job, uint64_t *zlsctl, uint64_t *stencil
    memcpy(zlsctl, ctl, sizeof(ctl));
    if (job->has_stencil_attachment) {
       pvr_csb_pack (&base, CR_ISP_STENCIL_LOAD_BASE, s) {
-         s.addr = PVR_DEV_ADDR(g9p_ds_addr(job) + (job->ds.g9p_scratch ? job->ds.g9p_scratch_stencil
-                                                                       : g9p_ds_stencil_offset(img)));
+         s.addr = PVR_DEV_ADDR(job->ds.g9p_scratch
+                                  ? job->ds.g9p_scratch + job->ds.g9p_scratch_stencil
+                                  : img->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT
+                                       ? pvr_image_addr(img).addr +
+                                            pvr_g9p_stencil_offset(img, iview->vk.base_mip_level,
+                                                                   iview->vk.base_array_layer)
+                                       : g9p_ds_addr(job));
          s.enable = true;
       }
    }

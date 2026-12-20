@@ -51,6 +51,9 @@ struct pvr_image_plane {
    VkDeviceSize size;
    VkDeviceSize offset;
 
+   /* G9P D32F_S8: the layer stride of the stencil plane (pvr_g9p_stencil_offset()) */
+   VkDeviceSize g9p_stencil_layer_size;
+
    struct pvr_mip_level mip_levels[14];
 };
 
@@ -121,6 +124,21 @@ pvr_single_plane_const(const struct pvr_image *image)
 {
    assert(image->plane_count == 1);
    return &image->planes[0];
+}
+
+/*
+ * G9P D32F_S8: where a level and layer of the stencil are, from the image's start.
+ * The stencil plane is the image's second half, laid out as an R8 image of the
+ * same size, as the sampler reads a view of it: each level a quarter of the
+ * depth's offset (levels are back to back), layers g9p_stencil_layer_size apart.
+ */
+static inline uint64_t
+pvr_g9p_stencil_offset(const struct pvr_image *image, uint32_t level, uint32_t layer)
+{
+   const struct pvr_image_plane *plane = pvr_single_plane_const(image);
+
+   return plane->offset + image->total_size / 2 + plane->mip_levels[level].offset / 4 +
+          (uint64_t)layer * plane->g9p_stencil_layer_size;
 }
 
 static inline struct pvr_image_plane *

@@ -238,19 +238,21 @@ static void pvr_setup_transfer_surface(struct pvr_device *device,
                        apple_g9p))
       surface->mem_layout = PVR_MEMLAYOUT_TWIDDLED;
 
-   /* G9P: D32F_S8's stencil is the image's second half, after the depth's whole chain */
-   surface->g9p_stencil_offset =
-      image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT ? image->total_size / 2 : 0;
-   /* G9P: D32F_S8's stencil is the image's second plane (g9p_ds_stencil_offset()) */
-   if (image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT && format == VK_FORMAT_S8_UINT &&
-       PVR_HAS_FEATURE(&container_of(image->vk.base.device, struct pvr_device, vk)
-                           ->pdevice->dev_info,
-                       apple_g9p)) {
-      const struct pvr_image_plane *ds_plane = pvr_single_plane_const(image);
+   /*
+    * G9P: D32F_S8's stencil is the image's second half, laid out as R8
+    * (pvr_g9p_stencil_offset()): from this level and layer of the depth
+    */
+   const bool g9p = PVR_HAS_FEATURE(&container_of(image->vk.base.device, struct pvr_device, vk)
+                                        ->pdevice->dev_info,
+                                    apple_g9p);
+   const uint64_t g9p_stencil =
+      g9p && image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT
+         ? pvr_g9p_stencil_offset(image, mip_level, array_layer) - info.offset
+         : 0;
 
-      (void)ds_plane;
-      surface->dev_addr.addr += image->total_size / 2;
-   }
+   surface->g9p_stencil_offset = g9p_stencil;
+   if (g9p_stencil && format == VK_FORMAT_S8_UINT)
+      surface->dev_addr.addr += g9p_stencil;
 
    if (surface->mem_layout == PVR_MEMLAYOUT_3DTWIDDLED)
       surface->z_position = fdepth;
@@ -1159,13 +1161,6 @@ pvr_copy_buffer_to_image_region(struct pvr_cmd_buffer *const cmd_buffer,
     *    dstImage must have a sample count equal to VK_SAMPLE_COUNT_1_BIT
     */
    assert(image->vk.samples == VK_SAMPLE_COUNT_1_BIT);
-
-   /* G9P: stencil planes only of single level images (g9p_ds_stencil_offset()) */
-   if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p) &&
-       vk_format_has_stencil(image->vk.format) && vk_format_has_depth(image->vk.format) &&
-       (aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT) &&
-       (image->vk.mip_levels > 1 || image->vk.array_layers > 1))
-      return VK_SUCCESS;
 
    if (vk_format_has_depth(image->vk.format) &&
        vk_format_has_stencil(image->vk.format)) {
