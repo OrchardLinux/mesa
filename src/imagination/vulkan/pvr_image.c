@@ -282,6 +282,13 @@ static void pvr_image_plane_setup_mip_levels(struct pvr_image *image, uint8_t i)
    {
       const struct pvr_device *g9p_device =
          container_of(image->vk.base.device, struct pvr_device, vk);
+      /* D32F_S8's stencil plane: the chain as R8, a quarter of the depth's */
+      const VkDeviceSize stencil_chain = plane->layer_size / 4;
+
+      plane->g9p_stencil_layer_size =
+         image->vk.array_layers > 1 && image->memlayout == PVR_MEMLAYOUT_TWIDDLED
+            ? align64(stencil_chain, stencil_chain >= 16384 ? 16384 : 64)
+            : stencil_chain;
 
       if (PVR_HAS_FEATURE(&g9p_device->pdevice->dev_info, apple_g9p) &&
           image->vk.array_layers > 1 && image->memlayout == PVR_MEMLAYOUT_TWIDDLED) {
