@@ -348,6 +348,14 @@ const nir_shader_compiler_options *g9p_nir_options(void);
 int g9p_buffer_slot(struct g9p_shader *out, unsigned set, unsigned binding);
 
 /*
+ * Multiview: vertex programs compiled on this thread start from @layout's buffers
+ * (slots and dwords) until it is set to NULL, so programs of different views read
+ * their uniforms at the same dwords
+ */
+void g9p_set_vertex_buffers(const struct g9p_shader *layout);
+bool g9p_vertex_buffers_set(void);
+
+/*
  * Lowers and compiles @nir (a compute shader fresh from SPIR-V) into @out;
  * @out->code is allocated on @mem_ctx. Returns false with a message on
  * stderr for anything the backend does not handle yet.
