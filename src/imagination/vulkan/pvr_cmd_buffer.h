@@ -226,6 +226,11 @@ struct pvr_sub_cmd_gfx {
    uint64_t g9p_view_stream[PVR_MAX_MULTIVIEW];
    struct util_dynarray g9p_view_bos;
    /*
+    * G9P multiview: the secondary command buffers' sub-commands this one links to (struct
+    * pvr_sub_cmd_gfx *), whose own per-view copies each view's copy links to instead
+    */
+   struct util_dynarray g9p_view_secondaries;
+   /*
     * G9P: a render of target groups (more colour words than a pixel holds): each
     * draw's state words per group (struct g9p_group_ppp), and per group past the first
     * a copy of the control stream naming them (pvr_arch_g9p_build_group_streams()), its
