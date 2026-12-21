@@ -5507,9 +5507,10 @@ g9p_job_init_targets(struct pvr_cmd_buffer *cmd_buffer,
    }
    /*
     * Multiview loads: each view's job loads its own layer, a 2D state at that layer's
-    * address (the address in the state's second qword, >> 1)
+    * address (the address in the state's second qword, >> 1). Also a render of one view
+    * past the first (a subpass of view mask 2), whose plain state is the view's layer 0.
     */
-   if (load && util_bitcount(hw_render->view_mask) > 1) {
+   if (load && hw_render->view_mask > 1) {
       const struct pvr_image_view *iview =
          info->attachments[hw_render->eot_surfaces[0].attachment_idx];
       const struct pvr_image_plane *plane =
