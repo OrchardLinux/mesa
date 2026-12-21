@@ -230,7 +230,8 @@ struct emit_memory_barrier {
          *queue_import = true;
       }
       VkAccessFlags src_flags = res->obj->unordered_access_stage ? res->obj->unordered_access_stage : res->obj->access_stage;
-      if (src_flags & VK_PIPELINE_STAGE_TRANSFER_BIT && pipeline & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT &&
+      const VkPipelineStageFlags transfer_read_stages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+      if (src_flags & VK_PIPELINE_STAGE_TRANSFER_BIT && (pipeline & transfer_read_stages) == transfer_read_stages &&
           imb.srcAccessMask & VK_ACCESS_TRANSFER_WRITE_BIT && imb.dstAccessMask & VK_ACCESS_SHADER_READ_BIT &&
           !ctx->unordered_blitting && cmdbuf == ctx->bs->cmdbuf)
          ctx->last_transfer_sync = ctx->rp_counter;
@@ -259,7 +260,8 @@ struct emit_memory_barrier {
       bmb.pNext = NULL;
       bmb.srcAccessMask = src_flags;
       bmb.dstAccessMask = flags;
-      if (stages & VK_PIPELINE_STAGE_TRANSFER_BIT && pipeline & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT &&
+      const VkPipelineStageFlags transfer_read_stages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+      if (stages & VK_PIPELINE_STAGE_TRANSFER_BIT && (pipeline & transfer_read_stages) == transfer_read_stages &&
           bmb.srcAccessMask & VK_ACCESS_TRANSFER_WRITE_BIT && bmb.dstAccessMask & VK_ACCESS_SHADER_READ_BIT &&
           !ctx->unordered_blitting && cmdbuf == ctx->bs->cmdbuf)
          ctx->last_transfer_sync = ctx->rp_counter;
@@ -303,7 +305,8 @@ struct emit_memory_barrier<barrier_KHR_synchronzation2> {
          1,
          &imb
          };
-      if (imb.srcStageMask & VK_PIPELINE_STAGE_TRANSFER_BIT && imb.dstStageMask & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT &&
+      const VkPipelineStageFlags2 transfer_read_stages = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+      if (imb.srcStageMask & VK_PIPELINE_STAGE_TRANSFER_BIT && (imb.dstStageMask & transfer_read_stages) == transfer_read_stages &&
           imb.srcAccessMask & VK_ACCESS_TRANSFER_WRITE_BIT && imb.dstAccessMask & VK_ACCESS_SHADER_READ_BIT &&
           !ctx->unordered_blitting && cmdbuf == ctx->bs->cmdbuf)
          ctx->last_transfer_sync = ctx->rp_counter;
@@ -337,7 +340,8 @@ struct emit_memory_barrier<barrier_KHR_synchronzation2> {
           0,
           NULL
       };
-      if (bmb.srcStageMask & VK_PIPELINE_STAGE_TRANSFER_BIT && bmb.dstStageMask & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT &&
+      const VkPipelineStageFlags2 transfer_read_stages = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+      if (bmb.srcStageMask & VK_PIPELINE_STAGE_TRANSFER_BIT && (bmb.dstStageMask & transfer_read_stages) == transfer_read_stages &&
           bmb.srcAccessMask & VK_ACCESS_TRANSFER_WRITE_BIT && bmb.dstAccessMask & VK_ACCESS_SHADER_READ_BIT &&
           !ctx->unordered_blitting && cmdbuf == ctx->bs->cmdbuf)
          ctx->last_transfer_sync = ctx->rp_counter;
@@ -635,7 +639,7 @@ zink_resource_memory_barrier(struct zink_context *ctx, struct zink_resource *res
        res->obj->access == VK_ACCESS_TRANSFER_WRITE_BIT && res->obj->access_stage == VK_PIPELINE_STAGE_TRANSFER_BIT) {
       res->obj->transfer_rp = 0;
       res->obj->access |= VK_ACCESS_SHADER_READ_BIT;
-      res->obj->access_stage |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+      res->obj->access_stage |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
    }
    if (!resource_needs_barrier(res, flags, pipeline, unordered))
       return;
@@ -688,12 +692,19 @@ zink_resource_memory_barrier(struct zink_context *ctx, struct zink_resource *res
    }
    bool needs_access = zink_resource_access_is_write(prev_access) || (res->obj->last_write && (prev_access & flags) != flags);
    bool can_skip_unordered = !unordered || UNSYNCHRONIZED ? false : !needs_access;
-   /* ordered barriers can be skipped if both:
+   /* ordered barriers can be skipped if:
     * - there is no current access
-    * - current access is copied from unordered (this is synchronized automatically during submit)
-    * - there is also no current-batch unordered access
+    * - current access is copied from unordered (synchronized automatically during submit)
+    * - this is a read already covered by non-write unordered access (synchronized automatically during submit)
     */
-   bool can_skip_ordered = unordered || UNSYNCHRONIZED ? false : unordered_usage_matches ? res->obj->ordered_access_is_copied : !res->obj->access;
+   bool can_skip_ordered = unordered || UNSYNCHRONIZED ? false :
+                           unordered_usage_matches ?
+                           (res->obj->ordered_access_is_copied ||
+                            (!is_write && !zink_resource_access_is_write(res->obj->access) &&
+                             !zink_resource_access_is_write(res->obj->unordered_access) &&
+                             (res->obj->unordered_access & flags) == flags &&
+                             (res->obj->unordered_access_stage & pipeline) == pipeline)) :
+                           !res->obj->access;
    if (ctx->no_reorder)
       can_skip_unordered = can_skip_ordered = false;
 

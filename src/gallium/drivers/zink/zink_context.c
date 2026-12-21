@@ -2635,14 +2635,26 @@ zink_set_sampler_views(struct pipe_context *pctx,
 
                res->seen_sampler_bind_stages |= res->gfx_barrier;
                if (general_layout) {
+                  bool defer_fb = shader_type != MESA_SHADER_COMPUTE && res->fb_binds;
                   if (!ctx->blitting) {
-                     /* sync every stage that samples this at once: binding the next stage must not split the renderpass */
-                     VkPipelineStageFlags stages = res->seen_sampler_bind_stages;
-                     if (shader_type != MESA_SHADER_COMPUTE)
-                        stages |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-                     zink_screen(ctx->base.screen)->image_barrier(ctx, res, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT, stages);
+                     if (defer_fb) {
+                        zink_context_add_barrier(ctx, 0, res);
+                     } else {
+                        /* sync fragment alongside earlier graphics stages on unordered GENERAL memory barriers so a VS->FS pair cannot split the renderpass */
+                        struct zink_screen *screen = zink_screen(ctx->base.screen);
+                        VkPipelineStageFlags stages = res->gfx_barrier;
+                        if (shader_type != MESA_SHADER_COMPUTE &&
+                            (screen->info.have_vulkan13 || screen->info.have_KHR_synchronization2) &&
+                            !ctx->no_reorder && !ctx->unordered_blitting &&
+                            res->layout == VK_IMAGE_LAYOUT_GENERAL &&
+                            !res->obj->needs_zs_evaluate &&
+                            (res->queue == screen->gfx_queue || res->queue == VK_QUEUE_FAMILY_IGNORED) &&
+                            res->obj->unordered_read && res->obj->unordered_write)
+                           stages |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+                        screen->image_barrier(ctx, res, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT, stages);
+                     }
                   }
-                  if (!ctx->unordered_blitting)
+                  if (!ctx->unordered_blitting && !defer_fb)
                      /* no deferred barrier: unset unordered usage immediately */
                      zink_resource_disable_unordered(res, false);
                } else if (!check_for_layout_update(ctx, res, shader_type == MESA_SHADER_COMPUTE) && !ctx->unordered_blitting) {
@@ -3443,6 +3455,21 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
    uint32_t attachment_shadow_mask = 0;
    /* j/k this is super nonconformant */
    bool very_legal_and_conformant_msaa_opt = ctx->dynamic_fb.tc_info.has_resolve && ctx->dynamic_fb.tc_info.ended && (zink_debug & ZINK_DEBUG_MSAAOPT);
+   bool has_deferred_barrier = ctx->need_barriers[0]->entries != 0;
+   if (use_tc_info && !has_deferred_barrier) {
+      for (int i = 0; i < ctx->fb_state.nr_cbufs; i++) {
+         struct zink_resource *res = zink_resource(ctx->fb_state.cbufs[i].texture);
+         if (res && (res->sampler_bind_count[0] || res->image_bind_count[0])) {
+            has_deferred_barrier = true;
+            break;
+         }
+      }
+      if (!has_deferred_barrier && ctx->fb_state.zsbuf.texture) {
+         struct zink_resource *res = zink_resource(ctx->fb_state.zsbuf.texture);
+         if (res->sampler_bind_count[0] || res->image_bind_count[0])
+            has_deferred_barrier = true;
+      }
+   }
    if (ctx->rp_changed || ctx->rp_layout_changed || (!ctx->in_rp && ctx->rp_loadop_changed)) {
       /* init imageviews, base loadOp, formats */
       for (int i = 0; i < ctx->fb_state.nr_cbufs; i++) {
@@ -3456,7 +3483,7 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
             ctx->dynamic_fb.attachments[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
          /* no tc info while blitting: do not keep the previous storeOp */
          ctx->dynamic_fb.attachments[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-         if (use_tc_info) {
+         if (use_tc_info && !has_deferred_barrier) {
             if (very_legal_and_conformant_msaa_opt ||
                 /* don't invalidate cbufs without resolve */
                 (ctx->dynamic_fb.tc_info.has_resolve && ctx->dynamic_fb.tc_info.cbuf_invalidate & BITFIELD_BIT(i)))
@@ -3488,7 +3515,7 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
             ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 
          ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-         if (use_tc_info) {
+         if (use_tc_info && !has_deferred_barrier) {
             if ((very_legal_and_conformant_msaa_opt && !ctx->fb_state.nr_cbufs) || ctx->dynamic_fb.tc_info.zsbuf_invalidate)
                ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
          }
@@ -3833,7 +3860,7 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
       mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
       VKCTX(CmdPipelineBarrier)(ctx->bs->cmdbuf,
                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                 0, 1, &mb, 0, NULL, 0, NULL);
       ctx->needs_transfer_sync = false;
       ctx->last_transfer_sync = ctx->rp_counter + 1;
@@ -4441,11 +4468,9 @@ pre_sync_transfer_barrier(struct zink_context *ctx, struct zink_resource *res, b
                            VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL :
                            /* assume that all color buffers which are not swapchain images will be used for sampling to avoid splitting renderpasses */
                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-   VkPipelineStageFlags stages = res->seen_sampler_bind_stages | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-   /* nothing has sampled this yet: include the vertex stage so that its first bind can't split a renderpass */
-   if (!res->seen_sampler_bind_stages && res->base.b.bind & PIPE_BIND_SAMPLER_VIEW &&
-       !zink_is_swapchain(res) && !res->obj->exportable_dmabuf)
-      stages |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+   VkPipelineStageFlags stages = res->seen_sampler_bind_stages |
+                                 VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
    if (unsync)
       screen->image_barrier_unsync(ctx, res, layout, VK_ACCESS_SHADER_READ_BIT, stages);
    else
@@ -6686,12 +6711,13 @@ struct feedback_loop_surface {
 };
 
 static bool
-add_implicit_feedback_loop(struct zink_context *ctx, struct zink_resource *res)
+add_implicit_feedback_loop(struct zink_context *ctx, struct zink_resource *res, bool *sampler_used)
 {
    /* can only feedback loop with fb+sampler bind; image bind must be GENERAL */
    if (!res->fb_bind_count || !res->sampler_bind_count[0] || res->image_bind_count[0])
       return false;
-   if (!(res->aspect & VK_IMAGE_ASPECT_COLOR_BIT) && !zink_is_zsbuf_write(ctx))
+   bool check_feedback = (res->aspect & VK_IMAGE_ASPECT_COLOR_BIT) || zink_is_zsbuf_write(ctx);
+   if (!check_feedback && !sampler_used)
       /* if zsbuf isn't used then it effectively has no fb binds */
       /* if zsbuf isn't written to then it'll be fine with read-only access */
       return false;
@@ -6699,19 +6725,21 @@ add_implicit_feedback_loop(struct zink_context *ctx, struct zink_resource *res)
    /* build attachment array for miplevel/layer checks */
    struct feedback_loop_surface psurfs[PIPE_MAX_COLOR_BUFS];
    unsigned surf_idx = 0;
-   u_foreach_bit(idx, res->fb_binds) {
-      const struct pipe_surface *psurf;
-      if (idx == PIPE_MAX_COLOR_BUFS)
-         psurf = &ctx->fb_state.zsbuf;
-      else
-         psurf = &ctx->fb_state.cbufs[idx];
-      if (psurf->texture == &res->base.b) {
-         psurfs[surf_idx++] = (struct feedback_loop_surface){
-            .first_layer = psurf->first_layer,
-            .last_layer = psurf->last_layer,
-            .level = psurf->level,
-            .idx = idx,
-         };
+   if (check_feedback) {
+      u_foreach_bit(idx, res->fb_binds) {
+         const struct pipe_surface *psurf;
+         if (idx == PIPE_MAX_COLOR_BUFS)
+            psurf = &ctx->fb_state.zsbuf;
+         else
+            psurf = &ctx->fb_state.cbufs[idx];
+         if (psurf->texture == &res->base.b) {
+            psurfs[surf_idx++] = (struct feedback_loop_surface){
+               .first_layer = psurf->first_layer,
+               .last_layer = psurf->last_layer,
+               .level = psurf->level,
+               .idx = idx,
+            };
+         }
       }
    }
 
@@ -6719,11 +6747,18 @@ add_implicit_feedback_loop(struct zink_context *ctx, struct zink_resource *res)
    /* avoid false positives when a texture is bound but not used */
    u_foreach_bit(vkstage, res->gfx_barrier) {
       VkPipelineStageFlags vkstagebit = BITFIELD_BIT(vkstage);
-      if (vkstagebit < VK_PIPELINE_STAGE_VERTEX_SHADER_BIT || vkstagebit > VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)
+      mesa_shader_stage stage;
+      if (vkstagebit >= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT &&
+          vkstagebit <= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) {
+         /* in-range VkPipelineStageFlagBits can be converted to VkShaderStageFlags with a bitshift */
+         stage = vk_to_mesa_shader_stage((VkShaderStageFlagBits)(vkstagebit >> 3));
+      } else if (vkstagebit == VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT) {
+         stage = MESA_SHADER_TASK;
+      } else if (vkstagebit == VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT) {
+         stage = MESA_SHADER_MESH;
+      } else {
          continue;
-
-      /* in-range VkPipelineStageFlagBits can be converted to VkShaderStageFlags with a bitshift */
-      mesa_shader_stage stage = vk_to_mesa_shader_stage((VkShaderStageFlagBits)(vkstagebit >> 3));
+      }
       /* check against bound stages */
       if (!ctx->gfx_stages[stage])
          continue;
@@ -6731,6 +6766,10 @@ add_implicit_feedback_loop(struct zink_context *ctx, struct zink_resource *res)
       /* check shader texture usage against resource's sampler binds */
       uint32_t texuse = res->sampler_binds[stage] & ctx->gfx_stages[stage]->info.textures_used[0];
       if (!texuse)
+         continue;
+      if (sampler_used)
+         *sampler_used = true;
+      if (!check_feedback)
          continue;
 
       /* check miplevel/layer: a feedback loop only exists if these overlap between fb and sampler */
@@ -6787,14 +6826,25 @@ zink_update_barriers(struct zink_context *ctx, bool is_compute,
          if (res->base.b.target == PIPE_BUFFER) {
             zink_screen(ctx->base.screen)->buffer_barrier(ctx, res, res->barrier_access[is_compute], pipeline);
          } else if (general_layout) {
+            bool sampler_used = false;
+            bool is_feedback = is_compute ? false : add_implicit_feedback_loop(ctx, res, &sampler_used);
             /* a bindless-only feedback loop attachment is already synced for shader reads in prep_fb_attachment;
-             * otherwise let sync figure this out
+             * an fb attachment that is bound as a sampler but unused by the active shaders must not emit a
+             * barrier that splits the renderpass
              */
-            if (is_compute || !res->fb_binds || !(ctx->feedback_loops & res->fb_binds) ||
-                res->sampler_bind_count[0] || res->image_bind_count[0])
+            if (is_compute || !res->fb_binds || is_feedback || sampler_used || res->image_bind_count[0] ||
+                (!res->sampler_bind_count[0] && !(ctx->feedback_loops & res->fb_binds))) {
                zink_screen(ctx->base.screen)->image_barrier(ctx, res, VK_IMAGE_LAYOUT_GENERAL, res->barrier_access[is_compute], pipeline);
+            } else if (!is_compute && res->fb_binds && res->sampler_bind_count[0]) {
+               _mesa_set_add_pre_hashed(ctx->need_barriers[0], he->hash, res);
+               zink_mark_atom_dirty(ctx, ZINK_ATOM_BARRIERS);
+               if (!ctx->in_rp) {
+                  ctx->rp_changed = true;
+                  zink_mark_atom_dirty(ctx, ZINK_ATOM_RENDERPASS);
+               }
+            }
          } else {
-            bool is_feedback = is_compute ? false : add_implicit_feedback_loop(ctx, res);
+            bool is_feedback = is_compute ? false : add_implicit_feedback_loop(ctx, res, NULL);
             VkImageLayout layout = zink_descriptor_util_image_layout_eval(ctx, res, is_compute);
             /* GENERAL is only used for feedback loops and storage image binds */
             if (is_feedback || layout != VK_IMAGE_LAYOUT_GENERAL || res->image_bind_count[is_compute])
