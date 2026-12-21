@@ -8203,9 +8203,24 @@ lower_subpass_load(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    const int *base = data;
 
-   if (intr->intrinsic != nir_intrinsic_image_deref_input_attachment_load ||
-       nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_SUBPASS)
+   if (intr->intrinsic != nir_intrinsic_image_deref_input_attachment_load)
       return false;
+   /*
+    * A multisampled one (Zink's fbfetch of a multisampled framebuffer): only at the
+    * invocation's own sample (subpassLoad(i, gl_SampleID)), which is the tile's value of the
+    * sample the shader runs at, as in a render pass (lower_input_attachment_fetch())
+    */
+   const bool ms = nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_SUBPASS_MS;
+
+   if (!ms && nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_SUBPASS)
+      return false;
+   if (ms) {
+      nir_scalar s = nir_scalar_resolved(intr->src[2].ssa, 0);
+
+      if (!nir_scalar_is_intrinsic(s) ||
+          nir_def_as_intrinsic(s.def)->intrinsic != nir_intrinsic_load_sample_id)
+         return false;
+   }
    /* the input attachment index; the identity map to colour attachments */
    const unsigned i = nir_intrinsic_base(intr);
 
@@ -8221,6 +8236,8 @@ lower_subpass_load(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    nir_def_replace(&intr->def, nir_trim_vector(b, v, intr->def.num_components));
    b->shader->info.fs.uses_fbfetch_output = true;
+   if (ms)
+      b->shader->info.fs.uses_sample_shading = true;
    return true;
 }
 
