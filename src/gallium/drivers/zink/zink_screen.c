@@ -3391,6 +3391,8 @@ init_driver_workarounds(struct zink_screen *screen)
       screen->driver_workarounds.track_renderpasses = true;
    else if (zink_debug & ZINK_DEBUG_NORP)
       screen->driver_workarounds.track_renderpasses = false;
+   if (zink_debug & ZINK_DEBUG_SYNC)
+      screen->driver_workarounds.track_renderpasses = false;
 
    /* these drivers can successfully do INVALID <-> LINEAR dri3 modifier swap */
    switch (zink_driverid(screen)) {
