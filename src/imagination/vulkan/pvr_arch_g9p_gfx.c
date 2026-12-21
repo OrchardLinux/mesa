@@ -4415,7 +4415,8 @@ PVR_PER_ARCH(g9p_build_view_streams)(struct pvr_cmd_buffer *cmd_buffer,
    struct pvr_bo *orig[64], *copy[64];
    unsigned i = 0;
 
-   if (!util_dynarray_num_elements(&sub_cmd->g9p_view_kicks, struct g9p_view_kick))
+   if (!util_dynarray_num_elements(&sub_cmd->g9p_view_kicks, struct g9p_view_kick) &&
+       !util_dynarray_num_elements(&sub_cmd->g9p_view_secondaries, struct pvr_sub_cmd_gfx *))
       return VK_SUCCESS;
    if (csb->stream_type != PVR_CMD_STREAM_TYPE_GRAPHICS || nbo > ARRAY_SIZE(orig)) {
       mesa_logw_once("G9P: multiview view index not passed for this command buffer");
@@ -4435,6 +4436,37 @@ PVR_PER_ARCH(g9p_build_view_streams)(struct pvr_cmd_buffer *cmd_buffer,
          if (i < nbo) {
             ((uint32_t *)copy[i]->bo->map)[k->dword] = k->data_offset[view];
             ((uint32_t *)copy[i]->bo->map)[k->code_dword] = k->code_offset[view];
+         }
+      }
+      /* a linked secondary's draws: its copy for this view, at the same return link */
+      util_dynarray_foreach (&sub_cmd->g9p_view_secondaries, struct pvr_sub_cmd_gfx *, sec) {
+         const pvr_dev_addr_t from = pvr_csb_get_start_address(&(*sec)->control_stream);
+         const pvr_dev_addr_t to = PVR_DEV_ADDR((*sec)->g9p_view_stream[view]);
+         uint32_t old[2], now[2];
+
+         if (!to.addr)
+            continue;
+         pvr_csb_pack (&old[0], VDMCTRL_STREAM_LINK0, link) {
+            link.link_addrmsb = from;
+            link.with_return = true;
+         }
+         pvr_csb_pack (&old[1], VDMCTRL_STREAM_LINK1, link)
+            link.link_addrlsb = from;
+         pvr_csb_pack (&now[0], VDMCTRL_STREAM_LINK0, link) {
+            link.link_addrmsb = to;
+            link.with_return = true;
+         }
+         pvr_csb_pack (&now[1], VDMCTRL_STREAM_LINK1, link)
+            link.link_addrlsb = to;
+         for (i = 0; i < nbo; i++) {
+            uint32_t *w = copy[i]->bo->map;
+
+            for (unsigned j = 0; j + 1 < orig[i]->bo->size / 4; j++) {
+               if (w[j] == old[0] && w[j + 1] == old[1]) {
+                  w[j] = now[0];
+                  w[j + 1] = now[1];
+               }
+            }
          }
       }
       sub_cmd->g9p_view_stream[view] = copy[0]->vma->dev_addr.addr;

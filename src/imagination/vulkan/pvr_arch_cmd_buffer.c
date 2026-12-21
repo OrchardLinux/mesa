@@ -264,6 +264,7 @@ static void pvr_cmd_buffer_free_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
          util_dynarray_fini(&sub_cmd->gfx.g9p_fills);
          util_dynarray_fini(&sub_cmd->gfx.g9p_timestamps);
          util_dynarray_fini(&sub_cmd->gfx.g9p_view_kicks);
+         util_dynarray_fini(&sub_cmd->gfx.g9p_view_secondaries);
          util_dynarray_fini(&sub_cmd->gfx.g9p_group_ppps);
          util_dynarray_foreach (&sub_cmd->gfx.g9p_view_bos, struct pvr_bo *, bo)
             pvr_bo_cache_free(cmd_buffer->device, *bo);
@@ -3307,6 +3308,12 @@ VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
          if (result != VK_SUCCESS)
             return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
 
+         /* G9P multiview: its per-view copies, which the primary's per-view copies link to */
+         if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p)) {
+            result = pvr_arch_g9p_build_view_streams(cmd_buffer, gfx_sub_cmd);
+            if (result != VK_SUCCESS)
+               return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+         }
          break;
       }
 
@@ -3710,6 +3717,7 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
       sub_cmd->gfx.g9p_fills = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.g9p_timestamps = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.g9p_view_kicks = UTIL_DYNARRAY_INIT;
+      sub_cmd->gfx.g9p_view_secondaries = UTIL_DYNARRAY_INIT;
       sub_cmd->gfx.g9p_group_ppps = UTIL_DYNARRAY_INIT;
       memset(sub_cmd->gfx.g9p_group_stream, 0, sizeof(sub_cmd->gfx.g9p_group_stream));
       sub_cmd->gfx.g9p_view_bos = UTIL_DYNARRAY_INIT;
@@ -11547,6 +11555,13 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
             &primary_sub_cmd->gfx.control_stream,
             pvr_csb_get_start_address(&sec_sub_cmd->gfx.control_stream),
             true);
+         /* G9P multiview: each view's copy of the primary links to the secondary's copy */
+         if (sec_sub_cmd->gfx.g9p_view_stream[ffs(MAX2(sec_sub_cmd->gfx.view_mask, 1)) - 1]) {
+            struct pvr_sub_cmd_gfx *sec_gfx = &sec_sub_cmd->gfx;
+
+            util_dynarray_append_typed(&primary_sub_cmd->gfx.g9p_view_secondaries,
+                                       struct pvr_sub_cmd_gfx *, sec_gfx);
+         }
       }
 
       if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info,
