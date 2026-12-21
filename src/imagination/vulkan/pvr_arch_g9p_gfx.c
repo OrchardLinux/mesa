@@ -1096,6 +1096,61 @@ reads_view_index(nir_shader *nir)
 }
 
 /*
+ * Multiview: a fragment shader's gl_ViewIndex as a flat varying the vertex shader writes, in
+ * the first VAR slot neither uses. The vertex shader then reads the view index too, and each
+ * view's vertex program has it as a constant (view_index_constant()). False when no slot is
+ * free.
+ */
+static bool
+g9p_view_index_varying(nir_shader *vs, nir_shader *fs)
+{
+   uint32_t used = 0;
+
+   NIR_PASS(_, fs, nir_lower_system_values);
+   if (!reads_view_index(fs))
+      return true;
+   nir_foreach_variable_with_modes(var, fs, nir_var_shader_in) {
+      if (var->data.location >= VARYING_SLOT_VAR0)
+         used |= BITFIELD_RANGE(MIN2(var->data.location - VARYING_SLOT_VAR0, 31),
+                                MIN2(glsl_count_attribute_slots(var->type, false), 32));
+   }
+   nir_foreach_variable_with_modes(var, vs, nir_var_shader_out) {
+      if (var->data.location >= VARYING_SLOT_VAR0)
+         used |= BITFIELD_RANGE(MIN2(var->data.location - VARYING_SLOT_VAR0, 31),
+                                MIN2(glsl_count_attribute_slots(var->type, false), 32));
+   }
+   const unsigned slot = ffs(~used) - 1;
+
+   if (slot >= G9P_MAX_VARYINGS)
+      return false;
+   nir_variable *in = nir_variable_create(fs, nir_var_shader_in, glsl_uint_type(), "g9p_view_index");
+   nir_variable *out = nir_variable_create(vs, nir_var_shader_out, glsl_uint_type(), "g9p_view_index");
+
+   in->data.location = out->data.location = VARYING_SLOT_VAR0 + slot;
+   in->data.interpolation = out->data.interpolation = INTERP_MODE_FLAT;
+   nir_foreach_function_impl (impl, fs) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr_safe (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic ||
+                nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_load_view_index)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            nir_builder b = nir_builder_at(nir_before_instr(instr));
+
+            nir_def_replace(&intr->def, nir_load_var(&b, in));
+         }
+      }
+   }
+   nir_function_impl *impl = nir_shader_get_entrypoint(vs);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+
+   nir_store_var(&b, out, nir_load_view_index(&b), 1);
+   vs->info.outputs_written |= BITFIELD64_BIT(out->data.location);
+   fs->info.inputs_read |= BITFIELD64_BIT(in->data.location);
+   return true;
+}
+
+/*
  * Input attachments (subpassLoad) that are colour attachments of the same subpass: that
  * target's value in the tile, a framebuffer fetch as nir_lower_blend's (lower_fb_fetch_instr()
  * reads and converts it). Skia's dst reads (uDstTextureInput, a render pass whose one
@@ -1717,6 +1772,10 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
                nir_foreach_instr (instr, block)
                   *has_cube |= instr->type == nir_instr_type_tex &&
                                nir_instr_as_tex(instr)->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
+      }
+      if (!g9p_view_index_varying(vs_nir, fs_nir)) {
+         result = g9p_error(device, "G9P: no varying left for gl_ViewIndex");
+         goto out;
       }
       {
          unsigned persp_slots, flat_slots;
