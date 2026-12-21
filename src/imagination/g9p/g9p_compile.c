@@ -6157,6 +6157,101 @@ lower_tex_array_index(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
+/*
+ * A uniform block or storage buffer of an array indexed by a value only known when the
+ * shader runs (GLES 3.1 dynamically uniform indexing): an if-tree over the array's
+ * elements, each access to one with a constant index, as buffer_slot() takes them (an
+ * index past the array reaches the last element)
+ */
+static nir_def *
+buffer_element_tree(nir_builder *b, nir_intrinsic_instr *in, unsigned bi, nir_intrinsic_instr *res,
+                    nir_intrinsic_instr *desc, unsigned comp, nir_def *index, unsigned lo,
+                    unsigned hi)
+{
+   const bool has_dest = nir_intrinsic_infos[in->intrinsic].has_dest;
+
+   if (hi - lo == 1) {
+      nir_def *d = nir_vulkan_resource_index(b, res->def.num_components, res->def.bit_size,
+                                             nir_imm_int(b, lo),
+                                             .desc_set = nir_intrinsic_desc_set(res),
+                                             .binding = nir_intrinsic_binding(res),
+                                             .desc_type = nir_intrinsic_desc_type(res));
+      nir_intrinsic_instr *copy = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &in->instr));
+
+      if (desc)
+         d = nir_load_vulkan_descriptor(b, desc->def.num_components, desc->def.bit_size, d,
+                                        .desc_type = nir_intrinsic_desc_type(desc));
+      /* not in the shader yet, so its sources are in no use lists */
+      copy->src[bi] = nir_src_for_ssa(in->src[bi].ssa->num_components == 1 ? nir_channel(b, d, comp)
+                                                                           : d);
+      nir_builder_instr_insert(b, &copy->instr);
+      return has_dest ? &copy->def : NULL;
+   }
+   const unsigned mid = lo + (hi - lo) / 2;
+
+   nir_push_if(b, nir_ult_imm(b, index, mid));
+   nir_def *low = buffer_element_tree(b, in, bi, res, desc, comp, index, lo, mid);
+   nir_push_else(b, NULL);
+   nir_def *high = buffer_element_tree(b, in, bi, res, desc, comp, index, mid, hi);
+   nir_pop_if(b, NULL);
+   return has_dest ? nir_if_phi(b, low, high) : NULL;
+}
+
+static bool
+lower_buffer_array_index(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   nir_variable_mode mode = nir_var_mem_ssbo;
+   unsigned bi = 0;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ubo:
+      mode = nir_var_mem_ubo;
+      break;
+   case nir_intrinsic_store_ssbo:
+      bi = 1;
+      break;
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_get_ssbo_size:
+      break;
+   default:
+      return false;
+   }
+   nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(intr->src[bi].ssa, 0));
+
+   if (!nir_scalar_is_intrinsic(s))
+      return false;
+   nir_intrinsic_instr *res = nir_def_as_intrinsic(s.def), *desc = NULL;
+
+   if (res->intrinsic == nir_intrinsic_load_vulkan_descriptor) {
+      nir_scalar r = nir_scalar_chase_movs(nir_get_scalar(res->src[0].ssa, 0));
+
+      if (!nir_scalar_is_intrinsic(r))
+         return false;
+      desc = res;
+      res = nir_def_as_intrinsic(r.def);
+   }
+   if (res->intrinsic != nir_intrinsic_vulkan_resource_index || nir_src_is_const(res->src[0]))
+      return false;
+   unsigned n = 0;
+
+   nir_foreach_variable_with_modes(var, b->shader, mode) {
+      if (var->data.descriptor_set == nir_intrinsic_desc_set(res) &&
+          var->data.binding == nir_intrinsic_binding(res))
+         n = glsl_type_is_array(var->type) ? glsl_get_length(var->type) : 1;
+   }
+   if (n < 2 || n > 32)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *v = buffer_element_tree(b, intr, bi, res, desc, s.comp, res->src[0].ssa, 0, n);
+
+   if (v)
+      nir_def_rewrite_uses(&intr->def, v);
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
 static void
 lower_front(nir_shader *nir, bool robust)
 {
@@ -6180,6 +6275,7 @@ lower_front(nir_shader *nir, bool robust)
             NULL);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo | nir_var_mem_ubo,
             nir_address_format_32bit_index_offset);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_buffer_array_index, nir_metadata_none, NULL);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
             nir_address_format_32bit_offset);
    if (nir->info.stage == MESA_SHADER_FRAGMENT)
