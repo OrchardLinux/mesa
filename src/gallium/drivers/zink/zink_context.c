@@ -2635,8 +2635,13 @@ zink_set_sampler_views(struct pipe_context *pctx,
 
                res->seen_sampler_bind_stages |= res->gfx_barrier;
                if (general_layout) {
-                  if (!ctx->blitting)
-                     zink_screen(ctx->base.screen)->image_barrier(ctx, res, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT, res->gfx_barrier);
+                  if (!ctx->blitting) {
+                     /* sync every stage that samples this at once: binding the next stage must not split the renderpass */
+                     VkPipelineStageFlags stages = res->seen_sampler_bind_stages;
+                     if (shader_type != MESA_SHADER_COMPUTE)
+                        stages |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+                     zink_screen(ctx->base.screen)->image_barrier(ctx, res, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT, stages);
+                  }
                   if (!ctx->unordered_blitting)
                      /* no deferred barrier: unset unordered usage immediately */
                      zink_resource_disable_unordered(res, false);
@@ -4437,6 +4442,10 @@ pre_sync_transfer_barrier(struct zink_context *ctx, struct zink_resource *res, b
                            /* assume that all color buffers which are not swapchain images will be used for sampling to avoid splitting renderpasses */
                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
    VkPipelineStageFlags stages = res->seen_sampler_bind_stages | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+   /* nothing has sampled this yet: include the vertex stage so that its first bind can't split a renderpass */
+   if (!res->seen_sampler_bind_stages && res->base.b.bind & PIPE_BIND_SAMPLER_VIEW &&
+       !zink_is_swapchain(res) && !res->obj->exportable_dmabuf)
+      stages |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
    if (unsync)
       screen->image_barrier_unsync(ctx, res, layout, VK_ACCESS_SHADER_READ_BIT, stages);
    else
