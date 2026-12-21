@@ -349,21 +349,56 @@ tc_get_renderpass_info(struct threaded_context *tc)
    return tc->renderpass_info_recording;
 }
 
+static ALWAYS_INLINE bool
+tc_rp_has_active_work(const struct threaded_context *tc)
+{
+   return tc->in_renderpass ||
+          (tc->renderpass_info_recording &&
+           (tc->renderpass_info_recording->cbuf_clear ||
+            tc->renderpass_info_recording->zsbuf_clear ||
+            tc->renderpass_info_recording->zsbuf_clear_partial));
+}
+
 static bool
-tc_check_fb_access(struct threaded_context *tc, struct pipe_resource *src, struct pipe_resource *dst)
+tc_is_fb_resource(const struct threaded_context *tc,
+                  const struct pipe_resource *src,
+                  const struct pipe_resource *dst)
 {
    bool fb_access = false;
-
-   if (tc->renderpass_info_recording->ended)
-      return false;
 
    for (unsigned i = 0; i < tc->nr_cbufs; i++) {
       fb_access |= tc->fb_resources[i] && (tc->fb_resources[i] == src || tc->fb_resources[i] == dst);
    }
    fb_access |= tc->fb_resources[PIPE_MAX_COLOR_BUFS] && (tc->fb_resources[PIPE_MAX_COLOR_BUFS] == src || tc->fb_resources[PIPE_MAX_COLOR_BUFS] == dst);
    fb_access |= tc->fb_resolve && (tc->fb_resolve == src || tc->fb_resolve == dst);
-   if (fb_access && !tc->renderpass_info_recording->ended) {
+   return fb_access;
+}
+
+static bool
+tc_end_renderpass(struct threaded_context *tc, void *end_call)
+{
+   if (!tc->options.parse_renderpass_info || !tc_rp_has_active_work(tc) ||
+       tc->renderpass_info_recording->ended)
+      return false;
+
+   tc->in_renderpass = false;
+   tc->fb_has_shader_texture_bind = false;
+   tc->renderpass_info_recording->ended = true;
+   if (end_call)
+      tc_batch_rp_info(tc->renderpass_info_recording)->end_call = end_call;
+   tc_signal_renderpass_info_ready(tc);
+   return true;
+}
+
+static bool
+tc_check_fb_access(struct threaded_context *tc, struct pipe_resource *src, struct pipe_resource *dst)
+{
+   if (tc->renderpass_info_recording->ended)
+      return false;
+
+   if (tc_is_fb_resource(tc, src, dst)) {
       tc->in_renderpass = false;
+      tc->fb_has_shader_texture_bind = false;
       tc->renderpass_info_recording->ended = true;
       tc_signal_renderpass_info_ready(tc);
       return true;
@@ -393,6 +428,58 @@ tc_call_may_advance_rp_info(enum tc_call_id id)
    }
 }
 
+static ALWAYS_INLINE uint16_t
+tc_texture_hash_slot(const struct pipe_resource *pres)
+{
+   uintptr_t ptr = (uintptr_t)pres;
+   uint32_t hash = (uint32_t)(ptr >> 4) ^ (uint32_t)(ptr >> 16);
+   return (uint16_t)((hash * 2654435761u) >> (32 - TC_TEXTURE_LIST_SHIFT)) + 1;
+}
+
+static bool
+tc_fb_has_shader_texture_bind(const struct threaded_context *tc)
+{
+   uint16_t fb_slots[PIPE_MAX_COLOR_BUFS + 1];
+   unsigned num_fb = 0;
+
+   for (unsigned i = 0; i < tc->nr_cbufs; i++) {
+      if (tc->fb_resources[i])
+         fb_slots[num_fb++] = tc_texture_hash_slot(tc->fb_resources[i]);
+   }
+   if (tc->fb_resources[PIPE_MAX_COLOR_BUFS])
+      fb_slots[num_fb++] = tc_texture_hash_slot(tc->fb_resources[PIPE_MAX_COLOR_BUFS]);
+   if (!num_fb)
+      return false;
+
+   for (unsigned s = 0; s < MESA_SHADER_MESH_STAGES; s++) {
+      if (s == MESA_SHADER_COMPUTE)
+         continue;
+      if (tc->seen_sampler_textures[s]) {
+         for (unsigned i = 0; i < tc->max_samplers; i++) {
+            uint16_t slot = tc->sampler_textures[s][i];
+            if (!slot)
+               continue;
+            for (unsigned f = 0; f < num_fb; f++) {
+               if (slot == fb_slots[f])
+                  return true;
+            }
+         }
+      }
+      if (tc->seen_image_textures[s]) {
+         for (unsigned i = 0; i < tc->max_images; i++) {
+            uint16_t slot = tc->image_textures[s][i];
+            if (!slot)
+               continue;
+            for (unsigned f = 0; f < num_fb; f++) {
+               if (slot == fb_slots[f])
+                  return true;
+            }
+         }
+      }
+   }
+   return false;
+}
+
 /* update metadata at draw time */
 static void
 tc_parse_draw(struct threaded_context *tc)
@@ -402,7 +489,11 @@ tc_parse_draw(struct threaded_context *tc)
    if (info && info->ended) {
       tc_batch_increment_renderpass_info(tc, tc->next, false);
       info = tc_get_renderpass_info(tc);
+      tc->in_renderpass = false;
    }
+
+   if (!tc->in_renderpass)
+      tc->fb_has_shader_texture_bind = tc_fb_has_shader_texture_bind(tc);
 
    if (info) {
       assert(!info->ended);
@@ -439,9 +530,17 @@ to_call_check(void *ptr, unsigned num_slots)
    sizeof(struct type) + sizeof(((struct type*)NULL)->slot[0]) * (num_slots))
 #define get_next_call(ptr, type) ((struct type*)((uint64_t*)ptr + call_size(type)))
 
+static ALWAYS_INLINE void
+tc_add_to_texture_list(struct tc_buffer_list *next, const struct pipe_resource *tex)
+{
+   BITSET_SET(next->texture_list, tc_texture_hash_slot(tex) - 1);
+}
+
 ALWAYS_INLINE static void
 tc_set_resource_batch_usage(struct threaded_context *tc, struct pipe_resource *pres)
 {
+   if (pres->target != PIPE_BUFFER)
+      tc_add_to_texture_list(&tc->buffer_lists[tc->next_buf_list], pres);
    /* ignore batch usage when persistent */
    if (threaded_resource(pres)->last_batch_usage != INT8_MAX)
       threaded_resource(pres)->last_batch_usage = tc->batch_generation;
@@ -452,6 +551,8 @@ tc_set_resource_batch_usage_persistent(struct threaded_context *tc, struct pipe_
 {
    if (!pres)
       return;
+   if (pres->target != PIPE_BUFFER)
+      tc_add_to_texture_list(&tc->buffer_lists[tc->next_buf_list], pres);
    /* mark with special value to block any unsynchronized access */
    threaded_resource(pres)->last_batch_usage = enable ? INT8_MAX : tc->batch_generation;
 }
@@ -560,6 +661,7 @@ tc_begin_next_buffer_list(struct threaded_context *tc)
    assert(util_queue_fence_is_signalled(&buf_list->driver_flushed_fence));
    util_queue_fence_reset(&buf_list->driver_flushed_fence); /* set to unsignalled */
    BITSET_ZERO(buf_list->buffer_list);
+   BITSET_ZERO(buf_list->texture_list);
 
    tc->add_all_gfx_bindings_to_buffer_list = true;
    tc->add_all_compute_bindings_to_buffer_list = true;
@@ -922,10 +1024,35 @@ tc_rebind_bindings(uint32_t old_id, uint32_t new_id, uint32_t *bindings,
 }
 
 static void
+tc_add_texture_bindings_to_list(BITSET_WORD *texture_list, const uint16_t *bindings,
+                                unsigned count)
+{
+   for (unsigned i = 0; i < count; i++) {
+      if (bindings[i])
+         BITSET_SET(texture_list, bindings[i] - 1);
+   }
+}
+
+static void
+tc_add_fb_textures_to_list(struct threaded_context *tc, struct tc_buffer_list *buf_list)
+{
+   for (unsigned i = 0; i < tc->nr_cbufs; i++) {
+      if (tc->fb_resources[i])
+         tc_add_to_texture_list(buf_list, tc->fb_resources[i]);
+   }
+   if (tc->fb_resources[PIPE_MAX_COLOR_BUFS])
+      tc_add_to_texture_list(buf_list, tc->fb_resources[PIPE_MAX_COLOR_BUFS]);
+   if (tc->fb_resolve)
+      tc_add_to_texture_list(buf_list, tc->fb_resolve);
+}
+
+static void
 tc_add_shader_bindings_to_buffer_list(struct threaded_context *tc,
-                                      BITSET_WORD *buffer_list,
+                                      struct tc_buffer_list *buf_list,
                                       mesa_shader_stage shader)
 {
+   BITSET_WORD *buffer_list = buf_list->buffer_list;
+
    tc_add_bindings_to_buffer_list(buffer_list, tc->const_buffers[shader],
                                   tc->num_const_buffers[shader]);
    if (tc->seen_shader_buffers[shader]) {
@@ -939,6 +1066,16 @@ tc_add_shader_bindings_to_buffer_list(struct threaded_context *tc,
    if (tc->seen_sampler_buffers[shader]) {
       tc_add_bindings_to_buffer_list(buffer_list, tc->sampler_buffers[shader],
                                      tc->max_samplers);
+   }
+   if (tc->seen_image_textures[shader]) {
+      tc_add_texture_bindings_to_list(buf_list->texture_list,
+                                      tc->image_textures[shader],
+                                      tc->max_images);
+   }
+   if (tc->seen_sampler_textures[shader]) {
+      tc_add_texture_bindings_to_list(buf_list->texture_list,
+                                      tc->sampler_textures[shader],
+                                      tc->max_samplers);
    }
 }
 
@@ -980,21 +1117,23 @@ tc_rebind_shader_bindings(struct threaded_context *tc, uint32_t old_id,
 static void
 tc_add_all_gfx_bindings_to_buffer_list(struct threaded_context *tc)
 {
-   BITSET_WORD *buffer_list = tc->buffer_lists[tc->next_buf_list].buffer_list;
+   struct tc_buffer_list *buf_list = &tc->buffer_lists[tc->next_buf_list];
+   BITSET_WORD *buffer_list = buf_list->buffer_list;
 
    tc_add_bindings_to_buffer_list(buffer_list, tc->vertex_buffers, tc->num_vertex_buffers);
    if (tc->seen_streamout_buffers)
       tc_add_bindings_to_buffer_list(buffer_list, tc->streamout_buffers, PIPE_MAX_SO_BUFFERS);
 
-   tc_add_shader_bindings_to_buffer_list(tc, buffer_list, MESA_SHADER_VERTEX);
-   tc_add_shader_bindings_to_buffer_list(tc, buffer_list, MESA_SHADER_FRAGMENT);
+   tc_add_fb_textures_to_list(tc, buf_list);
+   tc_add_shader_bindings_to_buffer_list(tc, buf_list, MESA_SHADER_VERTEX);
+   tc_add_shader_bindings_to_buffer_list(tc, buf_list, MESA_SHADER_FRAGMENT);
 
    if (tc->seen_tcs)
-      tc_add_shader_bindings_to_buffer_list(tc, buffer_list, MESA_SHADER_TESS_CTRL);
+      tc_add_shader_bindings_to_buffer_list(tc, buf_list, MESA_SHADER_TESS_CTRL);
    if (tc->seen_tes)
-      tc_add_shader_bindings_to_buffer_list(tc, buffer_list, MESA_SHADER_TESS_EVAL);
+      tc_add_shader_bindings_to_buffer_list(tc, buf_list, MESA_SHADER_TESS_EVAL);
    if (tc->seen_gs)
-      tc_add_shader_bindings_to_buffer_list(tc, buffer_list, MESA_SHADER_GEOMETRY);
+      tc_add_shader_bindings_to_buffer_list(tc, buf_list, MESA_SHADER_GEOMETRY);
 
    tc->add_all_gfx_bindings_to_buffer_list = false;
 }
@@ -1006,9 +1145,9 @@ tc_add_all_gfx_bindings_to_buffer_list(struct threaded_context *tc)
 static void
 tc_add_all_compute_bindings_to_buffer_list(struct threaded_context *tc)
 {
-   BITSET_WORD *buffer_list = tc->buffer_lists[tc->next_buf_list].buffer_list;
+   struct tc_buffer_list *buf_list = &tc->buffer_lists[tc->next_buf_list];
 
-   tc_add_shader_bindings_to_buffer_list(tc, buffer_list, MESA_SHADER_COMPUTE);
+   tc_add_shader_bindings_to_buffer_list(tc, buf_list, MESA_SHADER_COMPUTE);
    tc->add_all_compute_bindings_to_buffer_list = false;
 }
 
@@ -1019,13 +1158,14 @@ tc_add_all_compute_bindings_to_buffer_list(struct threaded_context *tc)
 static void
 tc_add_all_mesh_bindings_to_buffer_list(struct threaded_context *tc)
 {
-   BITSET_WORD *buffer_list = tc->buffer_lists[tc->next_buf_list].buffer_list;
+   struct tc_buffer_list *buf_list = &tc->buffer_lists[tc->next_buf_list];
 
-   tc_add_shader_bindings_to_buffer_list(tc, buffer_list, MESA_SHADER_MESH);
-   tc_add_shader_bindings_to_buffer_list(tc, buffer_list, MESA_SHADER_FRAGMENT);
+   tc_add_fb_textures_to_list(tc, buf_list);
+   tc_add_shader_bindings_to_buffer_list(tc, buf_list, MESA_SHADER_MESH);
+   tc_add_shader_bindings_to_buffer_list(tc, buf_list, MESA_SHADER_FRAGMENT);
 
    if (tc->seen_ts)
-      tc_add_shader_bindings_to_buffer_list(tc, buffer_list, MESA_SHADER_TASK);
+      tc_add_shader_bindings_to_buffer_list(tc, buf_list, MESA_SHADER_TASK);
 
    tc->add_all_mesh_bindings_to_buffer_list = false;
 }
@@ -1153,6 +1293,45 @@ tc_is_buffer_on_busy_list(const struct threaded_context *tc, const struct thread
 #define TC_MAX_BUSY_REPLIES 8
 
 static bool
+tc_is_texture_on_busy_list(const struct threaded_context *tc, const struct pipe_resource *tex)
+{
+   uint16_t bit = tc_texture_hash_slot(tex) - 1;
+   unsigned i = tc->next_buf_list;
+
+   for (unsigned n = 0; n < TC_MAX_BUFFER_LISTS; n++) {
+      struct tc_buffer_list *buf_list = (void*)&tc->buffer_lists[i];
+
+      if (util_queue_fence_is_signalled(&buf_list->driver_flushed_fence))
+         break;
+
+      if (BITSET_TEST(buf_list->texture_list, bit))
+         return true;
+
+      i = i ? i - 1 : TC_MAX_BUFFER_LISTS - 1;
+   }
+   return false;
+}
+
+static bool
+tc_resource_is_busy_for_rp(struct threaded_context *tc,
+                           struct pipe_resource *pres,
+                           unsigned map_usage)
+{
+   struct threaded_resource *tres = threaded_resource(pres);
+
+   if (pres->target == PIPE_BUFFER) {
+      if (tc_is_buffer_on_busy_list(tc, tres))
+         return true;
+   } else {
+      if (tc_is_texture_on_busy_list(tc, pres))
+         return true;
+   }
+
+   return !tc->options.is_resource_busy ||
+          tc->options.is_resource_busy(tc->pipe->screen, tres->latest, map_usage);
+}
+
+static bool
 tc_is_buffer_busy(struct threaded_context *tc, struct threaded_resource *tbuf,
                   unsigned map_usage)
 {
@@ -1278,8 +1457,8 @@ TC_FUNC1(set_sample_mask, , unsigned, , )
 TC_FUNC1(set_min_samples, , unsigned, , )
 TC_FUNC1(set_polygon_stipple, const, struct pipe_poly_stipple, *, &)
 
-TC_FUNC1(texture_barrier, , unsigned, , )
-TC_FUNC1(memory_barrier, , unsigned, , )
+TC_FUNC1(texture_barrier, , unsigned, , , tc_end_renderpass(tc, p))
+TC_FUNC1(memory_barrier, , unsigned, , , tc_end_renderpass(tc, p))
 TC_FUNC1(delete_texture_handle, , uint64_t, , )
 TC_FUNC1(delete_image_handle, , uint64_t, , )
 TC_FUNC1(set_frontend_noop, , bool, , )
@@ -1716,6 +1895,7 @@ tc_set_framebuffer_state(struct pipe_context *_pipe,
    tc_set_resource_batch_usage_persistent(tc, tc->fb_resources[PIPE_MAX_COLOR_BUFS], true);
    tc_set_resource_batch_usage_persistent(tc, tc->fb_resolve, true);
    tc->in_renderpass = false;
+   tc->fb_has_shader_texture_bind = false;
 }
 
 struct tc_sample_coverage {
@@ -2055,18 +2235,29 @@ tc_set_sampler_views(struct pipe_context *_pipe,
 
       for (unsigned i = 0; i < count; i++) {
          if (views[i]) {
-            if (views[i]->target == PIPE_BUFFER)
+            if (views[i]->target == PIPE_BUFFER) {
                tc_bind_buffer(&tc->sampler_buffers[shader][start + i], next,
                               views[i]->texture);
-            else
+               tc->sampler_textures[shader][start + i] = 0;
+            } else {
+               tc_unbind_buffer(&tc->sampler_buffers[shader][start + i]);
                tc_set_resource_batch_usage(tc, views[i]->texture);
+               tc->sampler_textures[shader][start + i] = tc_texture_hash_slot(views[i]->texture);
+               tc->seen_sampler_textures[shader] = true;
+               if (tc->options.parse_renderpass_info && tc_rp_has_active_work(tc) &&
+                   tc_is_fb_resource(tc, views[i]->texture, NULL))
+                  tc_end_renderpass(tc, p);
+            }
          } else {
             tc_unbind_buffer(&tc->sampler_buffers[shader][start + i]);
+            tc->sampler_textures[shader][start + i] = 0;
          }
       }
 
       tc_unbind_buffers(&tc->sampler_buffers[shader][start + count],
                         unbind_num_trailing_slots);
+      memset(&tc->sampler_textures[shader][start + count], 0,
+             sizeof(tc->sampler_textures[0][0]) * unbind_num_trailing_slots);
       tc->seen_sampler_buffers[shader] = true;
    } else {
       p->count = 0;
@@ -2074,6 +2265,8 @@ tc_set_sampler_views(struct pipe_context *_pipe,
 
       tc_unbind_buffers(&tc->sampler_buffers[shader][start],
                         count + unbind_num_trailing_slots);
+      memset(&tc->sampler_textures[shader][start], 0,
+             sizeof(tc->sampler_textures[0][0]) * (count + unbind_num_trailing_slots));
    }
 }
 
@@ -2192,6 +2385,7 @@ tc_set_shader_images(struct pipe_context *_pipe,
          if (resource) {
             if (resource->target == PIPE_BUFFER) {
                tc_bind_buffer(&tc->image_buffers[shader][start + i], next, resource);
+               tc->image_textures[shader][start + i] = 0;
 
                if (images[i].access & PIPE_IMAGE_ACCESS_WRITE) {
                   struct threaded_resource *tres = threaded_resource(resource);
@@ -2203,16 +2397,25 @@ tc_set_shader_images(struct pipe_context *_pipe,
                   writable_buffers |= BITFIELD64_BIT(start + i);
                }
             } else {
+               tc_unbind_buffer(&tc->image_buffers[shader][start + i]);
                tc_set_resource_batch_usage(tc, resource);
+               tc->image_textures[shader][start + i] = tc_texture_hash_slot(resource);
+               tc->seen_image_textures[shader] = true;
+               if (tc->options.parse_renderpass_info && tc_rp_has_active_work(tc) &&
+                   tc_is_fb_resource(tc, resource, NULL))
+                  tc_end_renderpass(tc, p);
             }
          } else {
             tc_unbind_buffer(&tc->image_buffers[shader][start + i]);
+            tc->image_textures[shader][start + i] = 0;
          }
       }
       memcpy(p->slot, images, count * sizeof(images[0]));
 
       tc_unbind_buffers(&tc->image_buffers[shader][start + count],
                         unbind_num_trailing_slots);
+      memset(&tc->image_textures[shader][start + count], 0,
+             sizeof(tc->image_textures[0][0]) * unbind_num_trailing_slots);
       tc->seen_image_buffers[shader] = true;
    } else {
       p->count = 0;
@@ -2220,6 +2423,8 @@ tc_set_shader_images(struct pipe_context *_pipe,
 
       tc_unbind_buffers(&tc->image_buffers[shader][start],
                         count + unbind_num_trailing_slots);
+      memset(&tc->image_textures[shader][start], 0,
+             sizeof(tc->image_textures[0][0]) * (count + unbind_num_trailing_slots));
    }
 
    tc->image_buffers_writeable_mask[shader] &= ~BITFIELD64_RANGE(start, count);
@@ -3757,14 +3962,15 @@ tc_texture_subdata(struct pipe_context *_pipe,
    if (!size)
       return;
 
-   bool ended = false;
-   if (tc->options.parse_renderpass_info && tc->in_renderpass)
-      ended = tc_check_fb_access(tc, NULL, resource);
-
    /* Small uploads can be enqueued, big uploads must sync. */
    if (size <= TC_MAX_SUBDATA_BYTES) {
       struct tc_texture_subdata *p =
          tc_add_slot_based_call(tc, TC_CALL_texture_subdata, tc_texture_subdata, size);
+
+      if (tc->options.parse_renderpass_info && tc_rp_has_active_work(tc) &&
+          (tc_is_fb_resource(tc, NULL, resource) ||
+           tc_resource_is_busy_for_rp(tc, resource, PIPE_MAP_WRITE)))
+         tc_end_renderpass(tc, p);
 
       tc_set_resource_batch_usage(tc, resource);
       tc_set_resource_reference(&p->resource, resource);
@@ -3774,21 +3980,23 @@ tc_texture_subdata(struct pipe_context *_pipe,
       p->stride = stride;
       p->layer_stride = layer_stride;
       memcpy(p->slot, data, size);
-      if (ended)
-         tc_batch_rp_info(tc->renderpass_info_recording)->end_call = p;
    } else {
       struct pipe_context *pipe = tc->pipe;
       struct threaded_resource *tres = threaded_resource(resource);
       unsigned unsync_usage = TC_TRANSFER_MAP_THREADED_UNSYNC | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_WRITE;
-      /* if the info ended here, sync so that tc_sync resets it */
-      bool can_unsync = !ended && !tc_resource_batch_usage_test_busy(tc, resource) &&
+      bool can_unsync = !tc_resource_batch_usage_test_busy(tc, resource) &&
+                        !tc_is_texture_on_busy_list(tc, resource) &&
                         tc->options.is_resource_busy &&
                         !tc->options.is_resource_busy(tc->pipe->screen, tres->latest, usage | unsync_usage);
 
+      struct pipe_resource *pres = NULL;
       if (!can_unsync && resource->usage != PIPE_USAGE_STAGING &&
-          tc->options.parse_renderpass_info && tc->in_renderpass) {
+          size <= UINT32_MAX &&
+          tc->options.parse_renderpass_info && tc_rp_has_active_work(tc)) {
          /* upload to staging buffer and then buf2img copy */
-         struct pipe_resource *pres = pipe_buffer_create(pipe->screen, 0, PIPE_USAGE_STREAM, layer_stride * box->depth);
+         pres = pipe_buffer_create(pipe->screen, 0, PIPE_USAGE_STREAM, size);
+      }
+      if (pres) {
          tc->base.buffer_subdata(&tc->base, pres, 0, 0, size, data);
          tc->base.image_copy_buffer(&tc->base, resource, pres, 0, stride, layer_stride, level, box);
          pipe_resource_reference(&pres, NULL);
@@ -3796,7 +4004,16 @@ tc_texture_subdata(struct pipe_context *_pipe,
          if (can_unsync) {
             usage |= unsync_usage;
          } else {
+            bool had_rp = tc->options.parse_renderpass_info && tc_rp_has_active_work(tc);
+            tc_end_renderpass(tc, NULL);
             tc_sync(tc);
+            if (had_rp) {
+               tc->in_renderpass = false;
+               tc->fb_has_shader_texture_bind = false;
+               tc->renderpass_info_recording->data32[0] = 0;
+               for (unsigned i = 0; i < ARRAY_SIZE(tc->renderpass_info_recording->resolve); i++)
+                  pipe_resource_reference(&tc->renderpass_info_recording->resolve[i], NULL);
+            }
             tc_set_driver_thread(tc);
          }
          pipe->texture_subdata(pipe, resource, level, usage, box, data,
@@ -4133,6 +4350,7 @@ tc_flush(struct pipe_context *_pipe, struct pipe_fence_handle **fence,
    bool ended_here = false;
    if (!deferred || !fence) {
       tc->in_renderpass = false;
+      tc->fb_has_shader_texture_bind = false;
       if (tc->renderpass_info_recording) {
          ended_here = !tc->renderpass_info_recording->ended;
          tc->renderpass_info_recording->ended = true;
@@ -4960,6 +5178,8 @@ tc_launch_grid(struct pipe_context *_pipe,
    if (info->indirect)
       tc_add_to_buffer_list(&tc->buffer_lists[tc->next_buf_list], info->indirect);
 
+   tc_end_renderpass(tc, p);
+
    /* This must be after tc_add_*call, which can flush the batch. */
    if (unlikely(tc->add_all_compute_bindings_to_buffer_list))
       tc_add_all_compute_bindings_to_buffer_list(tc);
@@ -5007,9 +5227,11 @@ tc_image_copy_buffer(struct pipe_context *_pipe,
 
    if (dst->target == PIPE_BUFFER)
       tc_buffer_disable_cpu_storage(&tbuf->b);
-   bool ended = false;
-   if (tc->options.parse_renderpass_info && tc->in_renderpass)
-      ended = tc_check_fb_access(tc, NULL, &timg->b);
+   if (tc->options.parse_renderpass_info && tc_rp_has_active_work(tc) &&
+       (tc_is_fb_resource(tc, NULL, &timg->b) ||
+        tc_resource_is_busy_for_rp(tc, dst, PIPE_MAP_WRITE) ||
+        tc_resource_is_busy_for_rp(tc, src, src->target == PIPE_BUFFER ? PIPE_MAP_READ : PIPE_MAP_WRITE)))
+      tc_end_renderpass(tc, p);
 
    tc_set_resource_batch_usage(tc, dst);
    tc_set_resource_reference(&p->dst, dst);
@@ -5018,8 +5240,6 @@ tc_image_copy_buffer(struct pipe_context *_pipe,
    p->buffer_layer_stride = buffer_layer_stride;
    p->level = level;
    p->box = *box;
-   if (ended)
-      tc_batch_rp_info(tc->renderpass_info_recording)->end_call = p;
    tc_set_resource_batch_usage(tc, src);
    tc_set_resource_reference(&p->src, src);
 
@@ -5057,11 +5277,15 @@ tc_resource_copy_region(struct pipe_context *_pipe,
       tc_add_call(tc, TC_CALL_resource_copy_region,
                   tc_resource_copy_region);
 
-   bool ended = false;
    if (dst->target == PIPE_BUFFER)
       tc_buffer_disable_cpu_storage(dst);
-   else if (tc->options.parse_renderpass_info && tc->in_renderpass)
-      ended = tc_check_fb_access(tc, src, dst);
+   if (tc->options.parse_renderpass_info && tc_rp_has_active_work(tc) &&
+       (((dst->target != PIPE_BUFFER || src->target != PIPE_BUFFER) &&
+         tc_is_fb_resource(tc, src->target != PIPE_BUFFER ? src : NULL,
+                           dst->target != PIPE_BUFFER ? dst : NULL)) ||
+        tc_resource_is_busy_for_rp(tc, dst, PIPE_MAP_WRITE) ||
+        tc_resource_is_busy_for_rp(tc, src, src->target == PIPE_BUFFER ? PIPE_MAP_READ : PIPE_MAP_WRITE)))
+      tc_end_renderpass(tc, p);
 
    tc_set_resource_batch_usage(tc, dst);
    tc_set_resource_reference(&p->dst, dst);
@@ -5073,8 +5297,6 @@ tc_resource_copy_region(struct pipe_context *_pipe,
    tc_set_resource_reference(&p->src, src);
    p->src_level = src_level;
    p->src_box = *src_box;
-   if (ended)
-      tc_batch_rp_info(tc->renderpass_info_recording)->end_call = p;
 
    if (dst->target == PIPE_BUFFER) {
       struct tc_buffer_list *next = &tc->buffer_lists[tc->next_buf_list];
@@ -5150,18 +5372,20 @@ tc_blit(struct pipe_context *_pipe, const struct pipe_blit_info *info)
        info->src.box.height != info->dst.box.height ||
        info->src.box.depth != info->dst.box.depth ||
        !tc->in_renderpass ||
+       tc->fb_has_shader_texture_bind ||
 #if TC_RESOLVE_STRICT
        info->src.box.width != tc->fb_width ||
        info->src.box.height != tc->fb_height ||
 #endif
        (info->dst.resource->array_size && info->dst.resource->array_size != tc->fb_layers) ||
        (!tc->renderpass_info_recording->has_draw && !tc->renderpass_info_recording->cbuf_clear && !tc->renderpass_info_recording->zsbuf_clear)) {
-      bool ended = false;
-      if (tc->options.parse_renderpass_info && tc->in_renderpass)
-         ended = tc_check_fb_access(tc, info->src.resource, info->dst.resource);
+      bool end_rp = tc->options.parse_renderpass_info && tc_rp_has_active_work(tc) &&
+                    (tc_is_fb_resource(tc, info->src.resource, info->dst.resource) ||
+                     tc_resource_is_busy_for_rp(tc, info->dst.resource, PIPE_MAP_WRITE) ||
+                     tc_resource_is_busy_for_rp(tc, info->src.resource, PIPE_MAP_WRITE));
       struct tc_blit_call *blit = tc_blit_enqueue(tc, info);
-      if (ended)
-         tc_batch_rp_info(tc->renderpass_info_recording)->end_call = blit;
+      if (end_rp)
+         tc_end_renderpass(tc, blit);
       return;
    }
 
@@ -5332,7 +5556,7 @@ tc_invalidate_resource(struct pipe_context *_pipe,
    tc_set_resource_reference(&call->resource, resource);
 
    struct tc_renderpass_info *info = tc_get_renderpass_info(tc);
-   if (info) {
+   if (info && !info->ended) {
       if (tc->fb_resources[PIPE_MAX_COLOR_BUFS] == resource) {
          info->zsbuf_invalidate = true;
          tc->seen_fb_state = true;

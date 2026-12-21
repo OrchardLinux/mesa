@@ -585,12 +585,19 @@ struct tc_batch {
 #endif
 };
 
+#define TC_TEXTURE_LIST_SHIFT 10
+#define TC_TEXTURE_LIST_BITS (1u << TC_TEXTURE_LIST_SHIFT)
+
 struct tc_buffer_list {
    /* Signalled by the driver after it flushes its internal command buffer. */
    struct util_queue_fence driver_flushed_fence;
 
    /* Buffer list where bit N means whether ID hash N is in the list. */
    BITSET_DECLARE(buffer_list, TC_BUFFER_ID_MASK + 1);
+   /* Texture hash list for tracking non-buffer textures across TC batches
+    * without dereferencing retained bindings or mutating shared resource state.
+    */
+   BITSET_DECLARE(texture_list, TC_TEXTURE_LIST_BITS);
 };
 
 /**
@@ -696,6 +703,8 @@ struct threaded_context {
    bool seen_fb_state;
    /* whether a renderpass is currently active */
    bool in_renderpass;
+   /* whether the active renderpass started with an fb attachment bound as a shader texture/image */
+   bool fb_has_shader_texture_bind;
    /* whether a query has ended more recently than a draw */
    bool query_ended;
    /* whether pipe_context::flush has been called */
@@ -705,6 +714,8 @@ struct threaded_context {
    bool seen_shader_buffers[MESA_SHADER_MESH_STAGES];
    bool seen_image_buffers[MESA_SHADER_MESH_STAGES];
    bool seen_sampler_buffers[MESA_SHADER_MESH_STAGES];
+   bool seen_image_textures[MESA_SHADER_MESH_STAGES];
+   bool seen_sampler_textures[MESA_SHADER_MESH_STAGES];
    bool pending_vbs_seen_draws;
 
    int8_t last_completed;
@@ -744,6 +755,11 @@ struct threaded_context {
    uint32_t shader_buffers_writeable_mask[MESA_SHADER_MESH_STAGES];
    uint64_t image_buffers_writeable_mask[MESA_SHADER_MESH_STAGES];
    uint32_t sampler_buffers[MESA_SHADER_MESH_STAGES][PIPE_MAX_SHADER_SAMPLER_VIEWS];
+   /* 1-based texture_list hash slots (0 means unbound) for currently bound
+    * non-buffer textures, propagated across TC batch boundaries on draw/dispatch.
+    */
+   uint16_t image_textures[MESA_SHADER_MESH_STAGES][PIPE_MAX_SHADER_IMAGES];
+   uint16_t sampler_textures[MESA_SHADER_MESH_STAGES][PIPE_MAX_SHADER_SAMPLER_VIEWS];
 
    struct tc_vertex_buffers *pending_vbs; //for enqueue
 
