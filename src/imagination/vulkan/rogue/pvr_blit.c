@@ -458,17 +458,20 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
        * destination region, to get the number of z slices in our source region
        * to iterate over for each destination slice.
        *
-       * If our destination region is inverted, we iterate backwards.
+       * If one of the regions is inverted, we iterate backwards. If both are,
+       * they cancel out.
        */
+      const bool flip_z = inverted_src_z != inverted_dst_z;
+
       z_slice_stride =
-         (inverted_dst_z ? -1.0f : 1.0f) *
+         (flip_z ? -1.0f : 1.0f) *
          ((float)(max_src_z - min_src_z) / (float)(max_dst_z - min_dst_z));
 
       /* Offset the initial depth offset by half of the z slice stride, into the
        * blit region's z range.
        */
       initial_depth_offset =
-         (inverted_dst_z ? max_src_z : min_src_z) + (0.5f * z_slice_stride);
+         (flip_z ? max_src_z : min_src_z) + (0.5f * z_slice_stride);
 
       for (uint32_t j = 0U; j < layer_count; j++) {
          struct pvr_transfer_cmd_surface src_surface = { 0 };
