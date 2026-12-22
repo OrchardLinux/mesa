@@ -958,11 +958,21 @@ sgx_resource_texture(struct sgx_context *ctx, struct sgx_resource *res,
          swizzle = 0;
          words[0] &= ~(1u << 9 | 3u << 10 | 3u << 12);
       }
-      if (cube || (util_is_power_of_two_nonzero(w) && util_is_power_of_two_nonzero(h)))
-         words[1] = (cube ? 2u << 29 : 0) | fmt << 24 |
+      /* (SGX554) type 0, the twiddled power-of-two square, samples only the
+       * first texel on the A6X: every lookup comes back as texel (0, 0)
+       * whatever its coordinates or filter (tex_test on P101, 512 x 512 and
+       * 2048 x 2048; 2048 x 1024 fails the same).  Type 5, the twiddled size of
+       * any kind, with w - 1 and h - 1, samples the whole texture correctly --
+       * as it does for a non-power-of-two texture already.  The A5/A6 keep
+       * type 0 (it is the format their sampler was measured with). */
+      if (cube)
+         words[1] = 2u << 29 | fmt << 24 |
                     util_logbase2(cw) << 16 | util_logbase2(ch);
-      else
+      else if (sgx_screen(ctx->base.screen)->dev.sgx554 ||
+               !(util_is_power_of_two_nonzero(w) && util_is_power_of_two_nonzero(h)))
          words[1] = 5u << 29 | fmt << 24 | (w - 1) << 12 | (h - 1);
+      else
+         words[1] = fmt << 24 | util_logbase2(cw) << 16 | util_logbase2(ch);
       words[2] = va;
       words[3] = swizzle << 28;
       res->sampled = res->tw;
