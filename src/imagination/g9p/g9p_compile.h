@@ -26,9 +26,10 @@
 /*
  * A buffer slot's binding: the array element above the binding number. Zink numbers
  * a stage's storage images from 32 per stage, and with compact descriptors past its
- * samplers too, so a fragment shader's images are at bindings 288 to 319
+ * samplers too, so a fragment shader's images are at bindings 288 to 319. Vulkan
+ * numbers them as the application likes: 16 bits, and 12 for the element below the flags.
  */
-#define G9P_BINDING_ELEMENT_SHIFT 10
+#define G9P_BINDING_ELEMENT_SHIFT 16
 /* On a slot's binding: the buffer's size (the descriptor's dword 2), not its address */
 #define G9P_BINDING_SIZE (1u << 30)
 /*
