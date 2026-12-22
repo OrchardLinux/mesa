@@ -2468,6 +2468,15 @@ g9p_border_words(const uint8_t *sampler_desc, const uint8_t *image_desc, uint32_
    }
 }
 
+/* A sampler's LOD bias as a float's bits, from the high half of its word (g9p_pack_sampler()) */
+static uint32_t
+g9p_sampler_bias_word(uint32_t hi)
+{
+   const int whole = util_sign_extend((hi >> (G9P_SAMPLER_BIAS_INT - 32)) & 0x3f, 6);
+
+   return fui(whole + ((hi >> (G9P_SAMPLER_BIAS_FRAC - 32)) & 0xff) / 256.0f);
+}
+
 #define TEX_SAMPLER_AT(desc, tex, offset)                                                  \
    tex_sampler_at(desc, (tex).set, (tex).binding, (tex).index, (tex).sampler_set,         \
                   (tex).sampler_binding, (tex).sampler_index, offset)
@@ -2588,7 +2597,7 @@ upload_textures(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics
     * Texture states and samplers in one table, one DMA, leaving the PDS constant
     * register bank for the shader's uniform runs (g9p_compile_fragment()).
     */
-   uint32_t table[14 * G9P_MAX_TEXTURES] = { 0 };
+   uint32_t table[15 * G9P_MAX_TEXTURES] = { 0 };
    /* or when their three DMAs each would take the program past its data (G9P_PDS_MAX_DMAS) */
    const bool use_table = state->num_textures >= G9P_FS_TEXTURE_TABLE_FROM ||
                           n + 3 * state->num_textures > G9P_PDS_MAX_DMAS;
@@ -2641,6 +2650,8 @@ upload_textures(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics
 
                memcpy(&table[g9p_tex_sampler(0, state->num_textures, t)], sd, 2 * 4);
                g9p_border_words(sd, d, &table[g9p_tex_border(0, state->num_textures, t)]);
+               table[g9p_tex_lod_bias(0, state->num_textures, t)] =
+                  g9p_sampler_bias_word(table[g9p_tex_sampler(0, state->num_textures, t) + 1]);
             }
             /* a seamful draw's cube state: a 2D array of six layers (seamful_tex_state()) */
             if (state_addr != addr) {
@@ -3773,7 +3784,7 @@ g9p_cmd_draw_now(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_draw *d
          return result;
       dp.tex = &tex;
       dp.fs_common_dwords = MAX2(state->fs_common_dwords,
-                                 g9p_tex_border(0, state->num_textures, state->num_textures));
+                                 g9p_tex_lod_bias(0, state->num_textures, state->num_textures));
    }
    /* the viewport (a0 m0 a1 m1 a2 m2) */
    {
@@ -5061,7 +5072,8 @@ PVR_PER_ARCH(g9p_pack_image_view_plane)(const struct pvr_image_view *iview, unsi
  * magnification at 23 and minification at 25, mip-nearest at 27, mip-linear at
  * 28, address modes U/V/W at 29/32/35 (0 clamp to edge, 1 repeat, 2 mirrored
  * repeat, 3 clamp to transparent black), coordinates in texels at 38, the fixed
- * high half 0x00c00780.
+ * high half 0x00000780. The hardware has no LOD bias: shaders add it
+ * (g9p_compile.c lower_lod_bias()) from bits it ignores (G9P_SAMPLER_BIAS_INT).
  */
 static unsigned
 g9p_sampler_lod(float lod)
@@ -5093,7 +5105,8 @@ PVR_PER_ARCH(g9p_pack_sampler)(const VkSamplerCreateInfo *info)
    const bool mip_linear = info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR;
    const unsigned min_lod = g9p_sampler_lod(info->minLod);
    const unsigned max_lod = MAX2(g9p_sampler_lod(info->maxLod), min_lod);
-   uint64_t w = 0x00c0078000000000ull;
+   uint64_t w = 0x0000078000000000ull;
+   const int bias = (int)lroundf(CLAMP(info->mipLodBias, -16.0f, 16.0f) * 256.0f);
 
    w |= min_lod | (uint64_t)max_lod << 10;
    w |= (uint64_t)(info->magFilter == VK_FILTER_LINEAR) << 23;
@@ -5106,6 +5119,8 @@ PVR_PER_ARCH(g9p_pack_sampler)(const VkSamplerCreateInfo *info)
    if (info->flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT)
       w |= G9P_SAMPLER_SEAMFUL;
    w |= (uint64_t)info->unnormalizedCoordinates << 38;
+   w |= (uint64_t)(bias & 0xff) << G9P_SAMPLER_BIAS_FRAC;
+   w |= (uint64_t)((bias >> 8) & 0x3f) << G9P_SAMPLER_BIAS_INT;
    /*
     * The compare function of compare samples, bits 39-41, enable bit 42: the
     * constant above is "never", enabled, for samples that do not compare

@@ -146,10 +146,25 @@ g9p_tex_border(unsigned base, unsigned n, unsigned t)
    return base + 10 * n + 4 * t;
 }
 
+/* Fragment shaders: the LOD bias of a texture's sampler, a float (lower_lod_bias()) */
+static inline unsigned
+g9p_tex_lod_bias(unsigned base, unsigned n, unsigned t)
+{
+   return base + 14 * n + t;
+}
+
+/*
+ * The sampler word's copy of the LOD bias, for the stages without the dword above: the
+ * whole part (floor) at bit 57, six bits signed, and the fraction in 1/256 at bit 48.
+ * The hardware ignores these bits (tested one by one on an A10).
+ */
+#define G9P_SAMPLER_BIAS_FRAC 48
+#define G9P_SAMPLER_BIAS_INT  57
+
 static inline unsigned
 g9p_fs_buf_base(unsigned n)
 {
-   return n <= 1 ? 16 : (14 * n + 15) & ~15u;
+   return n <= 1 ? 16 : (15 * n + 15) & ~15u;
 }
 
 /* Compute: where shared variables start in threadgroup memory (the workgroup IDs before) */
