@@ -537,9 +537,33 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
          const pvr_dev_addr_t src_base = src_surface.dev_addr;
          float src_depth = initial_depth_offset;
 
+         /* G9P: with linear filtering, the two slices around the position */
+         const bool g9p_mix_slices =
+            filter == PVR_FILTER_LINEAR &&
+            src->vk.image_type == VK_IMAGE_TYPE_3D &&
+            PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p);
+         const int32_t src_slices = MAX2(
+            src->vk.extent.depth >> region->srcSubresource.mipLevel, 1U);
+
          for (uint32_t dst_z = min_dst_z; dst_z < max_dst_z; dst_z++) {
             struct pvr_transfer_cmd *transfer_cmd;
             VkResult result;
+
+            if (g9p_mix_slices) {
+               const float w = src_depth - 0.5f;
+               const int32_t first = CLAMP((int32_t)floorf(w), 0, src_slices - 1);
+               const int32_t second =
+                  CLAMP((int32_t)floorf(w) + 1, 0, src_slices - 1);
+
+               src_surface.dev_addr.addr =
+                  src_base.addr +
+                  (int64_t)src_info.depthPitch *
+                     (first - (int64_t)floorf(initial_depth_offset));
+               src_surface.g9p_other_slice =
+                  (int64_t)src_info.depthPitch * (second - first);
+               src_surface.g9p_other_weight =
+                  second == first ? 0.0f : w - floorf(w);
+            }
 
             /* TODO: See if we can allocate all the transfer cmds in one go. */
             transfer_cmd = pvr_transfer_cmd_alloc(cmd_buffer);

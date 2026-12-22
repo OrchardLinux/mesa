@@ -1201,6 +1201,86 @@ decode_blocks(const struct surface *src, struct surface *out)
    return true;
 }
 
+/*
+ * A linear blit from between two slices of a 3D image: the two mixed, as floats, for what
+ * the mapping reads. @mixed and @mm are the source and the mapping to use then.
+ */
+static bool
+mix_slices(const struct pvr_transfer_cmd_surface *s, const struct pvr_rect_mapping *m,
+           const struct surface *src, struct surface *mixed, struct pvr_rect_mapping *mm)
+{
+   /* a texel more on each side, for the filter */
+   const unsigned x0 = MAX2(m->src_rect.offset.x - 1, 0), y0 = MAX2(m->src_rect.offset.y - 1, 0);
+   const unsigned x1 = MIN2(m->src_rect.offset.x + m->src_rect.extent.width + 1, src->width);
+   const unsigned y1 = MIN2(m->src_rect.offset.y + m->src_rect.extent.height + 1, src->height);
+   const unsigned w = x1 - x0, h = y1 - y0;
+   const float weights[2] = { 1 - s->g9p_other_weight, s->g9p_other_weight };
+   size_t *cols = malloc(sizeof(size_t) * w);
+   uint8_t *row = malloc((size_t)w * src->bpp);
+   float *texels = malloc(sizeof(float) * 4 * w);
+   float *sums = calloc((size_t)w * h, sizeof(float) * 4);
+   uint8_t *copy = NULL;
+   size_t col_lo = SIZE_MAX, col_hi = 0, row_lo = SIZE_MAX, row_hi = 0;
+
+   if (!cols || !row || !texels || !sums)
+      goto fail;
+   for (unsigned x = 0; x < w; x++) {
+      cols[x] = column_offset(src, x0 + x);
+      col_lo = MIN2(col_lo, cols[x]);
+      col_hi = MAX2(col_hi, cols[x]);
+   }
+   for (unsigned y = 0; y < h; y++) {
+      const size_t o = row_offset(src, y0 + y);
+
+      row_lo = MIN2(row_lo, o);
+      row_hi = MAX2(row_hi, o);
+   }
+
+   /* the mapping is slow to read texel by texel (see copy_linear()) */
+   const size_t lo = row_lo + col_lo, span = row_hi + col_hi + src->bpp - lo;
+
+   copy = malloc(span);
+   if (!copy)
+      goto fail;
+   for (unsigned k = 0; k < 2; k++) {
+      memcpy(copy, src->base + (k ? s->g9p_other_slice : 0) + lo, span);
+      for (unsigned y = 0; y < h; y++) {
+         const uint8_t *from = copy + row_offset(src, y0 + y) - lo;
+         float *sum = sums + (size_t)y * w * 4;
+
+         for (unsigned x = 0; x < w; x++)
+            memcpy(row + (size_t)x * src->bpp, from + cols[x], src->bpp);
+         util_format_unpack_rgba(src->format, texels, row, w);
+         for (unsigned c = 0; c < 4 * w; c++)
+            sum[c] += weights[k] * texels[c];
+      }
+   }
+   free(copy);
+   free(texels);
+   free(row);
+   free(cols);
+   *mixed = (struct surface){
+      .base = (uint8_t *)sums,
+      .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+      .bpp = 16,
+      .stride = w,
+      .width = w,
+      .height = h,
+   };
+   surface_samples(mixed, 1);
+   *mm = *m;
+   mm->src_rect.offset.x -= x0;
+   mm->src_rect.offset.y -= y0;
+   return true;
+
+fail:
+   free(sums);
+   free(texels);
+   free(row);
+   free(cols);
+   return false;
+}
+
 static void
 run(struct pvr_device *device, const struct pvr_transfer_cmd *cmd)
 {
@@ -1289,13 +1369,22 @@ run(struct pvr_device *device, const struct pvr_transfer_cmd *cmd)
       }
       for (unsigned k = 0; k < source->mapping_count; k++) {
          const struct pvr_rect_mapping *m = &source->mappings[k];
+         const bool linear = source->filter == PVR_FILTER_LINEAR &&
+                             !util_format_is_pure_integer(src.format);
+         struct surface from = src, mixed = { 0 };
+         struct pvr_rect_mapping mm;
 
-         if (source->filter == PVR_FILTER_LINEAR && !util_format_is_pure_integer(src.format) &&
-             (m->src_rect.extent.width != m->dst_rect.extent.width ||
-              m->src_rect.extent.height != m->dst_rect.extent.height))
-            copy_linear(m, &src, &dst);
+         if (linear && source->surface.g9p_other_weight > 0 &&
+             mix_slices(&source->surface, m, &src, &mixed, &mm)) {
+            from = mixed;
+            m = &mm;
+         }
+         if (linear && (m->src_rect.extent.width != m->dst_rect.extent.width ||
+                        m->src_rect.extent.height != m->dst_rect.extent.height))
+            copy_linear(m, &from, &dst);
          else
-            copy_samples(m, &src, &dst);
+            copy_samples(m, &from, &dst);
+         free(mixed.base);
       }
    }
 }
