@@ -4867,10 +4867,16 @@ emit_if(struct g9p_ctx *ctx, nir_if *nif)
       if (block && nir_block_first_instr(block) == nir_block_last_instr(block)) {
          if (!emit_break(ctx, when_passed))
             return false;
-         G9P_A9_EMPTY_BREAK_BEFORE(ctx, side);
+         /*
+          * The break counts where walk_liveness() counted it: after the other branch when
+          * it is the else's, or that branch's registers are freed an instruction early.
+          */
+         if (side == 0)
+            ctx->ip++;
          if (!emit_cf_list(ctx, other))
             return false;
-         G9P_A9_EMPTY_BREAK_AFTER(ctx, side);
+         if (side == 1)
+            ctx->ip++;
          release_condition(ctx, nif);
          return true;
       }
