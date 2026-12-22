@@ -10,9 +10,9 @@
  * and RGBA16F. The code is a bit layout | 0x80 signed | 0x100 integer | 0x200
  * float. Layouts: 0x00 8, 0x0a 8_8, 0x28 8_8_8_8, 0x09 16, 0x23 16_16,
  * 0x32 16_16_16_16, 0x21 32, 0x31 32_32, 0x38 32_32_32_32, 0x26 10_10_10_2,
- * 0x25 11_11_10, 0x27 9_9_9_e5, 0x0b 5_6_5, 0x0c 4_4_4_4. Selectors, for R, G,
- * B, A: 0-3 a stored component (0 the lowest field of a packed format), 4 one,
- * 5 zero. Zink and Mesa pick another format for what is not here.
+ * 0x25 11_11_10, 0x27 9_9_9_e5, 0x0b 5_6_5, 0x0c 4_4_4_4, 0x0e 5_5_5_1.
+ * Selectors, for R, G, B, A: 0-3 a stored component (0 the lowest field of a
+ * packed format), 4 one, 5 zero. Zink and Mesa pick another format for what is not here.
  */
 #ifndef G9P_FORMATS_H
 #define G9P_FORMATS_H
@@ -98,6 +98,8 @@ g9p_image_format(VkFormat format)
       return G9P_RGB1(0x227);
    case VK_FORMAT_R5G6B5_UNORM_PACK16:
       return G9P_FORMAT_KEY(0x0b, 2, 1, 0, 4);
+   case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
+      return G9P_BGRA(0x0e);
    case VK_FORMAT_B4G4R4A4_UNORM_PACK16:
       return G9P_FORMAT_KEY(0x0c, 1, 2, 3, 0);
    case VK_FORMAT_S8_UINT: /* its plane, sampled */
@@ -340,8 +342,8 @@ g9p_format_renderable(VkFormat format)
    const uint32_t key = g9p_image_format(format);
    const uint32_t code = (key >> 5) & 0x3ff;
 
-   return key && (code == 0x28 || code == 0x26 || code == 0x00 || code == 0x0a || code == 0x0b || (code & 0x100) ||
-          code == 0x209 || code == 0x223 || code == 0x232 || code == 0x225 || code == 0x221 ||
+   return key && (code == 0x28 || code == 0x26 || code == 0x00 || code == 0x0a || code == 0x0b || code == 0x0e ||
+          (code & 0x100) || code == 0x209 || code == 0x223 || code == 0x232 || code == 0x225 || code == 0x221 ||
           code == 0x231 || code == 0x238);
 }
 
