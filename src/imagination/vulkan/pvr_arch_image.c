@@ -263,6 +263,9 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       else
          pvr_arch_g9p_pack_image_view(iview, words);
       memcpy(iview->image_state[PVR_TEXTURE_STATE_SAMPLE].words, words, sizeof(words));
+      /* the border colour's channel per view channel (g9p_border_map()); G9P reads no meta */
+      iview->image_state[PVR_TEXTURE_STATE_SAMPLE].meta[PCO_IMAGE_META_PCK_INFO] =
+         pvr_arch_g9p_border_map(iview, words[0]);
       /*
        * YCbCr: no YUV sampling in the TPU here, the shader samples each plane
        * (nir_vk_lower_ycbcr_tex()); Rogue's plane words don't apply

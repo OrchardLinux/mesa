@@ -2317,6 +2317,32 @@ g9p_plane_state_offset(unsigned plane)
    return plane ? offsetof(struct pvr_combined_image_sampler_descriptor, sampler.gather_words) : 0;
 }
 
+/*
+ * What a fragment shader's samples add at the border (g9p_tex_border()): the
+ * sampler's border colour (in its gather words, pvr_arch_sampler.c) in the order of
+ * the view's channels (g9p_border_map(), in the image descriptor's meta), zero for a
+ * constant channel or a sampler with no border
+ */
+static void
+g9p_border_words(const uint8_t *sampler_desc, const uint8_t *image_desc, uint32_t out[4])
+{
+   uint64_t word;
+   uint32_t colour[4], map;
+
+   memcpy(&word, sampler_desc, sizeof(word));
+   if (((word >> 29) & 7) != 3 && ((word >> 32) & 7) != 3 && ((word >> 35) & 7) != 3)
+      return;
+   memcpy(colour, sampler_desc + offsetof(struct pvr_sampler_descriptor, gather_words),
+          sizeof(colour));
+   memcpy(&map, image_desc + offsetof(struct pvr_image_descriptor, meta[PCO_IMAGE_META_PCK_INFO]),
+          sizeof(map));
+   for (unsigned c = 0; c < 4; c++) {
+      const unsigned m = (map >> (3 * c)) & 7;
+
+      out[c] = m < 4 ? colour[m] : 0;
+   }
+}
+
 #define TEX_SAMPLER_AT(desc, tex, offset)                                                  \
    tex_sampler_at(desc, (tex).set, (tex).binding, (tex).index, (tex).sampler_set,         \
                   (tex).sampler_binding, (tex).sampler_index, offset)
@@ -2437,7 +2463,7 @@ upload_textures(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics
     * Texture states and samplers in one table, one DMA, leaving the PDS constant
     * register bank for the shader's uniform runs (g9p_compile_fragment()).
     */
-   uint32_t table[10 * G9P_MAX_TEXTURES] = { 0 };
+   uint32_t table[14 * G9P_MAX_TEXTURES] = { 0 };
    /* or when their three DMAs each would take the program past its data (G9P_PDS_MAX_DMAS) */
    const bool use_table = state->num_textures >= G9P_FS_TEXTURE_TABLE_FROM ||
                           n + 3 * state->num_textures > G9P_PDS_MAX_DMAS;
@@ -2486,8 +2512,10 @@ upload_textures(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics
 
                memcpy(&table[g9p_tex_sampler(0, state->num_textures, t)], &fetch, 2 * 4);
             } else if (ss && ss->mapping) {
-               memcpy(&table[g9p_tex_sampler(0, state->num_textures, t)],
-                      (const uint8_t *)ss->mapping + so, 2 * 4);
+               const uint8_t *sd = (const uint8_t *)ss->mapping + so;
+
+               memcpy(&table[g9p_tex_sampler(0, state->num_textures, t)], sd, 2 * 4);
+               g9p_border_words(sd, d, &table[g9p_tex_border(0, state->num_textures, t)]);
             }
             /* a seamful draw's cube state: a 2D array of six layers (seamful_tex_state()) */
             if (state_addr != addr) {
@@ -3620,7 +3648,7 @@ g9p_cmd_draw_now(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_draw *d
          return result;
       dp.tex = &tex;
       dp.fs_common_dwords = MAX2(state->fs_common_dwords,
-                                 g9p_tex_sampler(0, state->num_textures, state->num_textures));
+                                 g9p_tex_border(0, state->num_textures, state->num_textures));
    }
    /* the viewport (a0 m0 a1 m1 a2 m2) */
    {
@@ -4820,6 +4848,41 @@ PVR_PER_ARCH(g9p_pack_ms_array_view)(const struct pvr_image_view *iview, uint64_
    d0 = (d0 & ~(0x1fu << 27)) | (w - 1) << 27;
    d1 = (d1 & ~0x7fffffu) | (w - 1) >> 5 | (h - 1) << 9;
    words[0] = d0 | (uint64_t)d1 << 32;
+}
+
+/*
+ * For each channel of a view, the border colour's channel its border reads, 3 bits each
+ * from bit 0: 0-3 the colour's R, G, B or A, 4 one and 5 zero. The constants of the
+ * view's swizzle and of channels the format lacks stay as the hardware's border keeps
+ * them (g9p_compile.c lower_border()). From the selectors of the state's first word
+ * over the format's own (g9p_pack_view_plane()); the driver keeps it in the view's
+ * descriptor meta, which G9P's shaders do not read.
+ */
+uint32_t
+PVR_PER_ARCH(g9p_border_map)(const struct pvr_image_view *iview, uint64_t word0)
+{
+   const struct pvr_image *image = pvr_image_view_get_image(iview);
+   const bool stencil_plane = image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
+                              iview->vk.aspects == VK_IMAGE_ASPECT_STENCIL_BIT;
+   const uint32_t fmt = g9p_image_format(stencil_plane ? VK_FORMAT_R8_UINT : iview->vk.format);
+   uint32_t map = 0;
+
+   for (unsigned c = 0; c < 4; c++) {
+      const unsigned s = (word0 >> (15 + 3 * c)) & 7;
+      unsigned m = s;
+
+      if (s < 4) {
+         m = 5;
+         for (unsigned v = 0; v < 4; v++) {
+            if (((fmt >> (15 + 3 * v)) & 7) == s) {
+               m = v;
+               break;
+            }
+         }
+      }
+      map |= m << (3 * c);
+   }
+   return map;
 }
 
 /* plane p's state of a YCbCr view (g9p_plane_state_offset()) */

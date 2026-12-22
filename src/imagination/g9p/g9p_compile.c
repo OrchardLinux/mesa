@@ -3106,6 +3106,13 @@ tex_sampler_dword(const struct g9p_ctx *ctx, unsigned slot)
    return g9p_tex_sampler(tex_base(ctx), ctx->tex_total, slot);
 }
 
+/* What a fragment shader's samples add at the border (g9p_tex_border(), lower_border()) */
+static unsigned
+tex_border_dword(const struct g9p_ctx *ctx, unsigned slot)
+{
+   return g9p_tex_border(tex_base(ctx), ctx->tex_total, slot);
+}
+
 /* The varying component an SSA scalar is a plain load of, or -1 */
 static int
 varying_component(const struct g9p_ctx *ctx, nir_scalar s)
@@ -3250,6 +3257,42 @@ emit_txs(struct g9p_ctx *ctx, nir_tex_instr *tex)
  * The sample count of a multisampled view (texture_samples), from its texture state:
  * log2(samples) - 1 in bits 23-24 of d1 (g9p_pack_view_plane())
  */
+/*
+ * lower_border()'s queries of a fragment shader's texture: the sampler word
+ * (sampler_descriptor_amd, its two dwords) and the border addition
+ * (custom_border_color_agx, four dwords), from the common store.
+ */
+static bool
+emit_tex_words(struct g9p_ctx *ctx, nir_tex_instr *tex)
+{
+   const int slot = texture_slot(ctx, tex);
+   const bool border = tex->op == nir_texop_custom_border_color_agx;
+   int zero, dst[4];
+
+   if (slot < 0 || ctx->stage != MESA_SHADER_FRAGMENT) {
+      fprintf(stderr, "g9p: sampler words of bound fragment textures only\n");
+      return false;
+   }
+   release(ctx, &tex->instr);
+   zero = const_reg(ctx, 0);
+   if (zero < 0)
+      return false;
+   for (unsigned c = 0; c < tex->def.num_components; c++) {
+      dst[c] = alloc_reg(ctx);
+      if (dst[c] < 0)
+         return false;
+      g9p_mov_uniform(ctx->c, dst[c],
+                      border ? tex_border_dword(ctx, slot) + c
+                             : tex_sampler_dword(ctx, slot) + MIN2(c, 1), zero);
+   }
+   for (unsigned c = 0; c < tex->def.num_components; c++) {
+      ctx->reg[key(&tex->def, c)] = dst[c];
+      if (!ctx->last_use[key(&tex->def, c)])
+         ctx->busy &= ~BITFIELD64_BIT(dst[c]);
+   }
+   return true;
+}
+
 static bool
 emit_texture_samples(struct g9p_ctx *ctx, nir_tex_instr *tex)
 {
@@ -3833,6 +3876,8 @@ emit_tex(struct g9p_ctx *ctx, nir_tex_instr *tex)
    int slot = texture_slot(ctx, tex);
    int first, second, dst;
 
+   if (tex->op == nir_texop_sampler_descriptor_amd || tex->op == nir_texop_custom_border_color_agx)
+      return emit_tex_words(ctx, tex);
    if (tex->op == nir_texop_txs)
       return emit_txs(ctx, tex);
    if (tex->op == nir_texop_txf_ms)
@@ -8148,6 +8193,224 @@ lower_tg4(nir_builder *b, nir_tex_instr *tex, void *data)
 }
 
 /*
+ * Clamp to border. The A10's samplers have no border colour (Metal offers none on this
+ * GPU family): a texel outside the image reads transparent black, and the constant
+ * channels of a view's swizzle keep their constant. Fragment shaders add the border
+ * colour times the filter weight of the texels outside the image, as the A11's
+ * g11_lower_border() does (hk_shader.c). The weight comes from the coordinates, the LOD
+ * and the sampler word (g9p_pack_sampler()). The driver puts the colour, in the order of
+ * the view's channels, after the sampler words (g9p_tex_border()). It is zero for a
+ * sampler without a border or with a transparent black one, and the sum is skipped.
+ *
+ * A depth compare reads depth 0 outside the image and compares it as any other texel:
+ * the texels outside add their weight times the difference between comparing with the
+ * border depth and with 0. Gathers reach this as lower_tg4()'s four samples at texel
+ * centres. Not yet: cube maps, and vertex and compute shaders, which keep the black
+ * border.
+ */
+static bool
+border_sample(const nir_tex_instr *tex)
+{
+   return (tex->op == nir_texop_tex || tex->op == nir_texop_txb || tex->op == nir_texop_txl ||
+           tex->op == nir_texop_txd) &&
+          (tex->sampler_dim == GLSL_SAMPLER_DIM_1D || tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
+           tex->sampler_dim == GLSL_SAMPLER_DIM_3D) &&
+          nir_tex_instr_src_index(tex, nir_tex_src_coord) >= 0 &&
+          nir_tex_instr_src_index(tex, nir_tex_src_projector) < 0;
+}
+
+/* Each sample grows by about 150 instructions: many samples keep the black border */
+#define G9P_BORDER_MAX_SAMPLES 32
+
+static unsigned
+border_samples(nir_shader *nir)
+{
+   unsigned n = 0;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block)
+            n += instr->type == nir_instr_type_tex && border_sample(nir_instr_as_tex(instr));
+      }
+   }
+   return n;
+}
+
+static nir_def *
+sampler_bits(nir_builder *b, nir_def *x, unsigned offset, unsigned bits)
+{
+   return nir_iand_imm(b, nir_ushr_imm(b, x, offset), BITFIELD_MASK(bits));
+}
+
+static nir_def *
+fsat(nir_builder *b, nir_def *x)
+{
+   return nir_fmin(b, nir_fmax(b, x, nir_imm_float(b, 0.0f)), nir_imm_float(b, 1.0f));
+}
+
+/*
+ * A compare as the sampler word has it (bits 39-41, g9p_pack_sampler()): 0 less or
+ * equal, 1 greater or equal, 2 less, 3 greater, 4 equal, 5 not equal, 6 always, 7 never
+ */
+static nir_def *
+border_compare(nir_builder *b, nir_def *op, nir_def *ref, nir_def *d)
+{
+   nir_def *r = nir_bcsel(b, nir_ieq_imm(b, op, 6), nir_imm_true(b), nir_imm_false(b));
+
+   r = nir_bcsel(b, nir_ieq_imm(b, op, 5), nir_fneu(b, ref, d), r);
+   r = nir_bcsel(b, nir_ieq_imm(b, op, 4), nir_feq(b, ref, d), r);
+   r = nir_bcsel(b, nir_ieq_imm(b, op, 3), nir_flt(b, d, ref), r);
+   r = nir_bcsel(b, nir_ieq_imm(b, op, 2), nir_flt(b, ref, d), r);
+   r = nir_bcsel(b, nir_ieq_imm(b, op, 1), nir_fge(b, ref, d), r);
+   r = nir_bcsel(b, nir_ieq_imm(b, op, 0), nir_fge(b, d, ref), r);
+   return nir_b2f32(b, r);
+}
+
+static bool
+lower_border(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   if (!border_sample(tex))
+      return false;
+
+   /* derivatives before the branch, which may diverge */
+   b->cursor = nir_before_instr(&tex->instr);
+   const unsigned n = tex->coord_components - tex->is_array;
+   nir_def *coord = nir_f2f32(b, nir_trim_vector(b, nir_get_tex_src(tex, nir_tex_src_coord), n));
+   nir_def *offset = nir_get_tex_src(tex, nir_tex_src_offset);
+   nir_def *dx = NULL, *dy = NULL;
+
+   if (tex->op == nir_texop_txd) {
+      dx = nir_f2f32(b, nir_get_tex_src(tex, nir_tex_src_ddx));
+      dy = nir_f2f32(b, nir_get_tex_src(tex, nir_tex_src_ddy));
+   } else if (tex->op == nir_texop_tex || tex->op == nir_texop_txb) {
+      dx = nir_ddx(b, coord);
+      dy = nir_ddy(b, coord);
+   }
+
+   b->cursor = nir_after_instr(&tex->instr);
+   nir_instr *orig = nir_instr_clone(b->shader, &tex->instr);
+   nir_builder_instr_insert(b, orig);
+   nir_def *res = &nir_instr_as_tex(orig)->def;
+   nir_def *border = nir_build_texture_query(b, tex, nir_texop_custom_border_color_agx, 4,
+                                             nir_type_uint32, false, false);
+   nir_def *any = nir_ior(b, nir_ior(b, nir_channel(b, border, 0), nir_channel(b, border, 1)),
+                          nir_ior(b, nir_channel(b, border, 2), nir_channel(b, border, 3)));
+
+   nir_push_if(b, nir_ine_imm(b, any, 0));
+   nir_def *replaced;
+   {
+      nir_def *samp = nir_build_texture_query(b, tex, nir_texop_sampler_descriptor_amd, 4,
+                                              nir_type_uint32, false, false);
+      nir_def *size0 = nir_trim_vector(
+         b, nir_build_texture_query(b, tex, nir_texop_txs, n + tex->is_array, nir_type_int32,
+                                    false, true), n);
+      nir_def *levels = nir_build_texture_query(b, tex, nir_texop_query_levels, 1,
+                                                nir_type_int32, false, false);
+      nir_def *lo = nir_channel(b, samp, 0), *hi = nir_channel(b, samp, 1);
+      nir_def *zero = nir_imm_float(b, 0.0f), *one_f = nir_imm_float(b, 1.0f);
+      nir_def *s0 = nir_i2f32(b, size0);
+      nir_def *lod = zero;
+
+      if (tex->op == nir_texop_txl) {
+         lod = nir_f2f32(b, nir_get_tex_src(tex, nir_tex_src_lod));
+      } else if (dx) {
+         nir_def *sx = nir_fmul(b, dx, s0), *sy = nir_fmul(b, dy, s0);
+         nir_def *rho2 = nir_fmax(b, nir_fdot(b, sx, sx), nir_fdot(b, sy, sy));
+
+         lod = nir_fmul_imm(b, nir_flog2(b, rho2), 0.5);
+      }
+      nir_def *bias = nir_get_tex_src(tex, nir_tex_src_bias);
+
+      if (bias)
+         lod = nir_fadd(b, lod, nir_f2f32(b, bias));
+
+      /* minimum and maximum LOD in 1/64 at bits 0 and 10 */
+      nir_def *min_lod = nir_fmul_imm(b, nir_u2f32(b, sampler_bits(b, lo, 0, 10)), 1.0 / 64.0);
+      nir_def *max_lod = nir_fmul_imm(b, nir_u2f32(b, sampler_bits(b, lo, 10, 10)), 1.0 / 64.0);
+
+      lod = nir_fmin(b, nir_fmax(b, lod, min_lod), max_lod);
+
+      /* magnification at LOD 0 and below (bit 23), else minification (bit 25) */
+      nir_def *linear = nir_ieq_imm(b, nir_bcsel(b, nir_fle_imm(b, lod, 0.0),
+                                                 sampler_bits(b, lo, 23, 1),
+                                                 sampler_bits(b, lo, 25, 1)), 1);
+
+      /* levels A and B blended by delta (Vulkan "Texel Filtering"): bit 27 nearest, 28 linear */
+      nir_def *mip = sampler_bits(b, lo, 27, 2);
+      nir_def *q = nir_fadd_imm(b, nir_i2f32(b, levels), -1.0);
+      nir_def *lc = nir_bcsel(b, nir_ieq_imm(b, mip, 0), zero, nir_fmin(b, nir_fmax(b, lod, zero), q));
+      nir_def *mip_linear = nir_ieq_imm(b, mip, 2);
+      nir_def *da = nir_bcsel(b, mip_linear, nir_ffloor(b, lc), nir_ffloor(b, nir_fadd_imm(b, lc, 0.5)));
+      nir_def *db = nir_bcsel(b, mip_linear, nir_fmin(b, nir_fadd_imm(b, da, 1.0), q), da);
+      nir_def *delta = nir_bcsel(b, mip_linear, nir_fsub(b, lc, da), zero);
+
+      /*
+       * The weight inside the image per axis, x in texels: nearest reads the texel
+       * under x, linear the two around it. Address modes at bits 29, 32 and 35, 3 the
+       * border.
+       */
+      nir_def *inside[2];
+
+      for (unsigned l = 0; l < 2; l++) {
+         nir_def *size = nir_i2f32(b, nir_imax_imm(b, nir_ushr(b, size0, nir_f2u32(b, l ? db : da)), 1));
+
+         inside[l] = one_f;
+         for (unsigned a = 0; a < n; a++) {
+            nir_def *sa = nir_channel(b, size, a);
+            nir_def *x = nir_fmul(b, nir_channel(b, coord, a), sa);
+
+            if (offset)
+               x = nir_fadd(b, x, nir_i2f32(b, nir_channel(b, offset, a)));
+
+            nir_def *w_lin = fsat(b, nir_fmin(b, nir_fadd_imm(b, x, 0.5),
+                                              nir_fsub(b, nir_fadd_imm(b, sa, 0.5), x)));
+            nir_def *w_near = nir_b2f32(b, nir_iand(b, nir_fge(b, x, zero), nir_flt(b, x, sa)));
+            nir_def *w = nir_bcsel(b, linear, w_lin, w_near);
+            nir_def *mode = a == 0 ? sampler_bits(b, lo, 29, 3) : sampler_bits(b, hi, 3 * (a - 1), 3);
+
+            inside[l] = nir_fmul(b, inside[l], nir_bcsel(b, nir_ieq_imm(b, mode, 3), w, one_f));
+         }
+      }
+
+      const bool is_float = nir_alu_type_get_base_type(tex->dest_type) == nir_type_float;
+      const unsigned bits = res->bit_size;
+      nir_def *inside_mix = nir_fadd(b, inside[0], nir_fmul(b, nir_fsub(b, inside[1], inside[0]), delta));
+      nir_def *outside = nir_fsub_imm(b, 1.0, inside_mix);
+      nir_def *out[4];
+      nir_def *compared = NULL;
+
+      if (tex->is_shadow) {
+         /* the depths and the reference in [0, 1], as the formats this samples hold them */
+         nir_def *op = sampler_bits(b, hi, 7, 3);
+         nir_def *ref = fsat(b, nir_f2f32(b, nir_get_tex_src(tex, nir_tex_src_comparator)));
+         nir_def *depth = fsat(b, nir_channel(b, border, 0));
+
+         compared = nir_fsub(b, border_compare(b, op, ref, depth), border_compare(b, op, ref, zero));
+      }
+      for (unsigned c = 0; c < res->num_components; c++) {
+         nir_def *r = nir_channel(b, res, c);
+         nir_def *add = nir_channel(b, border, c);
+
+         if (compared) {
+            out[c] = nir_ffma(b, nir_f2fN(b, outside, bits), nir_f2fN(b, compared, bits), r);
+         } else if (is_float) {
+            add = nir_f2fN(b, add, bits);
+            out[c] = nir_ffma(b, nir_f2fN(b, outside, bits), add, r);
+         } else {
+            add = nir_u2uN(b, add, bits);
+            out[c] = nir_iadd(b, r, nir_bcsel(b, nir_fgt_imm(b, outside, 0.5), add,
+                                              nir_imm_intN_t(b, 0, bits)));
+         }
+      }
+      replaced = nir_vec(b, out, res->num_components);
+   }
+   nir_pop_if(b, NULL);
+
+   nir_def_replace(&tex->def, nir_if_phi(b, replaced, res));
+   return true;
+}
+
+/*
  * A multisampled 2D array is sampled as the plain 2D array of its layers' samples
  * (g9p_pack_ms_array_view()): the fetch of sample s of pixel (x, y) reads the texel
  * whose twiddled index is the pixel's times the sample count plus s. With n = log2
@@ -8388,6 +8651,9 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
    {
       if (!out->a9)
          NIR_PASS(_, nir, nir_shader_tex_pass, lower_tg4, nir_metadata_control_flow, NULL);
+      if (stage == MESA_SHADER_FRAGMENT && !out->a9 &&
+          border_samples(nir) <= G9P_BORDER_MAX_SAMPLES)
+         NIR_PASS(_, nir, nir_shader_tex_pass, lower_border, nir_metadata_none, NULL);
       const nir_lower_tex_options tex = {
          .lower_txp = ~0u,
          .lower_txs_lod = true,
