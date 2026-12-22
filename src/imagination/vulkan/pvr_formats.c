@@ -536,14 +536,6 @@ pvr_get_buffer_format_features2(struct pvr_physical_device *pdevice,
    if (vk_format_is_scaled(vk_format))
       return flags;
 
-   /*
-    * G9P: no texel buffers yet. Mesa's PBO path samples one when it is offered, and
-    * its fallback works; ES 3.0 does not have them. (This returned for every
-    * architecture once the scaled-format return above lost its statement.)
-    */
-   if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p))
-      return flags;
-
    flags |= VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
 
@@ -611,7 +603,14 @@ pvr_get_buffer_format_features2(struct pvr_physical_device *pdevice,
    /* the A8: no integer texel buffer (pvr_g5p_a8_int_target_refused()) */
    if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g4p) && pvr_g5p_a8_int_target_refused(vk_format))
       flags &= ~VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
-   if (flags & VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT) {
+   /* G9P: a texel buffer is read as a linear image of the format (g9p_pack_buffer_view()) */
+   if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p) && !g9p_image_format(vk_format))
+      flags &= ~(VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT |
+                 VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT |
+                 VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT);
+   /* G9P: the shader packs the texels of storage images, in the format it declares */
+   if ((flags & VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT) &&
+       !PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p)) {
       flags |= VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
                VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
    }

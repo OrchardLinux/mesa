@@ -186,6 +186,8 @@ g9p_a9_bank1_limit(unsigned threads)
 #define G9P_TEX_COMPUTE_FETCH 2
 /* a multisampled 2D array's fetch or size, in its layers' texels (lower_ms_array()) */
 #define G9P_TEX_MS_TEXELS 4
+/* a texel buffer's fetch, its bounds tested by lower_texel_buffer() */
+#define G9P_TEX_BOUNDED 8
 
 static const struct spirv_to_nir_options spirv_options = {
    .environment = NIR_SPIRV_VULKAN,
@@ -8863,11 +8865,19 @@ lower_ms_array(nir_builder *b, nir_tex_instr *tex, void *data)
 }
 
 /*
- * A texel buffer is a linear 2D image over the buffer, its elements in rows as wide as the
- * image (pvr_arch_g9p_gfx.c g9p_pack_buffer_view()): a fetch of element x reads
- * (x % width, x / width), and lower_txf() then reads 0 past the last row. Its size is
- * width x rows.
+ * A texel buffer is a linear 2D image over the buffer in rows of G9P_TEXEL_ROW elements,
+ * with the element count in its size (g9p_compile.h). A fetch past the end reads 0.
  */
+static nir_def *
+texel_buffer_elements(nir_builder *b, nir_def *size)
+{
+   nir_def *n = nir_iadd(b, nir_channel(b, size, 0),
+                         nir_ishl_imm(b, nir_channel(b, size, 1), G9P_TEXEL_ROW_LOG2));
+
+   /* none in a null descriptor, whose size is 1x1 */
+   return nir_imax_imm(b, nir_iadd_imm(b, n, -(int64_t)(G9P_TEXEL_ROWS_BIAS + 1) * G9P_TEXEL_ROW), 0);
+}
+
 static bool
 lower_texel_buffer(nir_builder *b, nir_tex_instr *tex, void *data)
 {
@@ -8880,9 +8890,8 @@ lower_texel_buffer(nir_builder *b, nir_tex_instr *tex, void *data)
 
       tex->def.num_components = 2;
       b->cursor = nir_after_instr(&tex->instr);
-      nir_def *n = nir_imul(b, nir_channel(b, &tex->def, 0), nir_channel(b, &tex->def, 1));
-
-      nir_def_rewrite_uses_after(&tex->def, nir_pad_vector_imm_int(b, n, 1, comps));
+      nir_def_rewrite_uses_after(&tex->def,
+                                 nir_pad_vector_imm_int(b, texel_buffer_elements(b, &tex->def), 1, comps));
       return true;
    }
    const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
@@ -8891,11 +8900,23 @@ lower_texel_buffer(nir_builder *b, nir_tex_instr *tex, void *data)
       return false;
    b->cursor = nir_before_instr(&tex->instr);
    nir_def *x = nir_channel(b, tex->src[ci].src.ssa, 0);
-   nir_def *w = nir_channel(b, nir_get_texture_size(b, tex), 0);
+   nir_def *size = nir_get_texture_size(b, tex);
 
-   b->cursor = nir_before_instr(&tex->instr);
-   nir_src_rewrite(&tex->src[ci].src, nir_vec2(b, nir_umod(b, x, w), nir_udiv(b, x, w)));
+   /* the same slot as the fetch (texture_slot()), as in lower_txf() */
+   if (data)
+      nir_instr_as_tex(nir_def_instr(size))->backend_flags |= G9P_TEX_COMPUTE_FETCH;
+   nir_def *inside = nir_ult(b, x, texel_buffer_elements(b, size));
+
+   /* the size in the state is past the end, so the image does not clamp the fetch to the buffer */
+   x = nir_bcsel(b, inside, x, nir_imm_int(b, 0));
+   nir_src_rewrite(&tex->src[ci].src, nir_vec2(b, nir_iand_imm(b, x, G9P_TEXEL_ROW - 1),
+                                               nir_ushr_imm(b, x, G9P_TEXEL_ROW_LOG2)));
    tex->coord_components = 2;
+   tex->backend_flags |= G9P_TEX_BOUNDED;
+   b->cursor = nir_after_instr(&tex->instr);
+   nir_def_rewrite_uses_after(&tex->def,
+                              nir_bcsel(b, inside, &tex->def,
+                                        nir_imm_zero(b, tex->def.num_components, tex->def.bit_size)));
    return true;
 }
 
@@ -8956,6 +8977,8 @@ lower_txf(nir_builder *b, nir_tex_instr *tex, void *data)
    tex->op = nir_texop_txl;
    if (data)
       tex->backend_flags |= G9P_TEX_COMPUTE_FETCH;
+   if (tex->backend_flags & G9P_TEX_BOUNDED)
+      return true;
    b->cursor = nir_after_instr(&tex->instr);
    nir_def *robust = nir_bcsel(b, inside, &tex->def, nir_imm_zero(b, tex->def.num_components,
                                                                    tex->def.bit_size));
@@ -9090,7 +9113,8 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
       if (!out->a9)
          NIR_PASS(_, nir, nir_shader_tex_pass, lower_ms_array, nir_metadata_control_flow, NULL);
       if (!out->a9)
-         NIR_PASS(_, nir, nir_shader_tex_pass, lower_texel_buffer, nir_metadata_control_flow, NULL);
+         NIR_PASS(_, nir, nir_shader_tex_pass, lower_texel_buffer, nir_metadata_control_flow,
+                  stage == MESA_SHADER_COMPUTE ? nir : NULL);
       if (!(out->a9 && stage == MESA_SHADER_COMPUTE))
       NIR_PASS(_, nir, nir_shader_tex_pass, lower_txf, nir_metadata_control_flow,
                stage == MESA_SHADER_COMPUTE && !out->a9 ? nir : NULL);
