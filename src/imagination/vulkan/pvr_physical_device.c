@@ -631,6 +631,15 @@ get_custom_border_color_samplers(const struct pvr_device_info *dev_info);
 /* Minimum required by the Vulkan spec Limits (maxMemoryAllocationSize) */
 #define PVR_MAX_MEMORY_ALLOCATION_SIZE (1ull << 30)
 
+/*
+ * The A10 reads a uniform texel buffer as a linear image, which starts at a multiple of 64
+ * bytes: at 16 and 32 every texel was wrong, and some jobs hung
+ */
+static uint32_t pvr_texel_buffer_alignment(const struct pvr_device_info *dev_info)
+{
+   return PVR_HAS_FEATURE(dev_info, apple_g9p) ? 64U : PVR_TEXEL_BUFFER_OFFSET_ALIGNMENT;
+}
+
 static bool pvr_physical_device_get_properties(
    const struct pvr_physical_device *const pdevice,
    struct vk_properties *const properties)
@@ -829,7 +838,7 @@ static bool pvr_physical_device_get_properties(
 
       .viewportSubPixelBits = 0U,
       .minMemoryMapAlignment = pdevice->ws->page_size,
-      .minTexelBufferOffsetAlignment = PVR_TEXEL_BUFFER_OFFSET_ALIGNMENT,
+      .minTexelBufferOffsetAlignment = pvr_texel_buffer_alignment(dev_info),
       .minUniformBufferOffsetAlignment = PVR_UNIFORM_BUFFER_OFFSET_ALIGNMENT,
       .minStorageBufferOffsetAlignment = PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT,
 
@@ -1039,7 +1048,7 @@ static bool pvr_physical_device_get_properties(
       /* Vulkan 1.3 / VK_EXT_texel_buffer_alignment */
       .storageTexelBufferOffsetAlignmentBytes = PVR_TEXEL_BUFFER_OFFSET_ALIGNMENT,
       .storageTexelBufferOffsetSingleTexelAlignment = true,
-      .uniformTexelBufferOffsetAlignmentBytes = PVR_TEXEL_BUFFER_OFFSET_ALIGNMENT,
+      .uniformTexelBufferOffsetAlignmentBytes = pvr_texel_buffer_alignment(dev_info),
       .uniformTexelBufferOffsetSingleTexelAlignment = false,
 
       /* Vulkan 1.3 / VK_KHR_maintenance4 */

@@ -59,6 +59,16 @@ struct g9p_storage_image {
    uint32_t layer_stride;
    uint32_t width, height, layers;
 };
+/*
+ * A uniform texel buffer's texture state is a linear 2D image with rows of
+ * G9P_TEXEL_ROW elements. For @n elements its width is G9P_TEXEL_ROW plus those in
+ * the last row, and its height G9P_TEXEL_ROWS_BIAS plus the full rows before it. Both
+ * are past every element, and n = width + (height - G9P_TEXEL_ROWS_BIAS - 1) *
+ * G9P_TEXEL_ROW.
+ */
+#define G9P_TEXEL_ROW_LOG2 13
+#define G9P_TEXEL_ROW (1u << G9P_TEXEL_ROW_LOG2)
+#define G9P_TEXEL_ROWS_BIAS 9 /* 64K elements are 8 rows */
 #define G9P_MAX_BUFFERS 40 /* 16 vertex bindings x address and stride, 4 capture buffers, uniforms */
 #define G9P_MAX_ATTRIBS 16
 /*

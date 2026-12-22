@@ -4757,23 +4757,22 @@ g9p_pack_view_plane(const struct pvr_image_view *iview, unsigned p, uint64_t wor
 }
 
 /*
- * A texel buffer's sample state: a linear 2D image over the buffer, one row of its
- * elements up to G9P_TEXEL_ROW of them, else rows of G9P_TEXEL_ROW (the compiler folds the
- * element index by the image's width, lower_texel_buffer()). The layout of
- * g9p_pack_view_plane()'s linear images, with the format's own channel selectors. False
- * for a format the texture unit does not read.
+ * A texel buffer's sample state: a linear 2D image over the buffer, in rows of
+ * G9P_TEXEL_ROW elements. A fetch divides its coordinate by the size in the state, which
+ * can be larger than what is there, so the size carries the element count too
+ * (g9p_compile.h). The layout of g9p_pack_view_plane()'s linear images, with the format's
+ * own channel selectors. False for a format the texture unit does not read.
  */
-#define G9P_TEXEL_ROW 16384u
-
 bool
 PVR_PER_ARCH(g9p_pack_buffer_view)(VkFormat format, uint64_t addr, uint32_t elements,
                                    uint64_t words[2])
 {
    const uint32_t fmt = g9p_image_format(format);
    const uint32_t cpp = vk_format_get_blocksize(format);
-   const uint32_t w = MIN2(MAX2(elements, 1u), G9P_TEXEL_ROW);
-   const uint32_t h = DIV_ROUND_UP(MAX2(elements, 1u), w);
-   const uint32_t pitch = ALIGN_POT(w * cpp, 64);
+   const uint32_t last = MAX2(elements, 1u) - 1;
+   const uint32_t w = G9P_TEXEL_ROW + last % G9P_TEXEL_ROW + 1;
+   const uint32_t h = G9P_TEXEL_ROWS_BIAS + last / G9P_TEXEL_ROW;
+   const uint32_t pitch = G9P_TEXEL_ROW * cpp;
    uint32_t d[4];
 
    if (!fmt)
