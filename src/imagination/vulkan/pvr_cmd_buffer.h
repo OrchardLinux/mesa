@@ -64,6 +64,11 @@ struct pvr_transfer_cmd_surface {
     * side; 0 for the level's own block count (pvr_setup_transfer_surface()) */
    uint32_t g9p_grid_width, g9p_grid_height;
 
+   /* G9P: a linear blit between two slices of a 3D image: from this slice to
+    * the other one, and the other one's weight (0 for this slice alone) */
+   int64_t g9p_other_slice;
+   float g9p_other_weight;
+
    /* Z position in a 3D tecture. 0.0f <= z_position <= depth. */
    float z_position;
 
