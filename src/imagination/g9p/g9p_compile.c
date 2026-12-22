@@ -3113,6 +3113,13 @@ tex_border_dword(const struct g9p_ctx *ctx, unsigned slot)
    return g9p_tex_border(tex_base(ctx), ctx->tex_total, slot);
 }
 
+/* The LOD bias a fragment shader's samples add (g9p_tex_lod_bias(), lower_lod_bias()) */
+static unsigned
+tex_lod_bias_dword(const struct g9p_ctx *ctx, unsigned slot)
+{
+   return g9p_tex_lod_bias(tex_base(ctx), ctx->tex_total, slot);
+}
+
 /* The varying component an SSA scalar is a plain load of, or -1 */
 static int
 varying_component(const struct g9p_ctx *ctx, nir_scalar s)
@@ -3258,9 +3265,9 @@ emit_txs(struct g9p_ctx *ctx, nir_tex_instr *tex)
  * log2(samples) - 1 in bits 23-24 of d1 (g9p_pack_view_plane())
  */
 /*
- * lower_border()'s queries of a fragment shader's texture: the sampler word
- * (sampler_descriptor_amd, its two dwords) and the border addition
- * (custom_border_color_agx, four dwords), from the common store.
+ * lower_border()'s and lower_lod_bias()'s queries of a texture, from the common store: the
+ * sampler word (sampler_descriptor_amd, its two dwords), and in fragment shaders the
+ * border addition (custom_border_color_agx, four dwords) and the LOD bias (lod_bias).
  */
 static bool
 emit_tex_words(struct g9p_ctx *ctx, nir_tex_instr *tex)
@@ -3269,8 +3276,9 @@ emit_tex_words(struct g9p_ctx *ctx, nir_tex_instr *tex)
    const bool border = tex->op == nir_texop_custom_border_color_agx;
    int zero, dst[4];
 
-   if (slot < 0 || ctx->stage != MESA_SHADER_FRAGMENT) {
-      fprintf(stderr, "g9p: sampler words of bound fragment textures only\n");
+   if (slot < 0 ||
+       (ctx->stage != MESA_SHADER_FRAGMENT && tex->op != nir_texop_sampler_descriptor_amd)) {
+      fprintf(stderr, "g9p: sampler words of bound textures only\n");
       return false;
    }
    release(ctx, &tex->instr);
@@ -3283,7 +3291,8 @@ emit_tex_words(struct g9p_ctx *ctx, nir_tex_instr *tex)
          return false;
       g9p_mov_uniform(ctx->c, dst[c],
                       border ? tex_border_dword(ctx, slot) + c
-                             : tex_sampler_dword(ctx, slot) + MIN2(c, 1), zero);
+                      : tex->op == nir_texop_lod_bias ? tex_lod_bias_dword(ctx, slot)
+                                                      : tex_sampler_dword(ctx, slot) + MIN2(c, 1), zero);
    }
    for (unsigned c = 0; c < tex->def.num_components; c++) {
       ctx->reg[key(&tex->def, c)] = dst[c];
@@ -3876,7 +3885,8 @@ emit_tex(struct g9p_ctx *ctx, nir_tex_instr *tex)
    int slot = texture_slot(ctx, tex);
    int first, second, dst;
 
-   if (tex->op == nir_texop_sampler_descriptor_amd || tex->op == nir_texop_custom_border_color_agx)
+   if (tex->op == nir_texop_sampler_descriptor_amd || tex->op == nir_texop_custom_border_color_agx ||
+       tex->op == nir_texop_lod_bias)
       return emit_tex_words(ctx, tex);
    if (tex->op == nir_texop_txs)
       return emit_txs(ctx, tex);
@@ -8192,6 +8202,89 @@ lower_tg4(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
+/* The LOD bias of a texture's sampler (g9p_pack_sampler()) */
+static nir_def *
+tex_lod_bias(nir_builder *b, nir_tex_instr *tex)
+{
+   if (b->shader->info.stage == MESA_SHADER_FRAGMENT)
+      return nir_build_texture_query(b, tex, nir_texop_lod_bias, 1, nir_type_float32, false, false);
+
+   nir_def *hi = nir_channel(b, nir_build_texture_query(b, tex, nir_texop_sampler_descriptor_amd, 4,
+                                                        nir_type_uint32, false, false), 1);
+   nir_def *whole = nir_ishr_imm(b, nir_ishl_imm(b, hi, 26 - (G9P_SAMPLER_BIAS_INT - 32)), 26);
+   nir_def *frac = nir_iand_imm(b, nir_ushr_imm(b, hi, G9P_SAMPLER_BIAS_FRAC - 32), 0xff);
+
+   whole = nir_ior(b, nir_ishl_imm(b, whole, 8), frac);
+   return nir_fmul_imm(b, nir_i2f32(b, whole), 1.0 / 256.0);
+}
+
+/*
+ * The sampler's LOD bias, which the hardware lacks: added to an explicit level or a
+ * shader's own bias, and explicit gradients scaled by 2^bias. Before the gathers become
+ * samples of level 0, which take no bias.
+ */
+static bool
+lower_lod_bias(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   if (tex->op != nir_texop_txl && tex->op != nir_texop_txb && tex->op != nir_texop_txd)
+      return false;
+   b->cursor = nir_before_instr(&tex->instr);
+
+   nir_def *bias = tex_lod_bias(b, tex);
+
+   if (tex->op == nir_texop_txd) {
+      nir_def *scale = nir_fexp2(b, bias);
+
+      for (unsigned i = 0; i < tex->num_srcs; i++) {
+         if (tex->src[i].src_type == nir_tex_src_ddx || tex->src[i].src_type == nir_tex_src_ddy) {
+            nir_def *d = tex->src[i].src.ssa;
+
+            nir_src_rewrite(&tex->src[i].src, nir_fmul(b, d, nir_f2fN(b, scale, d->bit_size)));
+         }
+      }
+   } else {
+      const int i = nir_tex_instr_src_index(tex, tex->op == nir_texop_txl ? nir_tex_src_lod
+                                                                         : nir_tex_src_bias);
+      nir_def *lod = tex->src[i].src.ssa;
+
+      nir_src_rewrite(&tex->src[i].src, nir_fadd(b, lod, nir_f2fN(b, bias, lod->bit_size)));
+   }
+   return true;
+}
+
+/*
+ * The same for a fragment shader's plain samples, after lower_border(). The sample stays
+ * as it is, straight from its varyings (emit_tex()), and one with the bias takes its
+ * place when the sampler has a bias.
+ */
+static bool
+lower_implicit_lod_bias(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   if (tex->op != nir_texop_tex)
+      return false;
+   b->cursor = nir_after_instr(&tex->instr);
+
+   nir_instr *plain = nir_instr_clone(b->shader, &tex->instr);
+
+   nir_builder_instr_insert(b, plain);
+   nir_def *bias = tex_lod_bias(b, tex);
+   nir_def *biased;
+
+   nir_push_if(b, nir_fneu_imm(b, bias, 0.0));
+   {
+      nir_tex_instr *txb = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+
+      nir_builder_instr_insert(b, &txb->instr);
+      txb->op = nir_texop_txb;
+      nir_tex_instr_add_src(txb, nir_tex_src_bias, bias);
+      biased = &txb->def;
+   }
+   nir_pop_if(b, NULL);
+
+   nir_def_replace(&tex->def, nir_if_phi(b, biased, &nir_instr_as_tex(plain)->def));
+   return true;
+}
+
 /*
  * Clamp to border. The A10's samplers have no border colour (Metal offers none on this
  * GPU family): a texel outside the image reads transparent black, and the constant
@@ -8321,6 +8414,9 @@ lower_border(nir_builder *b, nir_tex_instr *tex, void *data)
       }
       nir_def *bias = nir_get_tex_src(tex, nir_tex_src_bias);
 
+      /* the sampler's, which lower_implicit_lod_bias() gives the sample after this */
+      if (tex->op == nir_texop_tex)
+         lod = nir_fadd(b, lod, tex_lod_bias(b, tex));
       if (bias)
          lod = nir_fadd(b, lod, nir_f2f32(b, bias));
 
@@ -8652,10 +8748,14 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
    /* texture2DProj */
    {
       if (!out->a9)
+         NIR_PASS(_, nir, nir_shader_tex_pass, lower_lod_bias, nir_metadata_control_flow, NULL);
+      if (!out->a9)
          NIR_PASS(_, nir, nir_shader_tex_pass, lower_tg4, nir_metadata_control_flow, NULL);
       if (stage == MESA_SHADER_FRAGMENT && !out->a9 &&
           border_samples(nir) <= G9P_BORDER_MAX_SAMPLES)
          NIR_PASS(_, nir, nir_shader_tex_pass, lower_border, nir_metadata_none, NULL);
+      if (stage == MESA_SHADER_FRAGMENT && !out->a9)
+         NIR_PASS(_, nir, nir_shader_tex_pass, lower_implicit_lod_bias, nir_metadata_none, NULL);
       const nir_lower_tex_options tex = {
          .lower_txp = ~0u,
          .lower_txs_lod = true,
