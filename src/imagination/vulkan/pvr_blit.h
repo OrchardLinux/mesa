@@ -87,6 +87,13 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *cmd_buffer,
                                        VkFormat src_format,
                                        VkFormat dst_format);
 
+VkResult pvr_clear_attachments_other_layers(struct pvr_cmd_buffer *cmd_buffer,
+                                            uint32_t attachment_count,
+                                            const VkClearAttachment *attachments,
+                                            uint32_t rect_count,
+                                            const VkClearRect *rects,
+                                            bool is_render_init);
+
 /* TODO: Rename this? */
 void pvr_clear_attachments_render_init(struct pvr_cmd_buffer *cmd_buffer,
                                        const VkClearAttachment *attachment,

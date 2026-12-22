@@ -49,6 +49,7 @@
 #include "util/bitscan.h"
 #include "util/list.h"
 #include "util/macros.h"
+#include "util/stack_array.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "vk_alloc.h"
@@ -2244,6 +2245,25 @@ pvr_set_rta_clear_layer_depth(const struct pvr_image_view *image_view,
    }
 }
 
+/* A clear of one aspect of a packed depth/stencil image keeps the other one */
+static uint32_t pvr_rta_clear_flags(const struct pvr_image *image,
+                                    VkImageAspectFlags aspect_mask)
+{
+   const VkImageAspectFlags ds_aspect = VK_IMAGE_ASPECT_DEPTH_BIT |
+                                        VK_IMAGE_ASPECT_STENCIL_BIT;
+   uint32_t flags = PVR_TRANSFER_CMD_FLAGS_FILL;
+
+   if (vk_format_aspects(image->vk.format) == ds_aspect &&
+       aspect_mask != ds_aspect) {
+      flags |= PVR_TRANSFER_CMD_FLAGS_DSMERGE;
+
+      if (aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT)
+         flags |= PVR_TRANSFER_CMD_FLAGS_PICKD;
+   }
+
+   return flags;
+}
+
 /**
  * \brief Record a deferred clear operation into the command buffer.
  *
@@ -2310,6 +2330,9 @@ static VkResult pvr_add_deferred_rta_clear(struct pvr_cmd_buffer *cmd_buffer,
       assert(attachment->colorAttachment < sub_pass->color_count);
    }
 
+   if (attachment_index == VK_ATTACHMENT_UNUSED)
+      return VK_SUCCESS;
+
    if (pass_info->attachments) {
       image_view = pass_info->attachments[attachment_index];
       image = vk_to_pvr_image(image_view->vk.image);
@@ -2322,7 +2345,7 @@ static VkResult pvr_add_deferred_rta_clear(struct pvr_cmd_buffer *cmd_buffer,
    for (uint32_t i = 0; i < rect->layerCount; i++) {
       uint32_t rt_id = rect->baseArrayLayer + i;
       /* Do not defer the clear of active render target */
-      if (hw_render->view_mask & (1 << rt_id))
+      if (rt_id < 32 && (hw_render->view_mask & BITFIELD_BIT(rt_id)))
          continue;
 
       if (pass_info->attachments) {
@@ -2336,7 +2359,8 @@ static VkResult pvr_add_deferred_rta_clear(struct pvr_cmd_buffer *cmd_buffer,
 
          list_addtail(&transfer_cmd->link, &cmd_buffer->deferred_clears);
 
-         transfer_cmd->flags = PVR_TRANSFER_CMD_FLAGS_FILL;
+         transfer_cmd->flags =
+            pvr_rta_clear_flags(image, attachment->aspectMask);
 
          if (attachment->aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
             for (uint32_t j = 0; j < ARRAY_SIZE(transfer_cmd->clear_color);
@@ -2357,11 +2381,11 @@ static VkResult pvr_add_deferred_rta_clear(struct pvr_cmd_buffer *cmd_buffer,
                                     &transfer_cmd->scissor,
                                     image,
                                     layer,
-                                    0,
+                                    image_view->vk.base_mip_level,
                                     &offset,
                                     &extent,
                                     depth,
-                                    image->vk.format,
+                                    image_view->vk.format,
                                     attachment->aspectMask);
       } else {
          struct pvr_unbound_deferred_clear recorded_clear;
@@ -2413,7 +2437,8 @@ VkResult pvr_bind_unbound_deferred_clear(
 
    list_addtail(&transfer_cmd->link, &cmd_buffer->deferred_clears);
 
-   transfer_cmd->flags = PVR_TRANSFER_CMD_FLAGS_FILL;
+   transfer_cmd->flags =
+      pvr_rta_clear_flags(image, recorded_clear->aspect_mask);
 
    if (recorded_clear->aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT) {
       for (uint32_t i = 0; i < ARRAY_SIZE(transfer_cmd->clear_color); i++)
@@ -2432,11 +2457,11 @@ VkResult pvr_bind_unbound_deferred_clear(
                               &transfer_cmd->scissor,
                               image,
                               layer,
-                              0,
+                              image_view->vk.base_mip_level,
                               &recorded_clear->offset,
                               &recorded_clear->extent,
                               depth,
-                              image->vk.format,
+                              image_view->vk.format,
                               recorded_clear->aspect_mask);
 
    return VK_SUCCESS;
@@ -2780,6 +2805,36 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
    }
 }
 
+/*
+ * The part of a clear that is for the framebuffer's layers after the first,
+ * for renders of one layer
+ */
+VkResult pvr_clear_attachments_other_layers(struct pvr_cmd_buffer *cmd_buffer,
+                                            uint32_t attachment_count,
+                                            const VkClearAttachment *attachments,
+                                            uint32_t rect_count,
+                                            const VkClearRect *rects,
+                                            bool is_render_init)
+{
+   for (uint32_t i = 0; i < attachment_count; i++) {
+      for (uint32_t j = 0; j < rect_count; j++) {
+         VkResult result;
+
+         if (rects[j].baseArrayLayer == 0 && rects[j].layerCount <= 1)
+            continue;
+
+         result = pvr_add_deferred_rta_clear(cmd_buffer,
+                                             &attachments[i],
+                                             &rects[j],
+                                             is_render_init);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+   }
+
+   return VK_SUCCESS;
+}
+
 void pvr_clear_attachments_render_init(struct pvr_cmd_buffer *cmd_buffer,
                                        const VkClearAttachment *attachment,
                                        const VkClearRect *rect)
@@ -2827,9 +2882,24 @@ void pvr_rogue_CmdClearAttachments(VkCommandBuffer commandBuffer,
 
    /* G9P: Rogue's clear programs do not run there (they hung the geometry job) */
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
-      VkResult result = PVR_PER_ARCH(g9p_clear_attachments)(cmd_buffer, attachmentCount,
-                                                             pAttachments, rectCount, pRects);
+      STACK_ARRAY(VkClearRect, first, rectCount);
+      uint32_t first_count = 0;
+      VkResult result = VK_SUCCESS;
 
+      /* the render has the framebuffer's first layer */
+      for (uint32_t i = 0; i < rectCount; i++) {
+         if (pRects[i].baseArrayLayer == 0)
+            first[first_count++] = pRects[i];
+      }
+      if (first_count) {
+         result = PVR_PER_ARCH(g9p_clear_attachments)(cmd_buffer, attachmentCount, pAttachments,
+                                                      first_count, first);
+      }
+      STACK_ARRAY_FINISH(first);
+
+      if (result == VK_SUCCESS)
+         result = pvr_clear_attachments_other_layers(cmd_buffer, attachmentCount, pAttachments,
+                                                     rectCount, pRects, false);
       if (result != VK_SUCCESS)
          pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
       return;
