@@ -4966,31 +4966,13 @@ g9p_ds_check(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwse
 {
    const struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
    const struct pvr_image_view *iview;
-   const struct pvr_image_plane *plane;
 
    if (!hw || hw->ds_attach_idx == VK_ATTACHMENT_UNUSED)
       return VK_SUCCESS;
    iview = info->attachments[hw->ds_attach_idx];
-   plane = pvr_single_plane_const(pvr_image_view_get_image(iview));
    if (!g9p_ds_format(iview->vk.format))
       return g9p_feature_error(cmd_buffer,
                        "G9P: depth/stencil format %s", vk_Format_to_str(iview->vk.format));
-   /*
-    * A stencil plane takes ZLS_PIXELS aligned to 32 (g9p_zls_pixels()): in a
-    * chain of levels one under 32 pixels would be stored past its end. D32F_S8
-    * renders such a level in a scratch plane (g9p_ds_scratch()).
-    */
-   const struct pvr_image *image = pvr_image_view_get_image(iview);
-   const unsigned level = iview->vk.base_mip_level;
-
-   if (vk_format_has_stencil(iview->vk.format) && iview->vk.format != VK_FORMAT_D32_SFLOAT_S8_UINT &&
-       image->vk.mip_levels > 1 &&
-       (u_minify(plane->physical_extent.width, level) < 32 ||
-        u_minify(plane->physical_extent.height, level) < 32))
-      return g9p_feature_error(cmd_buffer,
-                       "G9P: level %u of a %ux%u depth/stencil chain: "
-                       "stencil levels of 32 pixels and more only",
-                       level, plane->physical_extent.width, plane->physical_extent.height);
    return VK_SUCCESS;
 }
 
@@ -5772,12 +5754,12 @@ g9p_zls_pixels(const struct pvr_render_job *job)
    uint32_t w = job->ds.physical_extent.width, h = job->ds.physical_extent.height;
 
    /*
-    * A depth plane alone in a chain of levels: its level's exact size, the
-    * ZLS stores a level smaller than a tile then (measured down to 1x1),
-    * where the whole tiles would reach into the next level
+    * A depth plane alone: its exact size, the ZLS stores a level smaller than
+    * a tile then (measured down to 1x1). Whole tiles would reach into the next
+    * level or layer, in the twiddled order of the larger size.
     */
    if (!stencil && job->ds.iview &&
-       pvr_image_view_get_image(job->ds.iview)->vk.mip_levels > 1)
+       pvr_image_view_get_image(job->ds.iview)->vk.samples == VK_SAMPLE_COUNT_1_BIT)
       return (w - 1) | (uint64_t)(h - 1) << 15;
    if (stencil || w < 32 || h < 32) {
       w = ALIGN_POT(w, 32);
