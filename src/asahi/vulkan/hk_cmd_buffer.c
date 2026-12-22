@@ -930,7 +930,8 @@ hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          if (!agx_is_g10p(&dev->dev)) {
             agx_usc_shader_g11_frag(
                &b, agx_usc_addr(&dev->dev, linked->b.bo->va->addr),
-               linked->b.nr_gprs, agx_g11_tib_size_B(tib), tib->tile_size);
+               linked->b.nr_gprs, agx_g11_tib_size_B(tib), tib->tile_size,
+               false);
          }
       } else {
          agx_usc_push_packed(&b, SHARED, &tib->usc);
@@ -954,7 +955,7 @@ hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       struct agx_tilebuffer_layout *tib = &cmd->state.gfx.render.tilebuffer;
       agx_usc_shader_g11_frag(
          &b, agx_usc_addr(&dev->dev, linked->b.bo->va->addr),
-         linked->b.nr_gprs, agx_g11_tib_size_B(tib), tib->tile_size);
+         linked->b.nr_gprs, agx_g11_tib_size_B(tib), tib->tile_size, true);
    }
 #endif
 
