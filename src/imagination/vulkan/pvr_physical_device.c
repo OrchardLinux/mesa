@@ -329,7 +329,8 @@ static void pvr_physical_device_get_supported_features(
       .samplerYcbcrConversion = true,
 
       /* Vulkan 1.2 */
-      .samplerMirrorClampToEdge = true,
+      /* The A10's samplers mirror only with repeat (pvr_arch_g9p_gfx.c g9p_sampler_address()) */
+      .samplerMirrorClampToEdge = !PVR_HAS_FEATURE(dev_info, apple_g9p),
       .drawIndirectCount = false,
       .storageBuffer8BitAccess = false,
       .uniformAndStorageBuffer8BitAccess = false,
@@ -1369,8 +1370,11 @@ VkResult pvr_physical_device_init(struct pvr_physical_device *pdevice,
     * pipeline's fragment program): Zink switched targets off on a pipeline it reused and they
     * were written all the same (dEQP draw_buffers_indexed.random after other tests)
     */
-   if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p))
+   if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p)) {
       supported_extensions.EXT_color_write_enable = false;
+      /* like the feature samplerMirrorClampToEdge */
+      supported_extensions.KHR_sampler_mirror_clamp_to_edge = false;
+   }
    pvr_physical_device_get_supported_features(&pdevice->dev_info,
                                               &supported_features);
    /*
