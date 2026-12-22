@@ -4898,7 +4898,8 @@ PVR_PER_ARCH(g9p_pack_image_view_plane)(const struct pvr_image_view *iview, unsi
  * (bits 0-9) and max LOD (10-19) in 1/64 units clamped to 14, linear
  * magnification at 23 and minification at 25, mip-nearest at 27, mip-linear at
  * 28, address modes U/V/W at 29/32/35 (0 clamp to edge, 1 repeat, 2 mirrored
- * repeat, 3 clamp to transparent black), the fixed high half 0x00c00780.
+ * repeat, 3 clamp to transparent black), coordinates in texels at 38, the fixed
+ * high half 0x00c00780.
  */
 static unsigned
 g9p_sampler_lod(float lod)
@@ -4942,6 +4943,7 @@ PVR_PER_ARCH(g9p_pack_sampler)(const VkSamplerCreateInfo *info)
    w |= (uint64_t)g9p_sampler_address(info->addressModeW) << 35;
    if (info->flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT)
       w |= G9P_SAMPLER_SEAMFUL;
+   w |= (uint64_t)info->unnormalizedCoordinates << 38;
    /*
     * The compare function of compare samples, bits 39-41, enable bit 42: the
     * constant above is "never", enabled, for samples that do not compare
