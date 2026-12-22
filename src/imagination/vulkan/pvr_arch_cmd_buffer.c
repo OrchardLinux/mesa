@@ -4474,6 +4474,56 @@ pvr_perform_start_of_render_attachment_clear(struct pvr_cmd_buffer *cmd_buffer,
    }
 }
 
+/*
+ * G9P: a render's load op clears (background objects, pvr_arch_g9p_job_init()) reach the
+ * framebuffer's first layer, its other layers are cleared by transfers after the render
+ */
+static VkResult
+g9p_clear_other_layers(struct pvr_cmd_buffer *cmd_buffer,
+                       const struct pvr_renderpass_hwsetup_render *hw_render)
+{
+   const struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
+   const VkClearRect rect = {
+      .rect = info->render_area,
+      .baseArrayLayer = 1,
+      .layerCount = info->rstate->layers - 1,
+   };
+   VkClearAttachment clear = { 0 };
+
+   if (!PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p) ||
+       info->rstate->layers <= 1)
+      return VK_SUCCESS;
+
+   for (uint32_t i = 0; i < hw_render->color_init_count; i++) {
+      const uint32_t idx = hw_render->color_init[i].index;
+      VkResult result;
+
+      if (idx == VK_ATTACHMENT_UNUSED ||
+          hw_render->color_init[i].op != VK_ATTACHMENT_LOAD_OP_CLEAR)
+         continue;
+      clear.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+      clear.colorAttachment = i;
+      clear.clearValue = info->clear_values[idx];
+      result = pvr_clear_attachments_other_layers(cmd_buffer, 1, &clear, 1, &rect, true);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   if (hw_render->ds_attach_idx == VK_ATTACHMENT_UNUSED)
+      return VK_SUCCESS;
+   clear.aspectMask = 0;
+   if (hw_render->depth_init == VK_ATTACHMENT_LOAD_OP_CLEAR)
+      clear.aspectMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+   if (hw_render->stencil_init == VK_ATTACHMENT_LOAD_OP_CLEAR)
+      clear.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+   clear.aspectMask &=
+      vk_format_aspects(info->attachments[hw_render->ds_attach_idx]->vk.image->format);
+   if (!clear.aspectMask)
+      return VK_SUCCESS;
+   clear.clearValue = info->clear_values[hw_render->ds_attach_idx];
+   return pvr_clear_attachments_other_layers(cmd_buffer, 1, &clear, 1, &rect, true);
+}
+
 static void
 pvr_perform_start_of_render_clears(struct pvr_cmd_buffer *cmd_buffer,
                                    bool resume_render)
@@ -4489,6 +4539,13 @@ pvr_perform_start_of_render_clears(struct pvr_cmd_buffer *cmd_buffer,
          &hw_setup->renders[hw_setup->subpass_map[info->subpass_idx].render];
    } else {
       hw_render = pvr_arch_pass_info_get_hw_render(info, 0);
+   }
+
+   if (!resume_render) {
+      const VkResult result = g9p_clear_other_layers(cmd_buffer, hw_render);
+
+      if (result != VK_SUCCESS)
+         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
    }
 
    /* Mask of attachment clears using index lists instead of background object
@@ -11792,6 +11849,12 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
                                                  PVR_SUB_CMD_TYPE_GRAPHICS);
       if (result != VK_SUCCESS)
          return;
+
+      result = g9p_clear_other_layers(cmd_buffer, next_hw_render);
+      if (result != VK_SUCCESS) {
+         pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+         return;
+      }
 
       rp_info->enable_bg_tag = false;
       rp_info->process_empty_tiles = false;
