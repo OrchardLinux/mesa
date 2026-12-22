@@ -136,10 +136,20 @@ g9p_vs_buf_base(unsigned num_textures)
                        : G9P_VS_TEX_BASE;
 }
 
+/*
+ * Fragment shaders: what a texture's samples add at the border, after the samplers
+ * (lower_border()). Vertex and compute shaders have no such words.
+ */
+static inline unsigned
+g9p_tex_border(unsigned base, unsigned n, unsigned t)
+{
+   return base + 10 * n + 4 * t;
+}
+
 static inline unsigned
 g9p_fs_buf_base(unsigned n)
 {
-   return n <= 1 ? 16 : (10 * n + 15) & ~15u;
+   return n <= 1 ? 16 : (14 * n + 15) & ~15u;
 }
 
 /* Compute: where shared variables start in threadgroup memory (the workgroup IDs before) */

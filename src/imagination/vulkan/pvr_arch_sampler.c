@@ -235,6 +235,16 @@ VkResult PVR_PER_ARCH(CreateSampler)(VkDevice _device,
    if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p)) {
       sampler->descriptor.words[0] = pvr_arch_g9p_pack_sampler(pCreateInfo);
       sampler->descriptor.words[1] = 0;
+      /*
+       * The border colour, which the hardware lacks (g9p_compile.c lower_border()):
+       * in the gather words, which G9P's samplers do not use otherwise
+       */
+      memset(sampler->descriptor.gather_words, 0, sizeof(sampler->descriptor.gather_words));
+      if (pCreateInfo->addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+          pCreateInfo->addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+          pCreateInfo->addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER)
+         memcpy(sampler->descriptor.gather_words, sampler->vk.border_color_value.uint32,
+                sizeof(sampler->descriptor.gather_words));
    }
    PVR_G5P_HOOK(sampler, device, pCreateInfo, sampler)
    *pSampler = pvr_sampler_to_handle(sampler);
