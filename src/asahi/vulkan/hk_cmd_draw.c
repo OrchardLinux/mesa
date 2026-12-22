@@ -307,9 +307,10 @@ hk_g11_layer_cs(struct hk_cmd_buffer *cmd, unsigned layer)
 DEBUG_GET_ONCE_NUM_OPTION(g11_tib, "AGX_G11_TIB", 2)
 
 static bool
-hk_g11_tib_at_start(void)
+hk_g11_tib_at_start(struct hk_device *dev)
 {
-   return agx_g11_blkst() && debug_get_option_g11_tib() >= 2;
+   return agx_g11_blkst(agx_is_g10p(&dev->dev)) &&
+          debug_get_option_g11_tib() >= 2;
 }
 
 static struct hk_bg_eot
@@ -341,7 +342,8 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
        * a tilebuffer copy to memory (agx_nir_lower_tilebuffer.c): the
        * end-of-tile program stores it instead.
        */
-      bool g11_blkst = key.tib.g11_tib[i] && agx_g11_blkst();
+      bool g11_blkst =
+         key.tib.g11_tib[i] && agx_g11_blkst(agx_is_g10p(&dev->dev));
       if (key.tib.spilled[i] && !g11_blkst &&
           (store || (partial_render && !key.tib.g11_tib[i])))
          continue;
@@ -505,7 +507,7 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    agx_usc_shader_g11_frag(&b, agx_usc_addr(&dev->dev, shader->ptr +
                                                shader->info.main_offset),
                            shader->info.nr_gprs, agx_g11_tib_size_B(&key.tib),
-                           key.tib.tile_size);
+                           key.tib.tile_size, agx_is_g10p(&dev->dev));
 #else
    agx_usc_pack(&b, SHADER, cfg) {
       cfg.code = agx_usc_addr(&dev->dev, shader->ptr);
@@ -756,7 +758,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    render->g11_tib = !agx_is_g10p(&dev->dev) &&
-                     (hk_g11_tib_at_start() || render->g11_layers != 0 ||
+                     (hk_g11_tib_at_start(dev) || render->g11_layers != 0 ||
                       incomplete_render_area);
    if (!render->g11_tib)
       agx_tilebuffer_drop_g11_tib(&render->tilebuffer);
@@ -3346,6 +3348,8 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       key.epilog.link.already_ran_zs |= nontrivial_force_early;
 
       key.epilog.g11_tib = cmd->state.gfx.render.g11_tib;
+      key.epilog.g11_blkst =
+         agx_g11_blkst(agx_is_g10p(&hk_cmd_buffer_device(cmd)->dev));
 
       struct hk_rendering_state *render = &cmd->state.gfx.render;
       for (uint32_t i = 0; i < render->color_att_count; i++) {

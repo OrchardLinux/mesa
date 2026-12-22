@@ -100,10 +100,11 @@ agx_g11_tib_size_B(const struct agx_tilebuffer_layout *layout)
 /*
  * G11: write tilebuffer render targets to memory in the end-of-tile program
  * with block stores (Apple's eot_uber, ds.g11p) instead of an image write per
- * fragment. On by default, AGX_G11_BLKST=0 turns it off.
+ * fragment. On by default on G11, AGX_G11_BLKST=0 turns it off. G10P (A11) has
+ * no block image store in its packer, so it always writes memory per fragment.
  */
 static inline bool
-agx_g11_blkst(void)
+agx_g11_blkst(bool is_g10p)
 {
    static int on = -1;
 
@@ -112,7 +113,7 @@ agx_g11_blkst(void)
       on = !e || atoi(e);
    }
 
-   return AGX_G11 && on;
+   return AGX_G11 && !is_g10p && on;
 }
 
 /* G11: whether every render target is also in the tilebuffer */
@@ -151,7 +152,8 @@ void agx_tilebuffer_set_samples(struct agx_tilebuffer_layout *tib,
 bool agx_nir_lower_tilebuffer(struct nir_shader *shader,
                               struct agx_tilebuffer_layout *tib,
                               uint8_t *colormasks, unsigned *bindless_base,
-                              struct nir_def *write_samples, bool *translucent);
+                              struct nir_def *write_samples, bool *translucent,
+                              bool g11_blkst);
 
 bool agx_nir_lower_to_per_sample(struct nir_shader *shader);
 

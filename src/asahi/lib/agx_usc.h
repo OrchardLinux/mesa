@@ -80,18 +80,24 @@ agx_usc_shader_g11(struct agx_usc_builder *b, uint32_t code, unsigned nr_gprs,
 }
 
 /*
- * G11 fragment programs describe the tilebuffer in the same word, as Metal's
- * LoadShader::setFragmentImageBlockData does: bytes per pixel in 8-byte units
- * at 35:32, the tile layout at 31:26 (47 for 32x32 tiles, 63 for 32x16, 54
- * for 16x16), and the tile's bytes in 256-byte units at 23:16 with bit 8.
- * sample_size_B is 0 without a tilebuffer.
+ * G10P (A11) and G11 (A12) fragment programs describe the tilebuffer in the
+ * LoadShader word (Metal's LoadShader::setFragmentImageBlockData /
+ * LdShdrTransformFragment). sample_size_B is 0 without a tilebuffer.
+ *
+ * G11: bytes per pixel in 8-byte units at 35:32, tile layout at 31:26 (47 for
+ * 32x32 tiles, 63 for 32x16, 54 for 16x16), and tile bytes in 256-byte units
+ * at 23:16 with bit 8.
+ *
+ * G10P: bit 16 = 1, tile bytes in 2048-byte units at 21:17 (32 -> 0) with
+ * bit 8, log2(samples) at 23:22, bits 31:24 = 0, and ((sample_size_B + 4) / 8)
+ * at 35:32.
  *
  * ponytail: single sample only, as agx_build_tilebuffer_layout allows
  */
 static inline void
 agx_usc_shader_g11_frag(struct agx_usc_builder *b, uint32_t code,
                         unsigned nr_gprs, unsigned sample_size_B,
-                        unsigned tile_size)
+                        unsigned tile_size, bool is_g10p)
 {
    void *word = b->head;
    uint64_t w;
@@ -100,13 +106,25 @@ agx_usc_shader_g11_frag(struct agx_usc_builder *b, uint32_t code,
    memcpy(&w, word, 8);
    w &= ~(BITFIELD64_BIT(8) | BITFIELD64_RANGE(16, 20));
 
-   unsigned layout = tile_size == 32 * 32 ? 47 : tile_size == 32 * 16 ? 63 : 54;
    unsigned size_B = ALIGN_POT(sample_size_B, 8) * tile_size;
 
-   w |= (uint64_t)layout << 26;
-   if (size_B) {
-      w |= BITFIELD64_BIT(8) | ((uint64_t)DIV_ROUND_UP(size_B, 256) << 16) |
-           ((uint64_t)((sample_size_B / 8) & 0xf) << 32);
+   if (is_g10p) {
+      w |= BITFIELD64_BIT(16);
+      if (size_B) {
+         unsigned units = DIV_ROUND_UP(size_B, 2048);
+         if (units == 32)
+            units = 0;
+         w |= BITFIELD64_BIT(8) | ((uint64_t)(units & 0x1f) << 17) |
+              ((uint64_t)(((sample_size_B + 4) / 8) & 0xf) << 32);
+      }
+   } else {
+      unsigned layout =
+         tile_size == 32 * 32 ? 47 : tile_size == 32 * 16 ? 63 : 54;
+      w |= (uint64_t)layout << 26;
+      if (size_B) {
+         w |= BITFIELD64_BIT(8) | ((uint64_t)DIV_ROUND_UP(size_B, 256) << 16) |
+              ((uint64_t)((sample_size_B / 8) & 0xf) << 32);
+      }
    }
 
    memcpy(word, &w, 8);

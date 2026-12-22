@@ -266,6 +266,7 @@ struct agx_fs_epilog_key {
 
    /* G11: keep the tilebuffer copy of render targets, see agx_tilebuffer.c */
    bool g11_tib;
+   bool g11_blkst;
 };
 
 void agx_nir_vs_prolog(struct nir_builder *b, const void *key_);

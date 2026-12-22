@@ -137,14 +137,12 @@ agx_batch_init(struct agx_context *ctx,
       if (mode < 0) {
          const char *e = getenv("AGX_G11_TIB");
          mode = e ? atoi(e) : 1;
-         if (agx_g11_blkst())
+         if (agx_g11_blkst(agx_is_g10p(dev)))
             mode = 2;
       }
 
-      /* 0 never, 1 targets that needed it before, 2 always. The A11 keeps
-       * no tilebuffer copy (agx_draw_vbo).
-       */
-      bool on = mode && !agx_is_g10p(dev);
+      /* 0 never, 1 targets that needed it before, 2 always. */
+      bool on = mode != 0;
       for (unsigned i = 0; i < batch->key.nr_cbufs && on; ++i) {
          struct pipe_resource *t = batch->key.cbufs[i].texture;
          if (t && (mode == 2 || agx_resource(t)->g11_tib_hint))

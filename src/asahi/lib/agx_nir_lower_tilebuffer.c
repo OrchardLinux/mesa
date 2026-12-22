@@ -22,6 +22,7 @@ struct ctx {
    bool *translucent;
    unsigned bindless_base;
    bool any_memory_stores;
+   bool g11_blkst;
    uint8_t outputs_written;
    nir_def *write_samples;
 };
@@ -465,7 +466,7 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
        * tilebuffer: writing memory back would race the draws.
        */
       if (tib->spilled[rt] &&
-          !(tib->g11_tib[rt] && (sem.fb_fetch_output || agx_g11_blkst()))) {
+          !(tib->g11_tib[rt] && (sem.fb_fetch_output || ctx->g11_blkst))) {
          store_memory(b, ctx->bindless_base, tib->nr_samples, logical_format,
                       rt, value, ctx->write_samples);
          ctx->any_memory_stores = true;
@@ -506,7 +507,8 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 bool
 agx_nir_lower_tilebuffer(nir_shader *shader, struct agx_tilebuffer_layout *tib,
                          uint8_t *colormasks, unsigned *bindless_base,
-                         nir_def *write_samples, bool *translucent)
+                         nir_def *write_samples, bool *translucent,
+                         bool g11_blkst)
 {
    assert(shader->info.stage == MESA_SHADER_FRAGMENT);
 
@@ -514,6 +516,7 @@ agx_nir_lower_tilebuffer(nir_shader *shader, struct agx_tilebuffer_layout *tib,
       .tib = tib,
       .colormasks = colormasks,
       .translucent = translucent,
+      .g11_blkst = g11_blkst,
       .write_samples = write_samples,
    };
 
