@@ -820,7 +820,11 @@ pvr_cmd_buffer_set_error_unwarned(struct pvr_cmd_buffer *cmd_buffer,
 static inline bool pvr_sub_cmd_gfx_requires_split_submit(
    const struct pvr_sub_cmd_gfx *const sub_cmd)
 {
-   return sub_cmd->job.run_frag && sub_cmd->rstate->layers > 1;
+   /*
+    * G9P renders one layer: no shader selects another. Its fragment job hung
+    * when the geometry came in a submission of its own.
+    */
+   return sub_cmd->job.run_frag && sub_cmd->rstate->layers > 1 && !sub_cmd->job.g9p.enabled;
 }
 
 VkResult
