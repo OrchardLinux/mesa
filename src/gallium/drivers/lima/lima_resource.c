@@ -190,6 +190,23 @@ lima_resource_create_bo(struct pipe_screen *pscreen,
    return pres;
 }
 
+/* Whatever a render target held before a job is reloaded into its tiles, so
+ * that the parts the job doesn't draw keep their contents.
+ */
+static void
+lima_resource_set_reload(struct lima_resource *res)
+{
+   enum pipe_format format = res->base.format;
+
+   res->reload = 0;
+   if (util_format_has_stencil(util_format_description(format)))
+      res->reload |= PIPE_CLEAR_STENCIL;
+   if (util_format_has_depth(util_format_description(format)))
+      res->reload |= PIPE_CLEAR_DEPTH;
+   if (!util_format_is_depth_or_stencil(format))
+      res->reload |= PIPE_CLEAR_COLOR0;
+}
+
 static struct pipe_resource *
 _lima_resource_create_with_modifiers(struct pipe_screen *pscreen,
                                      const struct pipe_resource *templat,
@@ -245,13 +262,7 @@ _lima_resource_create_with_modifiers(struct pipe_screen *pscreen,
       struct lima_resource *res = lima_resource(pres);
       res->tiled = should_tile;
 
-      res->reload = 0;
-      if (util_format_has_stencil(util_format_description(pres->format)))
-         res->reload |= PIPE_CLEAR_STENCIL;
-      if (util_format_has_depth(util_format_description(pres->format)))
-         res->reload |= PIPE_CLEAR_DEPTH;
-      if (!util_format_is_depth_or_stencil(pres->format))
-         res->reload |= PIPE_CLEAR_COLOR0;
+      lima_resource_set_reload(res);
 
       if (templat->bind & PIPE_BIND_INDEX_BUFFER)
          res->index_cache = CALLOC_STRUCT(pan_minmax_cache);
@@ -348,6 +359,11 @@ lima_resource_from_handle(struct pipe_screen *pscreen,
    }
 
    res->modifier_constant = true;
+
+   /* An imported buffer holds what its owner drew: keep it under whatever
+    * the next job leaves untouched.
+    */
+   lima_resource_set_reload(res);
 
    switch (handle->modifier) {
    case DRM_FORMAT_MOD_LINEAR:
