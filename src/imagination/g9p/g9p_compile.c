@@ -8639,6 +8639,8 @@ lower_border(nir_builder *b, nir_tex_instr *tex, void *data)
        * border.
        */
       nir_def *inside[2];
+      /* unnormalized coordinates (bit 38) are in texels already */
+      nir_def *texels = nir_ine_imm(b, sampler_bits(b, hi, 6, 1), 0);
 
       for (unsigned l = 0; l < 2; l++) {
          nir_def *size = nir_i2f32(b, nir_imax_imm(b, nir_ushr(b, size0, nir_f2u32(b, l ? db : da)), 1));
@@ -8646,7 +8648,7 @@ lower_border(nir_builder *b, nir_tex_instr *tex, void *data)
          inside[l] = one_f;
          for (unsigned a = 0; a < n; a++) {
             nir_def *sa = nir_channel(b, size, a);
-            nir_def *x = nir_fmul(b, nir_channel(b, coord, a), sa);
+            nir_def *x = nir_fmul(b, nir_channel(b, coord, a), nir_bcsel(b, texels, one_f, sa));
 
             if (offset)
                x = nir_fadd(b, x, nir_i2f32(b, nir_channel(b, offset, a)));
