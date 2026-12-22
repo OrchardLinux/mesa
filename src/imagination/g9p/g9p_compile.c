@@ -3033,6 +3033,14 @@ texture_key(nir_tex_instr *tex, unsigned *set, unsigned *binding, unsigned *inde
    return true;
 }
 
+/* A query of the texture alone, whatever the sampler: any slot of that texture has it */
+static bool
+is_texture_query(const nir_tex_instr *tex)
+{
+   return tex->op == nir_texop_txs || tex->op == nir_texop_query_levels ||
+          tex->op == nir_texop_texture_samples;
+}
+
 static int
 texture_slot(struct g9p_ctx *ctx, nir_tex_instr *tex)
 {
@@ -3042,8 +3050,7 @@ texture_slot(struct g9p_ctx *ctx, nir_tex_instr *tex)
    if (!texture_key(tex, &set, &binding, &index, &plane))
       return -1;
    sampler_key(tex, &sset, &sbinding, &sindex);
-   /* a query of the texture alone: any slot of that texture */
-   if (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels || tex->op == nir_texop_texture_samples) {
+   if (is_texture_query(tex)) {
       for (k = 0; k < ctx->out->num_textures; k++) {
          if (ctx->out->textures[k].set == set && ctx->out->textures[k].binding == binding &&
              ctx->out->textures[k].index == index && ctx->out->textures[k].plane == plane)
@@ -3073,7 +3080,10 @@ texture_slot(struct g9p_ctx *ctx, nir_tex_instr *tex)
    return k;
 }
 
-/* How many textures the shader samples: the layout of their common store */
+/*
+ * How many textures the shader samples: the layout of their common store, whose samplers
+ * follow this many states. The same slots as texture_slot(), a query's included.
+ */
 static unsigned
 count_textures(nir_function_impl *impl)
 {
@@ -3089,10 +3099,13 @@ count_textures(nir_function_impl *impl)
              !texture_key(nir_instr_as_tex(instr), &set, &binding, &index, &plane))
             continue;
          sampler_key(nir_instr_as_tex(instr), &sset, &sbinding, &sindex);
+         const bool query = is_texture_query(nir_instr_as_tex(instr));
+
          for (k = 0; k < n; k++) {
             if (seen[k].set == set && seen[k].binding == binding && seen[k].index == index &&
                 seen[k].plane == plane &&
-                seen[k].sset == sset && seen[k].sbinding == sbinding && seen[k].sindex == sindex)
+                (query ||
+                 (seen[k].sset == sset && seen[k].sbinding == sbinding && seen[k].sindex == sindex)))
                break;
          }
          if (k == n && n < G9P_MAX_TEXTURES) {
