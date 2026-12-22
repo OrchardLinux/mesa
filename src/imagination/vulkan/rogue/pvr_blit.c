@@ -1207,7 +1207,7 @@ pvr_g9p_ds_scratch_transfer(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    pvr_setup_surface_for_image(cmd_buffer->device, &level_surface, &rect, image, layer, 0, level,
                                &origin, &extent, 0, image->vk.format,
-                               VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+                               vk_format_aspects(image->vk.format));
    scratch_surface = level_surface;
    scratch_surface.dev_addr = PVR_DEV_ADDR(scratch);
    scratch_surface.width = scratch_surface.stride = sbw;

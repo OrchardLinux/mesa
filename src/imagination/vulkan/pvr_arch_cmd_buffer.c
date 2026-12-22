@@ -1629,12 +1629,13 @@ static bool pvr_sub_cmd_gfx_requires_ds_subtile_alignment(
 }
 
 /*
- * G9P: a D32F_S8 level of a chain with a side under 32 pixels. Its stencil
- * plane takes ZLS_PIXELS aligned to 32 (g9p_zls_pixels()), which would
- * store whole tiles past the level, so the render loads and stores a
- * scratch plane of whole tiles instead (as iOS), copied in before it when
- * it loads and back after it when it stores, by CPU transfers serialized
- * with the fragment jobs, so renders take the scratch plane one at a time.
+ * G9P: a level with stencil and a side under 32 pixels. The stencil plane
+ * takes ZLS_PIXELS aligned to 32 (g9p_zls_pixels()), which would store whole
+ * tiles past the level or the array layer, in the twiddled order of the
+ * larger size, so the render loads and stores a scratch plane of whole tiles
+ * instead (as iOS), copied in before it when it loads and back after it when
+ * it stores, by CPU transfers serialized with the fragment jobs, so renders
+ * take the scratch plane one at a time.
  */
 static VkResult
 g9p_ds_scratch(struct pvr_cmd_buffer *const cmd_buffer, struct pvr_sub_cmd_gfx *const gfx_sub_cmd)
@@ -1648,11 +1649,13 @@ g9p_ds_scratch(struct pvr_cmd_buffer *const cmd_buffer, struct pvr_sub_cmd_gfx *
    const uint32_t pw = u_minify(plane->physical_extent.width, level);
    const uint32_t ph = u_minify(plane->physical_extent.height, level);
    const uint32_t sbw = MAX2(pw, 32), sbh = MAX2(ph, 32);
-   const uint64_t stencil = (uint64_t)sbw * sbh * 4;
+   /* S8 alone has no depth plane before it */
+   const uint64_t stencil =
+      image->vk.format == VK_FORMAT_S8_UINT ? 0 : (uint64_t)sbw * sbh * 4;
    VkResult result;
 
    ds->g9p_scratch = 0;
-   if (image->vk.format != VK_FORMAT_D32_SFLOAT_S8_UINT || image->vk.mip_levels == 1 ||
+   if (!vk_format_has_stencil(image->vk.format) || image->vk.samples > 1 ||
        (pw >= 32 && ph >= 32) || !pvr_ds_attachment_requires_zls(ds))
       return VK_SUCCESS;
 
