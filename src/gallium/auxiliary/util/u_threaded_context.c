@@ -539,7 +539,7 @@ tc_add_to_texture_list(struct tc_buffer_list *next, const struct pipe_resource *
 ALWAYS_INLINE static void
 tc_set_resource_batch_usage(struct threaded_context *tc, struct pipe_resource *pres)
 {
-   if (pres->target != PIPE_BUFFER)
+   if (tc->options.parse_renderpass_info && pres->target != PIPE_BUFFER)
       tc_add_to_texture_list(&tc->buffer_lists[tc->next_buf_list], pres);
    /* ignore batch usage when persistent */
    if (threaded_resource(pres)->last_batch_usage != INT8_MAX)
@@ -551,7 +551,7 @@ tc_set_resource_batch_usage_persistent(struct threaded_context *tc, struct pipe_
 {
    if (!pres)
       return;
-   if (pres->target != PIPE_BUFFER)
+   if (tc->options.parse_renderpass_info && pres->target != PIPE_BUFFER)
       tc_add_to_texture_list(&tc->buffer_lists[tc->next_buf_list], pres);
    /* mark with special value to block any unsynchronized access */
    threaded_resource(pres)->last_batch_usage = enable ? INT8_MAX : tc->batch_generation;
@@ -1036,6 +1036,9 @@ tc_add_texture_bindings_to_list(BITSET_WORD *texture_list, const uint16_t *bindi
 static void
 tc_add_fb_textures_to_list(struct threaded_context *tc, struct tc_buffer_list *buf_list)
 {
+   if (!tc->options.parse_renderpass_info)
+      return;
+
    for (unsigned i = 0; i < tc->nr_cbufs; i++) {
       if (tc->fb_resources[i])
          tc_add_to_texture_list(buf_list, tc->fb_resources[i]);
@@ -2240,13 +2243,15 @@ tc_set_sampler_views(struct pipe_context *_pipe,
                               views[i]->texture);
                tc->sampler_textures[shader][start + i] = 0;
             } else {
-               tc_unbind_buffer(&tc->sampler_buffers[shader][start + i]);
                tc_set_resource_batch_usage(tc, views[i]->texture);
-               tc->sampler_textures[shader][start + i] = tc_texture_hash_slot(views[i]->texture);
-               tc->seen_sampler_textures[shader] = true;
-               if (tc->options.parse_renderpass_info && tc_rp_has_active_work(tc) &&
-                   tc_is_fb_resource(tc, views[i]->texture, NULL))
-                  tc_end_renderpass(tc, p);
+               if (tc->options.parse_renderpass_info) {
+                  tc_unbind_buffer(&tc->sampler_buffers[shader][start + i]);
+                  tc->sampler_textures[shader][start + i] = tc_texture_hash_slot(views[i]->texture);
+                  tc->seen_sampler_textures[shader] = true;
+                  if (tc_rp_has_active_work(tc) &&
+                      tc_is_fb_resource(tc, views[i]->texture, NULL))
+                     tc_end_renderpass(tc, p);
+               }
             }
          } else {
             tc_unbind_buffer(&tc->sampler_buffers[shader][start + i]);
@@ -2397,13 +2402,15 @@ tc_set_shader_images(struct pipe_context *_pipe,
                   writable_buffers |= BITFIELD64_BIT(start + i);
                }
             } else {
-               tc_unbind_buffer(&tc->image_buffers[shader][start + i]);
                tc_set_resource_batch_usage(tc, resource);
-               tc->image_textures[shader][start + i] = tc_texture_hash_slot(resource);
-               tc->seen_image_textures[shader] = true;
-               if (tc->options.parse_renderpass_info && tc_rp_has_active_work(tc) &&
-                   tc_is_fb_resource(tc, resource, NULL))
-                  tc_end_renderpass(tc, p);
+               if (tc->options.parse_renderpass_info) {
+                  tc_unbind_buffer(&tc->image_buffers[shader][start + i]);
+                  tc->image_textures[shader][start + i] = tc_texture_hash_slot(resource);
+                  tc->seen_image_textures[shader] = true;
+                  if (tc_rp_has_active_work(tc) &&
+                      tc_is_fb_resource(tc, resource, NULL))
+                     tc_end_renderpass(tc, p);
+               }
             }
          } else {
             tc_unbind_buffer(&tc->image_buffers[shader][start + i]);
@@ -3985,7 +3992,8 @@ tc_texture_subdata(struct pipe_context *_pipe,
       struct threaded_resource *tres = threaded_resource(resource);
       unsigned unsync_usage = TC_TRANSFER_MAP_THREADED_UNSYNC | PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_WRITE;
       bool can_unsync = !tc_resource_batch_usage_test_busy(tc, resource) &&
-                        !tc_is_texture_on_busy_list(tc, resource) &&
+                        !(tc->options.parse_renderpass_info &&
+                          tc_is_texture_on_busy_list(tc, resource)) &&
                         tc->options.is_resource_busy &&
                         !tc->options.is_resource_busy(tc->pipe->screen, tres->latest, usage | unsync_usage);
 
