@@ -122,6 +122,7 @@ void PVR_PER_ARCH(CmdCopyQueryPoolResults)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   pvr_cmd_buffer_note_buffers(cmd_buffer, &dstBuffer, 1);
    PVR_G5P_HOOK(xfb_query_copy, cmd_buffer, queryPool, firstQuery, queryCount, dstBuffer, dstOffset, stride, flags)
 
    {

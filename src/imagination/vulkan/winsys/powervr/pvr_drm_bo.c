@@ -188,6 +188,96 @@ pvr_drm_import_cache_detach(struct pvr_drm_winsys *drm_ws,
    entry->drm_bo->import_vma = NULL;
 }
 
+static bool pvr_drm_job_bos_add(struct pvr_drm_winsys *drm_ws,
+                                struct pvr_drm_winsys_bo *drm_bo)
+{
+   u_rwlock_wrlock(&drm_ws->job_bos.lock);
+   if (!drm_bo->in_job_bos && drm_ws->job_bos.count < DRM_PVR_JOB_MAX_BOS) {
+      if (drm_ws->job_bos.count == drm_ws->job_bos.capacity) {
+         const uint32_t capacity = MAX2(drm_ws->job_bos.capacity * 2, 256);
+         uint32_t *handles = vk_realloc(drm_ws->base.alloc,
+                                        drm_ws->job_bos.handles,
+                                        capacity * sizeof(*handles),
+                                        8,
+                                        VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+         if (handles) {
+            drm_ws->job_bos.handles = handles;
+            drm_ws->job_bos.capacity = capacity;
+         }
+      }
+      if (drm_ws->job_bos.count < drm_ws->job_bos.capacity) {
+         drm_bo->job_bos_index = drm_ws->job_bos.count++;
+         drm_ws->job_bos.handles[drm_bo->job_bos_index] = drm_bo->handle;
+         drm_bo->in_job_bos = true;
+      }
+   }
+   const bool added = drm_bo->in_job_bos;
+   u_rwlock_wrunlock(&drm_ws->job_bos.lock);
+
+   return added;
+}
+
+static void pvr_drm_job_bos_remove(struct pvr_drm_winsys *drm_ws,
+                                   struct pvr_drm_winsys_bo *drm_bo)
+{
+   u_rwlock_wrlock(&drm_ws->job_bos.lock);
+   const uint32_t last = drm_ws->job_bos.handles[--drm_ws->job_bos.count];
+   struct pvr_drm_winsys_bo *last_bo =
+      (struct pvr_drm_winsys_bo *)util_sparse_array_get(&drm_ws->bo_map, last);
+   drm_ws->job_bos.handles[drm_bo->job_bos_index] = last;
+   last_bo->job_bos_index = drm_bo->job_bos_index;
+   drm_bo->in_job_bos = false;
+   u_rwlock_wrunlock(&drm_ws->job_bos.lock);
+}
+
+static bool pvr_drm_job_range_add(struct pvr_drm_winsys *drm_ws,
+                                  struct pvr_drm_winsys_bo *drm_bo,
+                                  uint64_t start,
+                                  uint64_t size)
+{
+   bool added = false;
+
+   u_rwlock_wrlock(&drm_ws->job_bos.lock);
+   if (drm_ws->job_bos.range_count == drm_ws->job_bos.range_capacity) {
+      const uint32_t capacity = MAX2(drm_ws->job_bos.range_capacity * 2, 256);
+      struct pvr_drm_job_range *ranges =
+         vk_realloc(drm_ws->base.alloc,
+                    drm_ws->job_bos.ranges,
+                    capacity * sizeof(*ranges),
+                    8,
+                    VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+      if (ranges) {
+         drm_ws->job_bos.ranges = ranges;
+         drm_ws->job_bos.range_capacity = capacity;
+      }
+   }
+   if (drm_ws->job_bos.range_count < drm_ws->job_bos.range_capacity) {
+      const uint32_t i = pvr_drm_job_range_after(drm_ws, start);
+      struct pvr_drm_job_range *range = &drm_ws->job_bos.ranges[i];
+
+      memmove(range + 1, range, (drm_ws->job_bos.range_count - i) * sizeof(*range));
+      *range = (struct pvr_drm_job_range){ .start = start, .end = start + size, .bo = drm_bo };
+      drm_ws->job_bos.range_count++;
+      added = true;
+   }
+   u_rwlock_wrunlock(&drm_ws->job_bos.lock);
+
+   return added;
+}
+
+static void pvr_drm_job_range_remove(struct pvr_drm_winsys *drm_ws, uint64_t start)
+{
+   u_rwlock_wrlock(&drm_ws->job_bos.lock);
+   const uint32_t i = pvr_drm_job_range_after(drm_ws, start);
+   if (i && drm_ws->job_bos.ranges[i - 1].start == start) {
+      struct pvr_drm_job_range *range = &drm_ws->job_bos.ranges[i - 1];
+
+      memmove(range, range + 1, (drm_ws->job_bos.range_count - i) * sizeof(*range));
+      drm_ws->job_bos.range_count--;
+   }
+   u_rwlock_wrunlock(&drm_ws->job_bos.lock);
+}
+
 static void pvr_drm_buffer_release(struct pvr_drm_winsys_bo *drm_bo)
 {
    struct pvr_drm_winsys *drm_ws = to_pvr_drm_winsys(drm_bo->base.ws);
@@ -237,6 +327,8 @@ static void pvr_drm_buffer_release(struct pvr_drm_winsys_bo *drm_bo)
        * a different thread and gets the same array entry, causing a race.
        */
       assert(!drm_bo->import_vma);
+      if (drm_bo->in_job_bos)
+         pvr_drm_job_bos_remove(drm_ws, drm_bo);
       memset(drm_bo, 0, sizeof(*drm_bo));
 
       g9p_bolog('-', handle, 0);
@@ -653,9 +745,16 @@ VkResult pvr_drm_winsys_vma_map(struct pvr_winsys_vma *vma,
       return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
    }
 
-   if (pvr_drm_ioctl_retry(drm_ws, DRM_IOCTL_PVR_VM_MAP, &args)) {
+   if (bo->job_listed && (drm_ws->caps & PVR_DRM_CAP_JOB_BOS) &&
+       pvr_drm_job_bos_add(drm_ws, drm_bo) &&
+       pvr_drm_job_range_add(drm_ws, drm_bo, args.device_addr, args.size))
+      args.flags = DRM_PVR_VM_MAP_LISTED;
+
+   if (pvr_drm_ioctl_retry(drm_ws, DRM_IOCTL_PVR_VM_MAP, &args, NULL)) {
       const int err = errno;
       const char *message = strerror(err);
+      if (args.flags)
+         pvr_drm_job_range_remove(drm_ws, args.device_addr);
       return vk_errorf(NULL,
                        err == EIO ? VK_ERROR_OUT_OF_HOST_MEMORY
                                   : VK_ERROR_OUT_OF_DEVICE_MEMORY,
@@ -664,6 +763,7 @@ VkResult pvr_drm_winsys_vma_map(struct pvr_winsys_vma *vma,
 
    pvr_drm_buffer_acquire(drm_bo);
 
+   to_pvr_drm_winsys_vma(vma)->job_listed = args.flags & DRM_PVR_VM_MAP_LISTED;
    vma->bo = &drm_bo->base;
    vma->bo_offset = offset;
    vma->mapped_size = aligned_virt_size;
@@ -771,6 +871,9 @@ void pvr_drm_winsys_vma_unmap(struct pvr_winsys_vma *vma)
                  "Unmap failed");
    }
 
+   if (drm_vma->job_listed)
+      pvr_drm_job_range_remove(drm_ws, args.device_addr);
+   drm_vma->job_listed = false;
    pvr_drm_buffer_release(drm_bo);
 
    vma->bo = NULL;

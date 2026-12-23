@@ -219,6 +219,11 @@ VkResult pvr_CreateDescriptorSetLayout(
 
       layout_binding->type = binding->descriptorType;
 
+      /* an inline uniform block's descriptors are its bytes */
+      layout_binding->mem_page_idx = layout->mem_page_count;
+      if (binding->descriptorType != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+         layout->mem_page_count += binding->descriptorCount;
+
       layout_binding->flags = binding_flags ? binding_flags[b] : 0;
 
       layout_binding->descriptor_count = binding->descriptorCount;
@@ -419,6 +424,7 @@ pvr_descriptor_set_create(struct pvr_device *device,
    set_alloc_size = sizeof(*set);
    set_alloc_size +=
       layout->dynamic_buffer_count * sizeof(*set->dynamic_buffers);
+   set_alloc_size += layout->mem_page_count * sizeof(*set->mem_pages);
 
    set = vk_object_zalloc(&device->vk,
                           &pool->alloc,
@@ -427,6 +433,7 @@ pvr_descriptor_set_create(struct pvr_device *device,
    if (!set)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   set->mem_pages = (uint32_t *)&set->dynamic_buffers[layout->dynamic_buffer_count];
    set->size = layout->size;
    if (set->size > 0) {
       result = pvr_pool_alloc(pool, set->size, &set->dev_addr, &set->mapping);

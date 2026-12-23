@@ -229,7 +229,7 @@ VkResult pvr_drm_winsys_compute_submit(
    }
 
    /* Returns VK_ERROR_OUT_OF_DEVICE_MEMORY to match pvrsrv. */
-   const VkResult result = pvr_drm_submit_jobs(drm_ws, &args, "compute");
+   const VkResult result = pvr_drm_submit_jobs(drm_ws, &args, submit_info->mem, "compute");
    if (result == VK_SUCCESS)
       pvr_drm_tag_job_sync(drm_ws, signal_sync, "compute");
    if (drm_ws->is_g5p && result == VK_SUCCESS) {

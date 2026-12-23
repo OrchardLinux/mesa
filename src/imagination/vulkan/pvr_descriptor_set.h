@@ -38,6 +38,7 @@ struct pvr_descriptor_set_layout_binding {
    unsigned offset; /** Offset within the descriptor set. */
    unsigned dynamic_buffer_idx;
    unsigned stride; /** Stride of each descriptor in this binding. */
+   unsigned mem_page_idx; /** Its first descriptor in pvr_descriptor_set::mem_pages. */
 };
 
 struct pvr_descriptor_set_layout {
@@ -46,6 +47,7 @@ struct pvr_descriptor_set_layout {
 
    uint32_t descriptor_count;
    uint32_t dynamic_buffer_count;
+   uint32_t mem_page_count;
 
    uint32_t binding_count;
    struct pvr_descriptor_set_layout_binding *bindings;
@@ -90,6 +92,9 @@ struct pvr_descriptor_set {
 
    /** barrier precision (pvr_geom_hazard.h): images of its pre-raster image descriptors */
    struct pvr_geom_set_images geom_images;
+
+   /** Per descriptor, a page of its buffer or image (struct pvr_winsys_job_mem), or 0. */
+   uint32_t *mem_pages;
 
    struct pvr_buffer_descriptor dynamic_buffers[];
 };
@@ -194,6 +199,7 @@ pvr_descriptor_set_dynamic_slot(const struct pvr_descriptor_set *set,
 struct pvr_push_descriptor_set {
    struct pvr_descriptor_set_layout *layout;
    uint8_t data[PVR_MAX_PUSH_DESCRIPTORS * PVR_MAX_DESCRIPTOR_SIZE];      /* CPU-side descriptor blob */
+   uint32_t mem_pages[PVR_MAX_PUSH_DESCRIPTORS];
 
    /* descriptor set record instantiated at flush time */
    struct pvr_descriptor_set instantiate_set;

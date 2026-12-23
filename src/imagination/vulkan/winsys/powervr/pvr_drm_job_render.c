@@ -663,7 +663,7 @@ VkResult pvr_drm_winsys_render_submit(
       flock(lock_fd, LOCK_EX);
 
    /* Returns VK_ERROR_OUT_OF_DEVICE_MEMORY to match pvrsrv. */
-   const VkResult result = pvr_drm_submit_jobs(drm_ws, &args, "render");
+   const VkResult result = pvr_drm_submit_jobs(drm_ws, &args, submit_info->mem, "render");
 
    if (result == VK_SUCCESS) {
       pvr_drm_tag_job_sync(drm_ws, signal_sync_geom, "geometry");

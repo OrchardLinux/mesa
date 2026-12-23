@@ -47,6 +47,12 @@ struct pvr_drm_winsys_bo {
    uint32_t handle;
    uint64_t flags;
 
+   /* Protected by drm_ws->job_bos.lock. Whoever drops the last reference reads
+    * in_job_bos without it.
+    */
+   bool in_job_bos;
+   uint32_t job_bos_index;
+
    /* Cached whole-BO GPU VM mapping for imported buffers (protected by
     * drm_ws->import_cache.lock). While non-NULL, the entry holds a ref on this
     * BO so the kernel keeps the GEM handle stably bound to the same dma-buf.
@@ -60,6 +66,8 @@ struct pvr_drm_winsys_vma {
    struct pvr_drm_import_vma *import_vma;
    /* True for view VMAs returned by vma_map_imported() (do not heap_free). */
    bool is_import_view;
+   /* Mapped with DRM_PVR_VM_MAP_LISTED: job_bos.ranges has the mapping. */
+   bool job_listed;
 };
 
 /*******************************************

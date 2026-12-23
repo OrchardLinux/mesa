@@ -25,6 +25,29 @@
 #include "pvr_g5p_compute_state.h"
 #include "pvr_g9p.h"
 #include "g9p_compile.h"
+
+/* What a command buffer that binds the set notes for the descriptor (pvr_cmd_buffer_note_pages()) */
+static void
+note_mem(const struct pvr_descriptor_set *set,
+         const struct pvr_descriptor_set_layout_binding *binding,
+         uint32_t elem,
+         pvr_dev_addr_t addr)
+{
+   set->mem_pages[binding->mem_page_idx + elem] = pvr_job_mem_page(addr);
+}
+
+static void
+note_mem_image(const struct pvr_descriptor_set *set,
+               const struct pvr_descriptor_set_layout_binding *binding,
+               uint32_t elem,
+               VkImageView _iview)
+{
+   VK_FROM_HANDLE(pvr_image_view, iview, _iview);
+
+   note_mem(set, binding, elem,
+            iview ? pvr_image_addr_peek(pvr_image_view_get_image(iview)) : PVR_DEV_ADDR(0));
+}
+
 static void
 write_buffer(const struct pvr_descriptor_set *set,
              const VkDescriptorBufferInfo *buffer_info,
@@ -35,11 +58,13 @@ write_buffer(const struct pvr_descriptor_set *set,
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
    if (buffer_info->buffer == VK_NULL_HANDLE) {
+      note_mem(set, binding, elem, PVR_DEV_ADDR(0));
       memset(desc_mapping, 0, sizeof(struct pvr_buffer_descriptor));
       return;
    }
 
    VK_FROM_HANDLE(pvr_buffer, buffer, buffer_info->buffer);
+   note_mem(set, binding, elem, buffer->dev_addr);
 
    if (binding->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
        binding->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
@@ -71,11 +96,13 @@ write_dynamic_buffer(struct pvr_descriptor_set *set,
       &set->dynamic_buffers[desc_offset];
 
    if (buffer_info->buffer == VK_NULL_HANDLE) {
+      note_mem(set, binding, elem, PVR_DEV_ADDR(0));
       memset(desc_mapping, 0, sizeof(*desc_mapping));
       return;
    }
 
    VK_FROM_HANDLE(pvr_buffer, buffer, buffer_info->buffer);
+   note_mem(set, binding, elem, buffer->dev_addr);
 
    if (binding->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
        binding->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
@@ -202,6 +229,8 @@ write_image_sampler(const struct pvr_descriptor_set *set,
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
+   note_mem_image(set, binding, elem, image_info->imageView);
+
    struct pvr_combined_image_sampler_descriptor image_sampler_desc = { 0 };
 
    struct pvr_sampler *sampler;
@@ -263,6 +292,8 @@ write_input_attachment(const struct pvr_descriptor_set *set,
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
+   note_mem_image(set, binding, elem, image_info->imageView);
+
    pvr_image_back_or_lose(pvr_image_view_get_image(image_view));
    struct pvr_image_descriptor image_desc =
       image_view->image_state[PVR_TEXTURE_STATE_ATTACHMENT];
@@ -281,6 +312,8 @@ write_sampled_image(const struct pvr_descriptor_set *set,
 
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
+
+   note_mem_image(set, binding, elem, image_info->imageView);
 
    pvr_image_back_or_lose(pvr_image_view_get_image(image_view));
    struct pvr_image_descriptor sampled_image_desc =
@@ -304,6 +337,8 @@ write_storage_image(const struct pvr_descriptor_set *set,
 {
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
+
+   note_mem_image(set, binding, elem, image_info->imageView);
 
    pvr_geom_note_image(set, binding, elem, image_info);
 
@@ -359,12 +394,16 @@ write_buffer_view(const struct pvr_descriptor_set *set,
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
    if (_buffer_view == VK_NULL_HANDLE) {
+      note_mem(set, binding, elem, PVR_DEV_ADDR(0));
       memset(desc_mapping, 0, sizeof(struct pvr_image_descriptor));
       return;
    }
 
    VK_FROM_HANDLE(pvr_buffer_view, buffer_view, _buffer_view);
    struct pvr_image_descriptor buffer_view_state = buffer_view->image_state;
+
+   note_mem(set, binding, elem,
+            container_of(buffer_view->vk.buffer, struct pvr_buffer, vk)->dev_addr);
 
    if (is_texel_buffer && buffer_view->vk.buffer)
       container_of(buffer_view->vk.buffer, struct pvr_buffer, vk)->g9p_gpu_written = true;
@@ -595,6 +634,12 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
 
       assert(src_binding->stride == dst_binding->stride);
 
+      if (src_binding->type != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+         memcpy(&dst_set->mem_pages[dst_binding->mem_page_idx + copy->dstArrayElement],
+                &src_set->mem_pages[src_binding->mem_page_idx + copy->srcArrayElement],
+                sizeof(*src_set->mem_pages) * copy->descriptorCount);
+      }
+
       if (vk_descriptor_type_is_dynamic(src_binding->type)) {
          const unsigned src_desc_offset =
             src_binding->dynamic_buffer_idx + copy->srcArrayElement;
@@ -809,6 +854,7 @@ void PVR_PER_ARCH(push_descriptor_set_update)(
    set->layout = layout;
    set->size = layout->size;
    set->mapping = push_set->data;
+   set->mem_pages = push_set->mem_pages;
 
    for (uint32_t i = 0; i < descriptorWriteCount; i++) {
       const VkWriteDescriptorSet *write = &pDescriptorWrites[i];
@@ -932,6 +978,7 @@ void PVR_PER_ARCH(push_descriptor_set_update_template)(
    set->layout = layout;
    set->size = layout->size;
    set->mapping = push_set->data;
+   set->mem_pages = push_set->mem_pages;
 
    for (uint32_t i = 0; i < template->entry_count; i++) {
       const struct vk_descriptor_template_entry *entry = &template->entries[i];

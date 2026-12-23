@@ -110,6 +110,21 @@ struct pvr_drm_winsys {
 
    uint32_t vm_context;
 
+   /* GEM handles of the BOs mapped with DRM_PVR_VM_MAP_LISTED, and those
+    * mappings by address. A submit holds the read side, so none is closed
+    * under it.
+    */
+   struct {
+      struct u_rwlock lock;
+      uint32_t *handles;
+      uint32_t count, capacity;
+      struct pvr_drm_job_range {
+         uint64_t start, end;
+         struct pvr_drm_winsys_bo *bo;
+      } *ranges;
+      uint32_t range_count, range_capacity;
+   } job_bos;
+
    /* G5P submit reuse (PVR_G5P_REUSE, default on): a null job's merge
     * syncobj is reset and kept instead of created and destroyed per job
     * (pvr_drm_job_null.c). The dirty ones are reset together.
@@ -144,12 +159,32 @@ void pvr_drm_tmp_syncobj_put(struct pvr_drm_winsys *ws, uint32_t syncobj);
 
 #define PVR_DRM_CAP_RETRY_ENOMEM DRM_PVR_CAP_RETRY_ENOMEM
 #define PVR_DRM_CAP_BO_MADVISE DRM_PVR_CAP_BO_MADVISE
-int pvr_drm_ioctl_retry(struct pvr_drm_winsys *ws, unsigned long request, void *args);
+#define PVR_DRM_CAP_JOB_BOS DRM_PVR_CAP_JOB_BOS
+int pvr_drm_ioctl_retry(struct pvr_drm_winsys *ws, unsigned long request,
+                        void *args, const struct pvr_winsys_job_mem *mem);
 
 struct drm_pvr_ioctl_submit_jobs_args;
 VkResult pvr_drm_submit_jobs(struct pvr_drm_winsys *ws,
                              struct drm_pvr_ioctl_submit_jobs_args *args,
+                             const struct pvr_winsys_job_mem *mem,
                              const char *job_type);
+
+/* The number of listed mappings that start at or before @addr. */
+static inline uint32_t pvr_drm_job_range_after(const struct pvr_drm_winsys *ws, uint64_t addr)
+{
+   uint32_t lo = 0, hi = ws->job_bos.range_count;
+
+   while (lo < hi) {
+      const uint32_t mid = lo + (hi - lo) / 2;
+
+      if (ws->job_bos.ranges[mid].start <= addr)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
+   return lo;
+}
+
 void pvr_drm_report_loss(struct pvr_drm_winsys *ws, const char *job_type,
                          const char *source, int status);
 

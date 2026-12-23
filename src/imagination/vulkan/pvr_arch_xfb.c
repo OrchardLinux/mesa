@@ -770,6 +770,7 @@ void PVR_PER_ARCH(CmdBindTransformFeedbackBuffersEXT)(
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    struct pvr_cmd_buffer_xfb_state *xfb_state = &cmd_buffer->state.xfb_state;
 
+   pvr_cmd_buffer_note_buffers(cmd_buffer, pBuffers, bindingCount);
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
       PVR_PER_ARCH(g9p_xfb_bind)(cmd_buffer, firstBinding, bindingCount, pBuffers, pOffsets, pSizes);
       return;
@@ -815,6 +816,7 @@ void PVR_PER_ARCH(CmdBeginTransformFeedbackEXT)(
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
    struct pvr_cmd_buffer_xfb_state *xfb_state = &state->xfb_state;
 
+   pvr_cmd_buffer_note_buffers(cmd_buffer, pCounterBuffers, counterBufferCount);
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
       PVR_PER_ARCH(g9p_xfb_begin)(cmd_buffer, firstCounterBuffer, counterBufferCount, pCounterBuffers, pCounterBufferOffsets);
       return;
@@ -865,6 +867,7 @@ void PVR_PER_ARCH(CmdEndTransformFeedbackEXT)(
    struct pvr_sub_cmd *prev_sub_cmd = NULL;
    VkResult result;
 
+   pvr_cmd_buffer_note_buffers(cmd_buffer, pCounterBuffers, counterBufferCount);
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
       PVR_PER_ARCH(g9p_xfb_end)(cmd_buffer, firstCounterBuffer, counterBufferCount, pCounterBuffers, pCounterBufferOffsets);
       return;

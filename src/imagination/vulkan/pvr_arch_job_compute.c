@@ -207,6 +207,7 @@ static void pvr_compute_job_ws_submit_info_init(
 
    submit_info->wait = wait;
    submit_info->stamp = sub_cmd->g5p_stamp;
+   submit_info->mem = sub_cmd->mem;
 
    pvr_submit_info_stream_init(ctx, sub_cmd, submit_info);
    pvr_submit_info_ext_stream_init(ctx, submit_info);
