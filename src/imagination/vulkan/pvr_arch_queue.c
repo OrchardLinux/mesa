@@ -1832,12 +1832,14 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
          }
 
          assert(sub_cmd->gfx.job.view_state.rt_datasets);
+         sub_cmd->gfx.job.mem = &cmd_buffer->job_mem;
          result =
             pvr_process_graphics_cmd(device, queue, cmd_buffer, &sub_cmd->gfx);
          break;
       }
 
       case PVR_SUB_CMD_TYPE_COMPUTE:
+         sub_cmd->compute.mem = &cmd_buffer->job_mem;
          result = pvr_process_compute_cmd(device, queue, &sub_cmd->compute);
          break;
 
@@ -1873,6 +1875,7 @@ static VkResult pvr_process_cmd_buffer(struct pvr_device *device,
       }
 
       case PVR_SUB_CMD_TYPE_QUERY:
+         sub_cmd->compute.mem = &cmd_buffer->job_mem;
          result = pvr_process_query_cmd(device, queue, &sub_cmd->compute);
          break;
 

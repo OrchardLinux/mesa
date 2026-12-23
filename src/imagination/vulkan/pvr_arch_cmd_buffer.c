@@ -73,6 +73,7 @@
 #include "util/compiler.h"
 #include "util/list.h"
 #include "util/macros.h"
+#include "util/set.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "util/os_time.h"
@@ -331,8 +332,24 @@ static void pvr_cmd_buffer_free_sub_cmds(struct pvr_cmd_buffer *cmd_buffer)
    }
 }
 
+void pvr_cmd_buffer_note_page(struct pvr_cmd_buffer *cmd_buffer, uint32_t page)
+{
+   struct pvr_winsys_job_mem *mem = &cmd_buffer->job_mem;
+
+   if (!page)
+      return;
+   if (!mem->pages)
+      mem->pages = _mesa_pointer_set_create(NULL);
+   if (!mem->pages || !_mesa_set_add(mem->pages, (void *)(uintptr_t)page))
+      mem->all = true;
+}
+
 static void pvr_cmd_buffer_free_resources(struct pvr_cmd_buffer *cmd_buffer)
 {
+   if (cmd_buffer->job_mem.pages)
+      _mesa_set_clear(cmd_buffer->job_mem.pages, NULL);
+   cmd_buffer->job_mem.all = false;
+
    PVR_PER_ARCH(g9p_xfb_free)(cmd_buffer);
    vk_free(&cmd_buffer->vk.pool->alloc,
            cmd_buffer->state.gfx_desc_state.push_set);
@@ -412,6 +429,7 @@ static void pvr_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
    pvr_cmd_buffer_utrace_fini(cmd_buffer);
 
    pvr_cmd_buffer_free_resources(cmd_buffer);
+   _mesa_set_destroy(cmd_buffer->job_mem.pages, NULL);
    for (unsigned idx = 0; idx < ARRAY_SIZE(cmd_buffer->g9p_spare_blocks); idx++) {
       list_for_each_entry_safe (struct pvr_suballoc_bo, block, &cmd_buffer->g9p_spare_blocks[idx], link) {
          list_del(&block->link);
@@ -3987,6 +4005,7 @@ pvr_cmd_push_descriptor_set(struct pvr_cmd_buffer *cmd_buffer,
    desc_state->sets[info->set] = &push_set->instantiate_set;
    PVR_PER_ARCH(push_descriptor_set_update)(push_set, layout, info->descriptorWriteCount,
                                             info->pDescriptorWrites, &device->pdevice->dev_info);
+   pvr_cmd_buffer_note_pages(cmd_buffer, push_set->mem_pages, ARRAY_SIZE(push_set->mem_pages));
 }
 
 static void
@@ -4011,6 +4030,7 @@ pvr_cmd_push_descriptor_set_template(struct pvr_cmd_buffer *cmd_buffer,
 
    PVR_PER_ARCH(push_descriptor_set_update_template)(push_set, layout, info,
                                                      &device->pdevice->dev_info);
+   pvr_cmd_buffer_note_pages(cmd_buffer, push_set->mem_pages, ARRAY_SIZE(push_set->mem_pages));
 }
 
 void PVR_PER_ARCH(CmdPushDescriptorSet2KHR)(VkCommandBuffer commandBuffer,
@@ -4070,6 +4090,9 @@ void PVR_PER_ARCH(CmdBindDescriptorSets2KHR)(VkCommandBuffer commandBuffer,
                      pBindDescriptorSetsInfo->pDescriptorSets[u]);
       unsigned desc_set = u + pBindDescriptorSetsInfo->firstSet;
 
+      if (set)
+         pvr_cmd_buffer_note_pages(cmd_buffer, set->mem_pages, set->layout->mem_page_count);
+
       const struct pvr_descriptor_set_layout *set_layout =
          vk_to_pvr_descriptor_set_layout(
             pipeline_layout->set_layouts[desc_set]);
@@ -4124,6 +4147,7 @@ void PVR_PER_ARCH(CmdBindVertexBuffers2)(VkCommandBuffer commandBuffer,
       VK_FROM_HANDLE(pvr_buffer, buffer, pBuffers[i]);
       const uint64_t size = pSizes ? pSizes[i] : VK_WHOLE_SIZE;
 
+      pvr_cmd_buffer_note_buffer(cmd_buffer, buffer);
       vb[firstBinding + i] = (struct pvr_vertex_binding){
          .buffer = buffer,
          .offset = pOffsets[i],
@@ -4159,6 +4183,7 @@ void PVR_PER_ARCH(CmdBindIndexBuffer2)(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
+   pvr_cmd_buffer_note_buffer(cmd_buffer, index_buffer);
    state->index_buffer_binding.buffer = index_buffer;
    state->index_buffer_binding.offset = offset;
    state->index_buffer_binding.type = indexType;
@@ -5240,6 +5265,9 @@ void PVR_PER_ARCH(CmdBeginRenderPass2)(
    if (result != VK_SUCCESS)
       return;
 
+   for (uint32_t i = 0; i < state->render_pass_info.attachment_count; i++)
+      pvr_cmd_buffer_note_image_view(cmd_buffer, state->render_pass_info.attachments[i]);
+
    result =
       pvr_render_targets_init_for_render(cmd_buffer->device, pass, framebuffer);
    if (result != VK_SUCCESS) {
@@ -6053,6 +6081,16 @@ static bool g9p_merge_compatible(const struct pvr_cmd_buffer *cmd_buffer,
                                  const VkRenderingInfo *info);
 static void g9p_merge_record(struct pvr_cmd_buffer *cmd_buffer, const VkRenderingInfo *info);
 
+static void pvr_cmd_buffer_note_attachment(struct pvr_cmd_buffer *cmd_buffer,
+                                           const VkRenderingAttachmentInfo *att)
+{
+   if (!att)
+      return;
+   pvr_cmd_buffer_note_image_view(cmd_buffer, pvr_image_view_from_handle(att->imageView));
+   if (att->resolveMode != VK_RESOLVE_MODE_NONE)
+      pvr_cmd_buffer_note_image_view(cmd_buffer, pvr_image_view_from_handle(att->resolveImageView));
+}
+
 void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                                      const VkRenderingInfo *pRenderingInfo)
 {
@@ -6065,6 +6103,11 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+
+   for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++)
+      pvr_cmd_buffer_note_attachment(cmd_buffer, &pRenderingInfo->pColorAttachments[i]);
+   pvr_cmd_buffer_note_attachment(cmd_buffer, pRenderingInfo->pDepthAttachment);
+   pvr_cmd_buffer_note_attachment(cmd_buffer, pRenderingInfo->pStencilAttachment);
 
    /* TODO: Check not in renderpass? */
 
@@ -8244,6 +8287,7 @@ void PVR_PER_ARCH(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
+   pvr_cmd_buffer_note_buffer(cmd_buffer, buffer);
    pvr_cmd_dispatch(cmd_buffer,
                     PVR_DEV_ADDR_OFFSET(buffer->dev_addr, offset), offset,
                     (uint32_t[]){ 0, 0, 0 },
@@ -11024,6 +11068,7 @@ void PVR_PER_ARCH(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
    if (pvr_pass_log_enabled())
       pvr_pass_log_count_draw(cmd_buffer, true, true, 0);
 
+   pvr_cmd_buffer_note_buffer(cmd_buffer, buffer);
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDEXED_INDIRECT);
    PVR_G5P_HOOK(g5p_indexed_indirect)
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
@@ -11075,6 +11120,7 @@ void PVR_PER_ARCH(CmdDrawIndirect)(VkCommandBuffer commandBuffer,
    if (pvr_pass_log_enabled())
       pvr_pass_log_count_draw(cmd_buffer, false, true, 0);
 
+   pvr_cmd_buffer_note_buffer(cmd_buffer, buffer);
    PVR_TRACE_BEGIN_DRAW(cmd_buffer, PVR_DRAW_INDIRECT);
    PVR_G5P_HOOK(g5p_indirect)
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g9p)) {
@@ -11281,6 +11327,7 @@ void PVR_PER_ARCH(CmdDrawIndirectByteCountEXT)(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   pvr_cmd_buffer_note_buffers(cmd_buffer, &counterBuffer, 1);
 
    if (pvr_pass_log_enabled())
       pvr_pass_log_count_draw(cmd_buffer, false, true, 0);
@@ -11710,6 +11757,16 @@ void PVR_PER_ARCH(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
 
    assert(cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+
+   for (uint32_t i = 0; i < commandBufferCount; i++) {
+      VK_FROM_HANDLE(pvr_cmd_buffer, sec_cmd_buffer, pCommandBuffers[i]);
+
+      cmd_buffer->job_mem.all |= sec_cmd_buffer->job_mem.all;
+      if (!sec_cmd_buffer->job_mem.pages)
+         continue;
+      set_foreach (sec_cmd_buffer->job_mem.pages, entry)
+         pvr_cmd_buffer_note_page(cmd_buffer, (uintptr_t)entry->key);
+   }
 
    /* Reset the CPU copy of the most recent PPP state of the primary command
     * buffer.

@@ -45,7 +45,9 @@
 #include "vk_alloc.h"
 #include "vk_drm_syncobj.h"
 #include "vk_log.h"
+#include "util/bitset.h"
 #include "util/log.h"
+#include "util/set.h"
 #include "util/u_atomic.h"
 #include "util/os_time.h"
 #include <linux/sync_file.h>
@@ -66,13 +68,89 @@ void pvr_drm_report_loss(struct pvr_drm_winsys *ws, const char *job_type,
    }
 }
 
+/* The handles of the listed BOs mapped at a job's pages; job_bos.lock is held.
+ * Returns false when they cannot be told apart from the rest.
+ */
+static bool pvr_drm_job_bos_find(const struct pvr_drm_winsys *ws,
+                                 const struct pvr_winsys_job_mem *mem,
+                                 uint32_t **const handles_out,
+                                 uint32_t *const count_out)
+{
+   const uint32_t total = ws->job_bos.count;
+   BITSET_WORD *named;
+   uint32_t *handles;
+   uint32_t count = 0;
+
+   *handles_out = NULL;
+   *count_out = 0;
+   if (!mem || mem->all)
+      return false;
+   if (!mem->pages || !total)
+      return true;
+
+   handles = malloc(total * sizeof(*handles) + BITSET_BYTES(total));
+   if (!handles)
+      return false;
+   named = (BITSET_WORD *)(handles + total);
+   memset(named, 0, BITSET_BYTES(total));
+
+   set_foreach (mem->pages, entry) {
+      const uint64_t addr = (uint64_t)(uintptr_t)entry->key << PVR_JOB_MEM_PAGE_SHIFT;
+      const uint32_t i = pvr_drm_job_range_after(ws, addr);
+
+      if (!i || addr >= ws->job_bos.ranges[i - 1].end)
+         continue;
+
+      const struct pvr_drm_winsys_bo *bo = ws->job_bos.ranges[i - 1].bo;
+      if (!BITSET_TEST(named, bo->job_bos_index)) {
+         BITSET_SET(named, bo->job_bos_index);
+         handles[count++] = bo->handle;
+      }
+   }
+
+   *handles_out = handles;
+   *count_out = count;
+   return true;
+}
+
+/* One attempt. A submit names its buffers anew each time: job_bos.lock is not
+ * held between attempts, so that other threads can free memory meanwhile.
+ */
+static int pvr_drm_ioctl(struct pvr_drm_winsys *ws, unsigned long request,
+                         void *args, const struct pvr_winsys_job_mem *mem)
+{
+   if (request != DRM_IOCTL_PVR_SUBMIT_JOBS || !(ws->caps & PVR_DRM_CAP_JOB_BOS))
+      return drmIoctl(ws->base.render_fd, request, args);
+
+   const struct drm_pvr_ioctl_submit_jobs_args *submit = args;
+   uint32_t *handles, count;
+
+   u_rwlock_rdlock(&ws->job_bos.lock);
+   const bool found = pvr_drm_job_bos_find(ws, mem, &handles, &count);
+   for (uint32_t i = 0; i < submit->jobs.count; i++) {
+      struct drm_pvr_job *job =
+         (struct drm_pvr_job *)((uint8_t *)(uintptr_t)submit->jobs.array + i * submit->jobs.stride);
+      if (found)
+         job->bos = (struct drm_pvr_obj_array)DRM_PVR_OBJ_ARRAY(count, handles);
+      else
+         job->bos = (struct drm_pvr_obj_array)DRM_PVR_OBJ_ARRAY(ws->job_bos.count, ws->job_bos.handles);
+   }
+   const int ret = drmIoctl(ws->base.render_fd, request, args);
+   const int err = errno;
+   u_rwlock_rdunlock(&ws->job_bos.lock);
+   free(handles);
+
+   errno = err;
+   return ret;
+}
+
 /* A capable kernel restores a VM before accepting a submit or bind. Reclaim may need time
  * to catch up, but retrying any other error could repeat accepted work.
  */
 int pvr_drm_ioctl_retry(struct pvr_drm_winsys *ws, unsigned long request,
-                        void *args)
+                        void *args, const struct pvr_winsys_job_mem *mem)
 {
-   int ret = drmIoctl(ws->base.render_fd, request, args);
+   int ret = pvr_drm_ioctl(ws, request, args, mem);
    if (!ret || errno != ENOMEM || !(ws->caps & PVR_DRM_CAP_RETRY_ENOMEM))
       return ret;
 
@@ -84,7 +162,7 @@ int pvr_drm_ioctl_retry(struct pvr_drm_winsys *ws, unsigned long request,
 
    while ((now = os_time_get_nano()) < deadline) {
       os_time_sleep(MIN2(delay_us, (deadline - now + 999) / 1000));
-      ret = drmIoctl(ws->base.render_fd, request, args);
+      ret = pvr_drm_ioctl(ws, request, args, mem);
       err = ret ? errno : 0;
       if (err != ENOMEM)
          break;
@@ -106,15 +184,11 @@ int pvr_drm_ioctl_retry(struct pvr_drm_winsys *ws, unsigned long request,
    return ret;
 }
 
-VkResult pvr_drm_submit_jobs(struct pvr_drm_winsys *ws,
-                             struct drm_pvr_ioctl_submit_jobs_args *args,
-                             const char *job_type)
+static VkResult pvr_drm_submit(struct pvr_drm_winsys *ws,
+                               struct drm_pvr_ioctl_submit_jobs_args *args,
+                               const struct pvr_winsys_job_mem *mem,
+                               const char *job_type)
 {
-   /* Every job type submits here, so idle import mappings age out while the
-    * process draws, computes or copies.
-    */
-   pvr_drm_import_cache_expire(ws);
-
    /* PVR_DEBUG=pass_log: one line per submit ioctl, CLOCK_MONOTONIC before and after (pvr_pass_log.h) */
    if (pvr_pass_log_enabled()) {
       char jobs[17];
@@ -127,13 +201,13 @@ VkResult pvr_drm_submit_jobs(struct pvr_drm_winsys *ws,
       }
       jobs[j] = 0;
       const uint64_t t0 = pvr_pass_log_now_ns();
-      const int ret = pvr_drm_ioctl_retry(ws, DRM_IOCTL_PVR_SUBMIT_JOBS, args);
+      const int ret = pvr_drm_ioctl_retry(ws, DRM_IOCTL_PVR_SUBMIT_JOBS, args, mem);
       const int saved = errno;
       pvr_pass_log_submit(job_type, jobs, t0, pvr_pass_log_now_ns(), ret ? -saved : 0);
       errno = saved;
       if (ret == 0)
          return VK_SUCCESS;
-   } else if (pvr_drm_ioctl_retry(ws, DRM_IOCTL_PVR_SUBMIT_JOBS, args) == 0)
+   } else if (pvr_drm_ioctl_retry(ws, DRM_IOCTL_PVR_SUBMIT_JOBS, args, mem) == 0)
       return VK_SUCCESS;
    const int err = errno;
    if (err == EIO)
@@ -141,6 +215,19 @@ VkResult pvr_drm_submit_jobs(struct pvr_drm_winsys *ws,
    const char *message = strerror(err);
    return vk_errorf(NULL, err == EIO ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_DEVICE_MEMORY,
                     "Failed to submit %s job (errno %d: %s)", job_type, err, message);
+}
+
+VkResult pvr_drm_submit_jobs(struct pvr_drm_winsys *ws,
+                             struct drm_pvr_ioctl_submit_jobs_args *args,
+                             const struct pvr_winsys_job_mem *mem,
+                             const char *job_type)
+{
+   /* Every job type submits here, so idle import mappings age out while the
+    * process draws, computes or copies.
+    */
+   pvr_drm_import_cache_expire(ws);
+
+   return pvr_drm_submit(ws, args, mem, job_type);
 }
 
 static bool pvr_drm_winsys_is_lost(struct pvr_winsys *ws)
@@ -350,6 +437,9 @@ static void pvr_drm_winsys_destroy(struct pvr_winsys *ws)
 
 out:
    util_sparse_array_finish(&drm_ws->bo_map);
+   vk_free(ws->alloc, drm_ws->job_bos.handles);
+   vk_free(ws->alloc, drm_ws->job_bos.ranges);
+   u_rwlock_destroy(&drm_ws->job_bos.lock);
    u_rwlock_destroy(&drm_ws->dmabuf_bo_lock);
 
    for (uint32_t i = 0; i < drm_ws->tmp_syncobjs.nclean; i++)
@@ -989,6 +1079,8 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    };
    if (!drmIoctl(render_fd, DRM_IOCTL_PVR_DEV_QUERY, &caps_query))
       drm_ws->caps = caps.caps;
+   if (!debug_get_bool_option("PVR_JOB_BOS", true))
+      drm_ws->caps &= ~PVR_DRM_CAP_JOB_BOS;
    /* An unknown query on an older kernel leaves capabilities disabled. */
 
    os_get_page_size(&drm_ws->base.page_size);
@@ -1002,6 +1094,12 @@ VkResult pvr_drm_winsys_create(const int render_fd,
    if (err) {
       result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
       goto err_vk_free_drm_ws;
+   }
+
+   err = u_rwlock_init(&drm_ws->job_bos.lock);
+   if (err) {
+      result = vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto err_rwlock_destroy_dmabuf_bo_lock;
    }
 
    util_sparse_array_init(&drm_ws->bo_map,
@@ -1097,6 +1195,9 @@ err_util_sparse_array_finish_bo_map:
    simple_mtx_destroy(&drm_ws->import_cache.lock);
    simple_mtx_destroy(&drm_ws->tmp_syncobjs.lock);
    util_sparse_array_finish(&drm_ws->bo_map);
+   u_rwlock_destroy(&drm_ws->job_bos.lock);
+
+err_rwlock_destroy_dmabuf_bo_lock:
    u_rwlock_destroy(&drm_ws->dmabuf_bo_lock);
 
 err_vk_free_drm_ws:

@@ -351,6 +351,8 @@ VkResult pvr_AllocateMemory(VkDevice _device,
          goto err_vk_device_memory_destroy;
    }
 
+   mem->bo->job_listed = true;
+
    *pMem = pvr_device_memory_to_handle(mem);
    if (unlikely(device->bo_log))
       pvr_bo_log_memory_alloc(device, pAllocateInfo, mem, VK_SUCCESS);

@@ -312,6 +312,8 @@ void pvr_rogue_CmdBlitImage2(VkCommandBuffer commandBuffer,
    enum pvr_filter filter = PVR_FILTER_DONTCARE;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   pvr_cmd_buffer_note_image(cmd_buffer, src);
+   pvr_cmd_buffer_note_image(cmd_buffer, dst);
 
    /* the A7: a blit without scaling or format conversion is a copy (pvr_arch_g3_compute.c); others are refused */
    if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3)) {
@@ -980,6 +982,8 @@ void pvr_rogue_CmdCopyImage2(VkCommandBuffer commandBuffer,
                              pvr_vk_format_is_combined_ds(dst->vk.format);
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   pvr_cmd_buffer_note_image(cmd_buffer, src);
+   pvr_cmd_buffer_note_image(cmd_buffer, dst);
 
    /* the A7: the compute copy kernel (pvr_arch_g3_compute.c) */
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3)) {
@@ -1294,6 +1298,8 @@ void pvr_rogue_CmdCopyBufferToImage2(
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   pvr_cmd_buffer_note_buffer(cmd_buffer, src);
+   pvr_cmd_buffer_note_image(cmd_buffer, dst);
 
    /* the A7: the compute copy kernel (pvr_arch_g3_compute.c) */
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3)) {
@@ -1526,6 +1532,8 @@ void pvr_rogue_CmdCopyImageToBuffer2(
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   pvr_cmd_buffer_note_image(cmd_buffer, src);
+   pvr_cmd_buffer_note_buffer(cmd_buffer, dst);
 
    /* the A7: the compute copy kernel (pvr_arch_g3_compute.c) */
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3)) {
@@ -1639,6 +1647,8 @@ void pvr_rogue_CmdClearColorImage(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    VK_FROM_HANDLE(pvr_image, image, _image);
 
+   pvr_cmd_buffer_note_image(cmd_buffer, image);
+
    /* the A7: a fill by the compute copy kernel (pvr_arch_g3_compute.c) */
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3)) {
       PVR_PER_ARCH(g3_clear_color_image)(cmd_buffer, image, pColor, rangeCount, pRanges);
@@ -1706,6 +1716,8 @@ void pvr_rogue_CmdClearDepthStencilImage(
 {
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
    VK_FROM_HANDLE(pvr_image, image, _image);
+
+   pvr_cmd_buffer_note_image(cmd_buffer, image);
 
    pvr_clear_depth_stencil_image(cmd_buffer,
                                  image,
@@ -1830,6 +1842,7 @@ void pvr_rogue_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
    VkResult result;
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   pvr_cmd_buffer_note_buffer(cmd_buffer, dst);
 
    result =
       pvr_arch_cmd_buffer_upload_general(cmd_buffer, pData, dataSize, &pvr_bo);
@@ -1859,6 +1872,8 @@ void pvr_rogue_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   pvr_cmd_buffer_note_buffer(cmd_buffer, src);
+   pvr_cmd_buffer_note_buffer(cmd_buffer, dst);
 
    /* the A7: the compute copy kernel (pvr_arch_g3_compute.c) */
    if (PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3)) {
@@ -1900,6 +1915,7 @@ void pvr_rogue_CmdFillBuffer(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_buffer, dst, dstBuffer);
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   pvr_cmd_buffer_note_buffer(cmd_buffer, dst);
 
    PVR_TRACE_BEGIN_TRANSFER(cmd_buffer, PVR_TRANSFER_OP_COPY_BUFFER);
 
@@ -3004,6 +3020,8 @@ void pvr_rogue_CmdResolveImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(pvr_cmd_buffer, cmd_buffer, commandBuffer);
 
    PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer);
+   pvr_cmd_buffer_note_image(cmd_buffer, src);
+   pvr_cmd_buffer_note_image(cmd_buffer, dst);
 
    /*
     * G9P: drawn by the GPU where it can (pvr_arch_g9p_transfer.c, g9p_meta_resolve()), every

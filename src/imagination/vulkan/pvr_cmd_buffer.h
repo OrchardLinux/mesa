@@ -16,6 +16,7 @@
 
 #include "vk_command_buffer.h"
 
+#include "pvr_buffer.h"
 #include "pvr_clear_fold.h"
 #include "pvr_common.h"
 #include "pvr_copy_batch.h"
@@ -24,8 +25,10 @@
 #include "pvr_geom_hazard.h"
 #include "pvr_job_render.h"
 #include "pvr_hw_pass.h"
+#include "pvr_image.h"
 #include "pvr_pass_log.h"
 #include "pvr_types.h"
+#include "pvr_winsys.h"
 
 #include "util/perf/u_trace.h"
 
@@ -301,6 +304,7 @@ struct pvr_sub_cmd_gfx {
 };
 
 struct pvr_sub_cmd_compute {
+   const struct pvr_winsys_job_mem *mem;
    /* G5P submit reuse: what its job signals (pvr_g5p_reuse.h) */
    struct pvr_winsys_stamp g5p_stamp;
 
@@ -790,6 +794,11 @@ struct pvr_cmd_buffer {
 
    struct list_head sub_cmds;
 
+   /* What its commands were given: every command that takes a buffer, an
+    * image or a descriptor set notes it (pvr_cmd_buffer_note_*())
+    */
+   struct pvr_winsys_job_mem job_mem;
+
    /* Clear fold (pvr_clear_fold.h): struct pvr_clear_fold_ev in record order; untracked: an event could
     * not be recorded (out of memory), so the batch scan treats the whole buffer as a blocker */
    struct util_dynarray clear_fold;
@@ -820,6 +829,44 @@ pvr_cmd_buffer_set_error_unwarned(struct pvr_cmd_buffer *cmd_buffer,
       cmd_buffer->vk.record_result = error;
 
    return error;
+}
+
+void pvr_cmd_buffer_note_page(struct pvr_cmd_buffer *cmd_buffer, uint32_t page);
+
+static inline void pvr_cmd_buffer_note_pages(struct pvr_cmd_buffer *cmd_buffer,
+                                             const uint32_t *pages,
+                                             uint32_t count)
+{
+   for (uint32_t i = 0; i < count; i++)
+      pvr_cmd_buffer_note_page(cmd_buffer, pages[i]);
+}
+
+static inline void pvr_cmd_buffer_note_buffer(struct pvr_cmd_buffer *cmd_buffer,
+                                              const struct pvr_buffer *buffer)
+{
+   if (buffer)
+      pvr_cmd_buffer_note_page(cmd_buffer, pvr_job_mem_page(buffer->dev_addr));
+}
+
+static inline void pvr_cmd_buffer_note_buffers(struct pvr_cmd_buffer *cmd_buffer,
+                                               const VkBuffer *buffers,
+                                               uint32_t count)
+{
+   for (uint32_t i = 0; buffers && i < count; i++)
+      pvr_cmd_buffer_note_buffer(cmd_buffer, pvr_buffer_from_handle(buffers[i]));
+}
+
+static inline void pvr_cmd_buffer_note_image(struct pvr_cmd_buffer *cmd_buffer,
+                                             const struct pvr_image *image)
+{
+   pvr_cmd_buffer_note_page(cmd_buffer, pvr_job_mem_page(pvr_image_addr_peek(image)));
+}
+
+static inline void pvr_cmd_buffer_note_image_view(struct pvr_cmd_buffer *cmd_buffer,
+                                                  const struct pvr_image_view *iview)
+{
+   if (iview)
+      pvr_cmd_buffer_note_image(cmd_buffer, pvr_image_view_get_image(iview));
 }
 
 static inline bool pvr_sub_cmd_gfx_requires_split_submit(

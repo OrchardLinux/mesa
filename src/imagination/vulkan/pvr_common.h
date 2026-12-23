@@ -233,6 +233,14 @@ struct pvr_event {
    struct vk_sync *sync;
 };
 
+#define PVR_JOB_MEM_PAGE_SHIFT 12
+
+/* The page a job names application memory at @addr by (struct pvr_winsys_job_mem) */
+static inline uint32_t pvr_job_mem_page(pvr_dev_addr_t addr)
+{
+   return addr.addr >> PVR_JOB_MEM_PAGE_SHIFT;
+}
+
 #define PVR_MAX_DYNAMIC_BUFFERS                      \
    (PVR_MAX_DESCRIPTOR_SET_UNIFORM_DYNAMIC_BUFFERS + \
     PVR_MAX_DESCRIPTOR_SET_STORAGE_DYNAMIC_BUFFERS)

@@ -126,6 +126,8 @@ struct pvr_winsys_bo {
     * imported back (one GEM handle, one BO; pvr_drm_winsys_buffer_create_from_fd()). Its CPU mapping is theirs
     * together. */
    bool is_shared;
+   /* Application memory: the winsys may map it for the jobs that name it only (DRM_PVR_VM_MAP_LISTED). */
+   bool job_listed;
 
 #if defined(HAVE_VALGRIND)
    char *vbits;
@@ -289,6 +291,15 @@ struct pvr_winsys_transfer_cmd {
    } flags;
 };
 
+/* The application memory a job may use, as the numbers of device pages in it
+ * (one is enough to name a mapping).
+ */
+struct pvr_winsys_job_mem {
+   struct set *pages;
+   /* a page could not be recorded: the job may use any mapping */
+   bool all;
+};
+
 struct pvr_winsys_transfer_submit_info {
    uint32_t frame_num;
    uint32_t job_num;
@@ -321,6 +332,8 @@ static inline bool pvr_g5p_reuse_option(void)
 
 struct pvr_winsys_compute_submit_info {
    struct pvr_winsys_stamp stamp;
+   /* NULL: any mapping */
+   const struct pvr_winsys_job_mem *mem;
    const struct pvr_g5p_dispatch_log *g5p_log;
    unsigned g5p_log_count;
    uint32_t frame_num;
@@ -344,6 +357,8 @@ struct pvr_winsys_compute_submit_info {
 struct pvr_winsys_render_submit_info {
    /* signalled by the submission's last job (fragment if any, else geometry) */
    struct pvr_winsys_stamp stamp;
+   /* NULL: any mapping */
+   const struct pvr_winsys_job_mem *mem;
    struct pvr_winsys_rt_dataset *rt_dataset;
    uint8_t rt_data_idx;
 
