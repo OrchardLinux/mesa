@@ -406,15 +406,6 @@ usc_off(const struct pvr_device *device, const struct pvr_suballoc_bo *bo)
 
 /* ---- pipelines ---- */
 
-static bool
-g5p_native_bresenham_line(const struct vk_graphics_pipeline_state *s)
-{
-   return s->rs && s->ia &&
-      (s->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
-       s->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP) &&
-      s->rs->line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM;
-}
-
 /* PPP_CTRL clip_mode values pvr_g5p_depth_clip.h names */
 static_assert(ROGUE_TA_CLIP_MODE_FRONT_REAR == PVR_G5P_CLIP_MODE_CLIP, "clip mode 1");
 static_assert(ROGUE_TA_CLIP_MODE_FRONT_REAR_DEPTH == PVR_G5P_CLIP_MODE_CLAMP, "clip mode 2");
@@ -507,15 +498,13 @@ g5p_check_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo *c
       if (BITSET_TEST(s->dynamic, MESA_VK_DYNAMIC_RS_POLYGON_MODE))
          return G5P_REFUSE(device, "dynamic polygon mode");
    }
-   /* line/point fill: Zink asks for Bresenham polygon edges (bresenhamLines is
-    * advertised, rectangularLines not); width-1 edges of the qualified shapes are the same pixels */
-   const bool fill_bresenham = s->rs && s->rs->polygon_mode != VK_POLYGON_MODE_FILL &&
-                               s->rs->line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM;
-   /* The ordinary LINE object is A9's native aliased-line path. Its
-    * width-1, single-sample Bresenham coverage is qualified by the GL/GLES
-    * c47 line-list and strip flight. Keep other widths and samples refused. */
-   const bool bresenham_line = g5p_native_bresenham_line(s);
-   if (s->rs && ((s->rs->line.mode != VK_LINE_RASTERIZATION_MODE_DEFAULT && !fill_bresenham && !bresenham_line) ||
+   /* bresenhamLines is advertised; clients such as ANGLE set BRESENHAM on every
+    * pipeline (including filled triangles and dynamic-topology pipelines) where
+    * lineRasterizationMode has no effect on non-line draws. Width-1 single-sample
+    * Bresenham coverage on actual line draws is enforced at draw time in
+    * g5p_cmd_draw(). */
+   if (s->rs && ((s->rs->line.mode != VK_LINE_RASTERIZATION_MODE_DEFAULT &&
+                  s->rs->line.mode != VK_LINE_RASTERIZATION_MODE_BRESENHAM) ||
                  s->rs->line.stipple.enable))
       return G5P_REFUSE(device, "line rasterization mode %d, stipple %d", s->rs->line.mode,
                         s->rs->line.stipple.enable);
@@ -758,7 +747,7 @@ g5p_pipeline_build(struct pvr_device *device, const VkGraphicsPipelineCreateInfo
    g->samples = s->ms ? MAX2(s->ms->rasterization_samples, VK_SAMPLE_COUNT_1_BIT) : VK_SAMPLE_COUNT_1_BIT;
    /* 4x: a discard kills the four samples (Apple's 4x discard test) */
    key.ms4_kill = g->samples == 4;
-   g->bresenham_line_probe = g5p_native_bresenham_line(s);
+   g->bresenham_line_probe = s->rs && s->rs->line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM;
 
    for (uint32_t i = 0; i < create_info->stageCount; i++) {
       const VkPipelineShaderStageCreateInfo *st = &create_info->pStages[i];
@@ -2712,8 +2701,8 @@ PVR_PER_ARCH(g5p_cmd_draw)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g
    if (!g5p_topology(dyn->ia.primitive_topology, &hw_topology, &split, &lines))
       return G5P_REFUSE(cmd_buffer, "topology %d", dyn->ia.primitive_topology);
    VkResult result;
-   if (g->bresenham_line_probe && (!lines || dyn->rs.line.width != 1.0f || g->samples != 1))
-      return G5P_REFUSE(cmd_buffer, "Bresenham lines need line topology, width 1 and one sample");
+   if (g->bresenham_line_probe && lines && (dyn->rs.line.width != 1.0f || g->samples != 1))
+      return G5P_REFUSE(cmd_buffer, "Bresenham lines need width 1 and one sample");
    /* rasterizer discard: the vertex program runs (transform feedback), no
     * fragment is shaded or tested (pvr_g5p_xfb.h; the ISP words below); a
     * pipeline that discards has no viewport state: the render area stands
