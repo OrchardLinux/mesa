@@ -1635,8 +1635,37 @@ static int vs_base(struct gctx *c, unsigned loc)
  * lay it out: the position, then the read locations grouped by
  * interpolation (linear, flat, npc; STATE_VARYING0's three counts), each in
  * location order; locations the fragment program does not read are dropped. */
+/* The A8's no-perspective varyings read as smooth ones (pco_g5p_vs_link.const_w): every store of the position's w
+ * must be the same nonzero constant, where perspective-correct and screen-linear interpolation agree. */
+static void check_const_w(struct gctx *c)
+{
+   bool seen = false;
+   float w = 0;
+   foreach_instr_all(ins, c) {
+      if (ins->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *in = nir_instr_as_intrinsic(ins);
+      if (in->intrinsic != nir_intrinsic_store_output || nir_intrinsic_io_semantics(in).location != VARYING_SLOT_POS)
+         continue;
+      const unsigned comp = nir_intrinsic_component(in);
+      if (comp > 3 || !(nir_intrinsic_write_mask(in) & BITFIELD_BIT(3 - comp)))
+         continue;
+      nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(in->src[0].ssa, 3 - comp));
+      if (!nir_scalar_is_const(s) || nir_scalar_as_float(s) == 0.0f || (seen && nir_scalar_as_float(s) != w)) {
+         refuse(c, "A8 no-perspective varying: the vertex program's position w is not one constant");
+         return;
+      }
+      w = nir_scalar_as_float(s);
+      seen = true;
+   }
+   if (!seen)
+      refuse(c, "A8 no-perspective varying: the vertex program writes no position w");
+}
+
 static void plan_vs_layout(struct gctx *c)
 {
+   if (c->link && c->link->valid && c->link->const_w)
+      check_const_w(c);
    uint32_t written = 0;
    nir_intrinsic_instr *last = NULL;
    unsigned last_comp = 0;
@@ -1752,6 +1781,12 @@ static void plan_varyings(struct gctx *c)
       bool cen;
       if (!varying_mode(in, &m, &cen))
          refuse(c, "varying interpolation other than smooth/flat/noperspective at the centre or centroid");
+      if (m == PCO_G5P_INTERP_NOPERSPECTIVE && g5p_usc_g4p && g5p_usc_g4p_npc_const_w) {
+         /* no A8 no-perspective iterator is captured: smooth, exact with the constant w the vertex program
+          * is held to (pco_g5p_vs_link.const_w) */
+         m = PCO_G5P_INTERP_SMOOTH;
+         c->p->npc_needs_const_w = true;
+      }
       unsigned n = loc - VARYING_SLOT_VAR0;
       if ((read & (1u << n)) && (interp[n] != m || centroid[n] != cen))
          refuse(c, "VAR%u is read with two interpolations", n);

@@ -259,6 +259,9 @@ struct pco_g5p_vs_link {
    /* user clip distances admitted (the enabled user-plane path): their
     * dwords follow the point size, the vertex's last (Apple's applegpu_g5p) */
    bool clip_distance;
+   /* the fragment program reads a no-perspective varying as a smooth one (pco_g5p_program.npc_needs_const_w):
+    * the vertex program refuses unless its position w is one constant */
+   bool const_w;
 };
 
 /* Per-draw transform feedback block (PCO_G5P_UPLOAD_XFB): the VA each
@@ -301,6 +304,9 @@ struct pco_g5p_program {
    unsigned num_varyings;
    struct pco_g5p_varying vary[PCO_G5P_MAX_FS_VARYINGS];
    bool w_set; /* coefficient set 0 is W (some varying is perspective-correct) */
+   /* FS, the A8: a no-perspective varying is read as a smooth one (g5p_usc_g4p_npc_const_w); the vertex program
+    * must write a constant position w */
+   bool npc_needs_const_w;
    /* gl_FragCoord.z is read: the next coefficient set (1 after W, else 0) is the
     * TSP's unclamped Z, which TA_OUTPUT_SEL tsp_unclamped_z_pres puts right after
     * the RHW (AGXMetalA9 FragmentProgramVariant 0x207d28be0, varying item type 6) */
