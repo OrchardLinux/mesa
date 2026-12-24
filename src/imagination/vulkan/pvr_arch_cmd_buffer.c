@@ -5910,7 +5910,8 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
          ds_attach->load_op = pRenderingInfo->pDepthAttachment->loadOp;
          ds_attach->store_op = pRenderingInfo->pDepthAttachment->storeOp;
          ds_attach->resolve_mode =
-            pRenderingInfo->pDepthAttachment->resolveMode;
+            has_depth_resolve_iview ? pRenderingInfo->pDepthAttachment->resolveMode
+                                    : VK_RESOLVE_MODE_NONE;
       }
 
       ds_attach->stencil_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -5926,7 +5927,8 @@ pvr_dynamic_render_info_create(struct pvr_cmd_buffer *cmd_buffer,
          ds_attach->stencil_store_op =
             pRenderingInfo->pStencilAttachment->storeOp;
          ds_attach->stencil_resolve_mode =
-            pRenderingInfo->pStencilAttachment->resolveMode;
+            has_stencil_resolve_iview ? pRenderingInfo->pStencilAttachment->resolveMode
+                                      : VK_RESOLVE_MODE_NONE;
       }
 
       image = pvr_image_view_get_image(iview);

@@ -967,13 +967,11 @@ PVR_PER_ARCH(CreateRenderPass2)(VkDevice _device,
 
       subpass->depth_stencil_resolve_attachment = VK_ATTACHMENT_UNUSED;
 
-      if (resolve_desc) {
-         uint32_t index = VK_ATTACHMENT_UNUSED;
-
-         if (resolve_desc->pDepthStencilResolveAttachment)
-            index = resolve_desc->pDepthStencilResolveAttachment->attachment;
-         else if (subpass->depth_stencil_attachment != VK_ATTACHMENT_UNUSED)
-            index = subpass->depth_stencil_attachment;
+      if (resolve_desc && resolve_desc->pDepthStencilResolveAttachment &&
+          (resolve_desc->depthResolveMode != VK_RESOLVE_MODE_NONE ||
+           resolve_desc->stencilResolveMode != VK_RESOLVE_MODE_NONE)) {
+         const uint32_t index =
+            resolve_desc->pDepthStencilResolveAttachment->attachment;
 
          if (index != VK_ATTACHMENT_UNUSED) {
             const VkFormat format = pCreateInfo->pAttachments[index].format;
