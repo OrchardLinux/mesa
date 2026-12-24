@@ -5143,8 +5143,21 @@ pvr_resolve_unemitted_resolve_attachments(struct pvr_cmd_buffer *cmd_buffer,
          }
       }
 
+      const bool g5p =
+         PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g5p);
+      const bool same_ds_subresource =
+         src_view->vk.image == dst_view->vk.image &&
+         src_view->vk.base_mip_level == dst_view->vk.base_mip_level &&
+         src_view->vk.base_array_layer == dst_view->vk.base_array_layer;
+      const bool full_render_area =
+         info->render_area.offset.x == 0 &&
+         info->render_area.offset.y == 0 &&
+         info->render_area.extent.width == dst_view->vk.extent.width &&
+         info->render_area.extent.height == dst_view->vk.extent.height;
+
       /* Resolve depth and if it can clear stencil */
-      if (both_depth && hw_render->depth_resolve_mode) {
+      if (both_depth && hw_render->depth_resolve_mode &&
+          !(g5p && same_ds_subresource)) {
          region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
          region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
 
@@ -5153,16 +5166,18 @@ pvr_resolve_unemitted_resolve_attachments(struct pvr_cmd_buffer *cmd_buffer,
             vk_to_pvr_image(src_view->vk.image),
             vk_to_pvr_image(dst_view->vk.image),
             pvr_resolve_mode_to_op(hw_render->depth_resolve_mode),
-            clear_stencil,
+            !g5p && clear_stencil,
             &clear_values,
             &region);
 
          state->current_sub_cmd->transfer.serialize_with_frag = true;
-         clear_stencil = false;
+         if (!g5p)
+            clear_stencil = false;
       }
 
       /* Resolve stencil and if it can clear depth */
-      if (both_stencil && hw_render->stencil_resolve_mode) {
+      if (both_stencil && hw_render->stencil_resolve_mode &&
+          !(g5p && same_ds_subresource)) {
          region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
          region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
 
@@ -5171,16 +5186,19 @@ pvr_resolve_unemitted_resolve_attachments(struct pvr_cmd_buffer *cmd_buffer,
             vk_to_pvr_image(src_view->vk.image),
             vk_to_pvr_image(dst_view->vk.image),
             pvr_resolve_mode_to_op(hw_render->stencil_resolve_mode),
-            clear_depth,
+            !g5p && clear_depth,
             &clear_values,
             &region);
 
          state->current_sub_cmd->transfer.serialize_with_frag = true;
-         clear_depth = false;
+         if (!g5p)
+            clear_depth = false;
       }
 
-      /* Clear what it couldn't be cleared yet */
-      if (clear_stencil || clear_depth) {
+      /* Clear what it couldn't be cleared yet. On G5P, only issue the
+       * whole-subresource clear when renderArea covers the full attachment
+       * extent (partial-area complement clears are refused in g5p_ds_admit()). */
+      if ((clear_stencil || clear_depth) && (!g5p || full_render_area)) {
          const VkImageAspectFlagBits aspect =
             (clear_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
             (clear_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
