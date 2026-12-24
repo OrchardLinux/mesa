@@ -31,6 +31,7 @@
 #include "pvr_hw_pass.h"
 #include "pvr_image.h"
 #include "pvr_job_render.h"
+#include "pvr_pass.h"
 
 
 VkResult
@@ -62,9 +63,51 @@ PVR_PER_ARCH(g5p_ds_admit)(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_r
    if (iview->vk.base_mip_level || iview->vk.base_array_layer)
       return G5P_REFUSE(cmd_buffer, "a depth/stencil view of level %u layer %u (level 0 layer 0 are built)",
                            iview->vk.base_mip_level, iview->vk.base_array_layer);
-   /* upstream's own test (pvr_arch_hw_pass.c): a resolve mode; the index is set only with one */
-   if (hw_render->depth_resolve_mode || hw_render->stencil_resolve_mode)
-      return G5P_REFUSE(cmd_buffer, "a depth/stencil resolve (no capture)");
+   /* Upstream implements depth/stencil resolves as a post-render transfer copy
+    * (pvr_resolve_unemitted_resolve_attachments() -> pvr_copy_or_resolve_depth_stencil_region()),
+    * not inside the ZLS. When both source and resolve attachments are 1-sample
+    * (e.g. ANGLE WebGL on A8/A8X where MSAA is capped to 1x), the ZLS stores
+    * the 1-sample surface normally and G5P's CPU transfer path copies the ZLS
+    * planes (g5p_copy_aspects()). Keep multisampled DS resolves refused. */
+   if (hw_render->depth_resolve_mode || hw_render->stencil_resolve_mode) {
+      const struct pvr_image_view *r =
+         hw_render->ds_attach_resolve_idx != VK_ATTACHMENT_UNUSED &&
+         hw_render->ds_attach_resolve_idx < info->attachment_count
+            ? info->attachments[hw_render->ds_attach_resolve_idx]
+            : NULL;
+      const struct pvr_image *ri = r ? pvr_image_view_get_image(r) : NULL;
+
+      if (image->vk.samples != 1 || !ri || ri->vk.samples != 1 || !pvr_g5p_ds_format(r->vk.format))
+         return G5P_REFUSE(cmd_buffer, "a depth/stencil resolve (no capture)");
+
+      /* On G5P, an unresolved complement aspect with LOAD_OP_CLEAR +
+       * STORE_OP_STORE falls back to pvr_clear_depth_stencil_image(), which
+       * clears the full subresource rather than renderArea. Refuse partial
+       * renderArea complement clears so pixels outside renderArea are never
+       * clobbered. */
+      if (!info->dr_info && info->pass &&
+          hw_render->ds_attach_resolve_idx < info->pass->attachment_count) {
+         const struct pvr_render_pass_attachment *ra =
+            &info->pass->attachments[hw_render->ds_attach_resolve_idx];
+         const bool clear_d = vk_format_has_depth(r->vk.format) &&
+                              vk_format_has_depth(iview->vk.format) &&
+                              !hw_render->depth_resolve_mode &&
+                              ra->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+                              ra->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
+         const bool clear_s = vk_format_has_stencil(r->vk.format) &&
+                              vk_format_has_stencil(iview->vk.format) &&
+                              !hw_render->stencil_resolve_mode &&
+                              ra->stencil_store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+                              ra->stencil_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
+         const bool full_area = info->render_area.offset.x == 0 &&
+                                info->render_area.offset.y == 0 &&
+                                info->render_area.extent.width == r->vk.extent.width &&
+                                info->render_area.extent.height == r->vk.extent.height;
+
+         if ((clear_d || clear_s) && !full_area)
+            return G5P_REFUSE(cmd_buffer, "a partial-area depth/stencil resolve complement clear");
+      }
+   }
    if (hw_render->eot_surface_count) {
       const struct pvr_image_view *c = info->attachments[hw_render->eot_surfaces[0].attachment_idx];
       if (c->vk.extent.width != iview->vk.extent.width || c->vk.extent.height != iview->vk.extent.height)
