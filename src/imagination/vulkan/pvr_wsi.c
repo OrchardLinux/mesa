@@ -81,6 +81,13 @@ VkResult pvr_wsi_init(struct pvr_physical_device *pdevice)
       return result;
 
    pdevice->wsi_device.supports_modifiers = true;
+   /* pvr advertises only DRM_FORMAT_MOD_LINEAR, and linear images do not
+    * support VK_IMAGE_USAGE_STORAGE_BIT (pvr_formats.c / pvr_g5p_formats.c).
+    * Advertising STORAGE_BIT in surface capabilities makes clients such as
+    * libplacebo/mpv request it on swapchain images, leaving
+    * wsi_configure_native_image() with no supported modifiers and returning
+    * VK_ERROR_OUT_OF_HOST_MEMORY. */
+   pdevice->wsi_device.unsupported_image_usage = VK_IMAGE_USAGE_STORAGE_BIT;
    pdevice->wsi_device.can_present_on_device = pvr_can_present_on_device;
 
    /* The Apple PowerVR devices (A7 to A10) have 1 to 2 GiB for everything
