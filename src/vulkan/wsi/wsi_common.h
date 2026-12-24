@@ -93,6 +93,10 @@ struct wsi_device {
    bool supports_protected[VK_ICD_WSI_PLATFORM_MAX];
 
    bool supports_modifiers;
+   /* Usage flags the driver cannot support on swapchain images (for example,
+    * VK_IMAGE_USAGE_STORAGE_BIT when the driver exposes only
+    * DRM_FORMAT_MOD_LINEAR and linear images do not support storage). */
+   VkImageUsageFlags unsupported_image_usage;
    uint32_t maxImageDimension2D;
    uint32_t optimalBufferCopyRowPitchAlignment;
    VkPresentModeKHR override_present_mode;
@@ -347,7 +351,7 @@ wsi_common_create_swapchain_image(const struct wsi_device *wsi,
                                   VkImage *pImage);
 
 VkImageUsageFlags
-wsi_caps_get_image_usage(void);
+wsi_caps_get_image_usage(const struct wsi_device *wsi);
 
 bool
 wsi_instance_supports_google_display_timing(const struct vk_instance *instance,

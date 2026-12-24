@@ -843,7 +843,7 @@ x11_surface_get_capabilities(VkIcdSurfaceBase *icd_surface,
       caps->surfaceCapabilities.minImageCount = x11_get_min_image_count(wsi_device, wsi_conn->is_xwayland);
    }
 
-   VkImageUsageFlags image_usage = wsi_caps_get_image_usage();
+   VkImageUsageFlags image_usage = wsi_caps_get_image_usage(wsi_device);
 
    /* There is no real maximum */
    caps->surfaceCapabilities.maxImageCount = 0;
