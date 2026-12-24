@@ -3692,14 +3692,15 @@ wsi_WaitForPresent2KHR(VkDevice device, VkSwapchainKHR _swapchain,
 }
 
 VkImageUsageFlags
-wsi_caps_get_image_usage(void)
+wsi_caps_get_image_usage(const struct wsi_device *wsi)
 {
-   return VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-          VK_IMAGE_USAGE_SAMPLED_BIT |
-          VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-          VK_IMAGE_USAGE_STORAGE_BIT |
-          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-          VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+   return (VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+           VK_IMAGE_USAGE_SAMPLED_BIT |
+           VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+           VK_IMAGE_USAGE_STORAGE_BIT |
+           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+           VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) &
+          ~wsi->unsupported_image_usage;
 }
 
 bool
