@@ -524,11 +524,11 @@ g5p_check_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo *c
     * capture lifts this. */
    const bool a9 = PVR_HAS_FEATURE(dev_info, apple_g5p) && !PVR_HAS_FEATURE(dev_info, apple_g4p) &&
                    !PVR_HAS_FEATURE(dev_info, apple_g3);
-   /* These states select a compiled fragment program on A9. */
-   if (a9 && (BITSET_TEST(s->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_MASK) ||
-              BITSET_TEST(s->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
-              BITSET_TEST(s->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) ||
-              BITSET_TEST(s->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE)))
+   /* Dynamic multisample states are not implemented on G5P/G4P/G3. */
+   if (BITSET_TEST(s->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_MASK) ||
+       BITSET_TEST(s->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
+       BITSET_TEST(s->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE) ||
+       BITSET_TEST(s->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE))
       return G5P_REFUSE(device, "dynamic multisample sample-mask/sample-count/alpha state is not implemented on G5P");
    const bool alpha = s->ms && (s->ms->alpha_to_coverage_enable || s->ms->alpha_to_one_enable);
    if (s->ms && ((s->ms->rasterization_samples != VK_SAMPLE_COUNT_1_BIT &&
