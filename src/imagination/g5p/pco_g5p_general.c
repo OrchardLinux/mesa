@@ -914,6 +914,32 @@ static bool a8_cube_tex(const nir_tex_instr *t)
    return true;
 }
 
+/* The A8's explicit-level 2D sample (sample_g4p(), g5p_tex.lod_reg): Apple's captured iOS form
+ * (mode 2, byte 7 0x09, f32 level in the register after the coordinate's two). */
+static bool a8_lod_tex(const nir_tex_instr *t)
+{
+   if (!g5p_usc_g4p || t->op != nir_texop_txl || t->sampler_dim != GLSL_SAMPLER_DIM_2D || t->is_array ||
+       t->is_shadow || t->def.num_components != 4 || nir_alu_type_get_base_type(t->dest_type) != nir_type_float)
+      return false;
+   bool has_coord = false, has_lod = false;
+   for (unsigned i = 0; i < t->num_srcs; i++) {
+      switch (t->src[i].src_type) {
+      case nir_tex_src_coord:
+         has_coord = true;
+         break;
+      case nir_tex_src_lod:
+         has_lod = true;
+         break;
+      case nir_tex_src_texture_deref:
+      case nir_tex_src_sampler_deref:
+         break;
+      default:
+         return false;
+      }
+   }
+   return has_coord && has_lod;
+}
+
 static bool size_query(const nir_tex_instr *t)
 {
    return t->op == nir_texop_txs || t->op == nir_texop_query_levels;
@@ -1414,7 +1440,7 @@ static void scan_cf(struct gctx *c, struct exec_list *list, struct unsupported *
             nir_tex_instr *t = nir_instr_as_tex(ins);
             const char *why = c->vs ? (g5p_usc_g4p && g5p_usc_g4p_vtex_apple && !size_query(t) ? a8_vs_tex_refusal(t) :
                                        g5p_vtex_qualified() ? vs_qualified_tex_refusal(t) : !g5p_vtex_probe() ? "vertex stage" : vs_tex_refusal(t)) :
-                              plain_tex(t) ? NULL : tex_shape_refusal(t, true, t->sampler_dim == GLSL_SAMPLER_DIM_3D, true);
+                              plain_tex(t) || a8_lod_tex(t) ? NULL : tex_shape_refusal(t, true, t->sampler_dim == GLSL_SAMPLER_DIM_3D, true);
             if (why) {
                snprintf(buf, sizeof(buf), "tex(op %u, dim %u%s%s): %s", t->op, t->sampler_dim,
                         t->is_array ? ", array" : "", t->is_shadow ? ", shadow" : "", why);
@@ -6169,7 +6195,8 @@ static void emit_tex(struct gctx *c, nir_tex_instr *t)
       emit_tex_cube_g4p(c, t);
       return;
    }
-   if (c->vs || !plain_tex(t)) {
+   const bool txl = !c->vs && a8_lod_tex(t);
+   if (c->vs || (!plain_tex(t) && !txl)) {
       emit_tex_ext(c, t);
       return;
    }
@@ -6179,20 +6206,41 @@ static void emit_tex(struct gctx *c, nir_tex_instr *t)
    bool narrow = c->narrow_tex == t;
    unsigned coord;
    if (c->key && c->key->ms_own_sample) {
+      if (txl)
+         refuse(c, "A8 explicit-level sample with per-sample shading");
       emit_tex_ms_own_sample(c, t, b, narrow);
       return;
    }
-   const bool lod_reg = t->backend_flags & G5P_TEX_LOD_REG;
+   const bool lod_reg = (t->backend_flags & G5P_TEX_LOD_REG) || txl;
    if (lod_reg) {
       /* Apple's explicit level (g5p_tex.lod_reg): the coordinate and the f32 level in a run of three */
       nir_def *cd = nir_get_tex_src(t, nir_tex_src_coord);
       struct ref x = resolve_value(c, cd, 0), y = resolve_value(c, cd, 1);
       unsigned xr = reg_of(c, x, "texture coordinate"), yr = reg_of(c, y, "texture coordinate");
-      coord = alloc_run(c, 3, "texture coordinate and level");
-      put(c, raw, g5p_usc_move(raw, 2 * coord, 2 * xr, 0, vgrp(c, x), 1), "coordinate x");
-      put(c, raw, g5p_usc_move(raw, 2 * coord + 2, 2 * yr, 0, vgrp(c, y), 1), "coordinate y");
-      const float level = (float)((t->backend_flags >> G5P_TEX_FETCH_LEVEL_SHIFT) & 0xf);
-      put(c, raw, g5p_usc_immediate(raw, 2 * coord + 4, fui(level), 0, -1), "level (f32)");
+      if (txl) {
+         const int li = nir_tex_instr_src_index(t, nir_tex_src_lod);
+         if (nir_src_is_const(t->src[li].src)) {
+            coord = alloc_run(c, 3, "texture coordinate and level");
+            put(c, raw, g5p_usc_move(raw, 2 * coord, 2 * xr, 0, vgrp(c, x), 1), "coordinate x");
+            put(c, raw, g5p_usc_move(raw, 2 * coord + 2, 2 * yr, 0, vgrp(c, y), 1), "coordinate y");
+            put(c, raw, g5p_usc_immediate(raw, 2 * coord + 4, fui(nir_src_as_float(t->src[li].src)), 0, -1),
+                "level (f32)");
+         } else {
+            nir_def *ld = t->src[li].src.ssa;
+            struct ref lv = resolve_value(c, ld, 0);
+            unsigned lr = reg_of(c, lv, "texture level");
+            coord = alloc_run(c, 3, "texture coordinate and level");
+            put(c, raw, g5p_usc_move(raw, 2 * coord, 2 * xr, 0, vgrp(c, x), 1), "coordinate x");
+            put(c, raw, g5p_usc_move(raw, 2 * coord + 2, 2 * yr, 0, vgrp(c, y), 1), "coordinate y");
+            put(c, raw, g5p_usc_move(raw, 2 * coord + 4, 2 * lr, 0, vgrp(c, lv), 1), "level (f32)");
+         }
+      } else {
+         coord = alloc_run(c, 3, "texture coordinate and level");
+         put(c, raw, g5p_usc_move(raw, 2 * coord, 2 * xr, 0, vgrp(c, x), 1), "coordinate x");
+         put(c, raw, g5p_usc_move(raw, 2 * coord + 2, 2 * yr, 0, vgrp(c, y), 1), "coordinate y");
+         const float level = (float)((t->backend_flags >> G5P_TEX_FETCH_LEVEL_SHIFT) & 0xf);
+         put(c, raw, g5p_usc_immediate(raw, 2 * coord + 4, fui(level), 0, -1), "level (f32)");
+      }
       c->scratch |= BITFIELD64_RANGE(coord, 3);
       c->p->evidence |= PCO_G5P_EV_TEX_COMPUTED;
    } else if (slot >= 0) {
