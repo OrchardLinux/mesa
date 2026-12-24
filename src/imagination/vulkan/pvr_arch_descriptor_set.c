@@ -118,6 +118,43 @@ write_dynamic_buffer(struct pvr_descriptor_set *set,
    desc_mapping->size = range;
 }
 
+/* The A7's TPU locks up when a sample takes the border on any side of a strided texture of more than 32768 texels,
+ * counted in rows of the stride (J85; twiddled textures and smaller strided ones are right). No sampler reads the
+ * border of such a texture, or of one that is not known (@image NULL): it clamps to the edge. */
+static void
+a7_no_stride_border(const struct pvr_descriptor_set *set,
+                    const struct pvr_image_descriptor *image,
+                    struct pvr_sampler_descriptor *sampler)
+{
+   const struct pvr_device *device = container_of(set->base.device, struct pvr_device, vk);
+   uint64_t *const words[] = { &sampler->words[0], &sampler->gather_words[0] };
+
+   if (!PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3))
+      return;
+
+   if (image) {
+      struct ROGUE_TEXSTATE_IMAGE_WORD0 image0;
+      struct ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1 image1;
+
+      ROGUE_TEXSTATE_IMAGE_WORD0_unpack(&image->words[0], &image0);
+      ROGUE_TEXSTATE_STRIDE_IMAGE_WORD1_unpack(&image->words[1], &image1);
+      if (image0.textype != ROGUE_TEXSTATE_TEXTYPE_STRIDE ||
+          (image1.stride + 1) * (image0.height + 1) <= 32768)
+         return;
+   }
+
+   for (unsigned i = 0; i < ARRAY_SIZE(words); i++) {
+      struct ROGUE_TEXSTATE_SAMPLER_WORD0 word0;
+
+      ROGUE_TEXSTATE_SAMPLER_WORD0_unpack(words[i], &word0);
+      if (word0.addrmode_u == ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER)
+         word0.addrmode_u = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE;
+      if (word0.addrmode_v == ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER)
+         word0.addrmode_v = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE;
+      ROGUE_TEXSTATE_SAMPLER_WORD0_pack(words[i], &word0);
+   }
+}
+
 static void
 write_sampler(const struct pvr_descriptor_set *set,
               const VkDescriptorImageInfo *image_info,
@@ -137,6 +174,7 @@ write_sampler(const struct pvr_descriptor_set *set,
    }
 
    struct pvr_sampler_descriptor sampler_desc = sampler->descriptor;
+   a7_no_stride_border(set, NULL, &sampler_desc);
    memcpy(desc_mapping, &sampler_desc, sizeof(sampler_desc));
 }
 
@@ -275,6 +313,8 @@ write_image_sampler(const struct pvr_descriptor_set *set,
                 sizeof(image_view->g9p_plane1));
    }
    PVR_G5P_HOOK(image_sampler, set, image_info, &image_sampler_desc)
+   if (image_info->imageView != VK_NULL_HANDLE)
+      a7_no_stride_border(set, &image_sampler_desc.image, &image_sampler_desc.sampler);
    memcpy(desc_mapping, &image_sampler_desc, sizeof(image_sampler_desc));
    pvr_geom_note_image(set, binding, elem, image_info);
    if (pvr_pass_log_enabled())
