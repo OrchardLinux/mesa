@@ -26,6 +26,7 @@
 
 #include "pvr_wsi.h"
 
+#include <stdalign.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -40,9 +41,13 @@
 
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
-#include "vk_object.h"
+#include "vk_alloc.h"
 #include "vk_instance.h"
+#include "vk_log.h"
+#include "vk_object.h"
+#include "vk_util.h"
 #include "wsi_common.h"
+#include "wsi_common_entrypoints.h"
 
 static PFN_vkVoidFunction pvr_wsi_proc_addr(VkPhysicalDevice physicalDevice,
                                             const char *pName)
@@ -127,4 +132,141 @@ VkResult pvr_QueuePresentKHR(VkQueue _queue,
    p_atomic_inc(&queue->device->global_queue_present_count);
 
    return VK_SUCCESS;
+}
+
+static bool
+pvr_wsi_omit_surface_format(const struct pvr_physical_device *pdevice,
+                            VkFormat format)
+{
+   /* The A8/A8X LOAD_OP_LOAD / partial-renderArea background path
+    * (pvr_arch_g5p.c) has no capture for VK_FORMAT_A2B10G10R10_UNORM_PACK32.
+    * Keep it in optimalTilingFeatures so Vulkan's mandatory format table and
+    * GLES 3.0 RGB10_A2 FBOs remain intact, but omit it from WSI surface
+    * formats so Wayland clients pick an 8-bit swapchain format that supports
+    * damage-area and letterboxed redraws cleanly. */
+   return PVR_HAS_FEATURE(&pdevice->dev_info, apple_g4p) &&
+          format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+}
+
+VkResult pvr_GetPhysicalDeviceSurfaceFormatsKHR(
+   VkPhysicalDevice physicalDevice,
+   VkSurfaceKHR surface,
+   uint32_t *pSurfaceFormatCount,
+   VkSurfaceFormatKHR *pSurfaceFormats)
+{
+   VK_FROM_HANDLE(pvr_physical_device, pdevice, physicalDevice);
+
+   if (!PVR_HAS_FEATURE(&pdevice->dev_info, apple_g4p)) {
+      return wsi_GetPhysicalDeviceSurfaceFormatsKHR(physicalDevice,
+                                                    surface,
+                                                    pSurfaceFormatCount,
+                                                    pSurfaceFormats);
+   }
+
+   uint32_t count = 0;
+   VkResult result = wsi_GetPhysicalDeviceSurfaceFormatsKHR(physicalDevice,
+                                                            surface,
+                                                            &count,
+                                                            NULL);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (count == 0) {
+      *pSurfaceFormatCount = 0;
+      return VK_SUCCESS;
+   }
+
+   VkSurfaceFormatKHR *all = vk_alloc(&pdevice->vk.instance->alloc,
+                                      count * sizeof(*all),
+                                      alignof(VkSurfaceFormatKHR),
+                                      VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+   if (!all)
+      return vk_error(pdevice, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   result = wsi_GetPhysicalDeviceSurfaceFormatsKHR(physicalDevice,
+                                                   surface,
+                                                   &count,
+                                                   all);
+   if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
+      vk_free(&pdevice->vk.instance->alloc, all);
+      return result;
+   }
+
+   VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR,
+                          out,
+                          pSurfaceFormats,
+                          pSurfaceFormatCount);
+   for (uint32_t i = 0; i < count; i++) {
+      if (pvr_wsi_omit_surface_format(pdevice, all[i].format))
+         continue;
+      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
+         *out_fmt = all[i];
+      }
+   }
+
+   vk_free(&pdevice->vk.instance->alloc, all);
+   return vk_outarray_status(&out);
+}
+
+VkResult pvr_GetPhysicalDeviceSurfaceFormats2KHR(
+   VkPhysicalDevice physicalDevice,
+   const VkPhysicalDeviceSurfaceInfo2KHR *pSurfaceInfo,
+   uint32_t *pSurfaceFormatCount,
+   VkSurfaceFormat2KHR *pSurfaceFormats)
+{
+   VK_FROM_HANDLE(pvr_physical_device, pdevice, physicalDevice);
+
+   if (!PVR_HAS_FEATURE(&pdevice->dev_info, apple_g4p)) {
+      return wsi_GetPhysicalDeviceSurfaceFormats2KHR(physicalDevice,
+                                                     pSurfaceInfo,
+                                                     pSurfaceFormatCount,
+                                                     pSurfaceFormats);
+   }
+
+   uint32_t count = 0;
+   VkResult result = wsi_GetPhysicalDeviceSurfaceFormats2KHR(physicalDevice,
+                                                             pSurfaceInfo,
+                                                             &count,
+                                                             NULL);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (count == 0) {
+      *pSurfaceFormatCount = 0;
+      return VK_SUCCESS;
+   }
+
+   VkSurfaceFormat2KHR *all = vk_zalloc(&pdevice->vk.instance->alloc,
+                                        count * sizeof(*all),
+                                        alignof(VkSurfaceFormat2KHR),
+                                        VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+   if (!all)
+      return vk_error(pdevice, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   for (uint32_t i = 0; i < count; i++)
+      all[i].sType = VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR;
+
+   result = wsi_GetPhysicalDeviceSurfaceFormats2KHR(physicalDevice,
+                                                    pSurfaceInfo,
+                                                    &count,
+                                                    all);
+   if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
+      vk_free(&pdevice->vk.instance->alloc, all);
+      return result;
+   }
+
+   VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR,
+                          out,
+                          pSurfaceFormats,
+                          pSurfaceFormatCount);
+   for (uint32_t i = 0; i < count; i++) {
+      if (pvr_wsi_omit_surface_format(pdevice, all[i].surfaceFormat.format))
+         continue;
+      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
+         out_fmt->surfaceFormat = all[i].surfaceFormat;
+      }
+   }
+
+   vk_free(&pdevice->vk.instance->alloc, all);
+   return vk_outarray_status(&out);
 }
