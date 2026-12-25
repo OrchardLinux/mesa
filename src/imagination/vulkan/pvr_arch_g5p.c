@@ -992,7 +992,7 @@ g5p_a7_clear(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwse
       g5p_pbe_a8_reg_words(g->a8_pbe, iview->vk.extent.width, iview->vk.extent.height,
                            f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB ? G5P_PBE_A8_SWIZZLE_BGRA
                                                                                          : G5P_PBE_A8_SWIZZLE_RGBA,
-                           twiddled, twiddled ? 0 : level->pitch / vk_format_get_blocksize(f), vk_format_is_srgb(f));
+                           twiddled, twiddled ? 0 : level->pitch / MAX2(vk_format_get_blocksize(f), 4), vk_format_is_srgb(f));
       g->a7_pbe_a8 = true;
    }
    g->targets = 1;
@@ -1329,7 +1329,7 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
          g->a8_t1_addr = addr;
          g5p_pbe_a8_reg_words(g->a8_pbe_t1, iview->vk.extent.width, iview->vk.extent.height,
                               f == VK_FORMAT_B8G8R8A8_UNORM ? G5P_PBE_A8_SWIZZLE_BGRA : G5P_PBE_A8_SWIZZLE_RGBA,
-                              twiddled, twiddled ? 0 : level->pitch / vk_format_get_blocksize(f), srgb);
+                              twiddled, twiddled ? 0 : level->pitch / MAX2(vk_format_get_blocksize(f), 4), srgb);
       }
       if (!t && PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p)) {
          /* The A8's PBE words for target 0 (the kernel's 3D record W+0x118): the formats captured on the A8 */
@@ -1385,7 +1385,7 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
                               : f == VK_FORMAT_R8_UNORM || f == VK_FORMAT_R32_SFLOAT ? 04550u /* Apple's R8 and R32F
                                                                                               * swizzle 0x968 */
                                                            : G5P_PBE_A8_SWIZZLE_RGBA,
-                              twiddled, twiddled ? 0 : level->pitch / vk_format_get_blocksize(f), srgb);
+                              twiddled, twiddled ? 0 : level->pitch / MAX2(vk_format_get_blocksize(f), 4), srgb);
       }
       /* A small twiddled level (levels sit back to back, so one below 64 bytes is off the PBE's 64-byte
        * base): store into an aligned scratch copy of the level, which the queue copies into the level, render
