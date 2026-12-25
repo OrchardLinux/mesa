@@ -1046,8 +1046,30 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_lower_helper_writes, true);
 
    /* Internal shaders will be using invalid32 types at this stage. */
-   if (!internal)
+   if (!internal) {
+      /* The rebuilt outputs lose their interpolation qualifiers, which the
+       * driver counts the varyings by: the hardware needs them to clip.
+       */
+      uint8_t interp[VARYING_SLOT_MAX] = { 0 };
+      const bool vs = nir->info.stage == MESA_SHADER_VERTEX;
+
+      if (vs) {
+         nir_foreach_shader_out_variable (var, nir) {
+            unsigned slots = glsl_count_attribute_slots(var->type, false);
+            for (unsigned u = 0; u < slots; ++u) {
+               assert(var->data.location + u < ARRAY_SIZE(interp));
+               interp[var->data.location + u] = var->data.interpolation;
+            }
+         }
+      }
+
       NIR_PASS(_, nir, nir_unlower_io_to_vars, true);
+
+      if (vs) {
+         nir_foreach_shader_out_variable (var, nir)
+            var->data.interpolation = interp[var->data.location];
+      }
+   }
 
    if (nir->info.stage == MESA_SHADER_VERTEX && !internal)
       pco_nir_lower_clip_cull_vars(nir);
