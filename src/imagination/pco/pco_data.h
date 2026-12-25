@@ -83,6 +83,9 @@ typedef struct _pco_fs_data {
    /** Fragment output formats. */
    enum pipe_format output_formats[FRAG_RESULT_MAX];
 
+   /** Colour outputs of a normalized target kept as floats in the tile. */
+   uint8_t output_unorm;
+
    /** On-chip input attachment mappings. */
    pco_range ias_onchip[8];
 

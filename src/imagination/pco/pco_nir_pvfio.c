@@ -90,11 +90,9 @@ to_pbe_format(nir_builder *b, enum pipe_format format, nir_def **input)
 
    case PIPE_FORMAT_R8G8B8A8_SRGB:
    case PIPE_FORMAT_B8G8R8A8_SRGB:
+   case PIPE_FORMAT_R10G10B10A2_UNORM:
       if (input)
          *input = nir_fsat(b, *input);
-      FALLTHROUGH;
-
-   case PIPE_FORMAT_R10G10B10A2_UNORM:
       return PIPE_FORMAT_R16G16B16A16_FLOAT;
 
    case PIPE_FORMAT_R11G11B10_FLOAT:
@@ -339,6 +337,16 @@ static bool lower_pfo_store(nir_builder *b,
    if (format == PIPE_FORMAT_NONE) {
       nir_instr_remove(&intr->instr);
       return true;
+   }
+
+   /* The next draw blends with what is in the tile, so clamp it here: packing
+    * to F16 doesn't.
+    */
+   if (location >= FRAG_RESULT_DATA0 && location <= FRAG_RESULT_DATA7 &&
+       (state->fs->output_unorm & BITFIELD_BIT(location - FRAG_RESULT_DATA0))) {
+      input = nir_fsat(b, input);
+      /* Blending trims it to the target's channels, the tile has four. */
+      input = nir_pad_vector_imm_int(b, input, 0, 4);
    }
 
    format = to_pbe_format(b, format, &input);
