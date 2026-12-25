@@ -186,6 +186,10 @@ static inline bool pco_opt_lower_mods(pco_shader *shader,
    return progress;
 }
 
+static inline bool can_fwd_prop_src(const pco_instr *to_instr,
+                                    const pco_ref *to,
+                                    const pco_ref *from);
+
 /**
  * \brief Checks if an instruction can be back-propagated.
  *
@@ -228,6 +232,73 @@ static inline void xfer_set_op_mods(pco_instr *to, const pco_instr *from)
 }
 
 /**
+ * \brief Checks if an instruction only clamps its first source to 0..1, and if
+ * the instruction producing it can do that itself.
+ *
+ * \param[in] to Instruction producing the source.
+ * \param[in] from Instruction to check.
+ * \param[in] psrc The source.
+ * \return True if the clamp can be folded.
+ */
+static inline bool can_fold_sat(const pco_instr *to,
+                                const pco_instr *from,
+                                const pco_ref *psrc)
+{
+   if (to->op != PCO_OP_FADD && to->op != PCO_OP_FMUL &&
+       to->op != PCO_OP_FMAD && to->op != PCO_OP_MBYP)
+      return false;
+
+   return from->op == PCO_OP_FADD && pco_instr_get_sat(from) &&
+          psrc == &from->src[0] &&
+          pco_refs_are_equal(from->src[1], pco_zero, true);
+}
+
+/**
+ * \brief Moves a clamp to where its source is copied from, in place of the copy.
+ *
+ * \param[in] uses Global list of uses.
+ * \param[in] mov The copy.
+ * \param[in] use The clamp.
+ * \return True if the copy was replaced.
+ */
+static inline bool
+fold_sat_mov(struct pco_use *uses, pco_instr *mov, struct pco_use *use)
+{
+   const struct pco_op_info *info = &pco_op_info[mov->op];
+
+   if (!pco_ref_is_ssa(use->instr->dest[0]))
+      return false;
+
+   u_foreach_bit64 (mod, info->mods) {
+      if (pco_instr_has_mod(mov, mod) && pco_instr_mod_is_set(mov, mod))
+         return false;
+   }
+
+   if (!can_fwd_prop_src(use->instr, use->psrc, &mov->src[0]))
+      return false;
+
+   pco_builder b =
+      pco_builder_create(mov->parent_func, pco_cursor_before_instr(mov));
+   pco_instr *sat =
+      pco_fadd(&b, use->instr->dest[0], mov->src[0], pco_zero, .sat = true);
+   xfer_set_op_mods(sat, use->instr);
+
+   pco_instr_delete(use->instr);
+
+   /* The clamp is now what uses the copy's source. */
+   if (pco_ref_is_ssa(mov->src[0]) && uses[mov->src[0].val].instr == mov) {
+      uses[mov->src[0].val] = (struct pco_use){
+         .instr = sat,
+         .psrc = &sat->src[0],
+      };
+   }
+
+   pco_instr_delete(mov);
+
+   return true;
+}
+
+/**
  * \brief Tries to back-propagate an instruction.
  *
  * \param[in] uses Global list of uses.
@@ -250,8 +321,15 @@ static inline bool try_back_prop_instr(struct pco_use *uses, pco_instr *instr)
     * Make sure to check in can_back_prop_instr when implementing this.
     * We're fine for now since mov has no settable dest mods.
     */
-   if (use->instr->op != PCO_OP_MOV || pco_ref_has_mods_set(*use->psrc))
+   if (pco_ref_has_mods_set(*use->psrc))
       return false;
+
+   if (use->instr->op != PCO_OP_MOV &&
+       !can_fold_sat(instr, use->instr, use->psrc))
+      return false;
+
+   if (instr->op == PCO_OP_MBYP && use->instr->op != PCO_OP_MOV)
+      return fold_sat_mov(uses, instr, use);
 
    if (!can_back_prop_instr(instr, use->instr))
       return false;
