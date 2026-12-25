@@ -2053,9 +2053,9 @@ static void g3_fs_outputs_f16(pco_data *data)
       pvr_arch_pbe_get_src_format_and_gamma(vf, PVR_PBE_GAMMA_NONE, false, &src, &gamma);
       if (src == ROGUE_PBESTATE_SOURCE_FORMAT_F16_PER_CHANNEL && util_format_get_blocksizebits(pf) <= 32) {
          data->fs.output_formats[l] = PIPE_FORMAT_R16G16B16A16_FLOAT;
-         /* blending reads the tile in the same format */
-         if (data->fs.blend_opts.rt[l - FRAG_RESULT_DATA0].format == pf)
-            data->fs.blend_opts.rt[l - FRAG_RESULT_DATA0].format = PIPE_FORMAT_R16G16B16A16_FLOAT;
+         /* blend_opts keeps the target's own format, which says what to clamp */
+         if (util_format_is_unorm(pf))
+            data->fs.output_unorm |= BITFIELD_BIT(l - FRAG_RESULT_DATA0);
       }
    }
 }
