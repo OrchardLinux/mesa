@@ -35,6 +35,14 @@ pvr_g3_twiddle3d(uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, uin
    return at;
 }
 
+/* A side of a 3D level for pvr_g3_twiddle3d(): the level's own side rounded up, which can be less than the rounded
+ * side of level 0 shifted down, the space the level has (9 texels: 4 at level 1, in the space of 8; J85) */
+static inline uint32_t
+pvr_g3_twiddle3d_side(uint32_t side, uint32_t level)
+{
+   return MAX2(util_next_power_of_two(u_minify(side, level)), 4);
+}
+
 struct pvr_device;
 struct pvr_compute_pipeline;
 struct pvr_cmd_buffer;
