@@ -128,6 +128,8 @@ typedef struct _pco_fs_data {
       bool alpha_to_one;
       bool sample_mask;
       bool olchk_skip;
+      /** Whether nothing the shader does can be seen (all colours masked). */
+      bool no_effect;
    } uses;
 
    struct {

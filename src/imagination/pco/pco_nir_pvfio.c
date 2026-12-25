@@ -859,6 +859,10 @@ bool pco_nir_pfo(nir_shader *shader, pco_fs_data *fs)
    if (!shader->info.internal)
       progress |= lower_isp_fb(&b, &state);
 
+   fs->uses.no_effect = !state.stores.size && !fs->uses.depth_feedback &&
+                        !fs->uses.discard && !shader->info.fs.uses_discard &&
+                        !shader->info.writes_memory;
+
    if (shader->info.fs.early_fragment_tests)
       progress |= handle_early_frag(shader, &state);
 
