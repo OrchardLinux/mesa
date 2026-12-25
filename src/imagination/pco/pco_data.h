@@ -251,6 +251,7 @@ typedef struct _pco_common_data {
    bool sampler_2d_view_of_3d;
    bool image_sliced_view_of_3d;
    bool multiview;
+   bool fetch_point_sampler; /** Fetches ignore a combined sampler. */
 } pco_common_data;
 
 /** PCO shader data. */

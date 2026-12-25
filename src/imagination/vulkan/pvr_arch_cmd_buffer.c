@@ -7445,12 +7445,19 @@ static VkResult pvr_setup_descriptor_mappings(
 
          case PVR_BUFFER_TYPE_POINT_SAMPLER: {
             uint64_t point_sampler_words[ROGUE_NUM_TEXSTATE_SAMPLER_WORDS];
+            /* The A7 hangs on the border of a large strided texture; Apple's
+             * sampler for texel reads clamps to the edge.
+             */
+            const enum ROGUE_TEXSTATE_ADDRMODE addrmode =
+               PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3)
+                  ? ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_EDGE
+                  : ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER;
             pvr_csb_pack (&point_sampler_words[0],
                           TEXSTATE_SAMPLER_WORD0,
                           sampler) {
-               sampler.addrmode_u = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER;
-               sampler.addrmode_v = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER;
-               sampler.addrmode_w = ROGUE_TEXSTATE_ADDRMODE_CLAMP_TO_BORDER;
+               sampler.addrmode_u = addrmode;
+               sampler.addrmode_v = addrmode;
+               sampler.addrmode_w = addrmode;
                sampler.dadjust = ROGUE_TEXSTATE_DADJUST_ZERO_UINT;
                sampler.minfilter = ROGUE_TEXSTATE_FILTER_POINT;
                sampler.magfilter = ROGUE_TEXSTATE_FILTER_POINT;

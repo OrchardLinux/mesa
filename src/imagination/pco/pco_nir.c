@@ -1017,6 +1017,8 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                pco_nir_lower_null_descriptor_all);
    }
 
+   data->common.fetch_point_sampler =
+      PVR_HAS_FEATURE(ctx->dev_info, apple_g3);
    NIR_PASS(_, nir, pco_nir_lower_vk, data);
    NIR_PASS(_, nir, pco_nir_lower_io, data);
 
