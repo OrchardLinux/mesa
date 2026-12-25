@@ -8688,8 +8688,9 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
       ispctl.upass = pass_info->isp_userpass;
 
       /* TODO: is shader_bo ever NULL? Figure out what to do. */
-      ispctl.tagwritedisable = rasterizer_discard ||
-                               !fragment_shader_state->shader_bo || skip_fs;
+      ispctl.tagwritedisable =
+         rasterizer_discard || !fragment_shader_state->shader_bo || skip_fs ||
+         cmd_buffer->state.gfx_pipeline->fs_data.fs.uses.no_effect;
 
       ispctl.two_sided = is_two_sided;
       ispctl.bpres = header->pres_ispctl_fb || header->pres_ispctl_bb;
