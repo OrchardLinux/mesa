@@ -144,7 +144,7 @@ typedef struct _pco_cs_data {
 /** PCO image descriptor metadata. */
 enum pco_image_meta {
    PCO_IMAGE_META_LAYER_SIZE,
-   PCO_IMAGE_META_BUFFER_ELEMS,
+   PCO_IMAGE_META_BUFFER_ELEMS, /** Elements of a buffer, layers of an image. */
    PCO_IMAGE_META_Z_SLICE,
    PCO_IMAGE_META_PCK_INFO,
 
