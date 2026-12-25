@@ -120,9 +120,12 @@ g5p_surface_init(struct pvr_device *device, const struct pvr_transfer_cmd_surfac
       if (level == &plane->mip_levels[s->g5p_image->vk.mip_levels])
          return G5P_WHY("no level of the 3D image starts at byte %" PRIu64, out->image_offset);
       out->twiddled = true;
-      out->twiddle_width = level->pitch / out->bpp;
-      out->twiddle_height = level->height_pitch;
-      out->twiddle_depth = level->size / level->pitch / level->height_pitch;
+      const VkExtent3D el = vk_image_extent_to_elements(&s->g5p_image->vk, s->g5p_image->vk.extent);
+      const unsigned l = level - plane->mip_levels;
+
+      out->twiddle_width = pvr_g3_twiddle3d_side(el.width, l);
+      out->twiddle_height = pvr_g3_twiddle3d_side(el.height, l);
+      out->twiddle_depth = pvr_g3_twiddle3d_side(el.depth, l);
       out->z = MIN2((unsigned)s->z_position, s->depth - 1);
    }
    if (!out->base)

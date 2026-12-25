@@ -629,9 +629,10 @@ g3_image_texels(struct pvr_cmd_buffer *cmd, const struct pvr_image *image, const
       .pitch = l->pitch,
       .slice = is3d ? (uint64_t)l->pitch * l->height_pitch : plane->layer_size,
       .layout = image->memlayout,
-      .w = l->pitch / vk_format_get_blocksize(image->vk.format),
-      .h = l->height_pitch,
-      .d = is3d ? l->size / l->pitch / l->height_pitch : 1,
+      .w = is3d ? pvr_g3_twiddle3d_side(image->vk.extent.width, sub->mipLevel)
+                : l->pitch / vk_format_get_blocksize(image->vk.format),
+      .h = is3d ? pvr_g3_twiddle3d_side(image->vk.extent.height, sub->mipLevel) : l->height_pitch,
+      .d = is3d ? pvr_g3_twiddle3d_side(image->vk.extent.depth, sub->mipLevel) : 1,
       .o = { o.x, o.y, is3d ? o.z : sub->baseArrayLayer },
    };
    return VK_SUCCESS;
@@ -937,9 +938,11 @@ PVR_PER_ARCH(g3_clear_color_image)(struct pvr_cmd_buffer *cmd, const struct pvr_
             break;
          /* a twiddled level whole, with its padding */
          const bool twiddled = t.layout != PVR_MEMLAYOUT_LINEAR;
-         const uint32_t w = twiddled ? t.w : u_minify(image->vk.extent.width, level);
-         const uint32_t h = twiddled ? t.h : u_minify(image->vk.extent.height, level);
-         for (uint32_t z = 0; z < (is3d && twiddled ? t.d : slices) && result == VK_SUCCESS; z++) {
+         const struct pvr_mip_level *l = &pvr_single_plane_const(image)->mip_levels[level];
+         const uint32_t w = twiddled ? l->pitch / bs : u_minify(image->vk.extent.width, level);
+         const uint32_t h = twiddled ? l->height_pitch : u_minify(image->vk.extent.height, level);
+         const uint32_t d = is3d && twiddled ? l->size / l->pitch / l->height_pitch : slices;
+         for (uint32_t z = 0; z < d && result == VK_SUCCESS; z++) {
             const uint64_t a = t.base + (t.o.z + z) * t.slice;
             result = g3_cmd_copy2d(cmd, a, a, w * bs, h, t.pitch, t.pitch, true, word);
          }
