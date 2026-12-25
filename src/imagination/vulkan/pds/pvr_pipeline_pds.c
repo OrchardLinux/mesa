@@ -292,6 +292,17 @@ static uint32_t pvr_encode_direct_write(
  */
 #define RESERVE_32BIT 1U
 #define RESERVE_64BIT 2U
+/* A 32-bit register at an even index: the A7's PDS reads the even neighbour of
+ * a 32-bit constant at an odd index in ADD32 and MAD.
+ */
+#define RESERVE_32BIT_EVEN 3U
+
+/* The same goes for temps and ptemps; SFTLP32 reads an odd temp right. */
+#define RESERVE_ALU_TEMP(dev_info) \
+   (PVR_HAS_FEATURE(dev_info, apple_g3) ? RESERVE_64BIT : RESERVE_32BIT)
+
+#define RESERVE_ALU_CONST(dev_info) \
+   (PVR_HAS_FEATURE(dev_info, apple_g3) ? RESERVE_32BIT_EVEN : RESERVE_32BIT)
 
 #if MESA_DEBUG
 #   define pvr_find_constant(usage, words, name) \
@@ -307,10 +318,13 @@ static uint32_t
 pvr_find_constant2(uint8_t *const_usage, uint8_t words, const char *const_name)
 {
    uint32_t const_index = ~0;
-   uint32_t step = words;
-   uint8_t mask = (1 << words) - 1;
+   uint32_t step = MIN2(words, 2);
+   uint8_t mask;
 
-   assert(words == 1 || words == 2);
+   assert(words >= RESERVE_32BIT && words <= RESERVE_32BIT_EVEN);
+   if (words == RESERVE_32BIT_EVEN)
+      words = 1;
+   mask = (1 << words) - 1;
 
    /* Find a register at 'step' alignment that satisfies the mask. */
    for (uint32_t i = 0; i < PVR_MAX_VERTEX_ATTRIB_DMAS; i++) {
@@ -365,6 +379,17 @@ static uint8_t pvr_get_temps2(struct pvr_temp_usage *temps,
 
    UNREACHABLE("Unexpected: Space cannot be found for temps");
    return PVR_INVALID_TEMP;
+}
+
+static uint32_t pvr_pds_encode_temp_copy(uint32_t dst, uint32_t src)
+{
+   return pvr_pds_inst_encode_sftlp32(1, /* IM */
+                                      0, /* cc */
+                                      PVR_ROGUE_PDSINST_LOP_NONE, /* LOP */
+                                      src, /* SRC0 (REGS32T) */
+                                      0, /* SRC1 (REGS32) */
+                                      0, /* SRC2 (REG32TP) */
+                                      R32TP_T(dst) /* DST (REG32TP) */);
 }
 
 /**
@@ -479,6 +504,10 @@ void pvr_pds_generate_vertex_primary_program(
    uint32_t index_id_temp = PVR_INVALID_TEMP;
    uint32_t base_instance_ID_temp = PVR_INVALID_TEMP;
    uint32_t instance_ID_temp = PVR_INVALID_TEMP;
+   /* What ADD32 and MAD can read the instance id from. */
+   uint32_t alu_instance_ID_temp = PVR_INVALID_TEMP;
+   uint32_t indirect_base_instance = R32_P(PVR_INDIRECT_BASE_INSTANCE_PTEMP);
+   const bool apple_g3 = PVR_HAS_FEATURE(dev_info, apple_g3);
 
    /* Debug tracing of program flags. */
    pvr_debug("pvr_pds_generate_vertex_primary_program");
@@ -522,6 +551,7 @@ void pvr_pds_generate_vertex_primary_program(
    index_id_temp = pvr_get_temps(&temp_usage, RESERVE_32BIT, "VDM Index id");
    instance_ID_temp =
       pvr_get_temps(&temp_usage, RESERVE_32BIT, "VDM Instance id");
+   alu_instance_ID_temp = instance_ID_temp;
 
    /* Reserve the lowest 2 dwords for DOUTU.
     * [------XX]
@@ -615,7 +645,47 @@ void pvr_pds_generate_vertex_primary_program(
          pvr_find_constant(const_usage, RESERVE_32BIT, "View index DOUTW Ctrl");
    }
 
+   if (apple_g3 && (input_program->flags &
+                    (PVR_PDS_VERTEX_FLAGS_DRAW_INDIRECT_VARIANT |
+                     PVR_PDS_VERTEX_FLAGS_BASE_INSTANCE_VARIANT))) {
+      alu_instance_ID_temp =
+         pvr_get_temps(&temp_usage, RESERVE_64BIT, "ALU Instance id");
+      PVR_PDS_MODE_TOGGLE(code,
+                          instruction,
+                          pvr_pds_encode_temp_copy(alu_instance_ID_temp,
+                                                   instance_ID_temp));
+   }
+
    if (input_program->flags & PVR_PDS_VERTEX_FLAGS_DRAW_INDIRECT_VARIANT) {
+      if (apple_g3) {
+         /* Bring the odd ptemp to an even temp: >> 32, in two steps. */
+         const uint32_t base_temp =
+            pvr_get_temps(&temp_usage, RESERVE_64BIT, "ALU Base instance");
+
+         PVR_PDS_MODE_TOGGLE(
+            code,
+            instruction,
+            pvr_pds_inst_encode_sftlp64(
+               0, /* cc */
+               PVR_ROGUE_PDSINST_LOP_NONE,
+               1, /* IM */
+               R64TP_P(PVR_INDIRECT_BASE_INSTANCE_PTEMP >> 1),
+               0,
+               (uint32_t)-31,
+               R64TP_T(base_temp >> 1)));
+         PVR_PDS_MODE_TOGGLE(code,
+                             instruction,
+                             pvr_pds_inst_encode_sftlp64(
+                                0, /* cc */
+                                PVR_ROGUE_PDSINST_LOP_NONE,
+                                1, /* IM */
+                                R64TP_T(base_temp >> 1),
+                                0,
+                                (uint32_t)-1,
+                                R64TP_T(base_temp >> 1)));
+         indirect_base_instance = R32_T(base_temp);
+      }
+
       /* Load absolute instance id into uiInstanceIdTemp. */
       PVR_PDS_MODE_TOGGLE(
          code,
@@ -624,16 +694,18 @@ void pvr_pds_generate_vertex_primary_program(
             /* cc    */ 0,
             /* alum  */ 0,
             /* sna   */ 0,
-            /* src0  */ R32_P(PVR_INDIRECT_BASE_INSTANCE_PTEMP),
-            /* src1  */ R32_T(instance_ID_temp),
-            /* dst   */ R32TP_T(instance_ID_temp)));
+            /* src0  */ indirect_base_instance,
+            /* src1  */ R32_T(alu_instance_ID_temp),
+            /* dst   */ R32TP_T(alu_instance_ID_temp)));
    } else if (input_program->flags &
               PVR_PDS_VERTEX_FLAGS_BASE_INSTANCE_VARIANT) {
       struct pvr_const_map_entry_base_instance *base_instance_entry =
          (struct pvr_const_map_entry_base_instance *)entry_write_state.entry;
 
       base_instance =
-         pvr_find_constant(const_usage, RESERVE_32BIT, "base_instance");
+         pvr_find_constant(const_usage,
+                           RESERVE_ALU_CONST(dev_info),
+                           "base_instance");
 
       PVR_PDS_MODE_TOGGLE(code,
                           instruction,
@@ -642,8 +714,8 @@ void pvr_pds_generate_vertex_primary_program(
                              /* alum  */ 0,
                              /* sna   */ 0,
                              /* src0  */ R32_C(base_instance),
-                             /* src1  */ R32_T(instance_ID_temp),
-                             /* dst   */ R32TP_T(instance_ID_temp)));
+                             /* src1  */ R32_T(alu_instance_ID_temp),
+                             /* dst   */ R32TP_T(alu_instance_ID_temp)));
 
       base_instance_entry =
          pvr_prepare_next_pds_const_map_entry(&entry_write_state,
@@ -665,6 +737,13 @@ void pvr_pds_generate_vertex_primary_program(
                                               sizeof(*base_instance_entry));
       base_instance_entry->type = PVR_PDS_CONST_MAP_ENTRY_TYPE_BASE_INSTANCE;
       base_instance_entry->const_offset = base_instance;
+   }
+
+   if (alu_instance_ID_temp != instance_ID_temp) {
+      PVR_PDS_MODE_TOGGLE(code,
+                          instruction,
+                          pvr_pds_encode_temp_copy(instance_ID_temp,
+                                                   alu_instance_ID_temp));
    }
 
    total_dma_count = ddmad_count;
@@ -784,6 +863,16 @@ void pvr_pds_generate_vertex_primary_program(
              * Need two zero temps for the add part of the later MAD.
              */
 
+            if (apple_g3 && alu_instance_ID_temp == instance_ID_temp) {
+               alu_instance_ID_temp =
+                  pvr_get_temps(&temp_usage, RESERVE_64BIT, "ALU Instance id");
+               PVR_PDS_MODE_TOGGLE(
+                  code,
+                  instruction,
+                  pvr_pds_encode_temp_copy(alu_instance_ID_temp,
+                                           instance_ID_temp));
+            }
+
             PVR_PDS_MODE_TOGGLE(code,
                                 instruction,
                                 pvr_pds_inst_encode_add64(
@@ -806,8 +895,8 @@ void pvr_pds_generate_vertex_primary_program(
                      /* cc    */ 0,
                      /* alum  */ 0,
                      /* sna   */ 1,
-                     /* src0  */ R32_T(instance_ID_temp),
-                     /* src1  */ R32_P(PVR_INDIRECT_BASE_INSTANCE_PTEMP),
+                     /* src0  */ R32_T(alu_instance_ID_temp),
+                     /* src1  */ indirect_base_instance,
                      /* dst   */ R32TP_T(adjusted_instance_ID_temp)));
             } else if (input_program->flags &
                        PVR_PDS_VERTEX_FLAGS_BASE_INSTANCE_VARIANT) {
@@ -821,7 +910,7 @@ void pvr_pds_generate_vertex_primary_program(
                      /* cc    */ 0,
                      /* alum  */ 0,
                      /* sna   */ 1,
-                     /* src0  */ R32_T(instance_ID_temp),
+                     /* src0  */ R32_T(alu_instance_ID_temp),
                      /* src1  */ R32_C(base_instance),
                      /* dst   */ R32TP_T(adjusted_instance_ID_temp)));
             } else {
@@ -834,7 +923,7 @@ void pvr_pds_generate_vertex_primary_program(
                      /* cc    */ 0,
                      /* alum  */ 0,
                      /* sna   */ 0,
-                     /* src0  */ R32_T(instance_ID_temp),
+                     /* src0  */ R32_T(alu_instance_ID_temp),
                      /* src1  */ R32_T(MADD_temp), /* MADD_temp is set
                                                     * to 0 at this point.
                                                     */
@@ -852,7 +941,7 @@ void pvr_pds_generate_vertex_primary_program(
 
             const uint32_t multipier_constant =
                pvr_find_constant(const_usage,
-                                 RESERVE_32BIT,
+                                 RESERVE_ALU_CONST(dev_info),
                                  "MultiplierConstant (for InstanceDivisor)");
 
             /* multiplier = ( 2^(shift + 31) + (divisor - 1) ) / divisor,
@@ -934,7 +1023,7 @@ void pvr_pds_generate_vertex_primary_program(
                      /* alum  */ 0,
                      /* sna   */ 0,
                      /* src0  */ R32_T(MADD_temp),
-                     /* src1  */ R32_P(PVR_INDIRECT_BASE_INSTANCE_PTEMP),
+                     /* src1  */ indirect_base_instance,
                      /* dst   */ R32TP_T(MADD_temp)));
             } else if (input_program->flags &
                        PVR_PDS_VERTEX_FLAGS_BASE_INSTANCE_VARIANT) {
@@ -956,7 +1045,7 @@ void pvr_pds_generate_vertex_primary_program(
          } else if (vertex_dma->divisor == 0) {
             if (base_instance_ID_temp == PVR_INVALID_TEMP) {
                base_instance_ID_temp = pvr_get_temps(&temp_usage,
-                                                     RESERVE_32BIT,
+                                                     RESERVE_ALU_TEMP(dev_info),
                                                      "uBaseInstanceIDTemp");
             }
 
@@ -979,7 +1068,7 @@ void pvr_pds_generate_vertex_primary_program(
                      /* cc    */ 0,
                      /* alum  */ 0,
                      /* sna   */ 0,
-                     /* src0  */ R32_P(PVR_INDIRECT_BASE_INSTANCE_PTEMP),
+                     /* src0  */ indirect_base_instance,
                      /* src1  */ R32_T(base_instance_ID_temp),
                      /* dst   */ R32TP_T(base_instance_ID_temp)));
 
@@ -1217,7 +1306,9 @@ void pvr_pds_generate_vertex_primary_program(
             pvr_debug("RobustVertexFetch DDMAD");
 
             const uint32_t max_index_const =
-               pvr_find_constant(const_usage, RESERVE_32BIT, "max_index_const");
+               pvr_find_constant(const_usage,
+                                 RESERVE_ALU_CONST(dev_info),
+                                 "max_index_const");
 
             max_index_entry =
                pvr_prepare_next_pds_const_map_entry(&entry_write_state,
