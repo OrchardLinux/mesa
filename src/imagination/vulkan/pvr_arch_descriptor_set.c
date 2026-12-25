@@ -327,12 +327,17 @@ write_input_attachment(const struct pvr_descriptor_set *set,
                        const struct pvr_descriptor_set_layout_binding *binding,
                        uint32_t elem)
 {
-   VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
-
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
    note_mem_image(set, binding, elem, image_info->imageView);
+
+   if (image_info->imageView == VK_NULL_HANDLE) {
+      memset(desc_mapping, 0, sizeof(struct pvr_image_descriptor));
+      return;
+   }
+
+   VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
 
    pvr_image_back_or_lose(pvr_image_view_get_image(image_view));
    struct pvr_image_descriptor image_desc =
@@ -348,12 +353,21 @@ write_sampled_image(const struct pvr_descriptor_set *set,
                     uint32_t elem,
                     const struct pvr_device_info *dev_info)
 {
-   VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
-
    const unsigned desc_offset = binding->offset + (elem * binding->stride);
    void *desc_mapping = (uint8_t *)set->mapping + desc_offset;
 
    note_mem_image(set, binding, elem, image_info->imageView);
+
+   pvr_geom_note_image(set, binding, elem, image_info);
+   if (pvr_pass_log_enabled())
+      pvr_pass_log_note_image(set, binding, image_info);
+
+   if (image_info->imageView == VK_NULL_HANDLE) {
+      memset(desc_mapping, 0, sizeof(struct pvr_image_descriptor));
+      return;
+   }
+
+   VK_FROM_HANDLE(pvr_image_view, image_view, image_info->imageView);
 
    pvr_image_back_or_lose(pvr_image_view_get_image(image_view));
    struct pvr_image_descriptor sampled_image_desc =
@@ -363,9 +377,6 @@ write_sampled_image(const struct pvr_descriptor_set *set,
    assert(!image_view->sampler_words[0] && !image_view->sampler_words[1]);
 
    memcpy(desc_mapping, &sampled_image_desc, sizeof(sampled_image_desc));
-   pvr_geom_note_image(set, binding, elem, image_info);
-   if (pvr_pass_log_enabled())
-      pvr_pass_log_note_image(set, binding, image_info);
 }
 
 static void
