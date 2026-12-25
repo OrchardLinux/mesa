@@ -39,6 +39,31 @@ static inline nir_def *get_src_def(nir_tex_instr *tex,
 }
 
 /**
+ * \brief Returns the highest layer of an array image.
+ *
+ * \param[in] b NIR builder.
+ * \param[in] dev_info Device info.
+ * \param[in] tex_state Texture state words.
+ * \param[in] tex_meta Texture metadata.
+ * \return The highest layer.
+ */
+static nir_def *get_array_max(nir_builder *b,
+                              const struct pvr_device_info *dev_info,
+                              nir_def *tex_state,
+                              nir_def *tex_meta)
+{
+   /* The Apple A7 has linear arrays, whose state words have the stride where the
+    * others have the layer count. */
+   if (PVR_HAS_FEATURE(dev_info, apple_g3)) {
+      return nir_iadd_imm(b,
+                          nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS),
+                          -1);
+   }
+
+   return usclib_tex_state_array_max(b, tex_state);
+}
+
+/**
  * \brief Lowers a basic texture query (no sampling required).
  *
  * \param[in] b NIR builder.
@@ -50,6 +75,7 @@ static bool lower_tex_query_basic(nir_builder *b,
                                   nir_tex_instr *tex,
                                   nir_def *tex_state,
                                   nir_def *tex_meta,
+                                  const struct pvr_device_info *dev_info,
                                   pco_data *data)
 {
    nir_def *new_def;
@@ -92,6 +118,14 @@ static bool lower_tex_query_basic(nir_builder *b,
       data->common.uses.usclib = true;
 
       new_def = nir_trim_vector(b, size_comps, tex->def.num_components);
+      if (tex->is_array && PVR_HAS_FEATURE(dev_info, apple_g3)) {
+         nir_def *layers =
+            nir_iadd_imm(b, get_array_max(b, dev_info, tex_state, tex_meta), 1);
+         new_def = nir_vector_insert_imm(b,
+                                         new_def,
+                                         layers,
+                                         tex->def.num_components - 1);
+      }
       break;
    }
 
@@ -511,7 +545,7 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
                                              .binding = tex_binding);
 
    if (nir_tex_instr_is_query(tex) && tex->op != nir_texop_lod)
-      return lower_tex_query_basic(b, tex, tex_state, tex_meta, data);
+      return lower_tex_query_basic(b, tex, tex_state, tex_meta, dev_info, data);
 
    nir_def *smp_state =
       nir_load_smp_state_pco(b,
@@ -662,16 +696,16 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
          nir_def *array_index = int_array_index;
          assert(array_index);
 
-         nir_def *array_max = usclib_tex_state_array_max(b, tex_state);
-         array_index = nir_iclamp(b, array_index, nir_imm_int(b, 0), array_max);
-         if (is_cube_array)
-            array_index = nir_imul_imm(b, array_index, 6);
-
          nir_def *tex_meta = nir_load_tex_meta_pco(b,
                                                    PCO_IMAGE_META_COUNT,
                                                    tex_elem,
                                                    .desc_set = tex_desc_set,
                                                    .binding = tex_binding);
+
+         nir_def *array_max = get_array_max(b, dev_info, tex_state, tex_meta);
+         array_index = nir_iclamp(b, array_index, nir_imm_int(b, 0), array_max);
+         if (is_cube_array)
+            array_index = nir_imul_imm(b, array_index, 6);
 
          nir_def *array_stride =
             nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
@@ -979,6 +1013,22 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
       nir_def *image_size =
          nir_trim_vector(b, size_comps, intr->def.num_components);
+
+      if (is_array && PVR_HAS_FEATURE(dev_info, apple_g3)) {
+         nir_def *tex_meta = nir_load_tex_meta_pco(b,
+                                                   PCO_IMAGE_META_COUNT,
+                                                   elem,
+                                                   .desc_set = desc_set,
+                                                   .binding = binding);
+         nir_def *layers =
+            nir_iadd_imm(b, get_array_max(b, dev_info, tex_state, tex_meta), 1);
+         if (image_dim == GLSL_SAMPLER_DIM_CUBE)
+            layers = nir_udiv_imm(b, layers, 6);
+         image_size = nir_vector_insert_imm(b,
+                                            image_size,
+                                            layers,
+                                            intr->def.num_components - 1);
+      }
 
       if (data->common.image_sliced_view_of_3d &&
           image_dim == GLSL_SAMPLER_DIM_3D) {
@@ -1312,14 +1362,14 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
 
       if (is_array) {
          assert(array_index);
-         nir_def *array_max = usclib_tex_state_array_max(b, tex_state);
-         array_index = nir_iclamp(b, array_index, nir_imm_int(b, 0), array_max);
-
          nir_def *tex_meta = nir_load_tex_meta_pco(b,
                                                    PCO_IMAGE_META_COUNT,
                                                    elem,
                                                    .desc_set = desc_set,
                                                    .binding = binding);
+
+         nir_def *array_max = get_array_max(b, dev_info, tex_state, tex_meta);
+         array_index = nir_iclamp(b, array_index, nir_imm_int(b, 0), array_max);
 
          nir_def *array_stride =
             nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
@@ -1505,14 +1555,14 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
          nir_def *array_index = int_array_index;
          assert(array_index);
 
-         nir_def *array_max = usclib_tex_state_array_max(b, tex_state);
-         array_index = nir_iclamp(b, array_index, nir_imm_int(b, 0), array_max);
-
          nir_def *tex_meta = nir_load_tex_meta_pco(b,
                                                    PCO_IMAGE_META_COUNT,
                                                    elem,
                                                    .desc_set = desc_set,
                                                    .binding = binding);
+
+         nir_def *array_max = get_array_max(b, dev_info, tex_state, tex_meta);
+         array_index = nir_iclamp(b, array_index, nir_imm_int(b, 0), array_max);
 
          nir_def *array_stride =
             nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);

@@ -340,6 +340,13 @@ VkResult pvr_arch_pack_tex_state(struct pvr_device *device,
 metadata:
    state->meta[PCO_IMAGE_META_LAYER_SIZE] = info->layer_size;
    state->meta[PCO_IMAGE_META_BUFFER_ELEMS] = info->buffer_elems;
+   /* A linear image's words have no layer count. */
+   if (!info->buffer_elems) {
+      const bool cubes = info->type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY &&
+                         info->tex_state_type == PVR_TEXTURE_STATE_SAMPLE;
+      state->meta[PCO_IMAGE_META_BUFFER_ELEMS] =
+         cubes ? info->array_size / 6 : info->array_size;
+   }
    state->meta[PCO_IMAGE_META_Z_SLICE] = info->z_slice;
    state->meta[PCO_IMAGE_META_PCK_INFO] = setup_pck_info(info->format);
 
