@@ -140,8 +140,11 @@ add_txf_sampler(nir_builder *b, nir_tex_instr *tex, pco_common_data *common)
    pco_unpack_desc(tex->texture_index, &desc_set, &binding);
    nir_def *elem = deref_src->src.ssa;
 
-   /* If it's not a combined image/sampler, use the point sampler. */
-   if (!is_comb_img_smp(desc_set, binding, common)) {
+   /* If it's not a combined image/sampler, use the point sampler. The Apple A7
+    * always does: with the application's sampler a fetch filters, and one below
+    * the last row of a strided texture hangs the GPU if that sampler repeats. */
+   if (common->fetch_point_sampler ||
+       !is_comb_img_smp(desc_set, binding, common)) {
       desc_set = PCO_POINT_SAMPLER;
       binding = PCO_POINT_SAMPLER;
       elem = nir_imm_int(b, 0);
