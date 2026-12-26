@@ -136,7 +136,8 @@ unsigned g3_pds_code(const struct g3_program *p, uint32_t code[G3_MAX_PDS_CODE])
 /*
  * The PDS data of workgroup wgid: q0 the DOUTU source {usc_offset, 0x10}, then
  * the program's 64-bit sources, then a DOUTW control word per write.
- * buffer[i] is store i's buffer address. Returns its dwords (a multiple of 4).
+ * buffer[i] is the address for buffers[i] on the PCO path or stores[i]
+ * on the narrow path. Returns the data size in dwords (a multiple of 4).
  */
 unsigned g3_pds_data(const struct g3_program *p, uint32_t usc_offset, const uint64_t *buffer,
                      uint32_t wgid, uint32_t num_wg, uint32_t data[G3_MAX_PDS_DATA]);
