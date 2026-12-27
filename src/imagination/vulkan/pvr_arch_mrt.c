@@ -531,6 +531,12 @@ VkResult pvr_arch_mrt_load_ops_setup(struct pvr_cmd_buffer *cmd_buffer,
    if (result != VK_SUCCESS)
       return result;
 
+   /* The A7 clears with a program of its own (g5p_a7_clear()) and takes this one
+    * for a LOAD alone. */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3) &&
+       dr_info->hw_render.color_init[0].op != VK_ATTACHMENT_LOAD_OP_LOAD)
+      return VK_SUCCESS;
+
    result = pvr_mrt_load_op_state_create(device,
                                          alloc,
                                          &state->render_pass_info,
@@ -594,19 +600,18 @@ VkResult pvr_arch_pds_unitex_state_program_create_and_upload(
 static VkResult pvr_pds_fragment_program_create_and_upload(
    struct pvr_device *device,
    const VkAllocationCallbacks *allocator,
-   pco_shader *fs,
+   const struct pvr_usc_template *fs,
    struct pvr_suballoc_bo *shader_bo,
    struct pvr_pds_upload *pds_frag_prog,
    bool msaa)
 {
    struct pvr_pds_kickusc_program program = { 0 };
-   pco_data *fs_data = pco_shader_data(fs);
    uint32_t staging_buffer_size;
    uint32_t *staging_buffer;
    VkResult result;
 
    const pvr_dev_addr_t exec_addr =
-      PVR_DEV_ADDR_OFFSET(shader_bo->dev_addr, fs_data->common.entry_offset);
+      PVR_DEV_ADDR_OFFSET(shader_bo->dev_addr, fs->entry_offset);
 
    /* Note this is not strictly required to be done before calculating the
     * staging_buffer_size in this particular case. It can also be done after
@@ -614,10 +619,10 @@ static VkResult pvr_pds_fragment_program_create_and_upload(
     */
    pvr_pds_setup_doutu(&program.usc_task_control,
                        exec_addr.addr,
-                       fs_data->common.temps,
+                       fs->temps,
                        msaa ? ROGUE_PDSINST_DOUTU_SAMPLE_RATE_FULL
                             : ROGUE_PDSINST_DOUTU_SAMPLE_RATE_INSTANCE,
-                       fs_data->fs.uses.phase_change);
+                       fs->phase_change);
 
    pvr_pds_kick_usc(&program, NULL, 0, false, PDS_GENERATE_SIZES);
 
@@ -667,21 +672,28 @@ pvr_arch_load_op_shader_generate(struct pvr_device *device,
 
    /* the A7: the PBE takes 8-bit targets as F16 per channel (pvr_usc.c) */
    load_op->a7_f16 = PVR_HAS_FEATURE(dev_info, apple_g3);
-   pco_shader *loadop = pvr_uscgen_loadop(device->pdevice->pco_ctx, load_op);
+   const struct pvr_usc_template *loadop =
+      pvr_usc_template_load_op(&device->usc_templates,
+                               device->pdevice->pco_ctx,
+                               load_op);
+   if (!loadop)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   load_op->const_shareds_count = loadop->const_shareds_count;
+   load_op->shareds_count = loadop->shareds_count;
+   load_op->num_tile_buffers = loadop->num_tile_buffers;
+   load_op->temps_count = loadop->temps;
    if (load_op->a7_f16 && getenv("PVR_G3_DUMP"))
-      pvr_g5p_a7_dump("loadop", pco_shader_binary_data(loadop), pco_shader_binary_size(loadop),
-                      pco_shader_data(loadop)->common.temps);
+      pvr_g5p_a7_dump("loadop", loadop->code, loadop->size, loadop->temps);
 
    VkResult result = pvr_gpu_upload_usc(device,
-                                        pco_shader_binary_data(loadop),
-                                        pco_shader_binary_size(loadop),
+                                        loadop->code,
+                                        loadop->size,
                                         cache_line_size,
                                         &load_op->usc_frag_prog_bo);
 
-   if (result != VK_SUCCESS) {
-      ralloc_free(loadop);
+   if (result != VK_SUCCESS)
       return result;
-   }
 
    const bool msaa = load_op->clears_loads_state.unresolved_msaa_mask &
                      load_op->clears_loads_state.rt_load_mask;
@@ -693,9 +705,6 @@ pvr_arch_load_op_shader_generate(struct pvr_device *device,
                                                  load_op->usc_frag_prog_bo,
                                                  &load_op->pds_frag_prog,
                                                  msaa);
-
-   load_op->temps_count = pco_shader_data(loadop)->common.temps;
-   ralloc_free(loadop);
 
    if (result != VK_SUCCESS)
       goto err_free_usc_frag_prog_bo;

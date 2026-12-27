@@ -65,6 +65,7 @@ pvr_files = files(
   'pvr_rt_dataset.c',
   'pvr_spm.c',
   'pvr_usc.c',
+  'pvr_usc_template.c',
   'pvr_wsi.c',
   'pvr_utrace.c',
 )
@@ -267,6 +268,47 @@ libvulkan_powervr_mesa = shared_library(
   gnu_symbol_visibility : 'hidden',
   install : true,
 )
+
+if with_tests
+  test(
+    'pvr-usc-template',
+    executable(
+      'pvr-usc-template-test',
+      files('tests/usc-template.c'),
+      objects : libvulkan_powervr_mesa.extract_all_objects(recursive : false),
+      include_directories : [pvr_includes, inc_imagination, inc_include, inc_src],
+      link_whole : [powervr_per_arch_libs],
+      link_with : [
+        libpowervr_common,
+        libpowervr_compiler,
+        libpowervr_pds,
+        libpowervr_pdsc,
+        libpowervr_pdsc_precomp,
+        libpowervr_uscgen,
+        libvulkan_wsi,
+      ],
+      dependencies : [
+        dep_libdrm,
+        dep_valgrind,
+        idep_mesautil,
+        idep_nir,
+        idep_pco_uscgen_programs_headers,
+        idep_pdsc_precomp_programs_headers,
+        idep_powervr_g3,
+        idep_powervr_g5p,
+        idep_powervr_g9p,
+        idep_pvr_driver_ds,
+        idep_vulkan_runtime,
+        idep_vulkan_util,
+        idep_vulkan_wsi,
+      ],
+      c_args : pvr_flags,
+      install : false,
+    ),
+    suite : ['imagination'],
+    timeout : 60,
+  )
+endif
 
 if with_symbols_check
   test(

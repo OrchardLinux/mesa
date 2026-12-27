@@ -35,6 +35,7 @@
 #include "pvr_pds.h"
 #include "pvr_spm.h"
 #include "pvr_usc.h"
+#include "pvr_usc_template.h"
 #include "pvr_winsys.h"
 
 typedef struct _pco_ctx pco_ctx;
@@ -80,6 +81,9 @@ struct pvr_device {
 
    struct pvr_winsys *ws;
    struct pvr_winsys_heaps heaps;
+
+   /* The per-pass internal shaders, each compiled once (pvr_usc_template.h) */
+   struct pvr_usc_templates usc_templates;
 
    struct pvr_free_list *global_free_list;
 

@@ -948,19 +948,23 @@ g5p_a7_clear(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwse
    } else {
       pvr_get_hw_clear_color(f, *cv, words);
    }
-   pco_shader *clear = pvr_usc_a7_clear(device->pdevice->pco_ctx, words, nwords);
+   const struct pvr_usc_template *clear =
+      pvr_usc_template_a7_clear(&device->usc_templates, device->pdevice->pco_ctx, nwords);
+   if (!clear)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   uint8_t filled[PVR_USC_TEMPLATE_MAX_FILLED_SIZE];
+   pvr_usc_template_fill(clear, words, filled);
    struct pvr_suballoc_bo *usc;
    /* diagnostics (overlay 7): PVR_G3_A7_BG=nop runs a nop.end as the background program */
    static const uint8_t nop_end[8] = { 0x04, 0x80, 0xee, 0x00, 0xf2, 0xff, 0xff, 0xff };
    const bool bg_nop = getenv("PVR_G3_A7_BG") && !strcmp(getenv("PVR_G3_A7_BG"), "nop");
-   const void *code = bg_nop ? (const void *)nop_end : pco_shader_binary_data(clear);
-   const unsigned size = bg_nop ? sizeof(nop_end) : pco_shader_binary_size(clear);
+   const void *code = bg_nop ? (const void *)nop_end : filled;
+   const unsigned size = bg_nop ? sizeof(nop_end) : clear->size;
    VkResult result =
       pvr_suballoc_upload_usc(pvr_cmd_suballocator(device, &device->suballoc_usc), code, size, 64, &usc);
-   const unsigned temps = pco_shader_data(clear)->common.temps;
+   const unsigned temps = clear->temps;
    if (getenv("PVR_G3_DUMP"))
       pvr_g5p_a7_dump("clear", code, size, temps);
-   ralloc_free(clear);
    if (result != VK_SUCCESS)
       return result;
    list_add(&usc->link, &cmd_buffer->bo_list);

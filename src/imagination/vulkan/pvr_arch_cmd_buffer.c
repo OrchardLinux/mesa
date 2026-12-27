@@ -855,9 +855,12 @@ static VkResult pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
       .shared_words = false,
       .state_words = pbe_cs_words,
    };
+   uint8_t filled[PVR_USC_TEMPLATE_MAX_FILLED_SIZE];
    uint32_t *staging_buffer;
    uint32_t usc_temp_count;
-   pco_shader *eot;
+   const void *eot_code;
+   uint32_t eot_size;
+   pco_shader *eot = NULL;
    VkResult result;
 
    bool has_tile_buffers = false;
@@ -881,19 +884,37 @@ static VkResult pvr_sub_cmd_gfx_per_job_fragment_programs_create_and_upload(
          props.msaa_samples = 1;
    }
 
-   eot =
-      pvr_usc_eot(device->pdevice->pco_ctx, &props, &device->pdevice->dev_info);
-   usc_temp_count = pco_shader_data(eot)->common.temps;
+   if (has_tile_buffers) {
+      eot = pvr_usc_eot(device->pdevice->pco_ctx,
+                        &props,
+                        &device->pdevice->dev_info);
+      eot_code = pco_shader_binary_data(eot);
+      eot_size = pco_shader_binary_size(eot);
+      usc_temp_count = pco_shader_data(eot)->common.temps;
+   } else {
+      const struct pvr_usc_template *tmpl =
+         pvr_usc_template_eot(&device->usc_templates,
+                              device->pdevice->pco_ctx,
+                              &device->pdevice->dev_info,
+                              emit_count);
+      if (!tmpl)
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+      pvr_usc_template_fill(tmpl, pbe_cs_words, filled);
+      eot_code = filled;
+      eot_size = tmpl->size;
+      usc_temp_count = tmpl->temps;
+   }
    if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3) && getenv("PVR_G3_DUMP"))
-      pvr_g5p_a7_dump("eot", pco_shader_binary_data(eot), pco_shader_binary_size(eot), usc_temp_count);
+      pvr_g5p_a7_dump("eot", eot_code, eot_size, usc_temp_count);
 
    /* the A7, diagnostics (overlay 7): PVR_G3_A7_EOT=nop runs a nop.end as the end of tile */
    static const uint8_t a7_nop_end[8] = { 0x04, 0x80, 0xee, 0x00, 0xf2, 0xff, 0xff, 0xff };
    const bool a7_eot_nop = PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3) && getenv("PVR_G3_A7_EOT") &&
                            !strcmp(getenv("PVR_G3_A7_EOT"), "nop");
    result = pvr_cmd_buffer_upload_usc(cmd_buffer,
-                                      a7_eot_nop ? (const void *)a7_nop_end : pco_shader_binary_data(eot),
-                                      a7_eot_nop ? sizeof(a7_nop_end) : pco_shader_binary_size(eot),
+                                      a7_eot_nop ? (const void *)a7_nop_end : eot_code,
+                                      a7_eot_nop ? sizeof(a7_nop_end) : eot_size,
                                       4,
                                       &usc_eot_program);
 

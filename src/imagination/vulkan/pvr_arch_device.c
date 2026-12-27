@@ -866,6 +866,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    simple_mtx_init(&device->rt_cache_mtx, mtx_plain);
    list_inithead(&device->rt_dataset_cache);
    pvr_device_init_mem_cut(device);
+   pvr_usc_templates_init(&device->usc_templates);
 
    vk_device_set_drm_fd(&device->vk, ws->render_fd);
 
@@ -1120,6 +1121,7 @@ err_dec_device_count:
    pvr_bo_store_destroy(device);
 
 err_mem_cut_finish:
+   pvr_usc_templates_finish(&device->usc_templates);
    simple_mtx_destroy(&device->mem_cut.lazy_lock);
 
 err_vk_device_finish:
@@ -1190,6 +1192,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
       pvr_bo_log_summary(device, "destroy");
       pvr_bo_log_device_finish(device);
    }
+   pvr_usc_templates_finish(&device->usc_templates);
    simple_mtx_destroy(&device->mem_cut.lazy_lock);
    pvr_g5p_reuse_finish(device);
    pvr_bo_suballocator_fini(&device->suballoc_cmd_usc);
