@@ -6433,8 +6433,14 @@ zink_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    slab_create_child(&ctx->transfer_pool, &screen->transfer_pool);
    slab_create_child(&ctx->transfer_pool_unsync, &screen->transfer_pool);
 
-   ctx->base.stream_uploader = u_upload_create_default(&ctx->base);
-   ctx->base.const_uploader = u_upload_create_default(&ctx->base);
+   /* On Apple PowerVR (A7 to A10, from 1 GiB of RAM) mapping a buffer into the
+    * GPU pins all its pages, and most contexts use a few KiB of an upload
+    * buffer. With the driver's padding page, 124 KiB fills a 128 KiB slab entry.
+    */
+   const unsigned upload_size = screen->is_apple_pvr ? 124 * 1024 : 1024 * 1024;
+   const unsigned upload_bind = PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER | PIPE_BIND_CONSTANT_BUFFER;
+   ctx->base.stream_uploader = u_upload_create(&ctx->base, upload_size, upload_bind, PIPE_USAGE_STREAM, 0);
+   ctx->base.const_uploader = u_upload_create(&ctx->base, upload_size, upload_bind, PIPE_USAGE_STREAM, 0);
    for (int i = 0; i < ARRAY_SIZE(ctx->fb_clears); i++)
       util_dynarray_init(&ctx->fb_clears[i].clears, ctx);
 
