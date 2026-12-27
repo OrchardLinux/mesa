@@ -882,6 +882,25 @@ g5p_ds_needs_empty_tiles(const struct pvr_renderpass_hwsetup_render *hw_render)
            hw_render->stencil_resolve_mode != VK_RESOLVE_MODE_NONE);
 }
 
+/*
+ * Apple's record +0x640 (D6ad) processes empty tiles only for a resolve:
+ * the captured clear/LOAD/MRT/4x-store passes have 0, resolves have 1.
+ * Skip them when no attachment is CLEARed: an untouched tile is neither
+ * loaded nor stored and keeps its memory, which is the LOAD result
+ * (don't-care: undefined). A CLEAR must still reach empty tiles.
+ */
+static bool
+g5p_skip_empty_tiles(const struct pvr_renderpass_hwsetup_render *hw_render)
+{
+   bool keep = g5p_ds_needs_empty_tiles(hw_render) || getenv("G5P_ALL_TILES");
+   /* without a stored colour target there is no colour to clear */
+   for (unsigned i = 0; i < (hw_render->eot_surface_count ? hw_render->color_init_count : 0); i++)
+      keep |= hw_render->color_init[i].op == VK_ATTACHMENT_LOAD_OP_CLEAR;
+   for (unsigned i = 0; i < hw_render->eot_surface_count; i++)
+      keep |= hw_render->eot_surfaces[i].need_resolve;
+   return !keep;
+}
+
 static VkResult
 g5p_a7_clear(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwsetup_render *hw_render,
              struct pvr_render_job *job)
@@ -915,7 +934,7 @@ g5p_a7_clear(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwse
    if (load) {
       g->targets = 1;
       g->samples = 1;
-      g->skip_empty_tiles = !g5p_ds_needs_empty_tiles(hw_render) && !getenv("G5P_ALL_TILES");
+      g->skip_empty_tiles = g5p_skip_empty_tiles(hw_render);
       g->a7_clear = true;
       g->a7_load = true; /* g->background: upstream's load op, pvr_arch_cmd_buffer.c */
       if (getenv("PVR_G3_DUMP"))
@@ -1001,7 +1020,7 @@ g5p_a7_clear(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwse
    }
    g->targets = 1;
    g->samples = 1;
-   g->skip_empty_tiles = false;
+   g->skip_empty_tiles = g5p_skip_empty_tiles(hw_render);
    g->a7_clear = true;
    /* EVENT_PIXEL_PDS_INFO 0x202: const_size 2 and usc_sr_size 1 unit at bit 9, the A8's captured word. With
     * usc_sr_size 0 (0x2, 0x1) the fragment job locked the 3D on the J71 (overlay 7: eight variants, one fault
@@ -1772,21 +1791,9 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
                                           ROGUE_CR_PDS_BGRND3_SIZEINFO_USC_SHAREDSIZE_UNIT_SIZE);
       }
    }
-   /* Apple's record +0x640 (D6ad) processes empty tiles only for a resolve:
-    * the captured clear/LOAD/MRT/4x-store passes have 0, resolves have 1.
-    * Skip them when no attachment is CLEARed: an untouched tile is neither
-    * loaded nor stored and keeps its memory, which is the LOAD result
-    * (don't-care: undefined). A CLEAR must still reach empty tiles.
-    */
    /* A target stored into scratch (the small-level path above) is copied back over its whole render area, so a
     * skipped tile would copy unwritten scratch into the level: every tile must load and store. */
-   bool keep = g->msaa_resolve || g->small_fix_count || getenv("G5P_ALL_TILES");
-   for (unsigned i = 0; i < (null_target ? 0 : hw_render->color_init_count); i++)
-      keep |= hw_render->color_init[i].op == VK_ATTACHMENT_LOAD_OP_CLEAR;
-   for (unsigned i = 0; i < hw_render->eot_surface_count; i++)
-      keep |= hw_render->eot_surfaces[i].need_resolve;
-   keep |= g5p_ds_needs_empty_tiles(hw_render);
-   g->skip_empty_tiles = !keep;
+   g->skip_empty_tiles = !g->msaa_resolve && !g->small_fix_count && g5p_skip_empty_tiles(hw_render);
    g->load_background = load;
    g->partial_area = partial;
 
