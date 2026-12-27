@@ -1971,11 +1971,10 @@ PVR_PER_ARCH(g5p_frag_stream)(const struct pvr_device *device, const struct pvr_
    /* ISP_CTL: kernel K1 reads only bit 17, keeping its other bits and MSAA form.
     * Older kernels ignore this field and continue processing every tile.
     */
-   /* The A7 and A8 have their own base word, and 0 processes every tile. The A8X's kernel path writes its own word
-    * and refuses this one. */
-   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p))
-      g5p_put32(&s, g->skip_empty_tiles && !PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_isp_zls_pixels)
-                       ? 0x0001700f : 0);
+   /* The A7 and A8 have their own base word, and 0 processes every tile. The A8X's kernel path takes the A9's word. */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p) &&
+       !PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_isp_zls_pixels))
+      g5p_put32(&s, g->skip_empty_tiles ? 0x0001700f : 0);
    else
       g5p_put32(&s, 0x0021000f | (g->skip_empty_tiles ? 0 : 1u << 17));
    g5p_put32(&s, 0); /* EVENT_PIXEL_PDS_INFO: in the extension's end-of-tile words */
