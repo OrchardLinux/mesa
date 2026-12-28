@@ -436,6 +436,9 @@ sampler_requires_custom_border_color(const struct pipe_sampler_state *templ)
    return true;
 }
 
+static void
+release_uncached_sampler(struct cso_context_priv *ctx, mesa_shader_stage shader_stage, unsigned idx);
+
 void
 cso_unbind_context(struct cso_context *cso)
 {
@@ -547,16 +550,9 @@ cso_unbind_context(struct cso_context *cso)
    }
 
    /* Check the bound samplers for entries not in the cache and free them */
-   if (ctx->base.pipe->screen->caps.disable_custom_border_color_caching) {
-      for (i = 0; i < MESA_SHADER_MESH_STAGES; i++) {
-         for (j = 0; j < PIPE_MAX_SAMPLERS; j++) {
-            if (ctx->samplers[i].cso_samplers[j] &&
-               sampler_requires_custom_border_color(&ctx->samplers[i].cso_samplers[j]->state)) {
-               delete_cso(ctx, ctx->samplers[i].cso_samplers[j], CSO_SAMPLER);
-               ctx->samplers[i].cso_samplers[j] = NULL;
-            }
-         }
-      }
+   for (i = 0; i < MESA_SHADER_MESH_STAGES; i++) {
+      for (j = 0; j < PIPE_MAX_SAMPLERS; j++)
+         release_uncached_sampler(ctx, i, j);
    }
 
    memset(&ctx->samplers, 0, sizeof(ctx->samplers));
@@ -1286,9 +1282,15 @@ cso_restore_compute_samplers(struct cso_context_priv *ctx)
    struct sampler_info *info = &ctx->samplers[MESA_SHADER_COMPUTE];
    struct sampler_info *saved = &ctx->compute_samplers_saved;
 
+   /* what was bound meanwhile */
+   for (unsigned i = 0; i < PIPE_MAX_SAMPLERS; i++) {
+      if (info->cso_samplers[i] != saved->cso_samplers[i])
+         release_uncached_sampler(ctx, MESA_SHADER_COMPUTE, i);
+   }
    memcpy(info->cso_samplers, saved->cso_samplers,
           sizeof(info->cso_samplers));
    memcpy(info->samplers, saved->samplers, sizeof(info->samplers));
+   memset(saved->cso_samplers, 0, sizeof(saved->cso_samplers));
 
    for (int i = PIPE_MAX_SAMPLERS - 1; i >= 0; i--) {
       if (info->samplers[i]) {
@@ -1608,6 +1610,35 @@ set_sampler(struct cso_context_priv *ctx, mesa_shader_stage shader_stage,
 }
 
 
+/*
+ * A slot gets another sampler: if the one it has is not in the cache, free it, unless another slot has the
+ * same one (set_samplers()) or it is saved to be bound again
+ */
+static void
+release_uncached_sampler(struct cso_context_priv *ctx, mesa_shader_stage shader_stage, unsigned idx)
+{
+   if (!ctx->base.pipe->screen->caps.disable_custom_border_color_caching)
+      return;
+
+   struct cso_sampler *old = ctx->samplers[shader_stage].cso_samplers[idx];
+
+   ctx->samplers[shader_stage].cso_samplers[idx] = NULL;
+   if (!old || !sampler_requires_custom_border_color(&old->state))
+      return;
+   for (unsigned i = 0; i < MESA_SHADER_MESH_STAGES; i++) {
+      for (unsigned j = 0; j < PIPE_MAX_SAMPLERS; j++) {
+         if (ctx->samplers[i].cso_samplers[j] == old)
+            return;
+      }
+   }
+   for (unsigned j = 0; j < PIPE_MAX_SAMPLERS; j++) {
+      if (ctx->fragment_samplers_saved.cso_samplers[j] == old || ctx->compute_samplers_saved.cso_samplers[j] == old)
+         return;
+   }
+   delete_cso(ctx, old, CSO_SAMPLER);
+}
+
+
 ALWAYS_INLINE static bool
 cso_set_sampler(struct cso_context_priv *ctx, mesa_shader_stage shader_stage,
                 unsigned idx, const struct pipe_sampler_state *templ,
@@ -1615,15 +1646,7 @@ cso_set_sampler(struct cso_context_priv *ctx, mesa_shader_stage shader_stage,
 {
    struct cso_sampler *cso = set_sampler(ctx, shader_stage, idx, templ, size);
 
-   /* If the currently bound sampler is not in the cache free it now */
-   if (ctx->base.pipe->screen->caps.disable_custom_border_color_caching) {
-      if (ctx->samplers[shader_stage].cso_samplers[idx] &&
-          sampler_requires_custom_border_color(&ctx->samplers[shader_stage].cso_samplers[idx]->state)) {
-         delete_cso(ctx, ctx->samplers[shader_stage].cso_samplers[idx], CSO_SAMPLER);
-         ctx->samplers[shader_stage].cso_samplers[idx] = NULL;
-      }
-   }
-
+   release_uncached_sampler(ctx, shader_stage, idx);
    ctx->samplers[shader_stage].cso_samplers[idx] = cso;
    ctx->samplers[shader_stage].samplers[idx] = cso->data;
    return true;
@@ -1700,6 +1723,8 @@ set_samplers(struct cso_context_priv *ctx,
       if (last >= 0 &&
           !memcmp(templates[i], templates[last],
                   key_size)) {
+         if (ctx->samplers[shader_stage].cso_samplers[i] != ctx->samplers[shader_stage].cso_samplers[last])
+            release_uncached_sampler(ctx, shader_stage, i);
          ctx->samplers[shader_stage].cso_samplers[i] =
             ctx->samplers[shader_stage].cso_samplers[last];
          ctx->samplers[shader_stage].samplers[i] =
@@ -1761,9 +1786,15 @@ cso_restore_fragment_samplers(struct cso_context_priv *ctx)
    struct sampler_info *info = &ctx->samplers[MESA_SHADER_FRAGMENT];
    struct sampler_info *saved = &ctx->fragment_samplers_saved;
 
+   /* what was bound meanwhile */
+   for (unsigned i = 0; i < PIPE_MAX_SAMPLERS; i++) {
+      if (info->cso_samplers[i] != saved->cso_samplers[i])
+         release_uncached_sampler(ctx, MESA_SHADER_FRAGMENT, i);
+   }
    memcpy(info->cso_samplers, saved->cso_samplers,
           sizeof(info->cso_samplers));
    memcpy(info->samplers, saved->samplers, sizeof(info->samplers));
+   memset(saved->cso_samplers, 0, sizeof(saved->cso_samplers));
 
    for (int i = PIPE_MAX_SAMPLERS - 1; i >= 0; i--) {
       if (info->samplers[i]) {
