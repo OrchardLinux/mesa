@@ -3700,6 +3700,7 @@ VkResult pvr_arch_cmd_buffer_start_sub_cmd(struct pvr_cmd_buffer *cmd_buffer,
       sub_cmd->gfx.stencil_usage = PVR_DEPTH_STENCIL_USAGE_UNDEFINED;
       sub_cmd->gfx.modifies_depth = false;
       sub_cmd->gfx.modifies_stencil = false;
+      sub_cmd->gfx.g9p_dbias_is_int = false;
       sub_cmd->gfx.max_tiles_in_flight =
          PVR_GET_FEATURE_VALUE(&device->pdevice->dev_info,
                                isp_max_tiles_in_flight,
@@ -11811,6 +11812,8 @@ pvr_execute_graphics_cmd_buffer(struct pvr_cmd_buffer *cmd_buffer,
 
       if (sec_sub_cmd->gfx.modifies_stencil)
          primary_sub_cmd->gfx.modifies_stencil = true;
+
+      primary_sub_cmd->gfx.g9p_dbias_is_int |= sec_sub_cmd->gfx.g9p_dbias_is_int;
 
       if (sec_sub_cmd->gfx.barrier_store) {
          struct pvr_sub_cmd *sec_next =

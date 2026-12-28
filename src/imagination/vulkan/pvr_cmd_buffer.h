@@ -207,6 +207,9 @@ struct pvr_sub_cmd_gfx {
    bool modifies_depth;
    bool modifies_stencil;
 
+   /* G9P: the render's constant depth bias factors are depths, not multiples of a float's unit */
+   bool g9p_dbias_is_int;
+
    /* Store the render to a scratch buffer. */
    bool barrier_store;
    /* Load the render (stored with a `barrier_store`) as a background to the
