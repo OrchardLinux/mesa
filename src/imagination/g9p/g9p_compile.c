@@ -9688,6 +9688,7 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
       }
    }
    st = ctx.max_reg + 1;
+   int stack = st; /* the mask stack of the last pass */
    if (ctx.c->high_bank0 && ctx.value_cap && st + 1 > ctx.value_cap + 1) {
       g9p_fail(out, "bank-1 cap exceeded");
       return backend_failure(out, &ctx);
@@ -9698,19 +9699,10 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
     * job). Reserved in the second pass.
     */
    if (stage == MESA_SHADER_VERTEX && ctx.reserve_st_low) {
-      st = MAX2(ctx.max_reg, 15);
-      /*
-       * Uniform dwords placed by the buffers' sizes of the pass before
-       * (g9p_vs_buf_base()): once more when this pass changed them
-       */
-      bool changed = false;
-
-      for (unsigned k = 0; k < ctx.out->num_buffers; k++)
-         changed |= ctx.out->buffers[k].dwords != ctx.prev_dwords[k];
-      if (changed && !generate(&ctx, impl, 15))
-         return backend_failure(out, &ctx);
+      stack = 15;
       st = MAX2(ctx.max_reg, 15);
    } else if (stage == MESA_SHADER_VERTEX && st > 15) {
+      stack = 15;
       ctx.reserve_st_low = true;
       if (!generate(&ctx, impl, 15)) {
          /* without r15, address work can run out of low registers */
@@ -9724,6 +9716,29 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
       st = MAX2(ctx.max_reg, 15);
    } else if (!generate(&ctx, impl, st))
       return backend_failure(out, &ctx);
+   /*
+    * Uniform dwords are placed by the buffers' sizes of the pass before
+    * (g9p_vs_buf_base()): again until a pass leaves them as they were. The draw copies
+    * the buffers by the last pass's sizes, so code placed by other sizes reads another
+    * buffer's dwords (seen as smoke with single colour channels too dark). A size
+    * depends on the buffers before it only, so each pass settles one more.
+    */
+   for (unsigned pass = 0; stage == MESA_SHADER_VERTEX; pass++) {
+      bool changed = false;
+
+      for (unsigned k = 0; k < ctx.out->num_buffers; k++)
+         changed |= ctx.out->buffers[k].dwords != ctx.prev_dwords[k];
+      if (!changed)
+         break;
+      if (pass > G9P_MAX_BUFFERS) {
+         g9p_fail(out, "vertex uniforms find no place");
+         return backend_failure(out, &ctx);
+      }
+      if (!generate(&ctx, impl, stack))
+         return backend_failure(out, &ctx);
+      if (stack == 15)
+         st = MAX2(ctx.max_reg, 15);
+   }
 
    /*
     * Buffers over the uniform operands' 512 dwords: only the dwords it reads, in as few runs
