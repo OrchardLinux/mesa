@@ -1885,7 +1885,8 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
          if (f != VK_FORMAT_UNDEFINED)
             targets[t] = (struct g9p_target){ true, g9p_format_output(f), vk_format_is_int(f),
                                               vk_format_is_float(f), .write_mask = 0xf,
-                                              .rgb565 = f == VK_FORMAT_R5G6B5_UNORM_PACK16 };
+                                              .rgb565 = f == VK_FORMAT_R5G6B5_UNORM_PACK16,
+                                              .no_sign = f == VK_FORMAT_B10G11R11_UFLOAT_PACK32 };
       }
       for (unsigned t = 0; vk_state->cb && t < MIN2(vk_state->cb->attachment_count, G9P_MAX_TARGETS); t++)
       {

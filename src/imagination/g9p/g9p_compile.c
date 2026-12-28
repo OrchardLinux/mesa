@@ -5983,6 +5983,7 @@ in_unit_range(nir_scalar s, unsigned depth)
  * what it holds. The tile keeps halves as they were written and only the PBE clamps, at
  * the end of the tile: the appended blends (g9p_blend()) worked on colours above 1, their
  * own and those of the draws before. nir_lower_blend clamps what it blends itself.
+ * B10G11R11 has no sign: what is below 0 is 0 there, also for the next blend.
  */
 static bool
 clamp_unorm_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -5995,7 +5996,8 @@ clamp_unorm_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    const unsigned t = sem.location == FRAG_RESULT_COLOR ? 0 : sem.location - FRAG_RESULT_DATA0;
 
    if ((sem.location != FRAG_RESULT_COLOR && sem.location < FRAG_RESULT_DATA0) || t >= G9P_MAX_TARGETS ||
-       !targets[t].present || targets[t].integer || targets[t].is_float || targets[t].rgb565 ||
+       !targets[t].present || targets[t].integer || (targets[t].is_float && !targets[t].no_sign) ||
+       targets[t].rgb565 ||
        targets[t].output > G9P_OUTPUT_HALF1 || intr->src[0].ssa->bit_size != 32)
       return false;
    b->cursor = nir_before_instr(&intr->instr);
@@ -6009,7 +6011,7 @@ clamp_unorm_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    for (unsigned i = 0; i < v->num_components; i++) {
       comps[i] = nir_channel(b, v, i);
       if (!in_unit_range(nir_get_scalar(v, i), 0)) {
-         comps[i] = nir_fsat(b, comps[i]);
+         comps[i] = targets[t].no_sign ? nir_fmax_imm(b, comps[i], 0.0) : nir_fsat(b, comps[i]);
          any = true;
       }
    }

@@ -271,6 +271,8 @@ struct g9p_target {
    bool overflow;
    /* R5G6B5: the PBE keeps floor(v * 2^bits), the shader rounds for it (lower_rgb565_output()) */
    bool rgb565;
+   /* B10G11R11: a float format without a sign, negative values are stored as 0 */
+   bool no_sign;
    /*
     * Alpha to one: G9P_ALPHA_ONE writes alpha 1 always, G9P_ALPHA_ONE_DYNAMIC when word 2 of
     * the G9P_COVERAGE block is set (lower_alpha_to_one())
