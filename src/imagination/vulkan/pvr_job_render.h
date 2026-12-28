@@ -188,6 +188,8 @@ struct pvr_render_job {
       int load_op;
       /* a target group's render before the last: depth and stencil loaded, not stored */
       bool zs_keep;
+      /* the first target keeps its contents, another one of the render is cleared: no tile may be left out */
+      bool clears_target;
    } g9p;
 
    /*

@@ -5702,6 +5702,8 @@ g9p_job_init_targets(struct pvr_cmd_buffer *cmd_buffer,
              sizeof(clear));
    }
    job->g9p.load = load;
+   for (unsigned i = 0; i < hw_render->color_init_count; i++)
+      job->g9p.clears_target |= hw_render->color_init[i].op == VK_ATTACHMENT_LOAD_OP_CLEAR;
    job->g9p.load_op = !hw_render->eot_surface_count ? VK_ATTACHMENT_LOAD_OP_CLEAR
                       : load ? VK_ATTACHMENT_LOAD_OP_LOAD
                       : hw_render->color_init_count ? (int)hw_render->color_init[0].op
@@ -6068,11 +6070,18 @@ PVR_PER_ARCH(g9p_frag_stream)(const struct pvr_device *device,
     * target has no load op (don't care): its old contents are undefined,
     * and Hyprland's blur renders this way over the whole screen to draw a
     * small damaged part. G9P_ALL_TILES=1 keeps it on.
+    * That goes for the render as a whole: with another target, the depth or the
+    * stencil cleared and stored, the tiles left out would keep what was in those
+    * before.
     */
    {
       /* Several samples: the low bits 7, and the partition mode of the output below */
       const bool ms = job->g9p.samples > 1;
-      const uint32_t ctl = (job->g9p.load || job->g9p.load_op == G9P_LOAD_OP_NONE) && !getenv("G9P_ALL_TILES")
+      const bool ds_clear = !job->g9p.zs_keep &&
+                            ((job->has_depth_attachment && job->ds.store.d && !job->ds.load.d) ||
+                             (job->has_stencil_attachment && job->ds.store.s && !job->ds.load.s));
+      const uint32_t ctl = (job->g9p.load || job->g9p.load_op == G9P_LOAD_OP_NONE) && !job->g9p.clears_target &&
+                                 !ds_clear && !getenv("G9P_ALL_TILES")
                               ? 0x21000f
                               : 0x23000f;
 
