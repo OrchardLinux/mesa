@@ -502,6 +502,36 @@ pvr_g5p_vertex_buffer_format(VkFormat vk_format)
    return pvr_g5p_vertex_format_info(vk_format, &(struct pvr_g5p_vertex_format){ 0 });
 }
 
+/*
+ * G9P: the vertex shader unpacks channels of 8 and 16 bits from the words it loads (lower_attrib_format()), of
+ * any count and kind. Formats without an entry in the table (three bytes, scaled ones as GL's byte vectors that
+ * are not normalized) have to be named here: an API above converts what is missing on the CPU, and for that
+ * reads the vertices back before each draw.
+ */
+static bool
+pvr_g9p_vertex_buffer_format(VkFormat vk_format)
+{
+   const struct util_format_description *desc = vk_format_description(vk_format);
+
+   if (!desc || desc->layout != UTIL_FORMAT_LAYOUT_PLAIN || desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB ||
+       !desc->is_array)
+      return false;
+   for (unsigned i = 0; i < desc->nr_channels; i++) {
+      const struct util_format_channel_description *c = &desc->channel[i];
+
+      if (desc->swizzle[i] != PIPE_SWIZZLE_X + i)
+         return false;
+      if (c->type == UTIL_FORMAT_TYPE_FLOAT) {
+         if (c->size != 16)
+            return false;
+      } else if ((c->type != UTIL_FORMAT_TYPE_UNSIGNED && c->type != UTIL_FORMAT_TYPE_SIGNED) ||
+                 (c->size != 8 && c->size != 16)) {
+         return false;
+      }
+   }
+   return true;
+}
+
 static VkFormatFeatureFlags2
 pvr_get_buffer_format_features2(struct pvr_physical_device *pdevice,
                                 VkFormat vk_format)
@@ -514,6 +544,9 @@ pvr_get_buffer_format_features2(struct pvr_physical_device *pdevice,
    if (!pvr_format && PVR_HAS_FEATURE(&pdevice->dev_info, apple_g5p) &&
        pvr_g5p_vertex_buffer_format(vk_format))
       return VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
+   if (!pvr_format && PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p) &&
+       pvr_g9p_vertex_buffer_format(vk_format))
+      return VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
    if (!pvr_format)
       return 0;
 
@@ -525,6 +558,8 @@ pvr_get_buffer_format_features2(struct pvr_physical_device *pdevice,
    desc = vk_format_description(vk_format);
 
    if (pvr_format->bind & PVR_BIND_VERTEX_BUFFER)
+      flags |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
+   if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g9p) && pvr_g9p_vertex_buffer_format(vk_format))
       flags |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
    /* the vertex formats G5P fetches, and no other */
    if (PVR_HAS_FEATURE(&pdevice->dev_info, apple_g5p)) {
