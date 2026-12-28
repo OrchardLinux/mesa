@@ -5954,6 +5954,71 @@ lower_fb_fetch_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* Is @s in [0, 1] whatever the shader's inputs are? */
+static bool
+in_unit_range(nir_scalar s, unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s)) {
+      const double v = nir_scalar_as_float(s);
+
+      return v >= 0.0 && v <= 1.0;
+   }
+   if (!nir_scalar_is_alu(s) || depth > 4)
+      return false;
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_fsat:
+   case nir_op_b2f32:
+      return true;
+   case nir_op_fmul:
+      return in_unit_range(nir_scalar_chase_alu_src(s, 0), depth + 1) &&
+             in_unit_range(nir_scalar_chase_alu_src(s, 1), depth + 1);
+   default:
+      return false;
+   }
+}
+
+/*
+ * What a normalized target takes is clamped to [0, 1] before it is blended, and so is
+ * what it holds. The tile keeps halves as they were written and only the PBE clamps, at
+ * the end of the tile: the appended blends (g9p_blend()) worked on colours above 1, their
+ * own and those of the draws before. nir_lower_blend clamps what it blends itself.
+ */
+static bool
+clamp_unorm_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct g9p_target *targets = data;
+
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+   const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   const unsigned t = sem.location == FRAG_RESULT_COLOR ? 0 : sem.location - FRAG_RESULT_DATA0;
+
+   if ((sem.location != FRAG_RESULT_COLOR && sem.location < FRAG_RESULT_DATA0) || t >= G9P_MAX_TARGETS ||
+       !targets[t].present || targets[t].integer || targets[t].is_float || targets[t].rgb565 ||
+       targets[t].output > G9P_OUTPUT_HALF1 || intr->src[0].ssa->bit_size != 32)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   /* a NaN must come out as 0: the minimum alone, which a value never below 0 is left with, gives 1 */
+   const unsigned fp_math_ctrl = b->fp_math_ctrl;
+
+   b->fp_math_ctrl |= nir_fp_preserve_nan;
+   nir_def *v = intr->src[0].ssa, *comps[4];
+   bool any = false;
+
+   for (unsigned i = 0; i < v->num_components; i++) {
+      comps[i] = nir_channel(b, v, i);
+      if (!in_unit_range(nir_get_scalar(v, i), 0)) {
+         comps[i] = nir_fsat(b, comps[i]);
+         any = true;
+      }
+   }
+   b->fp_math_ctrl = fp_math_ctrl;
+   if (any)
+      nir_src_rewrite(&intr->src[0], nir_vec(b, comps, v->num_components));
+   return any;
+}
+
 /*
  * R5G6B5 targets: the PBE stores floor(v * 2^bits) of each channel (measured: a
  * 0-255 ramp blitted from RGBA8 took the top bits, a level low for 52 of 256
@@ -11512,6 +11577,7 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_blend_constant,
                nir_metadata_control_flow, NULL);
    }
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, clamp_unorm_output, nir_metadata_control_flow, (void *)targets);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_rgb565_output, nir_metadata_control_flow,
             (void *)targets);
    out->uses_fbfetch = nir->info.fs.uses_fbfetch_output || out->native_blend;
