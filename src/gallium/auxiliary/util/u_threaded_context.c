@@ -5600,6 +5600,15 @@ tc_call_clear(struct pipe_context *pipe, void *call, struct tc_batch *batch)
    return call_size(tc_clear);
 }
 
+/* what is cleared after it was invalidated must be stored, like what is drawn (tc_parse_draw()) */
+static void
+tc_clear_revalidate(struct tc_renderpass_info *info, unsigned buffers)
+{
+   info->cbuf_invalidate &= ~(buffers >> 2);
+   if (buffers & PIPE_CLEAR_DEPTHSTENCIL)
+      info->zsbuf_invalidate = false;
+}
+
 static void
 tc_clear(struct pipe_context *_pipe, unsigned buffers,
          uint32_t color_clear_mask, uint8_t stencil_clear_mask,
@@ -5626,6 +5635,8 @@ tc_clear(struct pipe_context *_pipe, unsigned buffers,
        */
       if (info && buffers & PIPE_CLEAR_DEPTHSTENCIL)
          info->zsbuf_clear_partial |= !info->zsbuf_clear;
+      if (info)
+         tc_clear_revalidate(info, buffers);
    } else {
       struct tc_renderpass_info *info = tc_get_renderpass_info(tc);
       if (info) {
@@ -5642,6 +5653,7 @@ tc_clear(struct pipe_context *_pipe, unsigned buffers,
                /* this is a clear that occurred after a draw: flag as partial to ensure it isn't ignored */
                info->zsbuf_clear_partial = true;
          }
+         tc_clear_revalidate(info, buffers);
       }
    }
    p->scissor_state_set = !!scissor_state;
