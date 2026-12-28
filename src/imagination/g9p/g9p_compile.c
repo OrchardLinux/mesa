@@ -2091,8 +2091,16 @@ emit_alu_op(struct g9p_ctx *ctx, nir_alu_instr *alu, const int *r, int dst)
       const bool is_min =
          alu->op == nir_op_fmin || alu->op == nir_op_imin || alu->op == nir_op_umin;
 
-      emit_select(ctx, cond, cond == G9P_FLT, r[0], r[1], is_min ? r[0] : r[1],
-                  is_min ? r[1] : r[0], dst);
+      /*
+       * NIR takes the number when the other source is a NaN. As a select on a < b the
+       * maximum gives its first source then and the minimum its second: a constant goes
+       * there, so that clamp(NaN, 0, 1) is 0.
+       */
+      const bool swap = cond == G9P_FLT && nir_src_is_const(alu->src[is_min ? 0 : 1].src) &&
+                        !nir_src_is_const(alu->src[is_min ? 1 : 0].src);
+      const int a = r[swap ? 1 : 0], b = r[swap ? 0 : 1];
+
+      emit_select(ctx, cond, cond == G9P_FLT, a, b, is_min ? a : b, is_min ? b : a, dst);
       return true;
    }
 
