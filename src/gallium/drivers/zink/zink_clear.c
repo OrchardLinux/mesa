@@ -107,6 +107,8 @@ clear_in_rp(struct pipe_context *pctx,
    cr.baseArrayLayer = 0;
    cr.layerCount = util_framebuffer_get_num_layers(fb);
    assert(ctx->in_rp);
+   if (unlikely(ctx->rp_invalidated))
+      zink_rp_revalidate(ctx);
    VKCTX(CmdClearAttachments)(ctx->bs->cmdbuf, num_attachments, attachments, 1, &cr);
    ctx->bs->has_work = true;
    /*

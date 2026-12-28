@@ -3030,6 +3030,11 @@ zink_resource_invalidate(struct pipe_context *pctx, struct pipe_resource *pres)
             }
          }
          ctx->rp_loadop_changed |= found;
+         /* the renderpass goes on: what it draws or clears from now on is valid again */
+         if (found && ctx->in_rp) {
+            ctx->rp_invalidated = true;
+            zink_mark_atom_dirty(ctx, ZINK_ATOM_RENDERPASS);
+         }
       }
       res->valid = false;
    }

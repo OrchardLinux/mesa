@@ -3933,6 +3933,23 @@ batch_ref_fb_surface(struct zink_context *ctx, const struct pipe_surface *psurf)
       zink_batch_reference_resource(ctx, res->transient);
 }
 
+/* A renderpass marks its attachments valid only as it begins. One that was invalidated
+ * since then would stay invalid whatever is drawn or cleared after that, and the next
+ * renderpass would not load it.
+ */
+void
+zink_rp_revalidate(struct zink_context *ctx)
+{
+   ctx->rp_invalidated = false;
+   for (unsigned i = 0; i < ctx->fb_state.nr_cbufs; i++) {
+      if (ctx->fb_state.cbufs[i].texture)
+         zink_resource(ctx->fb_state.cbufs[i].texture)->valid = true;
+   }
+   if (ctx->fb_state.zsbuf.texture &&
+       (ctx->dynamic_fb.info.pDepthAttachment || ctx->dynamic_fb.info.pStencilAttachment))
+      zink_resource(ctx->fb_state.zsbuf.texture)->valid = true;
+}
+
 void
 zink_batch_rp(struct zink_context *ctx)
 {
@@ -3941,8 +3958,11 @@ zink_batch_rp(struct zink_context *ctx)
       if (ctx->rp_tc_info_updated)
          zink_parse_tc_info(ctx);
    }
-   if (ctx->in_rp && !ctx->rp_layout_changed)
+   if (ctx->in_rp && !ctx->rp_layout_changed) {
+      if (unlikely(ctx->rp_invalidated))
+         zink_rp_revalidate(ctx);
       return;
+   }
    bool in_rp = ctx->in_rp;
    if (!in_rp && ctx->void_clears) {
       union pipe_color_union color;
@@ -3965,6 +3985,7 @@ zink_batch_rp(struct zink_context *ctx)
          zink_query_update_gs_states(ctx);
    }
    unsigned clear_buffers = begin_rendering(ctx, true);
+   ctx->rp_invalidated = false;
    assert(!ctx->rp_changed);
    if (ctx->unordered_blitting) {
       ctx->bs->has_reordered_work = true;
