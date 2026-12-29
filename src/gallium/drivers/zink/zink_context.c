@@ -4260,6 +4260,20 @@ get_access_flags_for_binding(struct zink_context *ctx, enum zink_descriptor_type
    return 0;
 }
 
+/* Once its last batch has finished, the access of an image is reset. If it stays bound, no barrier notes that the next
+ * draws use it, and an upload or copy after them would not wait: note it here.
+ */
+static void
+note_bound_image_access(struct zink_resource *res, VkAccessFlags flags, VkPipelineStageFlags stages)
+{
+   if (res->obj->access || res->obj->unordered_access)
+      return;
+   res->obj->access = flags;
+   res->obj->access_stage = stages;
+   if (zink_resource_access_is_write(flags))
+      res->obj->last_write = flags;
+}
+
 static void
 update_resource_refs_for_stage(struct zink_context *ctx, mesa_shader_stage stage)
 {
@@ -4276,13 +4290,16 @@ update_resource_refs_for_stage(struct zink_context *ctx, mesa_shader_stage stage
             if (!res)
                continue;
             bool is_buffer = res->obj->is_buffer;
-            bool is_write = zink_resource_access_is_write(get_access_flags_for_binding(ctx, i, stage, j));
+            const VkAccessFlags flags = get_access_flags_for_binding(ctx, i, stage, j);
+            bool is_write = zink_resource_access_is_write(flags);
             if (zink_is_swapchain(res)) {
                if (!zink_kopper_acquire(ctx, res, UINT64_MAX))
                   /* technically this is a failure condition, but there's no safe way out */
                   continue;
             }
             zink_batch_resource_usage_set(ctx->bs, res, is_write, is_buffer);
+            if (!is_buffer && !ctx->unordered_blitting)
+               note_bound_image_access(res, flags, zink_pipeline_flags_from_pipe_stage(stage));
             if (!ctx->unordered_blitting)
                zink_resource_disable_unordered(res, is_write || !res->obj->is_buffer);
          }
@@ -4319,6 +4336,10 @@ zink_update_descriptor_refs(struct zink_context *ctx, bool compute)
          util_dynarray_foreach(&ctx->di.bindless[i].resident, struct zink_bindless_resident, r) {
             struct zink_resource *res = zink_resource(r->bd->pres);
             zink_batch_resource_usage_set(ctx->bs, res, r->access & PIPE_IMAGE_ACCESS_WRITE, res->obj->is_buffer);
+            if (!res->obj->is_buffer && !ctx->unordered_blitting)
+               note_bound_image_access(res, VK_ACCESS_SHADER_READ_BIT |
+                                            (r->access & PIPE_IMAGE_ACCESS_WRITE ? VK_ACCESS_SHADER_WRITE_BIT : 0),
+                                       compute ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : res->gfx_barrier);
             if (!ctx->unordered_blitting)
                zink_resource_disable_unordered(res, r->access & PIPE_IMAGE_ACCESS_WRITE || !res->obj->is_buffer);
          }
