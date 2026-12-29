@@ -3324,6 +3324,11 @@ overwrite:
          res->obj->access_stage = 0;
          res->obj->last_write = 0;
          zink_resource_copies_reset(res);
+         /* what stays bound is read again by the next draws and dispatches: a later update must still know of them */
+         if (res->bind_count[0])
+            zink_context_add_barrier(ctx, 0, res);
+         if (res->bind_count[1])
+            zink_context_add_barrier(ctx, 1, res);
       }
    }
 
