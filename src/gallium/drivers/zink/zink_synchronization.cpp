@@ -690,7 +690,10 @@ zink_resource_memory_barrier(struct zink_context *ctx, struct zink_resource *res
       res->obj->ordered_access_is_copied = false;
       unordered_usage_matches = false;
    }
-   bool needs_access = zink_resource_access_is_write(prev_access) || (res->obj->last_write && (prev_access & flags) != flags);
+   /* a write after reads: the unordered cmdbuf runs before this batch's own reads, but nothing else orders it
+    * after the reads of an earlier batch that is still running
+    */
+   bool needs_access = zink_resource_access_is_write(prev_access) || (is_write && prev_access) || (res->obj->last_write && (prev_access & flags) != flags);
    bool can_skip_unordered = !unordered || UNSYNCHRONIZED ? false : !needs_access;
    /* ordered barriers can be skipped if:
     * - there is no current access
