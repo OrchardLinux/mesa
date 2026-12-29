@@ -33,6 +33,8 @@ pco_ctx *pco_ctx_create(const struct pvr_device_info *dev_info,
 void pco_ctx_setup_usclib(pco_ctx *ctx, const void *data, unsigned size);
 void pco_ctx_update_dev_info(pco_ctx *ctx,
                              const struct pvr_device_info *dev_info);
+/** Whether a debug option may change the generated code or wants to print it. */
+bool pco_debug_active(void);
 const struct spirv_to_nir_options *pco_spirv_options(void);
 const nir_shader_compiler_options *pco_nir_options(void);
 

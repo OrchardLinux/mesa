@@ -74,6 +74,9 @@ typedef struct _pco_fs_data {
    /** Varyings/input mappings. */
    pco_range varyings[VARYING_SLOT_MAX];
 
+   /** Interpolation of the varyings (enum glsl_interp_mode). */
+   uint8_t varying_interp[VARYING_SLOT_MAX];
+
    /** Results/output mappings. */
    pco_range outputs[FRAG_RESULT_MAX];
 

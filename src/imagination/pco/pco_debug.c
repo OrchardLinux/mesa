@@ -19,6 +19,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -92,6 +93,12 @@ static void pco_debug_init_once(void)
       pco_color = true;
    else if (!strcmp(color_opt, "off") || !strcmp(color_opt, "0"))
       pco_color = false;
+}
+
+bool pco_debug_active(void)
+{
+   return pco_debug || pco_debug_print || *pco_skip_passes ||
+          getenv("PVR_G3_BITWISE");
 }
 
 void pco_debug_init(void)

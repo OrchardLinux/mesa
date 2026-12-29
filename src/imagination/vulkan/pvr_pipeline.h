@@ -26,6 +26,7 @@
 #include "pvr_pass_log.h"
 #include "util/shader_stats.h"
 #include "pvr_g5p.h"
+struct pvr_compiled_shaders;
 struct pvr_suballoc_bo;
 
 struct pvr_pipeline_stage_state {
@@ -118,6 +119,8 @@ struct pvr_pipeline {
    struct vk_object_base base;
    enum pvr_pipeline_type type;
    struct vk_pipeline_layout *layout;
+   /* Owns what the pco_data of the stages points to. */
+   struct pvr_compiled_shaders *shaders;
    VkPipelineCreateFlags2KHR pipeline_flags;
 };
 

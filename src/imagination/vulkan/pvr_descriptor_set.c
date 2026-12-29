@@ -44,6 +44,7 @@
 #include "util/list.h"
 #include "util/log.h"
 #include "util/macros.h"
+#include "util/mesa-blake3.h"
 #include "util/vma.h"
 #include "vk_alloc.h"
 #include "vk_descriptor_update_template.h"
@@ -53,6 +54,7 @@
 #include "vk_log.h"
 #include "vk_object.h"
 #include "vk_util.h"
+#include "vk_ycbcr_conversion.h"
 #include "vulkan/util/vk_enum_to_str.h"
 
 static bool
@@ -110,6 +112,47 @@ static unsigned pvr_descriptor_size(VkDescriptorType type)
                 vk_DescriptorType_to_str(type));
       UNREACHABLE("");
    }
+}
+
+/* Everything of a set layout that the shader compiler sees. */
+static void
+pvr_descriptor_set_layout_hash(struct pvr_descriptor_set_layout *layout)
+{
+   struct mesa_blake3 ctx;
+
+   _mesa_blake3_init(&ctx);
+
+#define HASH(value) _mesa_blake3_update(&ctx, &(value), sizeof(value))
+   HASH(layout->flags);
+   HASH(layout->size);
+   HASH(layout->stage_flags);
+   HASH(layout->dynamic_buffer_count);
+   HASH(layout->binding_count);
+
+   for (unsigned b = 0; b < layout->binding_count; ++b) {
+      const struct pvr_descriptor_set_layout_binding *binding =
+         &layout->bindings[b];
+
+      HASH(binding->type);
+      HASH(binding->stage_flags);
+      HASH(binding->descriptor_count);
+      HASH(binding->offset);
+      HASH(binding->dynamic_buffer_idx);
+      HASH(binding->stride);
+      HASH(binding->immutable_sampler_count);
+
+      for (unsigned s = 0; s < binding->immutable_sampler_count; ++s) {
+         const struct pvr_sampler *sampler = binding->immutable_samplers[s];
+         const bool ycbcr = sampler && sampler->vk.ycbcr_conversion;
+
+         HASH(ycbcr);
+         if (ycbcr)
+            HASH(sampler->vk.ycbcr_conversion->state);
+      }
+   }
+#undef HASH
+
+   _mesa_blake3_final(&ctx, layout->vk.blake3);
 }
 
 VkResult pvr_CreateDescriptorSetLayout(
@@ -246,6 +289,8 @@ VkResult pvr_CreateDescriptorSetLayout(
    }
 
    assert(dynamic_buffer_count == dynamic_buffer_idx);
+
+   pvr_descriptor_set_layout_hash(layout);
 
    free(bindings);
    free(binding_flags);

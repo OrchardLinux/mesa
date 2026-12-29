@@ -63,6 +63,7 @@ pvr_files = files(
   'pvr_query.c',
   'pvr_robustness.c',
   'pvr_rt_dataset.c',
+  'pvr_shader_cache.c',
   'pvr_spm.c',
   'pvr_usc.c',
   'pvr_usc_template.c',
