@@ -272,7 +272,12 @@ zink_clear(struct pipe_context *pctx,
 
    if (buffers & PIPE_CLEAR_DEPTHSTENCIL && fb->zsbuf.texture) {
       struct zink_framebuffer_clear *fb_clear = &ctx->fb_clears[PIPE_MAX_COLOR_BUFS];
-      struct zink_framebuffer_clear_data *clear = get_clear_data(ctx, fb_clear, needs_rp ? scissor_state : NULL);
+      const unsigned num_clears = zink_fb_clear_count(fb_clear);
+      const struct zink_framebuffer_clear_data *last = num_clears ? zink_fb_clear_element(fb_clear, num_clears - 1) : NULL;
+      /* a clear of all of one aspect must not take over the other one's clear of a part: that would become one of all */
+      const bool keep_last = last && last->has_scissor && !needs_rp && last->zs.bits & ~buffers;
+      struct zink_framebuffer_clear_data *clear = keep_last ? add_new_clear(fb_clear) :
+                                                  get_clear_data(ctx, fb_clear, needs_rp ? scissor_state : NULL);
       ctx->clears_enabled |= PIPE_CLEAR_DEPTHSTENCIL;
       clear->conditional = ctx->render_condition_active;
       clear->has_scissor = needs_rp;
