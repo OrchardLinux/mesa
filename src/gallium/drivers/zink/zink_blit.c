@@ -495,11 +495,17 @@ zink_blit(struct pipe_context *pctx,
    }
    /* 2. check base framebuffer state */
    can_store_clears &= ctx->dynamic_fb.info.layerCount == info->dst.box.depth && ctx->fb_state.width == info->dst.box.width && ctx->fb_state.height == info->dst.box.height;
+   const bool store_all_clears = can_store_clears && !dst->fb_binds;
+   struct zink_framebuffer_clear stored_clears[ARRAY_SIZE(ctx->fb_clears)];
    if (can_store_clears) {
       if (!dst->fb_binds) {
          /* avoid applying clears from fb unbind by storing and re-setting them after the blit */
          ctx->rp_clears_enabled = 0;
          ctx->clears_enabled = 0;
+         /* the lists, too: the blit has a clear of its own if its target has no alpha (void_clears) */
+         memcpy(stored_clears, ctx->fb_clears, sizeof(stored_clears));
+         for (unsigned i = 0; i < ARRAY_SIZE(ctx->fb_clears); i++)
+            util_dynarray_init(&ctx->fb_clears[i].clears, ctx);
       } else {
          unsigned bit;
          /* convert to PIPE_CLEAR_XYZ */
@@ -584,6 +590,11 @@ zink_blit(struct pipe_context *pctx,
       util_blitter_blit(ctx->blitter, &new_info, NULL);
    }
    ctx->blitting = false;
+   if (store_all_clears) {
+      for (unsigned i = 0; i < ARRAY_SIZE(ctx->fb_clears); i++)
+         util_dynarray_fini(&ctx->fb_clears[i].clears);
+      memcpy(ctx->fb_clears, stored_clears, sizeof(stored_clears));
+   }
    if (can_store_clears) {
       ctx->rp_clears_enabled = rp_clears_enabled;
       ctx->clears_enabled = clears_enabled;
