@@ -820,20 +820,29 @@ fb_clears_apply_or_discard_internal(struct zink_context *ctx, struct pipe_resour
             zink_fb_clears_discard(ctx, pres);
          return;
       }
+      bool touches = !depth_fills, inside = depth_fills;
+
       for (int j = 0; j < zink_fb_clear_count(fb_clear); j++) {
          struct zink_framebuffer_clear_data *clear = zink_fb_clear_element(fb_clear, j);
          struct u_rect scissor = {clear->scissor.minx, clear->scissor.maxx,
                                   clear->scissor.miny, clear->scissor.maxy};
-         if (!clear->has_scissor || zink_blit_region_covers(region, scissor) || !depth_fills) {
-            /* this is a clear that isn't fully covered by our pending write */
-            if (!discard_only)
-               fb_clears_apply_internal(ctx, pres, i);
-            return;
-         }
+         struct u_rect r = {MIN2(region.x0, region.x1), MAX2(region.x0, region.x1),
+                            MIN2(region.y0, region.y1), MAX2(region.y0, region.y1)};
+
+         touches |= !clear->has_scissor || u_rect_test_intersection(&r, &scissor);
+         /* what is written has all of the clear in it */
+         inside &= clear->has_scissor && zink_blit_region_covers(scissor, region);
       }
-      if (!invert)
-         /* if we haven't already returned, then we know we can discard */
+      if (invert) {
+         /* to be read: any clear in there must be done */
+         if (touches)
+            fb_clears_apply_internal(ctx, pres, i);
+      } else if (inside) {
          zink_fb_clears_discard(ctx, pres);
+      } else if (!discard_only) {
+         /* some of a clear stays visible, or it lies elsewhere */
+         fb_clears_apply_internal(ctx, pres, i);
+      }
    }
 }
 
