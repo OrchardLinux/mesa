@@ -688,6 +688,23 @@ pvr_process_graphics_cmd_for_view(struct pvr_device *device,
       pvr_update_job_syncs(device, queue, transfer_done, PVR_JOB_TYPE_TRANSFER);
    }
 
+   /*
+    * G9P: the GPU draws some image copies, the CPU does the others as a batch is submitted. Two copies into one image
+    * need no barrier if their regions don't overlap. But a render loads and stores whole tiles, so it can put back
+    * what a tile held before the CPU wrote beside its region. The next copy by the CPU waits for it.
+    */
+   if (sub_cmd->g9p_transfer && job->run_frag) {
+      struct vk_sync **wait = &queue->next_job_wait_sync[PVR_JOB_TYPE_TRANSFER];
+      struct vk_sync *both;
+
+      result = g5p_merge_syncs(device, *wait, frag_signal_sync, &both);
+      if (result != VK_SUCCESS)
+         return result;
+      if (*wait)
+         pvr_g5p_sync_put(device, *wait);
+      *wait = both;
+   }
+
    /* FIXME: DoShadowLoadOrStore() */
 
    return VK_SUCCESS;

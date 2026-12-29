@@ -180,6 +180,8 @@ struct pvr_sub_cmd_gfx {
    struct pvr_geom_hazard geom_hz;
    /* a vk_meta blit's render pass: transfer work for barriers (pvr_arch_g5p_meta.c) */
    bool g5p_transfer;
+   /* the same on G9P: an image copy, blit or resolve that the GPU draws (g9p_meta_end()) */
+   bool g9p_transfer;
    /* a render pass G5P refuses (pvr_arch_g5p_job_init(): a shape it cannot run yet, named on stderr):
     * not submitted, its draws lost, the command buffer valid (pvr_arch_queue.c) */
    bool g5p_refused;
