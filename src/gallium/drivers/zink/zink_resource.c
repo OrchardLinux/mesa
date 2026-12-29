@@ -325,6 +325,8 @@ obj_cache_get(struct zink_screen *screen, const struct pipe_resource *templ)
    /* back to the state of a new object, usage is reset like the slab allocator does on reuse */
    memset(&obj->bo->reads, 0, sizeof(obj->bo->reads));
    memset(&obj->bo->writes, 0, sizeof(obj->bo->writes));
+   memset(&obj->bo->earlier_reads, 0, sizeof(obj->bo->earlier_reads));
+   memset(&obj->bo->earlier_writes, 0, sizeof(obj->bo->earlier_writes));
    pipe_reference_init(&obj->reference, 1);
    obj->access_stage = 0;
    obj->access = 0;
