@@ -53,6 +53,11 @@ hk_get_image_format_features(struct hk_physical_device *pdevice,
 struct hk_image_plane {
    struct ail_layout layout;
    uint64_t addr;
+
+   /* Offset of the plane in the image's memory, where the application gave it
+    * (VkImageDrmFormatModifierExplicitCreateInfoEXT).
+    */
+   uint64_t explicit_offset_B;
    struct agx_va *va;
 
    /* For host image copy */
@@ -73,6 +78,9 @@ struct hk_image {
     * This is set based on VK_IMAGE_CREATE_DISJOINT_BIT
     */
    bool disjoint;
+
+   /** True if the planes are at their explicit_offset_B, not packed */
+   bool explicit_offsets;
 
    uint8_t plane_count;
    struct hk_image_plane planes[3];
