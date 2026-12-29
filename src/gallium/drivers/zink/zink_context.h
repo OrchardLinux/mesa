@@ -227,6 +227,9 @@ void
 zink_batch_rp(struct zink_context *ctx);
 
 void
+zink_flush_clears(struct zink_context *ctx);
+
+void
 zink_batch_no_rp(struct zink_context *ctx);
 void
 zink_batch_no_rp_safe(struct zink_context *ctx);

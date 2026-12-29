@@ -525,6 +525,12 @@ zink_blit(struct pipe_context *pctx,
    if (whole)
       pctx->invalidate_resource(pctx, info->dst.resource);
 
+   /* Clears of the bound framebuffer that can't be set aside are done when the blit unbinds it. If the blit goes before
+    * the draws of this batch, they would, too, and before the draws on that framebuffer: do them here, in their place.
+    */
+   if (!can_store_clears && ctx->clears_enabled)
+      zink_flush_clears(ctx);
+
    bool zsbuf_unused = ctx->zsbuf_unused;
    bool zsbuf_readonly = ctx->zsbuf_readonly;
    ctx->unordered_blitting = !(info->render_condition_enable && ctx->render_condition_active) &&
