@@ -4061,7 +4061,7 @@ zink_batch_no_rp(struct zink_context *ctx)
    zink_batch_no_rp_safe(ctx);
 }
 
-static void
+void
 zink_flush_clears(struct zink_context *ctx)
 {
    /* may be called recursively, e.g., from texture_barrier */
