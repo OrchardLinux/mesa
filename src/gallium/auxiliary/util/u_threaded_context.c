@@ -84,6 +84,7 @@ enum tc_call_id {
 struct tc_buffer_unmap {
    struct tc_call_base base;
    bool was_staging_transfer;
+   struct pipe_resource *write_back; /* its pending write back ends with this call */
    union {
       struct pipe_transfer *transfer;
       struct pipe_resource *resource;
@@ -3267,6 +3268,17 @@ tc_buffer_map(struct pipe_context *_pipe,
    threaded_transfer(*transfer)->valid_buffer_range = &tres->valid_buffer_range;
    threaded_transfer(*transfer)->cpu_storage_mapped = false;
 
+   /* A driver can return a temporary buffer for a buffer that is busy. It writes that back when the unmap call is executed.
+    * Until then the buffer can become idle, and a later update must not be written directly: it would be overwritten.
+    */
+   const bool write_back = ret && usage & PIPE_MAP_WRITE &&
+                           !(usage & (PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_PERSISTENT));
+   threaded_transfer(*transfer)->write_back_pending = write_back;
+   if (write_back) {
+      p_atomic_inc(&tres->pending_staging_uploads);
+      util_range_add(resource, &tres->pending_staging_uploads_range, box->x, box->x + box->width);
+   }
+
    if (!(usage & TC_TRANSFER_MAP_THREADED_UNSYNC))
       tc_clear_driver_thread(tc);
 
@@ -3419,6 +3431,10 @@ tc_call_buffer_unmap(struct pipe_context *pipe, void *call, struct tc_batch *bat
       p_atomic_dec(&tres->pending_staging_uploads);
    } else {
       pipe->buffer_unmap(pipe, p->transfer);
+      if (p->write_back) {
+         p_atomic_dec(&threaded_resource(p->write_back)->pending_staging_uploads);
+         tc_drop_resource_reference(p->write_back);
+      }
    }
 
    return call_size(tc_buffer_unmap);
@@ -3494,6 +3510,7 @@ tc_buffer_unmap(struct pipe_context *_pipe, struct pipe_transfer *transfer)
    }
 
    bool was_staging_transfer = false;
+   const bool write_back = !ttrans->staging && ttrans->write_back_pending;
 
    if (ttrans->staging) {
       was_staging_transfer = true;
@@ -3510,6 +3527,12 @@ tc_buffer_unmap(struct pipe_context *_pipe, struct pipe_transfer *transfer)
    } else {
       p->transfer = transfer;
       p->was_staging_transfer = false;
+   }
+   p->write_back = NULL;
+   if (write_back) {
+      tc_set_resource_reference(&p->write_back, &tres->b);
+      /* updates that follow go through the queue, too */
+      tc_add_to_buffer_list(&tc->buffer_lists[tc->next_buf_list], &tres->b);
    }
 
    /* tc_buffer_map directly maps the buffers, but tc_buffer_unmap

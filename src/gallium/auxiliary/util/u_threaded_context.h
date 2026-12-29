@@ -428,6 +428,11 @@ struct threaded_transfer {
 
    bool cpu_storage_mapped;
 
+   /* Mapped by the driver to write, not unsynchronized: it may have returned a temporary buffer that it copies back only
+    * when the unmap call is executed. Counted in pending_staging_uploads until then.
+    */
+   bool write_back_pending;
+
    uint8_t *clientptr;
    int clientptr_refcnt;
 
