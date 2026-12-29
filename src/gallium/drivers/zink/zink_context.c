@@ -5770,6 +5770,11 @@ zink_image_copy_buffer(struct pipe_context *pctx,
 {
    /* convert bytes to texels */
    struct pipe_resource *img = pdst->target != PIPE_BUFFER ? pdst : psrc;
+   /* as zink_image_map(): a clear that waits comes before the copy, or it would wipe out what is uploaded */
+   if (img == pdst)
+      zink_fb_clears_apply_or_discard(zink_context(pctx), img, zink_rect_from_box(box), box->z, box->depth, false);
+   else
+      zink_fb_clears_apply_region(zink_context(pctx), img, zink_rect_from_box(box), box->z, box->depth);
    unsigned stride = buffer_stride ?
                      buffer_stride / util_format_get_blocksize(img->format) * util_format_get_blockwidth(img->format) :
                      util_format_get_nblocksx(img->format, box->width);
