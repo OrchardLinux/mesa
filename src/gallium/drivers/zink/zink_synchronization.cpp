@@ -525,7 +525,10 @@ zink_resource_image_transfer_dst_barrier(struct zink_context *ctx, struct zink_r
    /* skip TRANSFER_DST barrier if no intersection from previous copies */
    VkImageLayout layout = zink_screen(ctx->base.screen)->driver_workarounds.general_layout ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
    VkAccessFlags flags = res->obj->access | res->obj->unordered_access;
-   if ((flags && !(flags & VK_ACCESS_TRANSFER_WRITE_BIT)) ||
+   /* any other access needs one, also beside an earlier copy: what was drawn since may have read all of the image
+    * (zink_resource_memory_barrier() adds such a read to the access of a copy that is synced already)
+    */
+   if ((flags & ~VK_ACCESS_TRANSFER_WRITE_BIT) ||
        res->layout != layout ||
        zink_screen(ctx->base.screen)->driver_workarounds.broken_cache_semantics ||
        zink_check_unordered_transfer_access(res, level, box)) {
