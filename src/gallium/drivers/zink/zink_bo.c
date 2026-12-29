@@ -166,6 +166,8 @@ bo_can_reclaim(struct zink_screen *screen, struct pb_buffer_lean *pbuf)
       /* if (submit_count > 1) then the usage pointer is invalid */
       bo->reads.u = NULL;
       bo->writes.u = NULL;
+      bo->earlier_reads.u = NULL;
+      bo->earlier_writes.u = NULL;
       return true;
    }
    return zink_screen_usage_check_completion(screen, bo->reads.u) && zink_screen_usage_check_completion(screen, bo->writes.u);
@@ -235,6 +237,8 @@ bo_destroy_or_cache(struct zink_screen *screen, struct zink_bo *bo)
    assert(bo->type == ZINK_BO_REAL);
    bo->reads.u = NULL;
    bo->writes.u = NULL;
+   bo->earlier_reads.u = NULL;
+   bo->earlier_writes.u = NULL;
 
    if (bo->u.real.use_reusable_pool && p_atomic_read_relaxed(&screen->base.num_contexts))
       pb_cache_add_buffer(&screen->pb.bo_cache, bo->cache_entry);
@@ -655,6 +659,8 @@ zink_bo_create(struct zink_screen *screen, uint64_t size, unsigned alignment, en
       bo->base.size = size;
       memset(&bo->reads, 0, sizeof(bo->reads));
       memset(&bo->writes, 0, sizeof(bo->writes));
+      memset(&bo->earlier_reads, 0, sizeof(bo->earlier_reads));
+      memset(&bo->earlier_writes, 0, sizeof(bo->earlier_writes));
       if (!bo->unique_id)
          bo->unique_id = p_atomic_inc_return(&screen->pb.next_bo_unique_id);
       assert(alignment <= 1 << bo->base.alignment_log2);
@@ -689,6 +695,8 @@ no_slab:
        if (bo) {
           memset(&bo->reads, 0, sizeof(bo->reads));
           memset(&bo->writes, 0, sizeof(bo->writes));
+          memset(&bo->earlier_reads, 0, sizeof(bo->earlier_reads));
+          memset(&bo->earlier_writes, 0, sizeof(bo->earlier_writes));
 
           /* move reclaimed bo to requested clientptr_heap */
           if (clientptr_heap != bo->u.real.clientptr_heap) {

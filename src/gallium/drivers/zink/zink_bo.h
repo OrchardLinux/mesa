@@ -270,6 +270,10 @@ zink_bo_usage_try_wait(struct zink_context *ctx, struct zink_bo *bo, enum zink_r
 static ALWAYS_INLINE void
 zink_bo_usage_set(struct zink_bo *bo, struct zink_batch_state *bs, bool write)
 {
+   if (!zink_bo_usage_matches(bo, bs)) {
+      bo->earlier_reads = bo->reads;
+      bo->earlier_writes = bo->writes;
+   }
    if (write) {
       zink_batch_usage_set(&bo->writes.u, bs);
       bo->writes.submit_count = bs->usage.submit_count;
@@ -280,10 +284,28 @@ zink_bo_usage_set(struct zink_bo *bo, struct zink_batch_state *bs, bool write)
 }
 
 static ALWAYS_INLINE bool
+zink_bo_usage_is_running(struct zink_screen *screen, const struct zink_bo_usage *usage)
+{
+   /* submit_count increments on batch submit and reset, so diff<=1 means same batch submission */
+   return zink_batch_usage_exists(usage->u) &&
+          zink_batch_submit_count_diff(usage->u->submit_count, usage->submit_count) <= 1 &&
+          !zink_screen_usage_check_completion_fast(screen, usage->u);
+}
+
+/* whether a batch before the last one that uses this may still be running */
+static ALWAYS_INLINE bool
+zink_bo_has_earlier_usage(struct zink_screen *screen, const struct zink_bo *bo)
+{
+   return zink_bo_usage_is_running(screen, &bo->earlier_reads) || zink_bo_usage_is_running(screen, &bo->earlier_writes);
+}
+
+static ALWAYS_INLINE bool
 zink_bo_usage_unset(struct zink_bo *bo, struct zink_batch_state *bs)
 {
    zink_batch_usage_unset(&bo->reads.u, bs);
    zink_batch_usage_unset(&bo->writes.u, bs);
+   zink_batch_usage_unset(&bo->earlier_reads.u, bs);
+   zink_batch_usage_unset(&bo->earlier_writes.u, bs);
    return bo->reads.u || bo->writes.u;
 }
 

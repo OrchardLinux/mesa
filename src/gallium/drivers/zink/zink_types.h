@@ -771,6 +771,11 @@ struct zink_bo {
 
    struct zink_bo_usage reads;
    struct zink_bo_usage writes;
+   /* what reads and writes were when the last batch that uses this began to: batches finish in order, so
+    * once these are done, so is everything before that batch
+    */
+   struct zink_bo_usage earlier_reads;
+   struct zink_bo_usage earlier_writes;
 
    struct pb_cache_entry cache_entry[];
 };
