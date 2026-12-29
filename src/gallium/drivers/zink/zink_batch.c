@@ -25,9 +25,13 @@ debug_describe_zink_batch_state(char *buf, const struct zink_batch_state *ptr)
    sprintf(buf, "zink_batch_state");
 }
 
-/* this resets the batch usage and tracking for a resource object */
+/* this resets the tracking for a resource object that the finished batch used last
+ *
+ * The check and the reset are not atomic: this must run on the thread that records the accesses, or it could reset
+ * what the next batch has just recorded.
+ */
 static void
-reset_obj(struct zink_screen *screen, struct zink_batch_state *bs, struct zink_resource_object *obj)
+reset_obj_access(struct zink_batch_state *bs, struct zink_resource_object *obj)
 {
    /* if this is the only batch usage, this resource is considered fully idle */
    struct zink_bo *bo = obj->bo;
@@ -47,19 +51,32 @@ reset_obj(struct zink_screen *screen, struct zink_batch_state *bs, struct zink_r
       if (obj->dt)
          zink_kopper_prune_batch_usage(obj->dt, &bs->usage);
    }
-   zink_resource_object_reference(screen, &obj, NULL);
 }
 
-/* reset all the resource objects in a given batch object list */
 static void
-reset_obj_list(struct zink_screen *screen, struct zink_batch_state *bs, struct zink_batch_obj_list *list)
+reset_batch_objs_access(struct zink_batch_state *bs)
+{
+   struct zink_batch_obj_list *lists[] = {&bs->real_objs, &bs->slab_objs, &bs->sparse_objs, &bs->unsync_objs};
+   for (unsigned i = 0; i < ARRAY_SIZE(lists); i++) {
+      for (unsigned j = 0; j < lists[i]->num_buffers; j++)
+         reset_obj_access(bs, lists[i]->objs[j]);
+   }
+   util_dynarray_foreach(&bs->swapchain_obj_unsync, struct zink_resource_object*, obj)
+      reset_obj_access(bs, *obj);
+   util_dynarray_foreach(&bs->swapchain_obj, struct zink_resource_object*, obj)
+      reset_obj_access(bs, *obj);
+}
+
+/* unref all the resource objects in a given batch object list */
+static void
+unref_obj_list(struct zink_screen *screen, struct zink_batch_obj_list *list)
 {
    for (unsigned i = 0; i < list->num_buffers; i++)
-      reset_obj(screen, bs, list->objs[i]);
+      zink_resource_object_reference(screen, &list->objs[i], NULL);
    list->num_buffers = 0;
 }
 
-/* reset a given batch state */
+/* reset a given batch state, also from the flush thread: the accesses of its objects must be reset before */
 static void
 reset_batch_state_internal(struct zink_screen *screen, struct zink_batch_state *bs)
 {
@@ -71,18 +88,18 @@ reset_batch_state_internal(struct zink_screen *screen, struct zink_batch_state *
    if (result != VK_SUCCESS)
       mesa_loge("ZINK: vkResetCommandPool failed (%s)", vk_Result_to_str(result));
 
-   /* unref/reset all used resources */
-   reset_obj_list(screen, bs, &bs->real_objs);
-   reset_obj_list(screen, bs, &bs->slab_objs);
-   reset_obj_list(screen, bs, &bs->sparse_objs);
-   reset_obj_list(screen, bs, &bs->unsync_objs);
+   /* unref all used resources */
+   unref_obj_list(screen, &bs->real_objs);
+   unref_obj_list(screen, &bs->slab_objs);
+   unref_obj_list(screen, &bs->sparse_objs);
+   unref_obj_list(screen, &bs->unsync_objs);
    while (util_dynarray_contains(&bs->swapchain_obj_unsync, struct zink_resource_object*)) {
       struct zink_resource_object *obj = util_dynarray_pop(&bs->swapchain_obj_unsync, struct zink_resource_object*);
-      reset_obj(screen, bs, obj);
+      zink_resource_object_reference(screen, &obj, NULL);
    }
    while (util_dynarray_contains(&bs->swapchain_obj, struct zink_resource_object*)) {
       struct zink_resource_object *obj = util_dynarray_pop(&bs->swapchain_obj, struct zink_resource_object*);
-      reset_obj(screen, bs, obj);
+      zink_resource_object_reference(screen, &obj, NULL);
    }
 
    memset(&bs->buffer_indices_hashlist, -1, sizeof(bs->buffer_indices_hashlist));
@@ -196,6 +213,7 @@ zink_reset_batch_state(struct zink_context *ctx, struct zink_batch_state *bs)
 {
    struct zink_screen *screen = zink_screen(ctx->base.screen);
    reset_batch_state_ctx(ctx, bs);
+   reset_batch_objs_access(bs);
    reset_batch_state_internal(screen, bs);
 }
 
@@ -461,6 +479,7 @@ find_completed_batch_state(struct zink_context *ctx)
           (zink_screen_check_last_finished(screen, i->fence.batch_id) || i->fence.completed)) {
          pop_batch_state(ctx);
          reset_batch_state_ctx(ctx, i);
+         reset_batch_objs_access(i);
          if (ctx->flags & ZINK_CONTEXT_COPY_ONLY) {
             /* copy context batch states don't have descriptors and cannot be used interchangeably with others */
             reset_batch_state_internal(screen, i);
