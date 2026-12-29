@@ -3632,6 +3632,35 @@ PVR_PER_ARCH(g9p_cmd_draw)(struct pvr_cmd_buffer *cmd_buffer,
    return g9p_cmd_draw_now(cmd_buffer, draw);
 }
 
+/*
+ * A stencil load op clear: ISP_BGOBJVALS does not set stencil on the A10
+ * (dEQP depth_stencil_clear.stencil, every value of its upper bits), so
+ * the first draw of the render does it by a draw. Zero is what it holds.
+ * vkCmdClearAttachments of stencil before that draw is one, too: done after
+ * it, this would undo it.
+ */
+static VkResult
+g9p_stencil_load_clear(struct pvr_cmd_buffer *cmd_buffer)
+{
+   struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
+   const struct pvr_renderpass_hwsetup_render *hw = g9p_current_hw_render(info);
+
+   if (info->g9p_stencil_cleared || !hw || hw->ds_attach_idx == VK_ATTACHMENT_UNUSED ||
+       hw->ds_attach_idx >= info->clear_value_count || hw->stencil_init != VK_ATTACHMENT_LOAD_OP_CLEAR ||
+       !vk_format_has_stencil(g9p_attachment_format(info, hw->ds_attach_idx)) ||
+       !(info->clear_values[hw->ds_attach_idx].depthStencil.stencil & 0xff))
+      return VK_SUCCESS;
+
+   const VkClearAttachment att = {
+      .aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT,
+      .clearValue = info->clear_values[hw->ds_attach_idx],
+   };
+   const VkClearRect rect = { .rect = info->render_area, .layerCount = 1 };
+
+   info->g9p_stencil_cleared = true;
+   return g9p_ds_clear(cmd_buffer, &att, 1, &rect);
+}
+
 static VkResult
 g9p_cmd_draw_now(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_draw *draw)
 {
@@ -3650,32 +3679,10 @@ g9p_cmd_draw_now(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_draw *d
    const bool capturing = state->has_xfb && PVR_PER_ARCH(g9p_xfb_capturing)(cmd_buffer);
    VkResult result;
 
-   /*
-    * A stencil load op clear: ISP_BGOBJVALS does not set stencil on the A10
-    * (dEQP depth_stencil_clear.stencil, every value of its upper bits), so
-    * the first draw of the render does it by a draw. Zero is what it holds.
-    */
-   {
-      const struct pvr_renderpass_hwsetup_render *hw = g9p_current_hw_render(info);
+   result = g9p_stencil_load_clear(cmd_buffer);
+   if (result != VK_SUCCESS)
+      return result;
 
-      if (!cs->render_pass_info.g9p_stencil_cleared && hw &&
-          hw->ds_attach_idx != VK_ATTACHMENT_UNUSED &&
-          hw->ds_attach_idx < info->clear_value_count &&
-          hw->stencil_init == VK_ATTACHMENT_LOAD_OP_CLEAR &&
-          vk_format_has_stencil(g9p_attachment_format(info, hw->ds_attach_idx)) &&
-          (info->clear_values[hw->ds_attach_idx].depthStencil.stencil & 0xff)) {
-         const VkClearAttachment att = {
-            .aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT,
-            .clearValue = info->clear_values[hw->ds_attach_idx],
-         };
-         const VkClearRect rect = { .rect = info->render_area, .layerCount = 1 };
-
-         cs->render_pass_info.g9p_stencil_cleared = true;
-         result = g9p_ds_clear(cmd_buffer, &att, 1, &rect);
-         if (result != VK_SUCCESS)
-            return result;
-      }
-   }
 
    result = pvr_arch_cmd_buffer_start_sub_cmd(cmd_buffer, PVR_SUB_CMD_TYPE_GRAPHICS);
    /* the scissor (all of the render area without one), within the render area */
@@ -4719,6 +4726,11 @@ PVR_PER_ARCH(g9p_clear_attachments)(struct pvr_cmd_buffer *cmd_buffer, uint32_t 
       }
       if (attachments[i].aspectMask &
           (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+         if (attachments[i].aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT && rect_count) {
+            result = g9p_stencil_load_clear(cmd_buffer);
+            if (result != VK_SUCCESS)
+               return result;
+         }
          result = g9p_ds_clear(cmd_buffer, &attachments[i], rect_count, rects);
          if (result != VK_SUCCESS)
             return result;
