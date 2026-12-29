@@ -695,7 +695,12 @@ _mesa_update_clear_state( struct gl_context *ctx )
       _mesa_update_framebuffer(ctx, ctx->ReadBuffer, ctx->DrawBuffer);
 
       st_invalidate_buffers(st_context(ctx));
+      /* The draw after the clear doesn't see _NEW_BUFFERS any more, but some programs have constants that depend on it,
+       * such as the flip of gl_FragCoord (STATE_FB_WPOS_Y_TRANSFORM).
+       */
+      const GLbitfield constants = update_program_constants(ctx);
       ctx->NewState &= ~_NEW_BUFFERS;
+      ctx->NewState |= constants;
    }
 }
 
