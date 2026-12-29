@@ -3470,7 +3470,10 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
             has_deferred_barrier = true;
       }
    }
-   if (ctx->rp_changed || ctx->rp_layout_changed || (!ctx->in_rp && ctx->rp_loadop_changed)) {
+   /* the previous renderpass may have had a depth attachment where this one has none, or the reverse */
+   const bool has_zs_info = ctx->dynamic_fb.info.pDepthAttachment || ctx->dynamic_fb.info.pStencilAttachment;
+   const bool zs_info_changed = has_zs_info != (ctx->fb_state.zsbuf.texture && zsbuf_used);
+   if (ctx->rp_changed || ctx->rp_layout_changed || (!ctx->in_rp && (ctx->rp_loadop_changed || zs_info_changed))) {
       /* init imageviews, base loadOp, formats */
       for (int i = 0; i < ctx->fb_state.nr_cbufs; i++) {
          struct zink_resource *res = zink_resource(ctx->fb_state.cbufs[i].texture);
