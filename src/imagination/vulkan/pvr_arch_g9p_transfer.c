@@ -1675,6 +1675,8 @@ struct g9p_meta_save {
    struct pvr_vertex_binding vertex_binding0;
    struct pvr_descriptor_state desc;
    struct pvr_push_constants push[2];
+   /* the last sub-command before, NULL if there was none */
+   struct pvr_sub_cmd *last;
 };
 
 static void
@@ -1682,6 +1684,8 @@ g9p_meta_begin(struct pvr_cmd_buffer *cmd_buffer, struct g9p_meta_save *save)
 {
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
 
+   save->last = list_is_empty(&cmd_buffer->sub_cmds) ? NULL
+                                                     : list_last_entry(&cmd_buffer->sub_cmds, struct pvr_sub_cmd, link);
    save->dyn = cmd_buffer->vk.dynamic_graphics_state;
    save->pipeline = state->gfx_pipeline;
    save->vertex_binding0 = state->vertex_bindings[0];
@@ -1706,6 +1710,15 @@ g9p_meta_end(struct pvr_cmd_buffer *cmd_buffer, const struct g9p_meta_save *save
 {
    struct pvr_cmd_buffer_state *state = &cmd_buffer->state;
 
+   /* What was drawn since is transfer work (pvr_process_graphics_cmd_for_view()); from the last sub-command
+    * before on, as a render may have been merged into it
+    */
+   list_for_each_entry_rev (struct pvr_sub_cmd, sub, &cmd_buffer->sub_cmds, link) {
+      if (sub->type == PVR_SUB_CMD_TYPE_GRAPHICS)
+         sub->gfx.g9p_transfer = true;
+      if (sub == save->last)
+         break;
+   }
    cmd_buffer->vk.dynamic_graphics_state = save->dyn;
    BITSET_SET_RANGE(cmd_buffer->vk.dynamic_graphics_state.dirty, 0, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX - 1);
    state->gfx_pipeline = save->pipeline;
