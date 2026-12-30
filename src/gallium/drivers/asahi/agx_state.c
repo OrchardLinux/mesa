@@ -5779,8 +5779,12 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       }
 
       if (batch->g11_heap_B && batch->g11_heap_B + cost > g11_heap_budget) {
+         /* This draw already passed the copy check above, keep its copy */
+         bool tib = batch->g11_tib;
+
          agx_flush_batch_for_reason(ctx, batch, "G11 tiler heap");
          batch = agx_get_batch(ctx);
+         batch->g11_tib = tib;
       }
 
       batch->g11_heap_B += cost;
