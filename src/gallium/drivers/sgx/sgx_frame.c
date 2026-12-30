@@ -44,6 +44,7 @@
 #include <string.h>
 
 #include "drm-uapi/apple_sgx_drm.h"
+#include "util/detect_os.h"
 #include "util/log.h"
 #include "util/os_time.h"
 #include "util/u_atomic.h"
@@ -997,8 +998,14 @@ event_firmware_at(const char *compatible, const char *root,
 static bool
 event_firmware(uint32_t ev[SGX_TMPL_EVENT_WORDS])
 {
-   return event_firmware_at("/sys/firmware/devicetree/base/compatible",
-                            "/lib/firmware/apple", ev);
+   const char *root = DETECT_OS_ANDROID ? "/vendor/firmware/apple"
+                                        : "/lib/firmware/apple";
+
+   if (event_firmware_at("/sys/firmware/devicetree/base/compatible", root, ev))
+      return true;
+   /* The N41's own copy is installed as sgx543-n42.  Android's folder holds
+    * this phone's firmware only, so the one program in it is the right one. */
+   return DETECT_OS_ANDROID && event_firmware_any(root, ev);
 }
 
 /* The one piece from elsewhere: the GL driver's event program for the 3D
