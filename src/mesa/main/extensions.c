@@ -350,6 +350,17 @@ extension_compare(const void *p1, const void *p2)
 }
 
 
+/* Appends the name and a space, returns the new end */
+static char *
+append_extension(char *end, const char *name)
+{
+   const size_t length = strlen(name);
+
+   memcpy(end, name, length);
+   end[length] = ' ';
+   return end + length + 1;
+}
+
 /**
  * Construct the GL_EXTENSIONS string.  Called the first time that
  * glGetString(GL_EXTENSIONS) is called.
@@ -359,6 +370,8 @@ _mesa_make_extension_string(struct gl_context *ctx)
 {
    /* The extension string. */
    char *exts = NULL;
+   /* Where the next name goes: strcat() would look for it from the start. */
+   char *end;
    /* Length of extension string. */
    size_t length = 0;
    /* Number of extensions */
@@ -418,17 +431,15 @@ _mesa_make_extension_string(struct gl_context *ctx)
          sizeof *extension_indices, extension_compare);
 
    /* Build the extension string.*/
+   end = exts;
    for (j = 0; j < count; ++j) {
       const struct mesa_extension *i = &_mesa_extension_table[extension_indices[j]];
       assert(_mesa_extension_supported(ctx, extension_indices[j]));
-      strcat(exts, i->name);
-      strcat(exts, " ");
+      end = append_extension(end, i->name);
    }
    for (j = 0; j < MAX_UNRECOGNIZED_EXTENSIONS; j++) {
-      if (unrecognized_extensions.names[j]) {
-         strcat(exts, unrecognized_extensions.names[j]);
-         strcat(exts, " ");
-      }
+      if (unrecognized_extensions.names[j])
+         end = append_extension(end, unrecognized_extensions.names[j]);
    }
 
    return (GLubyte *) exts;
