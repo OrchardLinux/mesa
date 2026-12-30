@@ -14,6 +14,7 @@
 #include "compiler/nir/nir.h"
 #include "drm-uapi/drm_fourcc.h"
 #include "pipe/p_defines.h"
+#include "util/detect_os.h"
 #include "util/format/u_format.h"
 #include "util/log.h"
 #include "util/os_time.h"
@@ -165,7 +166,13 @@ sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
                 PIPE_BIND_SCANOUT | PIPE_BIND_SHARED)) {
       /* (M43: R and RG of bytes too -- sgx_frame.c's rt_format; not for
        * the screen) */
-      if (format != PIPE_FORMAT_B8G8R8A8_UNORM && format != PIPE_FORMAT_B8G8R8X8_UNORM &&
+      /* Android's windows are RGBA: another process samples them, so they are
+       * shared, but the display (BGRA only) does not get them. */
+      const bool android_window = DETECT_OS_ANDROID && !(usage & PIPE_BIND_SCANOUT) &&
+                                  (format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+                                   format == PIPE_FORMAT_R8G8B8A8_SRGB);
+      if (!android_window &&
+          format != PIPE_FORMAT_B8G8R8A8_UNORM && format != PIPE_FORMAT_B8G8R8X8_UNORM &&
           ((usage & (PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT | PIPE_BIND_SHARED)) ||
            (format != PIPE_FORMAT_R8_UNORM && format != PIPE_FORMAT_R8G8_UNORM &&
             format != PIPE_FORMAT_I8_UNORM && format != PIPE_FORMAT_L8_UNORM &&
