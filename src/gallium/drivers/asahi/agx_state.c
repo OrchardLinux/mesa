@@ -5778,7 +5778,12 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
                  (DIV_ROUND_UP(hmaxy, 32) - hminy / 32);
       }
 
-      if (batch->g11_heap_B && batch->g11_heap_B + cost > g11_heap_budget) {
+      /* A kernel that runs partial renders lets the heap fill, and the render
+       * goes on: no need to end it early here, which costs a store and a
+       * reload each time. Huge draws are still split, see above.
+       */
+      if (batch->g11_heap_B && batch->g11_heap_B + cost > g11_heap_budget &&
+          !agx_has_partial_renders(agx_device(ctx->base.screen))) {
          /* This draw already passed the copy check above, keep its copy */
          bool tib = batch->g11_tib;
 
