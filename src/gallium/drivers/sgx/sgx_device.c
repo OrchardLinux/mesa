@@ -567,7 +567,14 @@ sgx_copy(void *dst, const void *src, size_t n)
    for (; n >= 64; n -= 64, d += 64, s += 64) {
       __builtin_prefetch(s + 128);
       __builtin_prefetch(s + 160);
-      vst1q_u8_x4(d, vld1q_u8_x4(s));
+      /* One register at a time: for the _x4 forms Clang tells the CPU that the
+       * address is 32-byte aligned, which callers do not promise (SIGBUS). */
+      uint8x16_t a = vld1q_u8(s), b = vld1q_u8(s + 16);
+      uint8x16_t c = vld1q_u8(s + 32), e = vld1q_u8(s + 48);
+      vst1q_u8(d, a);
+      vst1q_u8(d + 16, b);
+      vst1q_u8(d + 32, c);
+      vst1q_u8(d + 48, e);
    }
    memcpy(d, s, n);
 }
