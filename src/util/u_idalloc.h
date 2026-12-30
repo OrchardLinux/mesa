@@ -117,11 +117,14 @@ util_idalloc_mt_free(struct util_idalloc_mt *buf, unsigned id);
  * - "util_idalloc_sparse" occupies only 512 KB of virtual memory
  */
 struct util_idalloc_sparse {
-   struct util_idalloc segment[1024];
+   struct util_idalloc *segment; /* allocated up to the last one used */
+   unsigned num_segments;
 };
 
+#define UTIL_IDALLOC_MAX_SEGMENTS 1024
+
 #define UTIL_IDALLOC_MAX_IDS_PER_SEGMENT(buf) \
-   ((uint32_t)(BITFIELD64_BIT(32) / ARRAY_SIZE((buf)->segment)))
+   ((uint32_t)(BITFIELD64_BIT(32) / UTIL_IDALLOC_MAX_SEGMENTS))
 
 #define UTIL_IDALLOC_MAX_ELEMS_PER_SEGMENT(buf) \
    (UTIL_IDALLOC_MAX_IDS_PER_SEGMENT(buf) / 32)
@@ -146,7 +149,7 @@ util_idalloc_sparse_reserve(struct util_idalloc_sparse *buf, unsigned id);
 
 /* This allows freeing IDs while iterating, excluding ID=0. */
 #define util_idalloc_sparse_foreach_no_zero_safe(buf, id) \
-   for (uint32_t _s = 0; _s < ARRAY_SIZE((buf)->segment); _s++) \
+   for (uint32_t _s = 0; _s < (buf)->num_segments; _s++) \
       for (uint32_t _i = 0, _bit, id, _count = (buf)->segment[_s].num_set_elements, \
             _mask = _count ? (buf)->segment[_s].data[0] & ~0x1 : 0; \
            _i < _count; _mask = ++_i < _count ? (buf)->segment[_s].data[_i] : 0) \

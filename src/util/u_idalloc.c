@@ -239,18 +239,31 @@ util_idalloc_mt_free(struct util_idalloc_mt *buf, unsigned id)
 void
 util_idalloc_sparse_init(struct util_idalloc_sparse *buf)
 {
-   static_assert(IS_POT_NONZERO(ARRAY_SIZE(buf->segment)),
-         "buf->segment[] must have a power of two number of elements");
+   static_assert(IS_POT_NONZERO(UTIL_IDALLOC_MAX_SEGMENTS),
+         "the number of segments must be a power of two");
 
-   for (unsigned i = 0; i < ARRAY_SIZE(buf->segment); i++)
-      util_idalloc_init(&buf->segment[i], 1);
+   memset(buf, 0, sizeof(*buf));
 }
 
 void
 util_idalloc_sparse_fini(struct util_idalloc_sparse *buf)
 {
-   for (unsigned i = 0; i < ARRAY_SIZE(buf->segment); i++)
+   for (unsigned i = 0; i < buf->num_segments; i++)
       util_idalloc_fini(&buf->segment[i]);
+   free(buf->segment);
+}
+
+static struct util_idalloc *
+util_idalloc_sparse_get_segment(struct util_idalloc_sparse *buf, unsigned i)
+{
+   if (i >= buf->num_segments) {
+      buf->segment = realloc(buf->segment, (i + 1) * sizeof(*buf->segment));
+      /* util_idalloc grows from zero elements on its own. */
+      memset(&buf->segment[buf->num_segments], 0,
+             (i + 1 - buf->num_segments) * sizeof(*buf->segment));
+      buf->num_segments = i + 1;
+   }
+   return &buf->segment[i];
 }
 
 unsigned
@@ -258,10 +271,11 @@ util_idalloc_sparse_alloc(struct util_idalloc_sparse *buf)
 {
    unsigned max_ids = UTIL_IDALLOC_MAX_IDS_PER_SEGMENT(buf);
 
-   for (unsigned i = 0; i < ARRAY_SIZE(buf->segment); i++) {
-      if (buf->segment[i].lowest_free_idx <
-          UTIL_IDALLOC_MAX_ELEMS_PER_SEGMENT(buf))
-         return max_ids * i + util_idalloc_alloc(&buf->segment[i]);
+   for (unsigned i = 0; i < UTIL_IDALLOC_MAX_SEGMENTS; i++) {
+      struct util_idalloc *segment = util_idalloc_sparse_get_segment(buf, i);
+
+      if (segment->lowest_free_idx < UTIL_IDALLOC_MAX_ELEMS_PER_SEGMENT(buf))
+         return max_ids * i + util_idalloc_alloc(segment);
    }
 
    fprintf(stderr, "mesa: util_idalloc_sparse_alloc: "
@@ -277,17 +291,19 @@ util_idalloc_sparse_alloc_range(struct util_idalloc_sparse *buf, unsigned num)
    unsigned num_elems = DIV_ROUND_UP(num, 32);
 
    /* TODO: This doesn't try to find a range that spans 2 different segments */
-   for (unsigned i = 0; i < ARRAY_SIZE(buf->segment); i++) {
-      if (buf->segment[i].lowest_free_idx + num_elems <=
+   for (unsigned i = 0; i < UTIL_IDALLOC_MAX_SEGMENTS; i++) {
+      struct util_idalloc *segment = util_idalloc_sparse_get_segment(buf, i);
+
+      if (segment->lowest_free_idx + num_elems <=
           UTIL_IDALLOC_MAX_ELEMS_PER_SEGMENT(buf)) {
-         unsigned base = util_idalloc_alloc_range(&buf->segment[i], num);
+         unsigned base = util_idalloc_alloc_range(segment, num);
 
          if (base + num <= max_ids)
             return max_ids * i + base;
 
          /* Back off the allocation and try again with the next segment. */
          for (unsigned j = 0; j < num; j++)
-            util_idalloc_free(&buf->segment[i], base + j);
+            util_idalloc_free(segment, base + j);
       }
    }
 
@@ -300,12 +316,16 @@ void
 util_idalloc_sparse_free(struct util_idalloc_sparse *buf, unsigned id)
 {
    unsigned max_ids = UTIL_IDALLOC_MAX_IDS_PER_SEGMENT(buf);
-   util_idalloc_free(&buf->segment[id / max_ids], id % max_ids);
+   unsigned i = id / max_ids;
+
+   if (i < buf->num_segments)
+      util_idalloc_free(&buf->segment[i], id % max_ids);
 }
 
 void
 util_idalloc_sparse_reserve(struct util_idalloc_sparse *buf, unsigned id)
 {
    unsigned max_ids = UTIL_IDALLOC_MAX_IDS_PER_SEGMENT(buf);
-   util_idalloc_reserve(&buf->segment[id / max_ids], id % max_ids);
+   util_idalloc_reserve(util_idalloc_sparse_get_segment(buf, id / max_ids),
+                        id % max_ids);
 }
