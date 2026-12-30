@@ -73,7 +73,10 @@ sgx_create_fence_fd(struct pipe_context *pctx, struct pipe_fence_handle **fence,
 }
 
 /* the next submit waits for it on the GPU (a copy of its syncobj's fence:
- * the submit lets go of it) */
+ * the submit lets go of it).  The draws gathered so far wait too: the fence
+ * is of work already submitted, so it can't be waiting for them.  A render
+ * of their own for them would make the next one load what they drew, once
+ * for every layer SurfaceFlinger composes. */
 static void
 sgx_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *fence, uint64_t value)
 {
@@ -83,7 +86,6 @@ sgx_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *fence
    int fd;
 
    sgx_trace_mark("server sync");
-   sgx_batch_flush(sgx_context(pctx));
    /* (a binary syncobj's fence copied through a sync file) */
    if (dev->nwait_syncs < ARRAY_SIZE(dev->wait_syncs) && (fd = sgx_fence_export(f)) >= 0) {
       copy = sgx_fence_import(dev, fd);
