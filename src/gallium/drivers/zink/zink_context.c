@@ -4902,6 +4902,9 @@ zink_flush(struct pipe_context *pctx,
             sync_flush(ctx, last);
             if (last->is_device_lost)
                check_device_lost(ctx);
+            /* a fence made here refers to the last state */
+            if (!pfence)
+               zink_batch_release_completed(ctx);
          }
       }
       if (ctx->tc && !ctx->track_renderpasses)
