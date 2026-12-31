@@ -53,8 +53,8 @@
 #include "sgx_device.h"
 #include "sgx_usse.h"
 
-/* 32-bit temporaries the compiler hands out; values made by the ALU take
- * even ones, a texture's four values a block of four */
+/* 32-bit words. A pixel must fit its primary attributes AND temporaries
+ * in 64 words. See compile_fs() and pixel_word5(). */
 #define MAX_TEMPS 64
 #define MAX_UNITS 32
 
@@ -223,6 +223,9 @@ struct comp {
    char *why;
    unsigned why_size;
    bool failed;
+   bool pack_lanes;                     /* scalar F32 and phi copies in either lane */
+   bool sink_alu;                       /* last chance after local moves */
+   bool move_fetches;                   /* pressure retry: shorten texel lifetimes */
    bool keep_order;                     /* NIR's order, not nir_opt_move's (M36) */
    /* (M44) the shader and NIR's range analysis of it: an integer known
     * small enough for one instruction (a product, a shift) */
@@ -528,7 +531,7 @@ vgroup_member(struct comp *c, unsigned id, unsigned *r)
 
 /* the value an instruction makes, in a temporary of its own */
 static struct usse_reg
-define(struct comp *c, nir_def *def)
+define_aligned(struct comp *c, nir_def *def, unsigned alignment)
 {
    unsigned id = def->index * 4, r;
 
@@ -551,7 +554,7 @@ define(struct comp *c, nir_def *def)
    }
    if (vgroup_member(c, id, &r))
       return c->loc[id];
-   r = take(c);
+   r = block(c, 1, alignment);
 
    c->loc[id] = treg(c, r);
    c->owned[id] = true;
@@ -560,6 +563,21 @@ define(struct comp *c, nir_def *def)
       c->owned[id] = false;
    }
    return c->loc[id];
+}
+
+static struct usse_reg
+define(struct comp *c, nir_def *def)
+{
+   return define_aligned(c, def, 2);
+}
+
+/* V32NMAD selects x/y with a destination mask (as for colour_id),
+ * and get() copies y to x for users without a lane selector. Keep the
+ * aligned allocation for scratch, conditional moves and other opcodes. */
+static struct usse_reg
+define_nmad(struct comp *c, nir_def *def)
+{
+   return define_aligned(c, def, c->pack_lanes ? 1 : 2);
 }
 
 /* (M44) the same for a 32-bit word an integer instruction makes (VBW,
@@ -615,7 +633,7 @@ binary_ops(struct comp *c, enum usse_nmad_op op, struct operand a, struct operan
       k = ra;
       k.neg = kneg;
       k.abs = false;
-      emit(c, usse_fop_sw(op, def ? define(c, def) : dest, k, USSE_SW_CONST(code), ra));
+      emit(c, usse_fop_sw(op, def ? define_nmad(c, def) : dest, k, USSE_SW_CONST(code), ra));
       return;
    }
 
@@ -630,7 +648,7 @@ binary_ops(struct comp *c, enum usse_nmad_op op, struct operand a, struct operan
       a.neg = b.neg = false;
    ra = get(c, a, TAKES_ALL, s);
    rb = get(c, b, TAKES_ALL & ~TAKES_NEG, s);
-   emit(c, usse_fop(op, def ? define(c, def) : dest, ra, rb));
+   emit(c, usse_fop(op, def ? define_nmad(c, def) : dest, ra, rb));
 }
 
 static void
@@ -1238,7 +1256,7 @@ fsat_ops(struct comp *c, struct operand o, nir_def *def, struct usse_reg dest, s
       k = a;
       k.neg = k.abs = false;
       emit(c, usse_fop_sw(USSE_NMAD_MAX, t, k, USSE_SW_CONST(code0), a));
-      d = def ? define(c, def) : dest;
+      d = def ? define_nmad(c, def) : dest;
       k = t;
       emit(c, usse_fop_sw(USSE_NMAD_MIN, d, k, USSE_SW_CONST(code1), t));
       return;
@@ -1246,7 +1264,7 @@ fsat_ops(struct comp *c, struct operand o, nir_def *def, struct usse_reg dest, s
    a = get(c, o, TAKES_ALL, s);
    t = treg(c, scratch_take(c, s));
    emit(c, usse_fop(USSE_NMAD_MAX, t, a, constant_sa(c, s, f32_bits(0.0f))));
-   d = def ? define(c, def) : dest;
+   d = def ? define_nmad(c, def) : dest;
    emit(c, usse_fop(USSE_NMAD_MIN, d, t, constant_sa(c, s, f32_bits(1.0f))));
 }
 
@@ -2943,7 +2961,8 @@ intrinsic(struct comp *c, nir_intrinsic_instr *in)
          return;
       }
       for (unsigned i = 0; i < nir_intrinsic_num_components(in); i++)
-         c->loc[id + i] = treg(c, take(c));
+         /* move_into and the load's scalar VMOV take either lane. */
+         c->loc[id + i] = treg(c, block(c, 1, c->pack_lanes ? 1 : 2));
       return;
    case nir_intrinsic_store_reg: {
       unsigned reg = in->src[1].ssa->index * 4, mask = nir_intrinsic_write_mask(in);
@@ -2965,7 +2984,7 @@ intrinsic(struct comp *c, nir_intrinsic_instr *in)
 
          if (c->last_use[id + i] < 0)
             continue;
-         r = take(c);
+         r = block(c, 1, c->pack_lanes ? 1 : 2);
          c->loc[id + i] = treg(c, r);
          c->owned[id + i] = true;
          emit(c, usse_fmov(treg(c, r), c->loc[reg + i]));
@@ -3178,6 +3197,8 @@ for_each_read(struct comp *c, nir_instr *instr, void (*f)(struct comp *, struct 
             f(c, resolve(nir_get_scalar(in->src[0].ssa, i)), index);
       if (in->intrinsic == nir_intrinsic_load_uniform && !nir_src_is_const(in->src[0]))
          f(c, resolve(nir_get_scalar(in->src[0].ssa, 0)), index);
+      if (in->intrinsic == nir_intrinsic_load_ubo && !nir_src_is_const(in->src[1]))
+         f(c, resolve(nir_get_scalar(in->src[1].ssa, 0)), index);
    } else if (instr->type == nir_instr_type_tex) {
       nir_tex_instr *tex = nir_instr_as_tex(instr);
 
@@ -8135,7 +8156,9 @@ texel:
     * and the tree's, did; the F32 way then takes it */
    {
       unsigned top = MAX2(c->top, 2 * MAX3(g.ntemp, g.hw, high));
-      unsigned regs = align(4 * c->ninputs + c->ncolours + c->nfetch, 4) + top;
+      /* Match pixel_pa(): the mixed F16/F32 iterators end at fetch_pa,
+       * and the PDS delivers each F16 texel in two words. */
+      unsigned regs = align(c->fetch_pa + 2 * c->nfetch, 4) + top;
 
       if (sgx_debug("f16"))
          mesa_logi("sgx: F16: %u lookups, %u instructions, %u temporary pairs (high %u), "
@@ -8409,6 +8432,51 @@ txf_as_lookup(nir_builder *b, nir_instr *instr, void *data)
    return true;
 }
 
+/* nir_opt_move leaves sums of two varying values in place. On a pressure
+ * failure, sink such trees towards their sole consumer too. Only pure ALU
+ * within a block, before phi conversion. No duplicated work or speculation. */
+static void
+sink_alu_trees(nir_function_impl *impl)
+{
+   bool progress = false;
+
+   nir_foreach_block(b, impl) {
+      nir_foreach_instr_reverse_safe(instr, b) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_def *def = nir_instr_def(instr);
+         nir_instr *user = NULL;
+
+         nir_foreach_use_including_if(src, def) {
+            if (user || nir_src_is_if(src)) {
+               user = NULL;
+               break;
+            }
+            user = nir_src_use_instr(src);
+         }
+         if (!user || user->block != b || user->type != nir_instr_type_alu)
+            continue;
+         /* Leave the accumulator of a reduction in place: sinking the
+          * chain itself makes every term live at the same time. Only
+          * move users of cheap inputs or ALU that nir_opt_move can
+          * sink in turn. */
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         bool cheap = true;
+         for (unsigned i = 0; cheap && i < nir_op_infos[alu->op].num_inputs; i++) {
+            nir_src src = alu->src[i].src;
+            nir_intrinsic_instr *in = nir_src_as_intrinsic(src);
+
+            cheap = nir_src_is_const(src) || nir_can_move_instr(nir_def_instr(src.ssa), nir_move_alu) ||
+                    (in && (in->intrinsic == nir_intrinsic_load_input ||
+                            in->intrinsic == nir_intrinsic_load_uniform));
+         }
+         if (cheap)
+            progress |= nir_instr_move(nir_before_instr(user), instr);
+      }
+   }
+   nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
 static bool
 translate(struct comp *c, nir_shader *s)
 {
@@ -8474,9 +8542,18 @@ translate(struct comp *c, nir_shader *s)
     * (nir_schedule's least-pressure order made its fragment shader worse:
     * 32 comparisons first, then the chain that reads them.)  NIR moves ALU
     * operations with one source that is not a constant. */
-   if (!c->keep_order)
-      NIR_PASS(_, s, nir_opt_move, nir_move_const_undef | nir_move_load_uniform |
-                                   nir_move_load_input | nir_move_comparisons | nir_move_alu);
+   if (!c->keep_order) {
+      nir_move_options move = nir_move_const_undef | nir_move_load_uniform |
+                              nir_move_load_input | nir_move_comparisons | nir_move_alu;
+
+      /* Only within a block. A four-word SMP result live across the
+       * remaining taps can cost more than keeping its coordinates. */
+      if (c->move_fetches)
+         move |= nir_move_tex_sample | nir_move_tex_load | nir_move_load_ubo | nir_move_copies;
+      if (c->sink_alu)
+         sink_alu_trees(nir_shader_get_entrypoint(s));
+      NIR_PASS(_, s, nir_opt_move, move);
+   }
 
    impl = nir_shader_get_entrypoint(s);
    if (!c->vs && exec_list_length(&impl->body) != 1) {
@@ -8613,11 +8690,18 @@ translate(struct comp *c, nir_shader *s)
    return !c->failed;
 }
 
+enum fs_order { MOVE_ALU, ORIGINAL, MOVE_FETCHES, SINK_TREES };
+
 static struct sgx_fs *
 compile_fs(const nir_shader *fs, const struct sgx_blend_key *blend, char *why,
-           unsigned why_size, bool keep_order)
+           unsigned why_size, enum fs_order order, bool pack)
 {
-   struct comp c = { .keep_order = keep_order };
+   struct comp c = {
+      .keep_order = order == ORIGINAL,
+      .move_fetches = order == MOVE_FETCHES || order == SINK_TREES,
+      .pack_lanes = pack,
+      .sink_alu = order == SINK_TREES,
+   };
    bool blending = blend && (blend->enable || blend->colormask != 0xf || blend->rt_srgb ||
                              blend->rt_intensity);
    nir_shader *s;
@@ -8784,8 +8868,9 @@ compile_fs(const nir_shader *fs, const struct sgx_blend_key *blend, char *why,
    /* a pixel's registers, primary attributes and temporaries: 65 (an
     * unrolled loop's) hung the GPU; 64 is what the temporaries alone may
     * take */
-   if (align(4 * c.ninputs + c.ncolours + c.nfetch, 4) + c.top > 64) {
-      fail(&c, "%u registers a pixel", align(4 * c.ninputs + c.ncolours + c.nfetch, 4) + c.top);
+   unsigned pa = c.f16 ? c.fetch_pa + 2 * c.nfetch : 4 * c.ninputs + c.ncolours + c.nfetch;
+   if (align(pa, 4) + c.top > MAX_TEMPS) {
+      fail(&c, "%u registers a pixel", align(pa, 4) + c.top);
       goto out;
    }
    c.fs->prog.f16 = c.f16;
@@ -9056,10 +9141,19 @@ struct sgx_fs *
 sgx_compile_fs(const nir_shader *fs, const struct sgx_blend_key *blend, char *why,
                unsigned why_size)
 {
-   struct sgx_fs *f = compile_fs(fs, blend, why, why_size, false);
+   struct sgx_fs *f = compile_fs(fs, blend, why, why_size, MOVE_ALU, true);
 
    if (!f && short_of_registers(why))
-      f = compile_fs(fs, blend, why, why_size, true);
+      f = compile_fs(fs, blend, why, why_size, MOVE_FETCHES, true);
+   if (!f && short_of_registers(why))
+      f = compile_fs(fs, blend, why, why_size, ORIGINAL, true);
+   if (!f && short_of_registers(why))
+      f = compile_fs(fs, blend, why, why_size, SINK_TREES, true);
+   /* Lane copies or fragmentation can still favour the old allocation. */
+   if (!f && short_of_registers(why))
+      f = compile_fs(fs, blend, why, why_size, MOVE_ALU, false);
+   if (!f && short_of_registers(why))
+      f = compile_fs(fs, blend, why, why_size, ORIGINAL, false);
    return f;
 }
 
