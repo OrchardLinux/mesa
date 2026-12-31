@@ -241,8 +241,9 @@ struct sgx_vs {
    uint32_t code_va;                /* where the frame put it */
 };
 
-/* the attributes (vertex elements) a vertex shader reads, all told */
-unsigned sgx_vs_attr_count(const struct nir_shader *vs);
+/* The application's attributes. If instance_id is set, append one raw
+ * word (a one-word fetch or the first word of a constant attribute). */
+unsigned sgx_vs_attr_count(const struct nir_shader *vs, bool *instance_id);
 /* attr: an SGX_ATTR for each of the sgx_vs_attr_count() attributes; fix:
  * each varying's SGX_FIX_* (sgx_fs.vary_fix), NULL none */
 struct sgx_vs *sgx_compile_vs(const struct nir_shader *vs, const unsigned *varying_slot,

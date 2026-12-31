@@ -223,6 +223,7 @@ struct comp {
    char *why;
    unsigned why_size;
    bool failed;
+   unsigned instance_attr;              /* VS instance ID, after the application's */
    bool pack_lanes;                     /* scalar F32 and phi copies in either lane */
    bool sink_alu;                       /* last chance after local moves */
    bool move_fetches;                   /* pressure retry: shorten texel lifetimes */
@@ -2616,6 +2617,12 @@ scan(struct comp *c, nir_function_impl *impl)
                 nir_src_is_const(*nir_get_io_offset_src(in)))
                c->nattrs = MAX2(c->nattrs, nir_intrinsic_base(in) +
                                            nir_src_as_uint(*nir_get_io_offset_src(in)) + 1);
+            if (c->vs && in->intrinsic == nir_intrinsic_load_instance_id)
+               c->nattrs = MAX2(c->nattrs, c->instance_attr + 1);
+            if (c->vs && c->nattrs > SGX_VS_MAX_ATTRIBS) {
+               fail(c, "too many vertex attributes");
+               return;
+            }
             if (in->intrinsic == nir_intrinsic_load_texture_scale)
                c->scales = true;
             if (in->intrinsic == nir_intrinsic_load_blend_const_color_r_float ||
@@ -2829,6 +2836,17 @@ intrinsic(struct comp *c, nir_intrinsic_instr *in)
    unsigned at, id = in->def.index * 4;
 
    switch (in->intrinsic) {
+   case nir_intrinsic_load_instance_id:
+      /* Raw integer bits, including for i2f32. The single-word F32
+       * fetch leaves x untouched in vs_prologue(). */
+      at = c->instance_attr;
+      if (!c->vs || at >= c->nattrs || in->def.bit_size != 32) {
+         fail(c, "no instance ID attribute");
+         return;
+      }
+      c->loc[id] = SGX_ATTR_KIND(c->attr[at]) == SGX_ATTR_CONST ?
+                   usse_reg(USSE_SA, c->vs->attr_sa[at]) : usse_reg(USSE_PA, 4 * at);
+      return;
    case nir_intrinsic_load_frag_coord:
    case nir_intrinsic_load_input: {
       unsigned slot, comp = 0;
@@ -8992,9 +9010,11 @@ out:
 }
 
 unsigned
-sgx_vs_attr_count(const nir_shader *vs)
+sgx_vs_attr_count(const nir_shader *vs, bool *instance_id)
 {
    unsigned n = 0;
+
+   *instance_id = BITSET_TEST(vs->info.system_values_read, SYSTEM_VALUE_INSTANCE_ID);
 
    nir_foreach_shader_in_variable(var, vs)
       n = MAX2(n, var->data.driver_location + glsl_count_attribute_slots(var->type, true));
@@ -9007,7 +9027,8 @@ compile_vs(const nir_shader *vs, const unsigned *varying_slot, unsigned nvarying
            bool keep_order)
 {
    struct comp c = { .keep_order = keep_order };
-   unsigned out_at, nattr = sgx_vs_attr_count(vs);
+   bool instance_id;
+   unsigned out_at, nattr = sgx_vs_attr_count(vs, &instance_id);
    nir_shader *s;
 
    c.why = why;
@@ -9029,6 +9050,9 @@ compile_vs(const nir_shader *vs, const unsigned *varying_slot, unsigned nvarying
    if (fix)
       memcpy(c.vs->vary_fix, fix, nvaryings);
    c.vary_fix = c.vs->vary_fix;
+   c.instance_attr = instance_id ? nattr : SGX_VS_MAX_ATTRIBS;
+   if (instance_id && nattr < SGX_VS_MAX_ATTRIBS)
+      nattr++;
    /* (past what the shader declares: constants, never read) */
    for (unsigned a = 0; a < SGX_VS_MAX_ATTRIBS; a++)
       c.vs->attr[a] = a < nattr ? attr[a] : SGX_ATTR(SGX_ATTR_CONST, 4);

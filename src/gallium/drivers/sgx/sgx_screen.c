@@ -373,8 +373,8 @@ sgx_init_screen_caps(struct pipe_screen *pscreen)
     * (F32 or F16), the state tracker clamps where GL says (M43:
     * ARB_color_buffer_float) */
    caps->vertex_color_unclamped = true;
-   /* (M43) instanced draws, instanced attributes and primitive restart:
-    * the draw module's, the vertex shader on the CPU (gpu_vs_can_draw);
+   /* Instancing via vertex streams or constant attributes. Primitive
+    * restart still uses the draw module (gpu_vs_can_draw);
     * conditional rendering: the query waited for (sgx_render_condition_ok) */
    caps->vs_instanceid = true;
    caps->vertex_element_instance_divisor = true;
