@@ -247,6 +247,13 @@ agx_has_soft_fault(struct agx_device *dev)
           !(dev->debug & AGX_DBG_NOSOFT);
 }
 
+/* The kernel sets up G11 partial renders, so a full tiler heap is no hang */
+static inline bool
+agx_has_partial_renders(struct agx_device *dev)
+{
+   return dev->params.features & DRM_ASAHI_FEATURE_PARTIAL_RENDERS;
+}
+
 static uint32_t
 agx_usc_addr(struct agx_device *dev, uint64_t addr)
 {

@@ -166,13 +166,16 @@ agx_pack_zls_control(struct agx_zls_control_packed *packed,
 }
 
 /*
- * G11 has no partial renders (the kernel does not set them up), so a render
- * whose geometry fills the 8 MB tiler heap hangs the TA. Drivers end the
- * render, and split draws, before that. Measured: 14 B per point and 32 B
- * per tiny triangle, plus about 0.6 B per 32x32 tile a primitive covers.
+ * G11's tiler heap is 8 MB. Without partial renders in the kernel
+ * (agx_has_partial_renders) a render whose geometry fills it hangs the TA,
+ * so drivers end the render, and split draws, before that. With them GL lets
+ * the heap fill; huge draws are still split, and Vulkan still ends the render
+ * before the budget. Measured: 14 B per point and 32 B per tiny triangle,
+ * plus about 0.6 B per 32x32 tile a primitive covers.
  *
- * ponytail: a CPU estimate against a fixed budget, with indirect draws at a
- * flat cost; firmware partial renders are the real fix
+ * ponytail: Vulkan and the draw split still estimate on the CPU against a
+ * fixed budget, with indirect draws at a flat cost; drop them once partial
+ * renders are tested there
  */
 #define AGX_G11_HEAP_BUDGET_DEFAULT (6u << 20)
 
