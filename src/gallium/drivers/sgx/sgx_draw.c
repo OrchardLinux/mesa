@@ -50,6 +50,7 @@
 #include "sgx_frame.h"
 #include "sgx_resource.h"
 #include "sgx_screen.h"
+#include "sgx_shader_cache.h"
 #include "sgx_usse.h"
 
 /* ---- the fragment shader's colour --------------------------------------- */
@@ -867,7 +868,7 @@ fs_for_draw_key(struct sgx_context *ctx, const struct pipe_draw_info *info,
       sh->nsel = 0;
       return fs_for_draw(ctx, info, draws, num_draws);
    }
-   if (!(fs = sgx_compile_fs(sh->nir, &key, why, sizeof(why))) && key.nsel) {
+   if (!(fs = sgx_cached_fs(sh, &key, why, sizeof(why))) && key.nsel) {
       /* (not with them: not again) */
       sh->nsel = 0;
       return fs_for_draw(ctx, info, draws, num_draws);
@@ -2693,7 +2694,7 @@ vs_for_draw(struct sgx_context *ctx, const struct sgx_fs *fs, const uint8_t *att
           sgx_words_equal(sh->vs_variant[i]->attr_words, key.w, ARRAY_SIZE(key.w)) &&
           !memcmp(sh->vs_variant[i]->vary_fix, fs->vary_fix, n))
          return sh->vs_variant[i];
-   if (!(vs = sgx_compile_vs(sh->nir, slot, n, attr, fs->vary_fix, why, sizeof(why)))) {
+   if (!(vs = sgx_cached_vs(sh, slot, n, attr, fs->vary_fix, why, sizeof(why)))) {
       mesa_logw("sgx: a vertex shader not compiled (%s): run on the CPU", why);
       sh->vs_failed = true;
       return NULL;

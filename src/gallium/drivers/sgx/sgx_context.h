@@ -8,6 +8,7 @@
 #include "pipe/p_context.h"
 #include "util/u_debug.h"
 #include "pipe/p_state.h"
+#include "util/mesa-blake3.h"
 #include "util/slab.h"
 
 #include "sgx_compiler.h"
@@ -22,8 +23,12 @@ struct sgx_fence;
 struct sgx_screen;
 struct vbuf_render;
 
+struct disk_cache;
+
 struct sgx_shader {
    struct nir_shader *nir;
+   struct disk_cache *disk_cache;       /* borrowed from screen if nir_hash valid */
+   blake3_hash nir_hash;
    struct draw_vertex_shader *draw;     /* a vertex shader's, on the CPU */
    struct draw_fragment_shader *draw_fs; /* a fragment shader's, for the draw module's
                                             point and line stages (M24) */

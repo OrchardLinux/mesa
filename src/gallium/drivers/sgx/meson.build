@@ -18,6 +18,8 @@ files_sgx = files(
   'sgx_rt.h',
   'sgx_screen.c',
   'sgx_screen.h',
+  'sgx_shader_cache.c',
+  'sgx_shader_cache.h',
   'sgx_template.c',
   'sgx_template.h',
   'sgx_usse.c',

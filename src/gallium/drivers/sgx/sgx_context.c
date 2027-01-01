@@ -37,6 +37,7 @@
 #include "sgx_frame.h"
 #include "sgx_resource.h"
 #include "sgx_screen.h"
+#include "sgx_shader_cache.h"
 
 /* ---- fences ------------------------------------------------------------- */
 
@@ -899,6 +900,7 @@ sgx_create_shader_state(struct pipe_context *pctx, const struct pipe_shader_stat
    if (s->type != PIPE_SHADER_IR_NIR)
       return sh;
    sh->nir = s->ir.nir;
+   sgx_shader_cache_init(sh, sgx_screen(pctx->screen)->disk_cache);
    if (sh->nir->info.stage == MESA_SHADER_VERTEX)
       sh->vs_nattrs = sgx_vs_attr_count(sh->nir);
    if (sh->nir->info.stage == MESA_SHADER_VERTEX && ctx->draw) {
@@ -930,7 +932,7 @@ sgx_create_shader_state(struct pipe_context *pctx, const struct pipe_shader_stat
                    sh->nir->info.name ? sh->nir->info.name : "?");
          nir_print_shader(sh->nir, stderr);
       }
-      sh->compiled = sgx_compile_fs(sh->nir, NULL, why, sizeof(why));
+      sh->compiled = sgx_cached_fs(sh, NULL, why, sizeof(why));
       if (!sh->compiled)
          mesa_logw("sgx: a fragment shader not compiled (%s): its colour is worked "
                    "out per vertex", why);
