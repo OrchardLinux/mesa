@@ -687,8 +687,8 @@ PVR_PER_ARCH(g5p_device_finish)(struct pvr_device *device)
    if (device->g5p->clear_layout)
       device->vk.dispatch_table.DestroyPipelineLayout(vk_dev, device->g5p->clear_layout, NULL);
    simple_mtx_destroy(&device->g5p->clear_lock);
-   /* the A7's transfer kernel */
-   for (unsigned i = 0; i < 4; i++) {
+   /* The A7 transfer kernels include the two table variants. */
+   for (unsigned i = 0; i < ARRAY_SIZE(device->g5p->a7_copy); i++) {
       pvr_bo_suballoc_free(device->g5p->a7_copy_bo[i]);
       vk_free(&device->vk.alloc, device->g5p->a7_copy[i]);
    }
