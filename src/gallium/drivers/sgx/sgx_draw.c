@@ -830,7 +830,7 @@ fs_for_draw_key(struct sgx_context *ctx, const struct pipe_draw_info *info,
    /* (M46) a TClampST lookup whose clamp does nothing in this draw: the
     * PDS's, at the varying */
    if (sh->has_texclamp) {
-      int64_t t0 = os_time_get_nano();
+      int64_t t0 = ctx->debug_fps ? os_time_get_nano() : 0;
 
       if (texclamp_does_nothing(ctx, info, draws, num_draws)) {
          key.texclamp_free = 1u << sh->texclamp.unit;
@@ -838,7 +838,8 @@ fs_for_draw_key(struct sgx_context *ctx, const struct pipe_draw_info *info,
       } else {
          ctx->stat_clamp_kept++;
       }
-      ctx->stat_clamp_ns += os_time_get_nano() - t0;
+      if (ctx->debug_fps)
+         ctx->stat_clamp_ns += os_time_get_nano() - t0;
    }
    /* (M47) the uniforms that only choose, as this draw has them */
    if (sh->nsel && ctx->fs_constants) {

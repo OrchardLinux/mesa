@@ -998,6 +998,8 @@ sgx_bind_fs_state(struct pipe_context *pctx, void *state)
    struct sgx_context *ctx = sgx_context(pctx);
    struct sgx_shader *sh = state;
 
+   if (ctx->fs == sh)
+      return;
    sgx_state_dirty(ctx);
    ctx->fs = sh;
    if (ctx->draw)
@@ -1096,8 +1098,9 @@ sgx_set_framebuffer_state(struct pipe_context *pctx,
 {
    struct sgx_context *ctx = sgx_context(pctx);
 
-   if (!util_framebuffer_state_equal(&ctx->fb, fb))
-      sgx_batch_flush(ctx);
+   if (util_framebuffer_state_equal(&ctx->fb, fb))
+      return;
+   sgx_batch_flush(ctx);
    sgx_state_dirty(ctx);
    util_copy_framebuffer_state(&ctx->fb, fb);
 }
@@ -1111,8 +1114,12 @@ sgx_set_blend_color(struct pipe_context *pctx, const struct pipe_blend_color *c)
 static void
 sgx_bind_blend_state(struct pipe_context *pctx, void *state)
 {
-   sgx_state_dirty(sgx_context(pctx));
-   sgx_context(pctx)->blend = state;
+   struct sgx_context *ctx = sgx_context(pctx);
+
+   if (ctx->blend == state)
+      return;
+   sgx_state_dirty(ctx);
+   ctx->blend = state;
 }
 
 static void
