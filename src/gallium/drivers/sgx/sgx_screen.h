@@ -14,9 +14,12 @@
 struct renderonly;
 struct sgx_frame;
 
+struct disk_cache;
+
 struct sgx_screen {
    struct pipe_screen base;
    struct sgx_device dev;
+   struct disk_cache *disk_cache;
 
    /* sgx2d's template frame, for clears; NULL without one */
    struct sgx_frame *frame;

@@ -14,6 +14,7 @@
 #include "compiler/nir/nir.h"
 #include "drm-uapi/drm_fourcc.h"
 #include "pipe/p_defines.h"
+#include "util/disk_cache.h"
 #include "util/format/u_format.h"
 #include "util/log.h"
 #include "util/os_time.h"
@@ -24,6 +25,7 @@
 #include "sgx_context.h"
 #include "sgx_frame.h"
 #include "sgx_resource.h"
+#include "sgx_shader_cache.h"
 
 static const struct nir_shader_compiler_options sgx_nir_options = {
    /* (M44) integers the hardware's own (sgx_compiler.c): what it has not
@@ -90,6 +92,7 @@ sgx_screen_destroy(struct pipe_screen *pscreen)
 {
    struct sgx_screen *screen = sgx_screen(pscreen);
 
+   disk_cache_destroy(screen->disk_cache);
    sgx_frame_destroy(screen->frame);
    sgx_device_fini(&screen->dev);
    simple_mtx_destroy(&screen->frame_lock);
@@ -434,6 +437,12 @@ sgx_init_screen_caps(struct pipe_screen *pscreen)
    caps->glsl_feature_level = caps->glsl_feature_level_compatibility = 130;
 }
 
+static struct disk_cache *
+sgx_get_disk_shader_cache(struct pipe_screen *pscreen)
+{
+   return sgx_screen(pscreen)->disk_cache;
+}
+
 static uint64_t
 sgx_get_timestamp(struct pipe_screen *pscreen)
 {
@@ -459,6 +468,7 @@ sgx_screen_create(int fd, const struct pipe_screen_config *config, struct render
    screen->base.get_screen_fd = sgx_get_screen_fd;
    screen->base.is_format_supported = sgx_is_format_supported;
    screen->base.query_dmabuf_modifiers = sgx_query_dmabuf_modifiers;
+   screen->base.get_disk_shader_cache = sgx_get_disk_shader_cache;
    screen->base.get_timestamp = sgx_get_timestamp;
    screen->base.context_create = sgx_context_create;
    for (unsigned i = 0; i <= MESA_SHADER_COMPUTE; i++)
@@ -496,6 +506,7 @@ sgx_screen_create(int fd, const struct pipe_screen_config *config, struct render
       sgx_screen_destroy(&screen->base);
       return NULL;
    }
+   screen->disk_cache = sgx_disk_cache_create(screen);
 
    mesa_logi("sgx: %sMP%u rev %u.%u.%u", screen->dev.sgx554 ? "SGX554" : "SGX543", screen->dev.num_cores,
              (screen->dev.core_rev >> 16) & 0xff, (screen->dev.core_rev >> 8) & 0xff,
