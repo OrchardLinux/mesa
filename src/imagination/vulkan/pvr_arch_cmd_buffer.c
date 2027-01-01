@@ -2663,6 +2663,11 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
 
          job->ds.memlayout = ds_image->memlayout;
 
+         /*
+          * A render smaller than its depth attachment loads what it stores, and elsewhere a draw clears it after
+          * that. G9P has no such draw, its background object clears (pvr_perform_start_of_render_attachment_clear()):
+          * loading would put the old contents in place of the clear.
+          */
          if (job->has_depth_attachment) {
             if (hw_render->depth_store || sub_cmd->barrier_store) {
                const bool depth_init_is_clear = hw_render->depth_init ==
@@ -2677,7 +2682,8 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                }
             }
 
-            if (d_store && !render_area_is_tile_aligned) {
+            if (d_store && !render_area_is_tile_aligned &&
+                !(PVR_HAS_FEATURE(dev_info, apple_g9p) && hw_render->depth_init == VK_ATTACHMENT_LOAD_OP_CLEAR)) {
                d_load = true;
             } else if (hw_render->depth_init == VK_ATTACHMENT_LOAD_OP_LOAD) {
                enum pvr_depth_stencil_usage depth_usage = sub_cmd->depth_usage;
@@ -2701,7 +2707,8 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
                }
             }
 
-            if (s_store && !render_area_is_tile_aligned) {
+            if (s_store && !render_area_is_tile_aligned &&
+                !(PVR_HAS_FEATURE(dev_info, apple_g9p) && hw_render->stencil_init == VK_ATTACHMENT_LOAD_OP_CLEAR)) {
                s_load = true;
             } else if (hw_render->stencil_init == VK_ATTACHMENT_LOAD_OP_LOAD) {
                enum pvr_depth_stencil_usage stencil_usage =

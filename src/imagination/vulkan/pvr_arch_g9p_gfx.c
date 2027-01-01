@@ -5218,6 +5218,40 @@ g9p_ds_check(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwse
 }
 
 /*
+ * The state a render loads a target's contents with: what the end of tile stores to, a plain
+ * 2D texture of the level's size at the level's and layer's own address.
+ *
+ * Through the chain's state (level 0's size, the base level field) the load read other texels:
+ * copies into level 2 left the rest of their edge tiles green. And the load programs sample 2D,
+ * for which the state of an array view (Zink's of one layer) is not made.
+ */
+static void
+g9p_pack_load_view(const struct pvr_image_view *iview, uint64_t words[2])
+{
+   const struct pvr_image *image = pvr_image_view_get_image(iview);
+
+   PVR_PER_ARCH(g9p_pack_image_view)(iview, words);
+   if (image->memlayout != PVR_MEMLAYOUT_TWIDDLED || image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       (!iview->vk.base_mip_level && image->vk.array_layers == 1))
+      return;
+
+   const struct pvr_image_plane *plane = pvr_single_plane_const(image);
+   const uint64_t addr = pvr_image_addr(image).addr + plane->offset +
+                         plane->mip_levels[iview->vk.base_mip_level].offset +
+                         iview->vk.base_array_layer * plane->layer_size;
+   const uint32_t w = iview->vk.extent.width, h = iview->vk.extent.height;
+   const uint32_t srgb = vk_format_is_srgb(iview->vk.format) ? BITFIELD_BIT(13) : 0;
+   uint32_t d[4];
+
+   memcpy(d, words, sizeof(d));
+   d[0] = (d[0] & ~(0x1fu << 27) & ~7u) | 2u | (w - 1) << 27;
+   d[1] = (w - 1) >> 5 | (h - 1) << 9;
+   d[2] = (uint32_t)(addr >> 1);
+   d[3] = (uint32_t)(addr >> 33) | srgb;
+   memcpy(words, d, sizeof(d));
+}
+
+/*
  * The background of several targets: for each, its load (the old target
  * sampled, into temporaries) or its clear words, then the outputs. In the
  * common store target t's texture state or clear words at dword 8t, the
@@ -5287,7 +5321,7 @@ g9p_background_mrt(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_render_pa
       if (loads >> t & 1) {
          uint64_t tex[2];
 
-         PVR_PER_ARCH(g9p_pack_image_view)(v, tex);
+         g9p_pack_load_view(v, tex);
          if (job->g9p.samples > 1) {
             g9p_ms_sample(c, o < G9P_OUTPUT_RAW1, tmp, 8 * t, 8 * n);
          } else {
@@ -5665,31 +5699,8 @@ g9p_job_init_targets(struct pvr_cmd_buffer *cmd_buffer,
          info->attachments[hw_render->eot_surfaces[0].attachment_idx];
       uint64_t tex[2];
 
-      PVR_PER_ARCH(g9p_pack_image_view)(iview, tex);
+      g9p_pack_load_view(iview, tex);
       memcpy(bg, tex, sizeof(tex));
-      {
-         /*
-          * A level above 0 of a twiddled chain: the level as the end of tile stores it, a
-          * single-level texture of its own size at its own address. Through the chain's
-          * state (level 0's size, the base level field) the load read other texels: copies
-          * into level 2 left the rest of their edge tiles green.
-          */
-         const struct pvr_image *img = pvr_image_view_get_image(iview);
-         const struct pvr_image_plane *pl = pvr_single_plane_const(img);
-
-         if (iview->vk.base_mip_level && img->memlayout == PVR_MEMLAYOUT_TWIDDLED &&
-             img->vk.samples == VK_SAMPLE_COUNT_1_BIT) {
-            const uint64_t level_addr = pvr_image_addr(img).addr + pl->offset +
-                                        pl->mip_levels[iview->vk.base_mip_level].offset +
-                                        iview->vk.base_array_layer * pl->layer_size;
-            const uint32_t lw = iview->vk.extent.width, lh = iview->vk.extent.height;
-
-            bg[0] = (bg[0] & ~(0x1fu << 27) & ~7u) | 2u | (lw - 1) << 27;
-            bg[1] = (lw - 1) >> 5 | (lh - 1) << 9;
-            bg[2] = (uint32_t)(level_addr >> 1);
-            bg[3] = (uint32_t)(level_addr >> 33);
-         }
-      }
       bg[8] = 0x000e0000;
       bg[9] = 0x00c00780;
       bg[12] = fui(1.0f / (16 * iview->vk.extent.width));
