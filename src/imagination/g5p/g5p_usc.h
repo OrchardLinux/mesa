@@ -88,6 +88,11 @@ extern bool g5p_usc_g4p_cube_alu;
 /* That cube sample in Apple's multi-image layout (sample_g4p() with g5p_tex.a8_slots): images in four-dword slots, then
  * one shared sampler or a sampler per texture after them (PVR_A8_CUBE_SLOTS, on by default; 0 refuses it, as before) */
 extern bool g5p_usc_g4p_cube_slots;
+/* A no-perspective varying on the A8 iterated as a smooth one (no A8 no-perspective iterator is captured) when the
+ * linked vertex program writes a constant position w: with the same w at every vertex, perspective-correct and
+ * screen-linear interpolation give the same value. The vertex program refuses by name when its w is not a constant.
+ * On by default; PVR_A8_NPC_CONST_W=0 refuses such a varying, as before. */
+extern bool g5p_usc_g4p_npc_const_w;
 
 enum g5p_binop {
    G5P_BIN_FADD, G5P_BIN_FMUL, G5P_BIN_IADD, G5P_BIN_IMUL,

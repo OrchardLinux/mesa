@@ -21,6 +21,7 @@ bool g5p_usc_g4p_pos_iter;
 bool g5p_usc_g4p_r8_load;
 bool g5p_usc_g4p_cube_alu;
 bool g5p_usc_g4p_cube_slots;
+bool g5p_usc_g4p_npc_const_w;
 
 const char *const g5p_binop_name[G5P_BIN_COUNT] = {"fadd", "fmul", "iadd", "imul", "and", "or", "xor", "ishr",
                                                        "isub"};
