@@ -278,8 +278,31 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    info.skip_rogue_words = (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g5p) &&
                             !PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g4p)) ||
                            PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g9p);
+
+   /* STRIDE has no base level. Rebase only the sampling descriptor,
+    * keeping the original layer spacing for array views.
+    * A padded level can describe a single level by its explicit pitch.
+    */
+   struct pvr_texture_state_info sample = info;
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3) &&
+       info.mem_layout == PVR_MEMLAYOUT_LINEAR && info.base_level &&
+       (info.type == VK_IMAGE_VIEW_TYPE_2D || info.type == VK_IMAGE_VIEW_TYPE_2D_ARRAY) &&
+       image->plane_count == 1 && vk_format_is_color(image->vk.format) &&
+       (info.mip_levels == 1 || pvr_g5p_image_level_own_surface(image, info.base_level))) {
+      const struct pvr_mip_level *level = &plane->mip_levels[info.base_level];
+
+      /* TEXADDR omits the low two bits. */
+      if ((info.offset + level->offset) % 4 == 0) {
+         sample.offset += level->offset;
+         sample.extent = iview->vk.extent;
+         sample.stride = level->pitch / vk_format_get_blocksize(image->vk.format);
+         sample.base_level = 0;
+         sample.mipmaps_present = info.mip_levels > 1;
+      }
+   }
+
    result = pvr_arch_pack_tex_state(device,
-                                    &info,
+                                    &sample,
                                     &iview->image_state[info.tex_state_type]);
    if (result != VK_SUCCESS)
       goto err_vk_image_view_destroy;
