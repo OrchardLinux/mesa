@@ -1383,6 +1383,8 @@ sgx_batch_flush_at(struct sgx_context *ctx, const char *file, int line)
          }
          b->zs_cleared = false;
       }
+      b->zs_discarded = false;
+      b->bg_discard = false;
       b->blit = false;
       bury(ctx);
       return;
@@ -1402,9 +1404,9 @@ sgx_batch_flush_at(struct sgx_context *ctx, const char *file, int line)
          b->depth_clear = zt->clear;
       }
       zt->cleared = false;
-      store = b->zs_written;
+      store = b->zs_written && !b->zs_discarded;
       load = zt->valid && !b->zs_cleared && (store || b->zs_read);
-      if (b->zs_cleared && !store) {
+      if (b->zs_cleared && !store && !b->zs_discarded) {
          zt->cleared = true;
          zt->clear = b->depth_clear;
       }
@@ -1465,7 +1467,7 @@ sgx_batch_flush_at(struct sgx_context *ctx, const char *file, int line)
 
       ret = sgx_frame_render(screen->frame, &t, d, b->ndraws, b->handles,
                              b->ntex + b->nbos + b->nvchunks, b->depth_clear,
-                             zls.bo ? &zls : NULL, vis, fence);
+                             zls.bo ? &zls : NULL, vis, b->bg_discard, fence);
       simple_mtx_unlock(&screen->frame_lock);
    }
    if (vis && !ret) {
@@ -1493,10 +1495,11 @@ sgx_batch_flush_at(struct sgx_context *ctx, const char *file, int line)
       ctx->stat_gpu += os_time_get_nano() - t0;
       /* (M46: what it drew into, and what made it) */
       if (!ctx->debug_fps)
-         mesa_logi("sgx: a render of %u draws: %.2f ms on the GPU -- %ux%u %s%s%s%s, from %s:%d",
+         mesa_logi("sgx: a render of %u draws: %.2f ms on the GPU -- %ux%u %s%s%s%s%s, from %s:%d",
                    b->ndraws, (os_time_get_nano() - t0) / 1e6, b->w, b->h,
                    util_format_short_name(b->rt->format), zls.load ? ", depth loaded" : "",
-                   zls.store ? ", depth stored" : "", b->blit ? ", u_blitter's" : "", file, line);
+                   zls.store ? ", depth stored" : "", b->blit ? ", u_blitter's" : "",
+                   b->bg_discard ? ", bg_discard" : "", file, line);
    }
    if (!ret) {
       sgx_trace_mark("kicked");
@@ -1528,9 +1531,14 @@ sgx_batch_flush_at(struct sgx_context *ctx, const char *file, int line)
       mesa_logw("sgx: a render of %u draws failed (%d)", b->ndraws, ret);
    }
    sgx_fence_reference(&fence, NULL);
+   if (b->zs_discarded && zt) {
+      zt->valid = false;
+      zt->cleared = false;
+   }
    pipe_resource_reference(&b->rt, NULL);
    pipe_resource_reference(&b->zs, NULL);
-   b->zs_cleared = b->zs_read = b->zs_written = false;
+   b->zs_cleared = b->zs_read = b->zs_written = b->zs_discarded = false;
+   b->bg_discard = false;
    b->blit = false;
    for (unsigned i = 0; i < b->ntex; i++) {
       pipe_resource_reference(&b->tex[i], NULL);
@@ -1680,6 +1688,21 @@ batch_start(struct sgx_context *ctx, const struct sgx_frame_target *t)
 {
    struct sgx_batch *b = &ctx->batch;
 
+   /* If the render target was invalidated via glDiscardFramebufferEXT or
+    * glInvalidateFramebuffer, replace SGX_TP_BG_RELOAD with the 2-insn
+    * constant-zero background program (zero DRAM read). Clear the flag
+    * immediately so a mid-frame batch split reloads the first batch's output
+    * instead of discarding it. */
+   if (t->res->color_discarded) {
+      t->res->color_discarded = false;
+      if (!t->level && !t->layer &&
+          sgx_frame_has_bg_discard(sgx_screen(ctx->base.screen)->frame) &&
+          ctx->fb.nr_cbufs && ctx->fb.cbufs[0].texture == &t->res->base &&
+          sgx_frame_rt_kind(ctx->fb.cbufs[0].format) == SGX_RT_UNORM8 &&
+          !util_format_is_intensity(ctx->fb.cbufs[0].format))
+         b->bg_discard = true;
+   }
+
    /* (twiddled render-to-texture: into the copy, made ready; else the
     * linear content made current) */
    sgx_resource_tw_prepare(ctx, t->res, t->level);
@@ -1820,7 +1843,10 @@ note_zs(struct sgx_context *ctx, const struct sgx_frame_state *st)
    b->counted |= st->count;
    if (!ctx->fb.zsbuf.texture)
       return;
-   b->zs_written |= st->depth_write || (st->stencil_on && (st->stencil & 0xff));
+   if (st->depth_write || (st->stencil_on && (st->stencil & 0xff))) {
+      b->zs_written = true;
+      b->zs_discarded = false;
+   }
    b->zs_read |= (st->depth_func != PIPE_FUNC_ALWAYS && st->depth_func != PIPE_FUNC_NEVER) ||
                  st->stencil_on;
 }
@@ -2532,7 +2558,10 @@ quad(struct sgx_context *ctx, const struct pipe_scissor_state *sc, float d,
    bd->vs_sa = b->nsa;
    bd->idx = b->nidx;
    bd->st = *st;
-   b->zs_written |= st->depth_write || (st->stencil_on && (st->stencil & 0xff));
+   if (st->depth_write || (st->stencil_on && (st->stencil & 0xff))) {
+      b->zs_written = true;
+      b->zs_discarded = false;
+   }
    for (unsigned v = 0; v < 6; v++)
       memcpy(b->verts + b->nfloats + v * vf, quad[v], MIN2(vf, 8) * sizeof(float));
    b->nfloats += 6 * vf;
