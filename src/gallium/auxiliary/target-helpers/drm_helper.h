@@ -428,7 +428,17 @@ pipe_apple_sgx_create_screen(int fd, const struct pipe_screen_config *config)
    screen = sgx_drm_screen_create(fd, config);
    return screen ? debug_screen_wrap(screen) : NULL;
 }
-DRM_DRIVER_DESCRIPTOR(apple_sgx, NULL, 0)
+/* Cap Wayland EGL swapchain buffers to 3 by default on apple_sgx.
+ * Triple-buffering keeps 60 fps pipelining while avoiding a 4th fullscreen
+ * buffer allocation compared to Mesa's 4-buffer default; still overridable
+ * via drirc or egl_wayland_max_buffers=2..4. */
+static const driOptionDescription apple_sgx_driconf[] = {
+   DRI_CONF_SECTION_PERFORMANCE
+      DRI_CONF_OPT_I(egl_wayland_max_buffers, 3, 2, 4,
+                     "Cap on EGL Wayland window-surface colour buffers")
+   DRI_CONF_SECTION_END
+};
+DRM_DRIVER_DESCRIPTOR(apple_sgx, apple_sgx_driconf, ARRAY_SIZE(apple_sgx_driconf))
 
 #else
 DRM_DRIVER_DESCRIPTOR_STUB(apple_sgx)
