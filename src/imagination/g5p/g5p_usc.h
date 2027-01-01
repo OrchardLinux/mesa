@@ -85,6 +85,11 @@ extern bool g5p_usc_g4p_r8_load;
 /* The A8's cube sample with 32-bit results that ALU reads after the wait, Apple's
  * 1a 79 00 41 00 01 c8 01 CC 01 00 80 (sample_g4p(); PVR_A8_CUBE_ALU, on by default; 0 refuses it, as before) */
 extern bool g5p_usc_g4p_cube_alu;
+/* A fragment 2D float sample with an LOD bias on the A8 (texture(s, p, bias), NIR txb), as Apple's tex_bias sample
+ * (passcap USC 0x5588): byte 6 0x98, sample mode 1 over the sampler at dword 4. The bias goes where Apple's
+ * explicit-level form puts its level: an f32 in the register after the coordinate's two, byte 7 0x09 (g5p_tex.bias_reg).
+ * On by default; PVR_A8_TEX_BIAS=0 refuses such a sample by name, as before. */
+extern bool g5p_usc_g4p_tex_bias;
 /* That cube sample in Apple's multi-image layout (sample_g4p() with g5p_tex.a8_slots): images in four-dword slots, then
  * one shared sampler or a sampler per texture after them (PVR_A8_CUBE_SLOTS, on by default; 0 refuses it, as before) */
 extern bool g5p_usc_g4p_cube_slots;
@@ -236,6 +241,9 @@ struct g5p_tex {
     * 1a 59 00 41 00 01 a8 09 00 01 00 80): mode 2, byte 7 0x09, the level an f32 in the register after the
     * coordinate's two */
    bool lod_reg;
+   /* Apple's tex_bias sample (g5p_usc_g4p_tex_bias): mode 1, byte 7 0x09, the bias an f32 in the register after the
+    * coordinate's two */
+   bool bias_reg;
    /* Apple's vertex-stage sample (an iOS capture, AGXMetalA8's v_sample / v_read_f32 / v_read_i32:
     * 1a 7d 00 41 00 01 a8|ac|a4 05 00 01 1c 80): the coordinate and the result in bank 1 (byte 1 bit 2, byte 7
     * bit 2), mode 2 with Apple's constant level 0 (byte 10 0x1c); byte 6 0xa8 for a sample, 0xac for a read of a float
