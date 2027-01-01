@@ -2091,8 +2091,16 @@ emit_alu_op(struct g9p_ctx *ctx, nir_alu_instr *alu, const int *r, int dst)
       const bool is_min =
          alu->op == nir_op_fmin || alu->op == nir_op_imin || alu->op == nir_op_umin;
 
-      emit_select(ctx, cond, cond == G9P_FLT, r[0], r[1], is_min ? r[0] : r[1],
-                  is_min ? r[1] : r[0], dst);
+      /*
+       * NIR takes the number when the other source is a NaN. As a select on a < b the
+       * maximum gives its first source then and the minimum its second: a constant goes
+       * there, so that clamp(NaN, 0, 1) is 0.
+       */
+      const bool swap = cond == G9P_FLT && nir_src_is_const(alu->src[is_min ? 0 : 1].src) &&
+                        !nir_src_is_const(alu->src[is_min ? 1 : 0].src);
+      const int a = r[swap ? 1 : 0], b = r[swap ? 0 : 1];
+
+      emit_select(ctx, cond, cond == G9P_FLT, a, b, is_min ? a : b, is_min ? b : a, dst);
       return true;
    }
 
@@ -5944,6 +5952,131 @@ lower_fb_fetch_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
    nir_def_replace(&intr->def, nir_vec(b, comps, intr->def.num_components));
    return true;
+}
+
+/*
+ * A colour target the shader has no output for keeps what it holds. Vulkan and GL leave
+ * its value undefined, but other GPUs leave the pixel alone and programs count on it: a benchmark
+ * draws its smoke with the target of the lit haze bound beside the picture's, and the
+ * zeroes written for the missing output (G9P end of a fragment) took the haze away
+ * under each sprite. After nir_lower_blend, which is not to blend this.
+ */
+static bool
+keep_unwritten_targets(nir_shader *nir, const struct g9p_target *targets)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   unsigned written = 0;
+   bool any = false;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+         if (intr->intrinsic != nir_intrinsic_store_output)
+            continue;
+         const unsigned location = nir_intrinsic_io_semantics(intr).location;
+
+         if (location == FRAG_RESULT_COLOR)
+            written |= 1;
+         else if (location >= FRAG_RESULT_DATA0 && location < FRAG_RESULT_DATA0 + G9P_MAX_TARGETS)
+            written |= BITFIELD_BIT(location - FRAG_RESULT_DATA0);
+      }
+   }
+   /* no colour at all: the program ends without a colour output */
+   if (!written)
+      return nir_no_progress(impl);
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+   for (unsigned t = 0; t < G9P_MAX_TARGETS; t++) {
+      if (!targets[t].present || targets[t].overflow || (written >> t & 1))
+         continue;
+      const nir_alu_type type = targets[t].integer ? nir_type_uint32 : nir_type_float32;
+      const unsigned n = targets[t].output == G9P_OUTPUT_HALF1 || targets[t].output == G9P_OUTPUT_RAW2 ? 2
+                         : targets[t].output == G9P_OUTPUT_RAW1                                       ? 1
+                                                                                                      : 4;
+      nir_io_semantics sem = { .location = FRAG_RESULT_DATA0 + t, .num_slots = 1 };
+
+      sem.fb_fetch_output = true;
+      nir_def *held = nir_load_output(&b, n, 32, nir_imm_int(&b, 0), .base = FRAG_RESULT_DATA0 + t, .component = 0,
+                                      .dest_type = type, .io_semantics = sem);
+
+      sem.fb_fetch_output = false;
+      nir_store_output(&b, held, nir_imm_int(&b, 0), .base = FRAG_RESULT_DATA0 + t, .component = 0,
+                       .write_mask = BITFIELD_MASK(n), .src_type = type, .io_semantics = sem);
+      any = true;
+   }
+   if (any)
+      nir->info.fs.uses_fbfetch_output = true;
+   return nir_progress(any, impl, nir_metadata_control_flow);
+}
+
+/* Is @s in [0, 1] whatever the shader's inputs are? */
+static bool
+in_unit_range(nir_scalar s, unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s)) {
+      const double v = nir_scalar_as_float(s);
+
+      return v >= 0.0 && v <= 1.0;
+   }
+   if (!nir_scalar_is_alu(s) || depth > 4)
+      return false;
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_fsat:
+   case nir_op_b2f32:
+      return true;
+   case nir_op_fmul:
+      return in_unit_range(nir_scalar_chase_alu_src(s, 0), depth + 1) &&
+             in_unit_range(nir_scalar_chase_alu_src(s, 1), depth + 1);
+   default:
+      return false;
+   }
+}
+
+/*
+ * What a normalized target takes is clamped to [0, 1] before it is blended, and so is
+ * what it holds. The tile keeps halves as they were written and only the PBE clamps, at
+ * the end of the tile: the appended blends (g9p_blend()) worked on colours above 1, their
+ * own and those of the draws before. nir_lower_blend clamps what it blends itself.
+ * B10G11R11 has no sign: what is below 0 is 0 there, also for the next blend.
+ */
+static bool
+clamp_unorm_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct g9p_target *targets = data;
+
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+   const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   const unsigned t = sem.location == FRAG_RESULT_COLOR ? 0 : sem.location - FRAG_RESULT_DATA0;
+
+   if ((sem.location != FRAG_RESULT_COLOR && sem.location < FRAG_RESULT_DATA0) || t >= G9P_MAX_TARGETS ||
+       !targets[t].present || targets[t].integer || (targets[t].is_float && !targets[t].no_sign) ||
+       targets[t].rgb565 ||
+       targets[t].output > G9P_OUTPUT_HALF1 || intr->src[0].ssa->bit_size != 32)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   /* a NaN must come out as 0: the minimum alone, which a value never below 0 is left with, gives 1 */
+   const unsigned fp_math_ctrl = b->fp_math_ctrl;
+
+   b->fp_math_ctrl |= nir_fp_preserve_nan;
+   nir_def *v = intr->src[0].ssa, *comps[4];
+   bool any = false;
+
+   for (unsigned i = 0; i < v->num_components; i++) {
+      comps[i] = nir_channel(b, v, i);
+      if (!in_unit_range(nir_get_scalar(v, i), 0)) {
+         comps[i] = targets[t].no_sign ? nir_fmax_imm(b, comps[i], 0.0) : nir_fsat(b, comps[i]);
+         any = true;
+      }
+   }
+   b->fp_math_ctrl = fp_math_ctrl;
+   if (any)
+      nir_src_rewrite(&intr->src[0], nir_vec(b, comps, v->num_components));
+   return any;
 }
 
 /*
@@ -11504,6 +11637,8 @@ g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_blend_constant,
                nir_metadata_control_flow, NULL);
    }
+   NIR_PASS(_, nir, keep_unwritten_targets, targets);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, clamp_unorm_output, nir_metadata_control_flow, (void *)targets);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_rgb565_output, nir_metadata_control_flow,
             (void *)targets);
    out->uses_fbfetch = nir->info.fs.uses_fbfetch_output || out->native_blend;
