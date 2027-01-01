@@ -190,6 +190,8 @@ struct pvr_render_job {
       bool zs_keep;
       /* the first target keeps its contents, another one of the render is cleared: no tile may be left out */
       bool clears_target;
+      /* ISP_CTL's dbias_is_int */
+      bool dbias_is_int;
    } g9p;
 
    /*

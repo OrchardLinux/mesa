@@ -3448,9 +3448,16 @@ depth_bias_index(struct pvr_cmd_buffer *cmd_buffer, VkFormat format)
    struct pvr_depth_bias_state b;
    unsigned n;
 
-   /* The hardware's equation is the float one: a unorm format's r made from it */
-   if (format == VK_FORMAT_D16_UNORM)
-      constant *= 512.0f;
+   /*
+    * The hardware multiplies the constant factor by 2^(e - 23), e the exponent of the
+    * triangle's largest depth: a float format's unit. With ISP_CTL's dbias_is_int (bit 20) it
+    * adds the factor as it is, which D16's fixed unit needs. iOS 15.8 sets the bit for
+    * Depth16Unorm alone, too, and divides the factor by 65535.
+    */
+   if (format == VK_FORMAT_D16_UNORM) {
+      constant /= 65535.0f;
+      cmd_buffer->state.current_sub_cmd->gfx.g9p_dbias_is_int = true;
+   }
    b = (struct pvr_depth_bias_state){
       .constant_factor = constant,
       .slope_factor = dyn->rs.depth_bias.slope_factor,
@@ -5515,6 +5522,7 @@ g9p_job_init_targets(struct pvr_cmd_buffer *cmd_buffer,
 
    memset(&job->g9p, 0, sizeof(job->g9p));
    job->g9p.enabled = true;
+   job->g9p.dbias_is_int = container_of(job, struct pvr_sub_cmd_gfx, job)->g9p_dbias_is_int;
    job->g9p.samples = hw_render->sample_count;
    if (!util_is_power_of_two_nonzero(hw_render->sample_count) || hw_render->sample_count > 8)
       return g9p_feature_error(cmd_buffer, "G9P: %u samples", hw_render->sample_count);
@@ -6080,10 +6088,11 @@ PVR_PER_ARCH(g9p_frag_stream)(const struct pvr_device *device,
       const bool ds_clear = !job->g9p.zs_keep &&
                             ((job->has_depth_attachment && job->ds.store.d && !job->ds.load.d) ||
                              (job->has_stencil_attachment && job->ds.store.s && !job->ds.load.s));
-      const uint32_t ctl = (job->g9p.load || job->g9p.load_op == G9P_LOAD_OP_NONE) && !job->g9p.clears_target &&
+      const uint32_t ctl = ((job->g9p.load || job->g9p.load_op == G9P_LOAD_OP_NONE) && !job->g9p.clears_target &&
                                  !ds_clear && !getenv("G9P_ALL_TILES")
                               ? 0x21000f
-                              : 0x23000f;
+                              : 0x23000f) |
+                           (job->g9p.dbias_is_int ? BITFIELD_BIT(20) : 0);
 
       put32(&s, !ms ? ctl : (ctl & ~(0xfu | BITFIELD_BIT(21))) | 0x7 | (job->g9p.pixel_width == 8 ? 0 : BITFIELD_BIT(21)));
    }
