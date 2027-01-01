@@ -29,6 +29,9 @@
  */
 #define HK_PLANE_ALIGN_B 128
 
+/* The hardware takes addresses of linear images in units of 16 bytes. */
+#define HK_LINEAR_ALIGN_B 16
+
 /* However, exposing the standard sparse block sizes requires using the standard
  * alignment 65k.
  */
@@ -903,6 +906,7 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
 
       if (mod_explicit_info) {
          modifier = mod_explicit_info->drmFormatModifier;
+         image->explicit_offsets = true;
       } else {
          const struct VkImageDrmFormatModifierListCreateInfoEXT *mod_list_info =
             vk_find_struct_const(
@@ -938,6 +942,19 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       if (mod_explicit_info &&
           image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR)
          linear_stride_B = mod_explicit_info->pPlaneLayouts[plane].rowPitch;
+
+      if (mod_explicit_info) {
+         uint64_t offset_B = mod_explicit_info->pPlaneLayouts[plane].offset;
+         unsigned align_B = image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR
+                               ? HK_LINEAR_ALIGN_B
+                               : HK_PLANE_ALIGN_B;
+
+         if (offset_B % align_B)
+            return vk_error(
+               dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+
+         image->planes[plane].explicit_offset_B = offset_B;
+      }
 
       bool compressed =
          hk_map_compression(dev, pCreateInfo, plane, image->vk.drm_format_mod);
@@ -1092,7 +1109,8 @@ hk_DestroyImage(VkDevice device, VkImage _image,
 }
 
 static void
-hk_image_plane_add_req(struct hk_image_plane *plane, bool sparse,
+hk_image_plane_add_req(const struct hk_image *image,
+                       const struct hk_image_plane *plane, bool sparse,
                        uint64_t *size_B, uint32_t *align_B)
 {
    unsigned plane_align_B = sparse ? HK_SPARSE_ALIGN_B : HK_PLANE_ALIGN_B;
@@ -1100,6 +1118,13 @@ hk_image_plane_add_req(struct hk_image_plane *plane, bool sparse,
    assert(util_is_power_of_two_or_zero64(plane_align_B));
 
    *align_B = MAX2(*align_B, plane_align_B);
+
+   /* The planes can be in any order, with any space between them. */
+   if (image->explicit_offsets) {
+      *size_B = MAX2(*size_B, plane->explicit_offset_B + plane->layout.size_B);
+      return;
+   }
+
    *size_B = align64(*size_B, plane_align_B);
    *size_B += plane->layout.size_B;
 }
@@ -1119,10 +1144,11 @@ hk_get_image_memory_requirements(struct hk_device *dev, struct hk_image *image,
    uint32_t align_B = 0;
    if (image->disjoint) {
       uint8_t plane = hk_image_aspects_to_plane(image, aspects);
-      hk_image_plane_add_req(&image->planes[plane], sparse, &size_B, &align_B);
+      hk_image_plane_add_req(image, &image->planes[plane], sparse, &size_B,
+                             &align_B);
    } else {
       for (unsigned plane = 0; plane < image->plane_count; plane++)
-         hk_image_plane_add_req(&image->planes[plane], sparse, &size_B,
+         hk_image_plane_add_req(image, &image->planes[plane], sparse, &size_B,
                                 &align_B);
    }
 
@@ -1309,11 +1335,13 @@ hk_get_image_subresource_layout(UNUSED struct hk_device *dev,
    const struct hk_image_plane *plane = &image->planes[p];
 
    uint64_t offset_B = 0;
-   if (!image->disjoint) {
+   if (image->explicit_offsets) {
+      offset_B = plane->explicit_offset_B;
+   } else if (!image->disjoint) {
       uint32_t align_B = 0;
       /* TODO: sparse? */
       for (unsigned plane = 0; plane < p; plane++)
-         hk_image_plane_add_req(&image->planes[plane], false, &offset_B,
+         hk_image_plane_add_req(image, &image->planes[plane], false, &offset_B,
                                 &align_B);
    }
    offset_B +=
@@ -1380,8 +1408,6 @@ static void
 hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
                     struct hk_device_memory *mem, uint64_t *offset_B)
 {
-   *offset_B = align64(*offset_B, HK_PLANE_ALIGN_B);
-
    if (plane->va) {
 #if 0
       agx_bo_bind_vma(dev->ws_dev,
@@ -1424,15 +1450,26 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
 #endif
 
       assert(mem);
-      uint64_t offset_B = pBindInfos[i].memoryOffset;
+      const uint64_t memory_offset_B = pBindInfos[i].memoryOffset;
+      uint64_t offset_B = memory_offset_B;
       if (image->disjoint) {
          const VkBindImagePlaneMemoryInfo *plane_info = vk_find_struct_const(
             pBindInfos[i].pNext, BIND_IMAGE_PLANE_MEMORY_INFO);
          uint8_t plane =
             hk_image_aspects_to_plane(image, plane_info->planeAspect);
+         if (image->explicit_offsets)
+            offset_B += image->planes[plane].explicit_offset_B;
+         else
+            offset_B = align64(offset_B, HK_PLANE_ALIGN_B);
          hk_image_plane_bind(dev, &image->planes[plane], mem, &offset_B);
       } else {
          for (unsigned plane = 0; plane < image->plane_count; plane++) {
+            if (image->explicit_offsets) {
+               offset_B =
+                  memory_offset_B + image->planes[plane].explicit_offset_B;
+            } else {
+               offset_B = align64(offset_B, HK_PLANE_ALIGN_B);
+            }
             hk_image_plane_bind(dev, &image->planes[plane], mem, &offset_B);
          }
       }
