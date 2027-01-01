@@ -347,17 +347,16 @@ static VkResult pvr_mrt_load_op_init(struct pvr_device *device,
 
    load_op->clears_loads_state.mrt_setup = &dr_info->hw_render.init_setup;
 
+   load_op->is_hw_object = true;
+   load_op->hw_render = &dr_info->hw_render;
    result = pvr_arch_load_op_shader_generate(device, alloc, load_op);
-   if (result != VK_SUCCESS) {
-      vk_free2(&device->vk.alloc, alloc, load_op);
+   /* load_op is part of the caller's multiallocation. */
+   if (result != VK_SUCCESS)
       return result;
-   }
 
    load_op->view_indices[0] = view_idx;
    load_op->view_count = 1;
 
-   load_op->is_hw_object = true;
-   load_op->hw_render = &dr_info->hw_render;
 
    return VK_SUCCESS;
 }
@@ -531,11 +530,16 @@ VkResult pvr_arch_mrt_load_ops_setup(struct pvr_cmd_buffer *cmd_buffer,
    if (result != VK_SUCCESS)
       return result;
 
-   /* The A7 clears with a program of its own (g5p_a7_clear()) and takes this one
-    * for a LOAD alone. */
-   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3) &&
-       dr_info->hw_render.color_init[0].op != VK_ATTACHMENT_LOAD_OP_LOAD)
-      return VK_SUCCESS;
+   /* G3 has its own immediate background when no image needs
+    * loading. The first attachment alone cannot decide this.
+    */
+   if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3)) {
+      bool load = false;
+      for (unsigned i = 0; i < dr_info->hw_render.color_init_count; i++)
+         load |= dr_info->hw_render.color_init[i].op == VK_ATTACHMENT_LOAD_OP_LOAD;
+      if (!load)
+         return VK_SUCCESS;
+   }
 
    result = pvr_mrt_load_op_state_create(device,
                                          alloc,
@@ -671,7 +675,8 @@ pvr_arch_load_op_shader_generate(struct pvr_device *device,
    const uint32_t cache_line_size = pvr_get_slc_cache_line_size(dev_info);
 
    /* the A7: the PBE takes 8-bit targets as F16 per channel (pvr_usc.c) */
-   load_op->a7_f16 = PVR_HAS_FEATURE(dev_info, apple_g3);
+   load_op->a7_f16 = PVR_HAS_FEATURE(dev_info, apple_g3) &&
+                     (!load_op->is_hw_object || load_op->hw_render->eot_surface_count != 2);
    const struct pvr_usc_template *loadop =
       pvr_usc_template_load_op(&device->usc_templates,
                                device->pdevice->pco_ctx,

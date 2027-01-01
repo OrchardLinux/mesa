@@ -914,15 +914,61 @@ g5p_a7_clear(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwse
    /* a depth/stencil attachment only with upstream's draws (PVR_G3_GFX=tri): its ZLS words are the G5P ones
     * (pvr_arch_g5p_ds_pass()), not yet run on the A7 */
    const bool tri = pvr_g3_tri(true);
-   /* a LOADed target too with upstream's draws: Rogue's load-op background (pvr_arch_cmd_buffer.c) */
-   const bool load = tri && hw_render->color_init_count == 1 &&
-                     hw_render->color_init[0].op == VK_ATTACHMENT_LOAD_OP_LOAD && hw_render->load_op_state;
-   /* DONT_CARE (no colour init, upstream's color_init_count 0) with upstream's draws: a clear to zero (wlroots'
-    * passes over a whole buffer, overlay 20) */
+   const unsigned n = hw_render->eot_surface_count;
+   const bool multi = n == 2;
+   const bool load = tri && hw_render->load_op_state &&
+                     (multi || (hw_render->color_init_count == 1 &&
+                                hw_render->color_init[0].op == VK_ATTACHMENT_LOAD_OP_LOAD));
    const bool dont_care = tri && hw_render->color_init_count == 0;
-   if ((!depth_only && hw_render->eot_surface_count != 1) || (hw_render->color_init_count != 1 && !dont_care) ||
-       (!dont_care && hw_render->color_init[0].op != VK_ATTACHMENT_LOAD_OP_CLEAR && !load) ||
-       (hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED && !tri) || MAX2(hw_render->sample_count, 1) != 1)
+   uint32_t words[4] = { 0 };
+
+   if (multi) {
+      /* Dynamic rendering gives active attachments dense indices but
+       * leaves holes in the shader's location space. Use the allocator's
+       * register for CLEAR, just as the fragment, LOAD and EOT programs do.
+       */
+      if (!tri || !info->dr_info || hw_render->output_regs_count != 2 ||
+          hw_render->tile_buffers_count || hw_render->pbe_emits != n ||
+          hw_render->sample_count != 1 || info->rstate->layers != 1)
+         return G5P_REFUSE(cmd_buffer, "A7 MRT: %u stores, %u words, %u samples",
+                           n, hw_render->output_regs_count, hw_render->sample_count);
+
+      unsigned used = 0;
+      for (unsigned i = 0; i < n; i++) {
+         const struct pvr_renderpass_hwsetup_eot_surface *surface = &hw_render->eot_surfaces[i];
+         const unsigned idx = surface->attachment_idx;
+         if (idx >= info->attachment_count || surface->mrt_idx >= n || surface->need_resolve)
+            return G5P_REFUSE(cmd_buffer, "A7 MRT: invalid store %u", i);
+         const struct usc_mrt_resource *r = &hw_render->eot_setup.mrt_resources[surface->mrt_idx];
+         const struct pvr_image_view *view = info->attachments[idx];
+         const VkFormat format = view->vk.format;
+         const VkFormat store = pvr_a7_mrt_store_format(format);
+         if (view->vk.view_format != format || view->vk.view_type != VK_IMAGE_VIEW_TYPE_2D ||
+             view->vk.base_array_layer || r->type != USC_MRT_RESOURCE_TYPE_OUTPUT_REG ||
+             r->reg.offset || r->reg.output_reg >= n || (used & BITFIELD_BIT(r->reg.output_reg)) ||
+             !r->intermediate_size || r->intermediate_size > sizeof(uint32_t) ||
+             (!vk_format_is_int(store) && store != VK_FORMAT_R16_SFLOAT &&
+              store != VK_FORMAT_R16G16_SFLOAT && store != VK_FORMAT_R32_SFLOAT))
+            return G5P_REFUSE(cmd_buffer, "A7 MRT: target %u layout %s", i, vk_Format_to_str(format));
+         used |= BITFIELD_BIT(r->reg.output_reg);
+
+         for (unsigned j = 0; j < hw_render->color_init_count; j++) {
+            const struct pvr_renderpass_colorinit *init = &hw_render->color_init[j];
+            if (init->index != idx)
+               continue;
+            if (init->op == VK_ATTACHMENT_LOAD_OP_LOAD && load)
+               continue;
+            if (init->op != VK_ATTACHMENT_LOAD_OP_CLEAR || idx >= info->clear_value_count)
+               return G5P_REFUSE(cmd_buffer, "A7 MRT: missing initialization for target %u", i);
+            uint32_t packed[PVR_CLEAR_COLOR_ARRAY_SIZE];
+            pvr_get_hw_clear_color(format, info->clear_values[idx].color, packed);
+            words[r->reg.output_reg] = packed[0];
+         }
+      }
+      g->raw_words = g->raw_pixel_width = hw_render->output_regs_count;
+   } else if ((!depth_only && n != 1) || (hw_render->color_init_count != 1 && !dont_care) ||
+              (!dont_care && hw_render->color_init[0].op != VK_ATTACHMENT_LOAD_OP_CLEAR && !load) ||
+              (hw_render->ds_attach_idx != VK_ATTACHMENT_UNUSED && !tri) || MAX2(hw_render->sample_count, 1) != 1)
       return G5P_REFUSE(cmd_buffer, "an A7 render other than one CLEARed%s single-sample colour target%s (rung g1): "
                         "%u stored targets, %u initialised (op %d), depth/stencil %s, %u samples, load op state %s",
                         tri ? "/LOADed/DONT_CARE" : "", tri ? "" : " without depth/stencil",
@@ -938,7 +984,7 @@ g5p_a7_clear(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwse
       depth_only ? NULL : info->attachments[hw_render->eot_surfaces[0].attachment_idx];
    const VkFormat f = depth_only ? VK_FORMAT_R8G8B8A8_UNORM : iview->vk.format;
    if (load) {
-      g->targets = 1;
+      g->targets = n;
       g->samples = 1;
       g->skip_empty_tiles = g5p_skip_empty_tiles(hw_render);
       g->a7_clear = true;
@@ -949,37 +995,36 @@ g5p_a7_clear(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwse
       g->enabled = true;
       return VK_SUCCESS;
    }
-   if (!pvr_a7_target_format_ok(f) ||
-       (!dont_care && hw_render->color_init[0].index >= info->clear_value_count))
-      return G5P_REFUSE(cmd_buffer, "an A7 clear of %s (at most two output words)", vk_Format_to_str(f));
+   unsigned nwords = g->raw_words;
+   if (!multi) {
+      if (!pvr_a7_target_format_ok(f) ||
+          (!dont_care && hw_render->color_init[0].index >= info->clear_value_count))
+         return G5P_REFUSE(cmd_buffer, "an A7 clear of %s (at most two output words)", vk_Format_to_str(f));
 
-   /* the colour in the PBE's source format (upstream pvr_setup_pbe_state()): without usc_f16sop_u8, as on the A7,
-    * an 8-bit UNORM target takes F16 per channel, two output registers {R | G << 16, B | A << 16}. Overlay 7
-    * (g7info202): the packed 0xff0033ff came out as 0x0000003f, R from the low half 0x33ff (0.2499), G from 0xff00
-    * (NaN), B and A from the unwritten register 1. */
-   static const VkClearColorValue zero = { 0 };
-   const VkClearColorValue *cv = dont_care ? &zero : &info->clear_values[hw_render->color_init[0].index].color;
-   uint32_t words[4] = { 0 }, src_format;
-   enum pvr_pbe_gamma gamma;
-   pvr_arch_pbe_get_src_format_and_gamma(f, PVR_PBE_GAMMA_NONE,
-                                         PVR_HAS_FEATURE(&device->pdevice->dev_info, usc_f16sop_u8) &&
-                                            (vk_format_is_unorm(f) || vk_format_is_snorm(f)),
-                                         &src_format, &gamma);
-   unsigned nwords;
-   if (src_format == ROGUE_PBESTATE_SOURCE_FORMAT_F16_PER_CHANNEL) {
-      /* Blending reads the clear from the tile before the PBE converts it
-       * to the target format. Keep UNORM values in range in the tile too.
-       */
-      const bool unorm = vk_format_is_unorm(f);
-      for (unsigned c = 0; c < 4; c++) {
-         const float value = cv->float32[c];
-         const float channel = unorm ? CLAMP(value, 0.0f, 1.0f) : value;
-         words[c / 2] |= (uint32_t)_mesa_float_to_half(channel) << (16 * (c % 2));
+      /* Single UNORM8 targets use two F16 pairs before PBE conversion. */
+      static const VkClearColorValue zero = { 0 };
+      const VkClearColorValue *cv = dont_care ? &zero : &info->clear_values[hw_render->color_init[0].index].color;
+      uint32_t src_format;
+      enum pvr_pbe_gamma gamma;
+      pvr_arch_pbe_get_src_format_and_gamma(f, PVR_PBE_GAMMA_NONE,
+                                            PVR_HAS_FEATURE(&device->pdevice->dev_info, usc_f16sop_u8) &&
+                                               (vk_format_is_unorm(f) || vk_format_is_snorm(f)),
+                                            &src_format, &gamma);
+      if (src_format == ROGUE_PBESTATE_SOURCE_FORMAT_F16_PER_CHANNEL) {
+         /* Blending reads the clear from the tile before the PBE converts it
+          * to the target format. Keep UNORM values in range in the tile too.
+          */
+         const bool unorm = vk_format_is_unorm(f);
+         for (unsigned c = 0; c < 4; c++) {
+            const float value = cv->float32[c];
+            const float channel = unorm ? CLAMP(value, 0.0f, 1.0f) : value;
+            words[c / 2] |= (uint32_t)_mesa_float_to_half(channel) << (16 * (c % 2));
+         }
+         nwords = 2;
+      } else {
+         pvr_get_hw_clear_color(f, *cv, words);
+         nwords = DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(f), sizeof(words[0]));
       }
-      nwords = 2;
-   } else {
-      pvr_get_hw_clear_color(f, *cv, words);
-      nwords = DIV_ROUND_UP(pvr_get_pbe_accum_format_size_in_bytes(f), sizeof(words[0]));
    }
    const struct pvr_usc_template *clear =
       pvr_usc_template_a7_clear(&device->usc_templates, device->pdevice->pco_ctx, nwords);
@@ -1021,7 +1066,7 @@ g5p_a7_clear(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwse
    memcpy(g->background, bgnd, sizeof(g->background));
    /* diagnostics (overlay 7): PVR_G3_A7_PBE=a8 takes the A8's captured PBE register words for target 0 instead of
     * upstream's Rogue words (g5p_frag_stream()) */
-   if (iview && getenv("PVR_G3_A7_PBE") && !strcmp(getenv("PVR_G3_A7_PBE"), "a8")) {
+   if (!multi && iview && getenv("PVR_G3_A7_PBE") && !strcmp(getenv("PVR_G3_A7_PBE"), "a8")) {
       const struct pvr_image *image = pvr_image_view_get_image(iview);
       const struct pvr_image_plane *plane = pvr_single_plane_const(image);
       const struct pvr_mip_level *level = &plane->mip_levels[iview->vk.base_mip_level];
@@ -1032,7 +1077,7 @@ g5p_a7_clear(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwse
                            twiddled, twiddled ? 0 : level->pitch / MAX2(vk_format_get_blocksize(f), 4), vk_format_is_srgb(f));
       g->a7_pbe_a8 = true;
    }
-   g->targets = 1;
+   g->targets = MAX2(n, 1);
    g->samples = 1;
    g->skip_empty_tiles = g5p_skip_empty_tiles(hw_render);
    g->a7_clear = true;
@@ -1145,6 +1190,14 @@ PVR_PER_ARCH(g5p_job_init)(struct pvr_cmd_buffer *cmd_buffer, struct pvr_sub_cmd
          g->a7_ta_only = true;
          g->enabled = true;
          return VK_SUCCESS;
+      }
+      if (info->dr_info && info->dr_info->color_attachment_count > 1) {
+         unsigned active = 0;
+         for (unsigned i = 0; i < info->dr_info->color_attachment_count; i++)
+            active += info->dr_info->color_attachments[i].index_color != VK_ATTACHMENT_UNUSED;
+         if (active > 1 && (active != hw_render->eot_surface_count || sub_cmd->barrier_store ||
+                            sub_cmd->barrier_load || sub_cmd->g5p_area_clear_refused))
+            return G5P_REFUSE(cmd_buffer, "A7 MRT: split render or missing stores");
       }
       /* clear: the background alone; tri: with upstream's draws in the VDM stream (pvr_g3_tri()) */
       if (gfx && (!strcmp(gfx, "clear") || !strcmp(gfx, "tri"))) {

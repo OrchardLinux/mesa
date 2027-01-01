@@ -2149,6 +2149,17 @@ static void pvr_alloc_fs_varyings(pco_data *data, nir_shader *nir)
  */
 static void g3_fs_outputs_f16(pco_data *data)
 {
+   /* Each active MRT target has one register. Ignore holes between
+    * output locations when deciding whether to widen a single target.
+    */
+   unsigned active = 0;
+   for (unsigned i = 0; i < PVR_MAX_COLOR_ATTACHMENTS; i++) {
+      if (data->fs.output_formats[FRAG_RESULT_DATA0 + i] != PIPE_FORMAT_NONE)
+         active++;
+   }
+   if (active == 2)
+      return;
+
    for (unsigned l = FRAG_RESULT_DATA0; l < FRAG_RESULT_DATA0 + PVR_MAX_COLOR_ATTACHMENTS; l++) {
       const enum pipe_format pf = data->fs.output_formats[l];
       /* Widening a half-float target would change its register count. */

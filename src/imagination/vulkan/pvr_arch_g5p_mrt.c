@@ -21,6 +21,7 @@
 #include "pco_g5p_general.h"
 #include "pvr_cmd_buffer.h"
 #include "pvr_device.h"
+#include "pvr_physical_device.h"
 #include "pvr_g5p.h"
 #include "pvr_g5p_formats.h"
 #include "pvr_g5p_mrt.h"
@@ -142,6 +143,10 @@ PVR_PER_ARCH(g5p_mrt_pass_check)(struct pvr_cmd_buffer *cmd_buffer,
 
    if (n <= 1)
       return VK_SUCCESS;
+   /* G3 uses Rogue EOT and LOAD programs. Keep the common image,
+    * render area and overlap checks, with G3 layout checks at job setup.
+    */
+   const bool g3 = n == 2 && PVR_HAS_FEATURE(&cmd_buffer->device->pdevice->dev_info, apple_g3);
    /* three: Apple's 4-target pass with a padding fourth target (pvr_arch_g5p.c) */
    if (n > G5P_MRT_MAX_TARGETS)
       return G5P_REFUSE(cmd_buffer, "%u colour targets: %s", n, g5p_mrt_refusal_str(G5P_MRT_TOO_MANY_TARGETS));
@@ -160,7 +165,7 @@ PVR_PER_ARCH(g5p_mrt_pass_check)(struct pvr_cmd_buffer *cmd_buffer,
       if (!pair && n > 2 && pvr_g5p_raw32_kind(iview[t]->vk.format))
          return G5P_REFUSE(cmd_buffer, "%u colour targets of %s: %s", n, vk_Format_to_str(iview[t]->vk.format),
                                G5P_MRT_RAW32_WIDE);
-      if (!pair) {
+      if (!g3 && !pair) {
          if (n > 4) {
             if (!pvr_g5p_mrt_format_ok(iview[t]->vk.format) || iview[t]->vk.format != iview[0]->vk.format)
                return G5P_REFUSE(cmd_buffer, "colour target %u of %u is %s, target 0 %s: %s", t, n,
@@ -213,7 +218,7 @@ PVR_PER_ARCH(g5p_mrt_pass_check)(struct pvr_cmd_buffer *cmd_buffer,
    /* The background programs clear or leave every target; a LOAD of 2..4 targets would need an N-target LOAD
     * background (none exists; 5..8 have the compact one) */
    for (unsigned i = 0; i < hw_render->color_init_count; i++)
-      if (n <= 4 && hw_render->color_init[i].op == VK_ATTACHMENT_LOAD_OP_LOAD)
+      if (!g3 && n <= 4 && hw_render->color_init[i].op == VK_ATTACHMENT_LOAD_OP_LOAD)
          return G5P_REFUSE(cmd_buffer, "LOAD of a colour attachment with %u colour targets (no N-target LOAD "
                                "background)", n);
 

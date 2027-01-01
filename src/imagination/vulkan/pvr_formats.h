@@ -264,6 +264,21 @@ pvr_a7_target_format_ok(VkFormat vk_format)
    const uint32_t bytes = pvr_get_pbe_accum_format_size_in_bytes(vk_format);
    return vk_format_is_int(vk_format) ? bytes <= 8 : bytes == 4;
 }
+
+/* G3 has no usc_f16sop_u8. For MRT, pack UNORM8 in the shader
+ * and tell the PBE to store those bytes without another conversion.
+ */
+static inline VkFormat
+pvr_a7_mrt_store_format(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_R8_UNORM: return VK_FORMAT_R8_UINT;
+   case VK_FORMAT_R8G8_UNORM: return VK_FORMAT_R8G8_UINT;
+   case VK_FORMAT_R8G8B8A8_UNORM: return VK_FORMAT_R8G8B8A8_UINT;
+   default: return format;
+   }
+}
+
 void pvr_get_hw_clear_color(VkFormat vk_format,
                             VkClearColorValue value,
                             uint32_t packed_out[static const 4]);

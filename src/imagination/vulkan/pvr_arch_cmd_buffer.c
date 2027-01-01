@@ -1435,6 +1435,7 @@ static void pvr_setup_pbe_state(
    const struct pvr_device_info *dev_info,
    const struct pvr_render_state *rstate,
    uint32_t mrt_index,
+   bool a7_mrt,
    const struct usc_mrt_resource *mrt_resource,
    const struct pvr_image_view *const iview,
    const VkRect2D *render_area,
@@ -1468,19 +1469,21 @@ static void pvr_setup_pbe_state(
       with_packed_usc_channel = false;
    }
 
-   swizzle = pvr_get_format_swizzle(iview->vk.format);
+   const VkFormat store = a7_mrt ? pvr_a7_mrt_store_format(iview->vk.format)
+                                 : iview->vk.format;
+   swizzle = pvr_get_format_swizzle(store);
    memcpy(surface_params.swizzle, swizzle, sizeof(surface_params.swizzle));
 
-   pvr_arch_pbe_get_src_format_and_gamma(iview->vk.format,
+   pvr_arch_pbe_get_src_format_and_gamma(store,
                                          PVR_PBE_GAMMA_NONE,
                                          with_packed_usc_channel,
                                          &surface_params.source_format,
                                          &surface_params.gamma);
 
    surface_params.is_normalized =
-      pvr_vk_format_is_fully_normalized(iview->vk.format);
-   surface_params.pbe_packmode = pvr_arch_get_pbe_packmode(iview->vk.format);
-   surface_params.nr_components = vk_format_get_nr_components(iview->vk.format);
+      pvr_vk_format_is_fully_normalized(store);
+   surface_params.pbe_packmode = pvr_arch_get_pbe_packmode(store);
+   surface_params.nr_components = vk_format_get_nr_components(store);
 
    /* FIXME: Should we have an inline function to return the address of a mip
     * level?
@@ -2026,6 +2029,8 @@ pvr_setup_emit_state(const struct pvr_device_info *dev_info,
          pvr_setup_pbe_state(dev_info,
                              rstate,
                              emit_state->emit_count,
+                             PVR_HAS_FEATURE(dev_info, apple_g3) &&
+                                hw_render->eot_surface_count == 2,
                              mrt_resource,
                              iview,
                              &render_pass_info->render_area,
