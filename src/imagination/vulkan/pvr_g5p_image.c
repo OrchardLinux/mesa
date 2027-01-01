@@ -237,11 +237,14 @@ bool
 pvr_g5p_ds_sampled_chain(const struct pvr_image *image, struct pvr_g5p_ds_chain *chain)
 {
    const struct pvr_g5p_ds_format *f = pvr_g5p_ds_format(image->vk.format);
+   const struct pvr_device *device = container_of(image->vk.base.device, struct pvr_device, vk);
    return f && f->depth && image->vk.image_type == VK_IMAGE_TYPE_2D && image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
       image->vk.samples == 1 && (image->vk.usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
       (image->vk.mip_levels > 1 || image->vk.array_layers > 1) &&
       pvr_g5p_ds_chain_plan(image->vk.extent.width, image->vk.extent.height,
-         image->vk.mip_levels, image->vk.array_layers, f->depth_bytes, f->stencil, chain);
+         image->vk.mip_levels, image->vk.array_layers, f->depth_bytes, f->stencil,
+         PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3),
+         chain);
 }
 
 void

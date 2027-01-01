@@ -189,16 +189,24 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    if (PVR_HAS_FEATURE(&device->pdevice->dev_info, apple_g3) &&
        image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
        image->vk.image_type == VK_IMAGE_TYPE_2D &&
-       image->vk.mip_levels == 1 && image->vk.samples == 1 &&
-       info.aspect_mask == VK_IMAGE_ASPECT_DEPTH_BIT &&
+       image->vk.samples == 1 &&
+       (info.aspect_mask == VK_IMAGE_ASPECT_DEPTH_BIT ||
+        (info.aspect_mask == VK_IMAGE_ASPECT_STENCIL_BIT &&
+         image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
+         image->vk.mip_levels == 1 && image->vk.array_layers == 1)) &&
        (!info.is_cube || !(plane->layer_size % 4096))) {
-      uint64_t va;
+      uint64_t offset = 0;
       VkFormat format;
-      if (!pvr_g5p_ds_texture_plane(image->vk.format, info.aspect_mask,
-                                    info.extent.width, info.extent.height,
-                                    info.addr.addr, &va, &format)) {
+      struct pvr_g5p_ds_chain chain;
+      if ((info.aspect_mask == VK_IMAGE_ASPECT_DEPTH_BIT &&
+           pvr_g5p_ds_sampled_chain(image, &chain)) ||
+          (image->vk.mip_levels == 1 &&
+           !pvr_g5p_ds_texture_plane(image->vk.format, info.aspect_mask,
+                                     image->vk.extent.width, image->vk.extent.height,
+                                     0, &offset, &format))) {
          info.mem_layout = PVR_MEMLAYOUT_TWIDDLED;
          info.format = iview->vk.view_format;
+         info.offset += offset;
       }
    }
 

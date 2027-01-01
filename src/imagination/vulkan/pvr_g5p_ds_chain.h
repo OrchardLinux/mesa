@@ -12,7 +12,7 @@ struct pvr_g5p_ds_chain {
 };
 static inline uint64_t g5p_ds_align(uint64_t n, uint64_t a) { return (n+a-1)&~(a-1); }
 static inline bool pvr_g5p_ds_chain_plan(unsigned w, unsigned h, unsigned levels,
-      unsigned layers, unsigned cpp, bool stencil, struct pvr_g5p_ds_chain *p)
+      unsigned layers, unsigned cpp, bool stencil, bool a7, struct pvr_g5p_ds_chain *p)
 {
    if (!w || !h || w>16384 || h>16384 || !levels || levels>15 || !layers ||
        layers>16384 || (cpp!=2 && cpp!=4)) return false;
@@ -31,7 +31,8 @@ static inline bool pvr_g5p_ds_chain_plan(unsigned w, unsigned h, unsigned levels
    }
    p->layer=texels*cpp;p->stencil_layer=texels;
    if(layers>1){
-      p->layer=g5p_ds_align(p->layer,p->layer>=16384?16384:64);
+      /* A7 uses Rogue 4 KiB face packing, as for colour arrays. */
+      p->layer = g5p_ds_align(p->layer, a7 ? 4096 : (p->layer >= 16384 ? 16384 : 64));
       p->stencil_layer=g5p_ds_align(p->stencil_layer,p->stencil_layer>=16384?16384:64);
    }
    p->size=p->layer*layers;
