@@ -92,7 +92,13 @@ static thread_local bool g9p_hopeless;
  * A fragment shader reading more buffer dwords than its operands reach: every buffer
  * load through the buffer's address instead (g9p_compile_fragment()'s last attempt)
  */
-static thread_local bool g9p_fs_too_many_dwords, g9p_fs_mem_loads;
+static thread_local bool g9p_fs_too_many_dwords, g9p_fs_mem_loads, g9p_fs_fast_sampler;
+
+void
+g9p_set_fast_sampler(bool fast)
+{
+   g9p_fs_fast_sampler = fast;
+}
 
 static bool
 g9p_fail(struct g9p_shader *out, const char *fmt, ...)
@@ -9219,14 +9225,14 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
 
    /* texture2DProj */
    {
-      if (!out->a9)
+      if (!out->a9 && !(stage == MESA_SHADER_FRAGMENT && g9p_fs_fast_sampler))
          NIR_PASS(_, nir, nir_shader_tex_pass, lower_lod_bias, nir_metadata_control_flow, NULL);
       if (!out->a9)
          NIR_PASS(_, nir, nir_shader_tex_pass, lower_tg4, nir_metadata_control_flow, NULL);
-      if (stage == MESA_SHADER_FRAGMENT && !out->a9 &&
+      if (stage == MESA_SHADER_FRAGMENT && !out->a9 && !g9p_fs_fast_sampler &&
           border_samples(nir) <= G9P_BORDER_MAX_SAMPLES)
          NIR_PASS(_, nir, nir_shader_tex_pass, lower_border, nir_metadata_none, NULL);
-      if (stage == MESA_SHADER_FRAGMENT && !out->a9)
+      if (stage == MESA_SHADER_FRAGMENT && !out->a9 && !g9p_fs_fast_sampler)
          NIR_PASS(_, nir, nir_shader_tex_pass, lower_implicit_lod_bias, nir_metadata_none, NULL);
       const nir_lower_tex_options tex = {
          .lower_txp = ~0u,
