@@ -2955,7 +2955,16 @@ dri2_wl_kopper_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw,
    if (!dri2_wl_surface_throttle(dri2_surf))
       return EGL_FALSE;
 
-   kopperSwapBuffers(dri2_surf->dri_drawable, __DRI2_FLUSH_CONTEXT | __DRI2_FLUSH_INVALIDATE_ANCILLARY, n_rects, rects);
+   int ret = kopperSwapBuffers(dri2_surf->dri_drawable,
+                               __DRI2_FLUSH_CONTEXT | __DRI2_FLUSH_INVALIDATE_ANCILLARY,
+                               n_rects, rects);
+   /* Kopper presents via Vulkan WSI, bypassing the wl_surface_attach
+    * path above. Report the drawable size, not a pending window resize.
+    */
+   if (ret >= 0)
+      kopperQuerySurfaceSize(dri2_surf->dri_drawable,
+                             &dri2_surf->wl_win->attached_width,
+                             &dri2_surf->wl_win->attached_height);
 
    dri2_surf->current = dri2_surf->back;
    dri2_surf->back = NULL;
