@@ -248,7 +248,9 @@ static const nir_shader_compiler_options nir_options = {
    .lower_extract_word = true,
    .lower_insert_byte = true,
    .lower_insert_word = true,
-   .max_unroll_iterations = 0,
+   .max_unroll_iterations = 16,
+   .force_indirect_unrolling = nir_var_function_temp,
+   .force_indirect_unrolling_sampler = true,
 };
 
 /* A9 compute options. */
@@ -6316,6 +6318,13 @@ lower_find_msb(nir_builder *b, nir_alu_instr *alu, void *data)
 static void
 optimize(nir_shader *nir)
 {
+   const bool extra = !getenv("G9P_NO_NIR_OPT");
+   const nir_opt_peephole_select_options peephole = {
+      .limit = 8,
+      .indirect_load_ok = false,
+      .expensive_alu_ok = false,
+      .discard_ok = false,
+   };
    bool progress;
 
    do {
@@ -6327,6 +6336,11 @@ optimize(nir_shader *nir)
       NIR_PASS(progress, nir, nir_opt_dce);
       NIR_PASS(progress, nir, nir_opt_cse);
       NIR_PASS(progress, nir, nir_opt_constant_folding);
+      if (extra) {
+         NIR_PASS(progress, nir, nir_opt_undef);
+         NIR_PASS(progress, nir, nir_opt_peephole_select, &peephole);
+         NIR_PASS(progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+      }
       NIR_PASS(progress, nir, nir_opt_algebraic);
       /* Algebraic lowering of find_lsb/ifind_msb introduces ufind_msb. */
       NIR_PASS(progress, nir, nir_shader_alu_pass, lower_find_msb,
@@ -6335,6 +6349,10 @@ optimize(nir_shader *nir)
       NIR_PASS(progress, nir, nir_lower_alu);
       NIR_PASS(progress, nir, nir_opt_dead_cf);
       NIR_PASS(progress, nir, nir_opt_remove_phis);
+      if (extra) {
+         NIR_PASS(progress, nir, nir_opt_loop);
+         NIR_PASS(progress, nir, nir_opt_loop_unroll);
+      }
    } while (progress);
 }
 
@@ -6946,6 +6964,22 @@ lower_front(nir_shader *nir, bool robust)
    NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_lower_var_copies);
    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
+   if (!getenv("G9P_NO_NIR_OPT")) {
+      /* Unroll small loops indexing local arrays before turning indirect
+       * derefs into if-else ladders, so arrays promote cleanly to SSA. */
+      bool up;
+      unsigned iter = 0;
+      do {
+         up = false;
+         NIR_PASS(up, nir, nir_lower_vars_to_ssa);
+         NIR_PASS(up, nir, nir_opt_copy_prop);
+         NIR_PASS(up, nir, nir_opt_constant_folding);
+         NIR_PASS(up, nir, nir_opt_dce);
+         NIR_PASS(up, nir, nir_opt_dead_cf);
+         NIR_PASS(up, nir, nir_opt_loop);
+         NIR_PASS(up, nir, nir_opt_loop_unroll);
+      } while (up && ++iter < 8);
+   }
    /* local arrays indexed dynamically: if-ladders, then SSA */
    NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
             nir_var_function_temp | nir_var_shader_in | nir_var_shader_out, UINT32_MAX);
@@ -9720,16 +9754,22 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
    {
       const nir_lower_idiv_options idiv = { .allow_fp16 = false };
 
+      if (!getenv("G9P_NO_NIR_OPT"))
+         NIR_PASS(_, nir, nir_opt_idiv_const, 32);
       NIR_PASS(_, nir, nir_lower_idiv, &idiv);
       /* its umul_high (nir_shader_compiler_options.lower_mul_high) */
       NIR_PASS(_, nir, nir_lower_alu);
    }
+   if (!getenv("G9P_NO_NIR_OPT"))
+      NIR_PASS(_, nir, nir_opt_algebraic_before_ffma);
    optimize(nir);
    NIR_PASS(_, nir, nir_lower_io_to_scalar,
             nir_var_mem_ssbo | nir_var_mem_ubo | nir_var_mem_push_const |
                nir_var_mem_shared | nir_var_shader_in | nir_var_shader_out,
             NULL, NULL);
    NIR_PASS(_, nir, nir_opt_algebraic_late);
+   if (stage == MESA_SHADER_FRAGMENT && !out->a9 && !getenv("G9P_NO_NIR_OPT"))
+      NIR_PASS(_, nir, nir_opt_algebraic_distribute_src_mods);
    optimize(nir);
    if (ctx.pressure) {
       /* Fold constant shared addresses into a9_shared()'s word immediate;
