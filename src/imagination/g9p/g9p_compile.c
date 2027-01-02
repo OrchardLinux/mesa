@@ -2579,6 +2579,32 @@ emit_alu_op(struct g9p_ctx *ctx, nir_alu_instr *alu, const int *r, int dst)
    }
    case nir_op_fmin:
    case nir_op_fmax:
+      if (ctx->c->fragment && !ctx->out->a9 && !getenv("G9P_NO_FAST_FMINMAX")) {
+         const int x = dst == r[1] ? r[1] : r[0];
+         const int y = x == r[0] ? r[1] : r[0];
+
+         if (dst != x)
+            g9p_alu2(ctx->c, G9P_OR, dst, x, x, false);
+         if (y != dst) {
+            uint8_t raw[G5P_USC_MAX];
+            unsigned bytes;
+            const struct g5p_src sx = { .half = 2 * dst, .group = 0 };
+            const struct g5p_src sy = { .half = 2 * y, .group = 0 };
+            const struct g5p_ctl k = { .bank = 0, .header = 0x01 };
+
+            bytes = g5p_usc_float_minmax_test(raw, alu->op == nir_op_fmax, 2 * dst, sy, sx, 0, 0x01);
+            for (unsigned b = 0; b < bytes; b += 2)
+               G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+            bytes = g5p_usc_minmax_merge(raw, 2 * dst, sx, 0, 0x01);
+            for (unsigned b = 0; b < bytes; b += 2)
+               G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+            bytes = g5p_usc_predicated_move(raw, 2 * dst, sy, k);
+            for (unsigned b = 0; b < bytes; b += 2)
+               G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+         }
+         return true;
+      }
+      FALLTHROUGH;
    case nir_op_imin:
    case nir_op_imax:
    case nir_op_umin:
