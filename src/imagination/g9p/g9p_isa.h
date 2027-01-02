@@ -766,6 +766,43 @@ g9p_cmp_reg_wide(struct g9p_code *c, unsigned cond, unsigned a, unsigned b, bool
    }
 }
 
+/* Fragment compare_write (0xc19e) directly reading/writing r0..r127. */
+static inline void
+g9p_compare_write_wide(struct g9p_code *c, uint8_t cmp_op, unsigned dst,
+                       unsigned a, unsigned b, unsigned cc, unsigned rc)
+{
+   assert(c->fragment && dst < 128 && a < 128 && b < 128 && cc < 128);
+   G9P_EMIT(c, 0xc19e, 0x0100 | 2 * dst);
+   if (a < 32 && b < 32) {
+      G9P_EMIT(c, g9p_srcs(a, b, false));
+   } else {
+      G9P_EMIT(c, g9p_srcs(a & 31, b & 31, false) | G9P_SRCS_EXT,
+               G9P_CONT | (a >> 5) << G9P_EXT_A_SHIFT | (b >> 5) << G9P_EXT_B_SHIFT);
+   }
+   if (cc < 32) {
+      G9P_EMIT(c, 0x0100 | cc << 2);
+   } else {
+      G9P_EMIT(c, 0x0101 | (cc & 31) << 2, G9P_CONT | (cc >> 5) << G9P_EXT_A_SHIFT);
+   }
+   if (rc)
+      G9P_EMIT(c, 0x6100 | cmp_op, (uint16_t)rc << 8);
+   else
+      G9P_EMIT(c, 0x6000 | cmp_op);
+}
+
+/* Fragment predicated_move (0x01fc) directly reading/writing r0..r127. */
+static inline void
+g9p_predicated_move_wide(struct g9p_code *c, unsigned dst, unsigned s)
+{
+   assert(c->fragment && dst < 128 && s < 128);
+   if (s < 32) {
+      G9P_EMIT(c, 0x01fc, 0x0100 | 2 * dst, 0x0100 | s << 2, 0x0154, 0x0038);
+   } else {
+      G9P_EMIT(c, 0x01fc, 0x0100 | 2 * dst, 0x0101 | (s & 31) << 2,
+               G9P_CONT | (s >> 5) << G9P_EXT_A_SHIFT, 0x0154, 0x0038);
+   }
+}
+
 /* Mask stack: push (disable the lanes whose compare failed, or passed) */
 static inline void
 g9p_push_if(struct g9p_code *c, unsigned st, bool invert)
