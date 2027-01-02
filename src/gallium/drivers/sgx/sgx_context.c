@@ -417,6 +417,7 @@ sgx_clear_gpu(struct sgx_context *ctx, struct pipe_surface *surf,
    if (!ret) {
       sgx_fence_reference(&ctx->last, done);
       rt->seq++;
+      rt->color_discarded = false;
       rt->gpu_written = true;
    }
    sgx_fence_reference(&done, NULL);
@@ -451,6 +452,7 @@ sgx_clear(struct pipe_context *pctx, unsigned buffers, uint32_t color_clear_mask
       if (cd) {
          ctx->batch.depth_clear = depth;
          ctx->batch.zs_cleared = true;
+         ctx->batch.zs_discarded = false;
       }
       if (cs && (stencil & stencil_clear_mask & 0xff))
          sgx_zs_clear(ctx, false, 0, true, stencil, stencil_clear_mask, NULL);
@@ -474,6 +476,7 @@ sgx_clear(struct pipe_context *pctx, unsigned buffers, uint32_t color_clear_mask
           ctx->fb.height >= u_minify(surf->texture->height0, surf->level) &&
           sgx_clear_gpu(ctx, surf, color))
          continue;
+      sgx_resource(surf->texture)->color_discarded = false;
       util_clear_render_target(pctx, surf, color, x, y, w, h);
    }
 }
@@ -489,6 +492,7 @@ sgx_clear_render_target(struct pipe_context *pctx, struct pipe_surface *dst,
    if (!x && !y && w == dst->texture->width0 && h == dst->texture->height0 &&
        sgx_clear_gpu(sgx_context(pctx), dst, color))
       return;
+   sgx_resource(dst->texture)->color_discarded = false;
    util_clear_render_target(pctx, dst, color, x, y, w, h);
 }
 
@@ -741,6 +745,7 @@ sgx_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
                 src_box->width, src_box->height, util_format_short_name(src->format),
                 src->width0, src->height0, src_level, util_format_short_name(dst->format),
                 dst->width0, dst->height0, dst_level, gpu ? "the GPU" : "the CPU");
+   sgx_resource(dst)->color_discarded = false;
    if (gpu) {
       blitter_save(ctx);
       util_blitter_copy_texture(ctx->blitter, dst, dst_level, dstx, dsty, dstz, src, src_level,
@@ -758,6 +763,8 @@ sgx_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
 
    if (info->render_condition_enable && !sgx_render_condition_ok(sgx_context(pctx)))
       return;
+   if (info->dst.resource)
+      sgx_resource(info->dst.resource)->color_discarded = false;
    if (util_try_blit_via_copy_region(pctx, info, false))
       return;
    /* (M46) colour by the GPU, as a copy is (depth and stencil stay the
@@ -793,8 +800,50 @@ sgx_blit(struct pipe_context *pctx, const struct pipe_blit_info *info)
 static void
 sgx_flush_resource(struct pipe_context *pctx, struct pipe_resource *prsc)
 {
+   if (prsc)
+      sgx_resource(prsc)->color_discarded = false;
    if (sgx_batch_uses(sgx_context(pctx), prsc))
       sgx_batch_flush(sgx_context(pctx));
+}
+
+static void
+sgx_invalidate_resource(struct pipe_context *pctx, struct pipe_resource *prsc)
+{
+   struct sgx_context *ctx = sgx_context(pctx);
+   struct sgx_batch *b = &ctx->batch;
+   struct sgx_resource *r;
+
+   if (!ctx->discard_enabled || !prsc || prsc->target == PIPE_BUFFER)
+      return;
+   r = sgx_resource(prsc);
+
+   if (util_format_is_depth_or_stencil(prsc->format)) {
+      if (b->zs == prsc && b->ndraws) {
+         /* Keep zt->valid intact until the pending batch flushes so draws
+          * already queued in it can still load prior depth; skip the ZLS
+          * store and drop validity once the batch completes. */
+         b->zs_discarded = true;
+      } else {
+         if (ctx->fb.zsbuf.texture == prsc && !b->ndraws)
+            b->zs_cleared = false;
+         for (unsigned i = 0; i < r->nzls; i++) {
+            r->zls[i].valid = false;
+            r->zls[i].cleared = false;
+         }
+      }
+      return;
+   }
+
+   /* Whole single-level 2D color discard (GL_EXT_discard_framebuffer /
+    * glInvalidateFramebuffer): defer background-reload skipping until the
+    * first draw in batch_start() so a discard followed by zero draws kicks no
+    * GPU render, and partial-damage renders without discard keep
+    * SGX_TP_BG_RELOAD intact. */
+   if (prsc->depth0 != 1 || prsc->array_size != 1 || prsc->last_level != 0)
+      return;
+   if (b->rt == prsc && b->ndraws)
+      return;
+   r->color_discarded = true;
 }
 
 /* ---- state, kept for later ---------------------------------------------- */
@@ -1268,12 +1317,18 @@ sgx_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
    p->resource_copy_region = sgx_resource_copy_region;
    p->blit = sgx_blit;
    p->flush_resource = sgx_flush_resource;
+   p->invalidate_resource = sgx_invalidate_resource;
    p->draw_vbo = sgx_draw_vbo;
    ctx->debug_draw = sgx_debug("draw");
    ctx->debug_fps = sgx_debug("fps");
    ctx->debug_flushes = sgx_debug("flushes");
    ctx->debug_sync = sgx_debug("sync");
    ctx->debug_each = sgx_debug("each");
+   {
+      const char *no_disc = getenv("SGX_NO_DISCARD");
+
+      ctx->discard_enabled = !no_disc || !no_disc[0] || !strcmp(no_disc, "0");
+   }
    p->texture_barrier = sgx_texture_barrier;
    p->memory_barrier = sgx_memory_barrier;
    p->get_device_reset_status = sgx_get_device_reset_status;

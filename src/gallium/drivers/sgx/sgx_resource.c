@@ -1493,6 +1493,7 @@ sgx_transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *ptrans)
       const struct pipe_box *box = &ptrans->box;
 
       res->seq++;
+      res->color_discarded = false;
       /* a box of level 0 of a 2D texture of one level: the copy made again
        * for it alone (M37: copy_texture) */
       if (ptrans->resource->target != PIPE_BUFFER && !ptrans->level &&
@@ -1843,6 +1844,7 @@ sgx_texture_subdata(struct pipe_context *pctx, struct pipe_resource *prsc, unsig
             res->tw && !res->tw_first && res->tw_levels == 1 && res->tw_w == tw &&
             res->tw_h == th && res->tw_cpu_writes == res->tw_writes &&
             res->tw_writes == res->seq - res->tw_seq;
+   res->color_discarded = false;
    u_default_texture_subdata(pctx, prsc, level, usage, box, data, stride, layer_stride);
    if (shadow) {
       struct twiddle t;

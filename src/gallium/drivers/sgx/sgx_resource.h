@@ -64,6 +64,9 @@ struct sgx_resource {
    struct sgx_bo *sampled;                        /* what the last state words point at */
    bool external;                                 /* shared: others may write it */
    bool gpu_written;                              /* a render has written it */
+   /* GL_EXT_discard_framebuffer / glInvalidateFramebuffer: skip
+    * SGX_TP_BG_RELOAD on the next render into this single-level 2D target. */
+   bool color_discarded;
    /* renders into it go into the twiddled copy, at the level's place
     * (sgx_resource_tw_prepare: iOS's twiddled render-to-texture), the
     * copy then newer than the linear content (tw_gpu) */

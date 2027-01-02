@@ -120,8 +120,10 @@ struct sgx_batch {
    unsigned zs_level, zs_layer;         /* its level and layer (M43) */
    bool zs_cleared;                     /* its depth cleared at the render's start */
    bool zs_read, zs_written;            /* a draw tests depth, writes it */
+   bool zs_discarded;                   /* invalidated: skip ZLS store */
    bool counted;                        /* a draw's samples counted (M37) */
    bool blit;                           /* (SGX_DEBUG=sync) u_blitter's draws in it */
+   bool bg_discard;                     /* skip SGX_TP_BG_RELOAD on discarded colour target */
    float *verts;
    unsigned nfloats, maxfloats;
    /* vertex shaders' vertices made one stream (M26), written there by
@@ -282,6 +284,7 @@ struct sgx_context {
    /* SGX_DEBUG=fps: frames (swaps), renders and draws counted, and said
     * every two seconds */
    bool debug_fps, debug_sync, debug_flushes;
+   bool discard_enabled;                /* !SGX_NO_DISCARD */
    /* SGX_DEBUG=each (M46): every draw a render of its own, said with its
     * pixel program (with sync: each one's time on the GPU) */
    bool debug_each;

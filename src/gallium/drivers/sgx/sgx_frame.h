@@ -334,10 +334,12 @@ uint32_t sgx_frame_zls_size(unsigned w, unsigned h, enum sgx_zls_format format);
 #define SGX_VIS_CORE_STRIDE 0x640
 #define SGX_VIS_MAX_CORES 4   /* the A5X's SGX543MP4 */
 #define SGX_VIS_SIZE ((SGX_VIS_MAX_CORES - 1) * SGX_VIS_CORE_STRIDE + 4)
+/* Whether the built frame can skip SGX_TP_BG_RELOAD on discarded color targets. */
+bool sgx_frame_has_bg_discard(const struct sgx_frame *f);
 int sgx_frame_render(struct sgx_frame *f, const struct sgx_frame_target *t,
                      const struct sgx_frame_draw *draws, unsigned n, const uint32_t *handles,
                      unsigned nhandles, float depth_clear, const struct sgx_frame_zls *zls,
-                     struct sgx_bo *vis, struct sgx_fence *done);
+                     struct sgx_bo *vis, bool bg_discard, struct sgx_fence *done);
 /* the most vertices a draw module draw (l) takes: sgx_frame_draw's, and a
  * gathered render's without indices */
 unsigned sgx_frame_max_vertices(struct sgx_frame *f, const struct sgx_frame_layout *l);

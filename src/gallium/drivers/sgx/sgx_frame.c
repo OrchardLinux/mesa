@@ -83,7 +83,9 @@
 #define PROGS_SIZE      0x200
 #define EOT_SLOT        0x58
 #define MAX_EOT         256
-#define CODE_BO_SIZE    (PROGS_SIZE + MAX_EOT * EOT_SLOT)
+#define BG_DISCARD_OFF  (PROGS_SIZE + MAX_EOT * EOT_SLOT)  /* 0x5a00, 64B aligned */
+#define BG_DISCARD_SIZE 64                                  /* 2 USSE insns, cache-line */
+#define CODE_BO_SIZE    (BG_DISCARD_OFF + BG_DISCARD_SIZE)
 /* in the EXT window after the white texture's block: the iterated-colour
  * pixel program's PDS, one for each varying (F16, F32), and the vertex
  * fetch, one for each number of varyings */
@@ -493,6 +495,7 @@ struct sgx_frame {
    struct sgx_eot eot[MAX_EOT];
    struct sgx_fence *eot_fence[MAX_EOT];   /* the last render each slot's program ran in */
    unsigned neot, max_eot, eot_slot;       /* eot_slot: the render's */
+   bool bg_discard_used;                   /* last render skipped SGX_TP_BG_RELOAD */
    struct arena arena;
    struct sgx_fence *queued[MAX_QUEUED];   /* the last gathered renders, round in turn */
    unsigned nqueued;
@@ -1296,6 +1299,16 @@ put_ours(struct sgx_frame *f)
       at += len * 8;
    }
    assert(at <= PROGS_SIZE);
+   if (f->code) {
+      /* 2-instruction constant-zero background program for discarded UNORM8
+       * targets: PHAS followed by LIMM o0, #0 (end), avoiding DRAM reload. */
+      const uint64_t bg_discard[2] = {
+         USSE_PHAS,
+         usse_limm(usse_reg(USSE_OUTPUT, 0), 0) | USSE_END,
+      };
+
+      memcpy(f->code_map + BG_DISCARD_OFF, bg_discard, sizeof(bg_discard));
+   }
    f->neot = 0;
    memset(white, 0xff, sizeof(white));
    memcpy(blk, f->tmpl + f->toff[T_TEX], f->tsize[T_TEX]);
@@ -2108,13 +2121,19 @@ own_copies(const struct sgx_frame *f)
    return f->built && f->term;
 }
 
+bool
+sgx_frame_has_bg_discard(const struct sgx_frame *f)
+{
+   return f && own_copies(f) && f->code != NULL;
+}
+
 /* What every render starts with: the pack again after a hang, and the end
  * of tile and background aimed at the target -- into the render's own
  * copies (o), or into the frame's words once the last render is done (the
  * frame's buffers are its until then). */
 static int
 begin_render(struct sgx_frame *f, const struct sgx_frame_target *t, struct sgx_eot *out_to,
-             uint32_t *out_eot, uint32_t bg[4], struct own *o)
+             uint32_t *out_eot, uint32_t bg[4], struct own *o, bool bg_discard)
 {
    struct sgx_eot to = target_eot(t);
    uint32_t eot, d0, tiles = term_tiles(to.w, to.h);
@@ -2160,6 +2179,7 @@ begin_render(struct sgx_frame *f, const struct sgx_frame_target *t, struct sgx_e
               5u << 29 | to.bg_fmt << 24 | (to.w - 1) << 12 | (to.h - 1);
    }
    d0 = doutu(f, eot);
+   f->bg_discard_used = false;
 
    if (o) {
       const uint8_t *pds = cpu_at(f, f->pds, SGX_TMPL_PDS_SIZE, NULL);
@@ -2171,18 +2191,34 @@ begin_render(struct sgx_frame *f, const struct sgx_frame_target *t, struct sgx_e
          return -ENOMEM;
       memcpy(p, pds, SGX_TMPL_PDS_SIZE);
       p[8 / 4] = d0;
-      memcpy(p + 0x130 / 4, bg, 4 * sizeof(uint32_t));
-      /* (M43) the background of four half floats: its texel into two
-       * registers (iOS's F16 lookups: iterate size 0x52, texture DOUT kind
-       * 0x024) and our program moving both into o0, o1 */
-      if (to.kind == SGX_RT_F16X4) {
-         p[0x120 / 4] = doutu(f, f->code_va + BG64_PROG);
-         p[0x144 / 4] = (p[0x144 / 4] & ~0xffu) | 0x52;
-         p[0x148 / 4] = (p[0x148 / 4] & ~0xfffu) | 0x024;
-      } else if (to.kind == SGX_RT_F32X2) {
-         /* (two F32 raw: two registers, iterate size 0x12) */
-         p[0x120 / 4] = doutu(f, f->code_va + BG64F32_PROG);
-         p[0x144 / 4] = (p[0x144 / 4] & ~0xffu) | 0x12;
+      if (bg_discard && f->code && to.kind == SGX_RT_UNORM8) {
+         /* Replace SGX_TP_BG_RELOAD texture fetch with the 2-insn LIMM o0, #0
+          * background program. Keep 2 data rows so cmd[0x10/4] = p27(o->pds +
+          * 0x120) stays valid; p[0x140/4] is already pds_doutu(0, DOUTU_ONLY, 7),
+          * followed immediately by PDS_END to skip ITERATE_BG + TEXTURE_ROW1. */
+         f->bg_discard_used = true;
+         p[0x120 / 4] = doutu(f, f->code_va + BG_DISCARD_OFF);
+         p[0x124 / 4] = 2;
+         p[0x128 / 4] = 0;
+         p[0x12c / 4] = 0;
+         memset(p + 0x130 / 4, 0, 4 * sizeof(uint32_t));
+         p[0x144 / 4] = PDS_END;
+         p[0x148 / 4] = 0;
+         p[0x14c / 4] = 0;
+      } else {
+         memcpy(p + 0x130 / 4, bg, 4 * sizeof(uint32_t));
+         /* (M43) the background of four half floats: its texel into two
+          * registers (iOS's F16 lookups: iterate size 0x52, texture DOUT kind
+          * 0x024) and our program moving both into o0, o1 */
+         if (to.kind == SGX_RT_F16X4) {
+            p[0x120 / 4] = doutu(f, f->code_va + BG64_PROG);
+            p[0x144 / 4] = (p[0x144 / 4] & ~0xffu) | 0x52;
+            p[0x148 / 4] = (p[0x148 / 4] & ~0xfffu) | 0x024;
+         } else if (to.kind == SGX_RT_F32X2) {
+            /* (two F32 raw: two registers, iterate size 0x12) */
+            p[0x120 / 4] = doutu(f, f->code_va + BG64F32_PROG);
+            p[0x144 / 4] = (p[0x144 / 4] & ~0xffu) | 0x12;
+         }
       }
       memcpy(t, term, 0x60);
       t[0x10 / 4] = tiles;
@@ -2227,7 +2263,7 @@ render(struct sgx_frame *f, struct sgx_resource *rt, const struct sgx_frame_layo
        !nverts || nverts % 3 || nverts > max_vertices(f, stride))
       return -EINVAL;
 
-   if ((ret = begin_render(f, &t, &to, &eot, bg, NULL)))
+   if ((ret = begin_render(f, &t, &to, &eot, bg, NULL, false)))
       return ret;
 
    /* draw 0: the whole state, the white texture with the replace program */
@@ -2543,7 +2579,7 @@ int
 sgx_frame_render(struct sgx_frame *f, const struct sgx_frame_target *t,
                  const struct sgx_frame_draw *draws, unsigned n, const uint32_t *handles,
                  unsigned nhandles, float depth_clear, const struct sgx_frame_zls *zls,
-                 struct sgx_bo *vis, struct sgx_fence *done)
+                 struct sgx_bo *vis, bool bg_discard, struct sgx_fence *done)
 {
    uint32_t full[32], prog[16], bg[4], eot, *v = f->vdmbuf, state_at = 0, ub_at = 0, vdm;
    unsigned total = 0, ub_rows = 0;
@@ -2560,7 +2596,7 @@ sgx_frame_render(struct sgx_frame *f, const struct sgx_frame_target *t,
       sgx_trace_mark("render queue full: wait");
       sgx_fence_wait(f->queued[f->nqueued % MAX_QUEUED], OS_TIMEOUT_INFINITE);
    }
-   if ((ret = begin_render(f, t, &to, &eot, bg, o)))
+   if ((ret = begin_render(f, t, &to, &eot, bg, o, bg_discard)))
       goto out;
 
    ret = -ENOMEM;
@@ -2676,8 +2712,9 @@ sgx_frame_render(struct sgx_frame *f, const struct sgx_frame_target *t,
 
    if (f->debug)
       mesa_logi("sgx: a render of %u draws, %u vertices, into %ux%u %s at 0x%08x (end of tile "
-                "0x%08x, PBE 0x%08x), its own memory %u chunks%s", n, total, to.w, to.h,
-                util_format_short_name(t->res->base.format), to.va, eot, to.pbe, f->arena.n,
+                "0x%08x, PBE 0x%08x%s), its own memory %u chunks%s", n, total, to.w, to.h,
+                util_format_short_name(t->res->base.format), to.va, eot, to.pbe,
+                f->bg_discard_used ? ", bg_discard" : "", f->arena.n,
                 o ? "" : " (the frame's words: after the last render)");
    ret = kick(f, t, depth_clear, zls, vis, handles, nhandles, vdm, o, done);
    if (!ret) {
