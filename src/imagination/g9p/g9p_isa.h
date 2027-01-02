@@ -261,6 +261,53 @@ g9p_alu2(struct g9p_code *c, unsigned op, unsigned dst, unsigned a, unsigned b,
    G9P_EMIT(c, g9p_w0(c, 0x3199), g9p_dst(c, dst), g9p_srcs(a, b, kill), op);
 }
 
+/* Fragment two-source ALU directly reading/writing r0..r127 (avoids mov_from_high / mov_to_high). */
+static inline void
+g9p_alu2_wide(struct g9p_code *c, uint16_t op, unsigned dst, unsigned a, unsigned b)
+{
+   assert(c->fragment && dst < 128 && a < 128 && b < 128);
+   if (a < 32 && b < 32) {
+      G9P_EMIT(c, 0x0199, 0x0100 | 2 * dst, g9p_srcs(a, b, false), op);
+   } else {
+      G9P_EMIT(c, 0x0199, 0x0100 | 2 * dst,
+               g9p_srcs(a & 31, b & 31, false) | G9P_SRCS_EXT,
+               G9P_CONT | (a >> 5) << G9P_EXT_A_SHIFT | (b >> 5) << G9P_EXT_B_SHIFT, op);
+   }
+}
+
+/* Fragment FMA directly reading/writing r0..r127. */
+static inline void
+g9p_ffma_wide(struct g9p_code *c, unsigned dst, unsigned a, unsigned b, unsigned cc)
+{
+   assert(c->fragment && dst < 128 && a < 128 && b < 128 && cc < 128);
+   G9P_EMIT(c, 0x019e, 0x0100 | 2 * dst);
+   if (a < 32 && b < 32) {
+      G9P_EMIT(c, g9p_srcs(a, b, false));
+   } else {
+      G9P_EMIT(c, g9p_srcs(a & 31, b & 31, false) | G9P_SRCS_EXT,
+               G9P_CONT | (a >> 5) << G9P_EXT_A_SHIFT | (b >> 5) << G9P_EXT_B_SHIFT);
+   }
+   if (cc < 32) {
+      G9P_EMIT(c, 0x0100 | cc << 2);
+   } else {
+      G9P_EMIT(c, 0x0101 | (cc & 31) << 2, G9P_CONT | (cc >> 5) << G9P_EXT_A_SHIFT);
+   }
+   G9P_EMIT(c, 0x004c);
+}
+
+/* Fragment unary float op (floor/rcp/rsq/log2/exp2/sin1/sin2) directly reading/writing r0..r127. */
+static inline void
+g9p_funary_wide(struct g9p_code *c, unsigned op, unsigned dst, unsigned src)
+{
+   assert(c->fragment && dst < 128 && src < 128);
+   if (src < 32) {
+      G9P_EMIT(c, 0x019c, 0x0100 | 2 * dst, 0x0100 | src << 2, op);
+   } else {
+      G9P_EMIT(c, 0x019c, 0x0100 | 2 * dst, 0x0101 | (src & 31) << 2,
+               G9P_CONT | (src >> 5) << G9P_EXT_A_SHIFT, op);
+   }
+}
+
 /*
  * Fragment registers above r31 (Apple's compiler uses up to r101 in fragment
  * code): as a destination the usual 0x0100 | 2r; as a source the operand

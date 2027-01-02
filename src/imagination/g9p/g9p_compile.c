@@ -365,6 +365,8 @@ struct g9p_ctx {
     */
    int16_t *uni;
    unsigned *last_use;
+   /* Loop-depth-weighted use frequency per scalar key (for victim selection) */
+   uint32_t *use_weight;
    /* Per SSA def: the instruction defining it */
    unsigned *def_ip;
    /* Per decl_reg def: its first use (live range start) */
@@ -1263,14 +1265,20 @@ static void
 use_scalar(struct g9p_ctx *ctx, nir_def *def, unsigned comp)
 {
    unsigned end = ctx->ip;
+   unsigned depth = 0;
 
    /* Used in a loop it is defined outside of: live until the loop's end */
    for (unsigned l = 0; l < ctx->num_loops; l++) {
-      if (ctx->loops[l].start <= ctx->ip && ctx->ip <= ctx->loops[l].end &&
-          ctx->def_ip[def->index] < ctx->loops[l].start)
-         end = MAX2(end, ctx->loops[l].end);
+      if (ctx->loops[l].start <= ctx->ip && ctx->ip <= ctx->loops[l].end) {
+         depth++;
+         if (ctx->def_ip[def->index] < ctx->loops[l].start)
+            end = MAX2(end, ctx->loops[l].end);
+      }
    }
    ctx->last_use[key(def, comp)] = MAX2(ctx->last_use[key(def, comp)], end);
+   const uint32_t w = 1u << MIN2(depth * 4, 24);
+   if (ctx->use_weight)
+      ctx->use_weight[key(def, comp)] += w;
 
    /*
     * NIR registers (decl_reg, all at the start) take a hardware register
@@ -1292,6 +1300,8 @@ use_scalar(struct g9p_ctx *ctx, nir_def *def, unsigned comp)
          nir_def *decl = intr->src[0].ssa;
 
          ctx->last_use[key(decl, 0)] = MAX2(ctx->last_use[key(decl, 0)], end);
+         if (ctx->use_weight)
+            ctx->use_weight[key(decl, 0)] += w;
       }
    }
 }
@@ -1754,6 +1764,34 @@ emit_vec(struct g9p_ctx *ctx, nir_alu_instr *alu)
 }
 #include "g9p_a9_alu.h"
 static int shift_amount(struct g9p_ctx *ctx, nir_alu_instr *alu, int amount);
+
+/* Fragment wide-register destination: if @def is homed in r32..r127 or its sole
+ * immediate user is store_reg into a decl homed in r32..r127, return that high reg
+ * so ALU/FMA/unary writes directly to r32..r127 with zero mov_to_high. */
+static int
+fs_wide_dst(struct g9p_ctx *ctx, nir_def *def)
+{
+   if (!ctx->c->fragment || ctx->out->a9 || !ctx->home)
+      return -1;
+   const int hd = ctx->home[key(def, 0)];
+   if (hd >= 32 && hd < 128)
+      return hd;
+   nir_instr *next = nir_instr_next(nir_def_instr(def));
+   if (!next || next->type != nir_instr_type_intrinsic)
+      return -1;
+   nir_intrinsic_instr *store = nir_instr_as_intrinsic(next);
+   if (store->intrinsic != nir_intrinsic_store_reg || store->num_components != 1 ||
+       store->src[0].ssa != def || nir_intrinsic_base(store) ||
+       nir_intrinsic_write_mask(store) != 1 || nir_intrinsic_legacy_fsat(store) ||
+       nir_def_used_by_if(def) || !list_is_singular(&def->uses))
+      return -1;
+   nir_def *decl = store->src[1].ssa;
+   if (!nir_def_is_intrinsic(decl) ||
+       nir_def_as_intrinsic(decl)->intrinsic != nir_intrinsic_decl_reg)
+      return -1;
+   const int dr = nir_reg(ctx, decl);
+   return (dr >= 32 && dr < 128) ? dr : -1;
+}
 
 static bool
 emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
@@ -2342,6 +2380,131 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
          g9p_pop_levels(ctx->c, ctx->st, 1);
          release(ctx, &alu->instr);
          return true;
+      }
+   }
+
+   /* Fragment direct high-register ALU / FMA / unary (r0..r127): avoids
+    * mov_from_high / mov_to_high when operands or destination are homed. */
+   if (ctx->c->fragment && !ctx->out->a9 && ctx->home && !getenv("G9P_NO_WIDE_ALU")) {
+      const int hd = fs_wide_dst(ctx, &alu->def);
+
+      if (alu->op == nir_op_ffma) {
+         uint32_t dummy;
+         const bool c0 = is_const(s[0], &dummy), c1 = is_const(s[1], &dummy), c2 = is_const(s[2], &dummy);
+         const int h0 = c0 ? -1 : ctx->home[key(s[0].def, s[0].comp)];
+         const int h1 = c1 ? -1 : ctx->home[key(s[1].def, s[1].comp)];
+         const int h2 = c2 ? -1 : ctx->home[key(s[2].def, s[2].comp)];
+         const bool any_hi = (h0 >= 32 && h0 < 128) || (h1 >= 32 && h1 < 128) ||
+                             (h2 >= 32 && h2 < 128) || (hd >= 32 && hd < 128);
+
+         if (any_hi && !(c0 || c1 || c2) &&
+             (h0 < 0 || h0 < 128) && (h1 < 0 || h1 < 128) && (h2 < 0 || h2 < 128) &&
+             uni_of(ctx, s[0]) < 0 && uni_of(ctx, s[1]) < 0 && uni_of(ctx, s[2]) < 0) {
+            const int ra = (h0 >= 32 && ctx->reg[key(s[0].def, s[0].comp)] < 0) ? h0 : src_reg(ctx, s[0]);
+            const int rb = ra >= 0 ? ((h1 >= 32 && ctx->reg[key(s[1].def, s[1].comp)] < 0) ? h1 : src_reg(ctx, s[1])) : -1;
+            const int rc = rb >= 0 ? ((h2 >= 32 && ctx->reg[key(s[2].def, s[2].comp)] < 0) ? h2 : src_reg(ctx, s[2])) : -1;
+
+            if (ra >= 0 && rb >= 0 && rc >= 0) {
+               release(ctx, &alu->instr);
+               if (hd >= 32 && hd < 128) {
+                  g9p_ffma_wide(ctx->c, hd, ra, rb, rc);
+                  ctx->home[key(&alu->def, 0)] = hd;
+                  ctx->reg[key(&alu->def, 0)] = -1;
+                  return true;
+               }
+               dst = G9P_A9_ALU_SINGLE_DEST();
+               if (dst < 0)
+                  return false;
+               g9p_ffma_wide(ctx->c, dst, ra, rb, rc);
+               ctx->reg[key(&alu->def, 0)] = dst;
+               return true;
+            }
+            return false;
+         }
+      } else if (num_inputs == 1 &&
+                 (alu->op == nir_op_ffloor || alu->op == nir_op_frcp || alu->op == nir_op_frsq ||
+                  alu->op == nir_op_flog2 || alu->op == nir_op_fexp2)) {
+         uint32_t dummy;
+         const bool c0 = is_const(s[0], &dummy);
+         const int h0 = c0 ? -1 : ctx->home[key(s[0].def, s[0].comp)];
+
+         if (((h0 >= 32 && h0 < 128) || (hd >= 32 && hd < 128)) && !c0 &&
+             (h0 < 0 || h0 < 128) && uni_of(ctx, s[0]) < 0) {
+            const int ra = (h0 >= 32 && ctx->reg[key(s[0].def, s[0].comp)] < 0) ? h0 : src_reg(ctx, s[0]);
+            const unsigned uop = alu->op == nir_op_ffloor ? G9P_FFLOOR :
+                                 alu->op == nir_op_frcp   ? G9P_FRCP :
+                                 alu->op == nir_op_frsq   ? G9P_FRSQ :
+                                 alu->op == nir_op_flog2  ? G9P_FLOG2 : G9P_FEXP2;
+
+            if (ra >= 0) {
+               release(ctx, &alu->instr);
+               if (hd >= 32 && hd < 128) {
+                  g9p_funary_wide(ctx->c, uop, hd, ra);
+                  ctx->home[key(&alu->def, 0)] = hd;
+                  ctx->reg[key(&alu->def, 0)] = -1;
+                  return true;
+               }
+               dst = G9P_A9_ALU_SINGLE_DEST();
+               if (dst < 0)
+                  return false;
+               g9p_funary_wide(ctx->c, uop, dst, ra);
+               ctx->reg[key(&alu->def, 0)] = dst;
+               return true;
+            }
+            return false;
+         }
+      } else if (num_inputs == 2) {
+         uint16_t wop = 0;
+
+         switch (alu->op) {
+         case nir_op_fadd: wop = G9P_FADD; break;
+         case nir_op_fmul: wop = G9P_FMUL; break;
+         case nir_op_iadd: wop = G9P_IADD; break;
+         case nir_op_isub: wop = G9P_ISUB; break;
+         case nir_op_imul: wop = G9P_IMUL; break;
+         case nir_op_iand: wop = G9P_AND; break;
+         case nir_op_ior:  wop = G9P_OR; break;
+         case nir_op_ixor: wop = G9P_XOR; break;
+         case nir_op_ishr: wop = G9P_ISHR; break;
+         default: break;
+         }
+         if (wop) {
+            uint32_t dummy;
+            const bool c0 = is_const(s[0], &dummy), c1 = is_const(s[1], &dummy);
+            const int h0 = c0 ? -1 : ctx->home[key(s[0].def, s[0].comp)];
+            const int h1 = c1 ? -1 : ctx->home[key(s[1].def, s[1].comp)];
+            const bool any_hi = (h0 >= 32 && h0 < 128) || (h1 >= 32 && h1 < 128) ||
+                                (hd >= 32 && hd < 128);
+
+            if (any_hi && !(c0 || c1) &&
+                (h0 < 0 || h0 < 128) && (h1 < 0 || h1 < 128) &&
+                uni_of(ctx, s[0]) < 0 && uni_of(ctx, s[1]) < 0 &&
+                (alu->op != nir_op_ishr || nir_src_is_const(alu->src[1].src))) {
+               const int ra = (h0 >= 32 && ctx->reg[key(s[0].def, s[0].comp)] < 0)
+                                 ? h0 : src_reg(ctx, s[0]);
+               const int rb = ra >= 0
+                                 ? ((h1 >= 32 && ctx->reg[key(s[1].def, s[1].comp)] < 0)
+                                       ? h1 : src_reg(ctx, s[1]))
+                                 : -1;
+
+               if (ra >= 0 && rb >= 0) {
+                  release(ctx, &alu->instr);
+                  if (hd >= 32 && hd < 128) {
+                     g9p_alu2_wide(ctx->c, wop, hd, ra, rb);
+                     ctx->home[key(&alu->def, 0)] = hd;
+                     ctx->reg[key(&alu->def, 0)] = -1;
+                     return true;
+                  }
+                  dst = G9P_A9_ALU_SINGLE_DEST();
+                  if (dst < 0)
+                     return false;
+                  g9p_alu2_wide(ctx->c, wop, dst, ra, rb);
+                  ctx->reg[key(&alu->def, 0)] = dst;
+                  return true;
+               }
+               return false;
+            }
+         }
       }
    }
 
@@ -5456,6 +5619,19 @@ emit_intrinsic(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
       if (r < 0)
          return false;
       if (r >= 32) {
+         /* Fragment: if the sole user is the immediately following instruction
+          * (guaranteed no intervening store_reg to the same decl), defer the
+          * move so wide ALU/FMA/unary can read r32..r127 directly. */
+         if (ctx->c->fragment && !ctx->out->a9 && ctx->home && r < 128 &&
+             !getenv("G9P_NO_WIDE_ALU") && !nir_def_used_by_if(&intr->def) &&
+             list_is_singular(&intr->def.uses) &&
+             nir_src_use_instr(list_first_entry(&intr->def.uses, nir_src, use_link)) ==
+                nir_instr_next(&intr->instr)) {
+            ctx->home[key(&intr->def, 0)] = r;
+            ctx->reg[key(&intr->def, 0)] = -1;
+            release(ctx, &intr->instr);
+            return true;
+         }
          /* parked above r31: into a register of the load's own */
          int low = alloc_reg(ctx);
 
@@ -5475,13 +5651,26 @@ emit_intrinsic(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
       int src;
 
       if (is_const(v, &imm) && dst >= 32) {
-         /* above r31 through the OR form only (vertex code: "Registers above r31") */
-         src = const_reg(ctx, imm);
-         if (src < 0)
-            return false;
-         g9p_mov_to_high(ctx->c, dst, src);
+         if (ctx->c->fragment && !ctx->out->a9 && dst < 128 && !getenv("G9P_NO_WIDE_ALU")) {
+            g9p_mov_imm(ctx->c, dst, imm);
+         } else {
+            /* above r31 through the OR form only (vertex code: "Registers above r31") */
+            src = const_reg(ctx, imm);
+            if (src < 0)
+               return false;
+            g9p_mov_to_high(ctx->c, dst, src);
+         }
       } else if (is_const(v, &imm)) {
          g9p_mov_imm(ctx->c, dst, imm);
+      } else if (ctx->c->fragment && !ctx->out->a9 && ctx->home && dst >= 32 && dst < 128 &&
+                 ctx->reg[key(v.def, v.comp)] < 0 && ctx->home[key(v.def, v.comp)] == dst) {
+         /* Already written directly into dst by fs_wide_dst! */
+      } else if (ctx->c->fragment && !ctx->out->a9 && ctx->home && dst >= 32 && dst < 128 &&
+                 ctx->reg[key(v.def, v.comp)] < 0 &&
+                 ctx->home[key(v.def, v.comp)] >= 32 && ctx->home[key(v.def, v.comp)] < 128 &&
+                 !getenv("G9P_NO_WIDE_ALU")) {
+         const int sh = ctx->home[key(v.def, v.comp)];
+         g9p_alu2_wide(ctx->c, G9P_OR, dst, sh, sh);
       } else {
          src = src_reg(ctx, v);
          if (src < 0)
@@ -5489,7 +5678,7 @@ emit_intrinsic(struct g9p_ctx *ctx, nir_intrinsic_instr *intr)
          if (dst >= 32)
             g9p_mov_to_high(ctx->c, dst, src);
          else if (src != dst)
-            g9p_add_imm(ctx->c, dst, src, 0);
+            g9p_alu2(ctx->c, G9P_OR, dst, src, src, false);
       }
       release(ctx, &intr->instr);
       return true;
@@ -6615,7 +6804,6 @@ optimize(nir_shader *nir)
       NIR_PASS(progress, nir, nir_opt_remove_phis);
       if (extra) {
          NIR_PASS(progress, nir, nir_opt_loop);
-         NIR_PASS(progress, nir, nir_opt_loop_unroll);
       }
    } while (progress);
 }
@@ -7215,6 +7403,25 @@ lower_buffer_array_index(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+static bool
+has_indirect_temp_deref(const nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_deref)
+               continue;
+            nir_deref_instr *d = nir_instr_as_deref(instr);
+            if (d->deref_type == nir_deref_type_array &&
+                !nir_src_is_const(d->arr.index) &&
+                nir_deref_mode_is(d, nir_var_function_temp))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 static void
 lower_front(nir_shader *nir, bool robust)
 {
@@ -7228,7 +7435,7 @@ lower_front(nir_shader *nir, bool robust)
    NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_lower_var_copies);
    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
-   if (!getenv("G9P_NO_NIR_OPT")) {
+   if (!getenv("G9P_NO_NIR_OPT") && has_indirect_temp_deref(nir)) {
       /* Unroll small loops indexing local arrays before turning indirect
        * derefs into if-else ladders, so arrays promote cleanly to SSA. */
       bool up;
@@ -8135,9 +8342,15 @@ rematerialize_loads(nir_shader *nir, bool every_use)
                continue;
             /*
              * Don't sink loop-invariant loads into loops unless retrying under
-             * register pressure (@every_use).
+             * register pressure (@every_use) — and never sink hardware-iterated
+             * fragment inputs/frag_coord (which emit iterate+wait) into deeper loops.
              */
-            if (!every_use && block_loop_depth(user->block) > def_depth)
+            if (block_loop_depth(user->block) > def_depth &&
+                (!every_use ||
+                 intr->intrinsic == nir_intrinsic_load_interpolated_input ||
+                 intr->intrinsic == nir_intrinsic_load_input ||
+                 intr->intrinsic == nir_intrinsic_load_frag_coord ||
+                 intr->intrinsic == nir_intrinsic_load_point_coord))
                continue;
             /*
              * A load used once, in its block, stays: copying it (in program order every use
@@ -10174,6 +10387,7 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
    memset(ctx.uni, -1, impl->ssa_alloc * 4 * sizeof(*ctx.uni));
    ctx.num_keys = impl->ssa_alloc * 4;
    ctx.last_use = rzalloc_array(mem_ctx, unsigned, impl->ssa_alloc * 4);
+   ctx.use_weight = rzalloc_array(mem_ctx, uint32_t, impl->ssa_alloc * 4);
    ctx.def_ip = rzalloc_array(mem_ctx, unsigned, impl->ssa_alloc);
    ctx.reg_first = ralloc_array(mem_ctx, unsigned, impl->ssa_alloc);
    memset(ctx.reg_first, 0xff, impl->ssa_alloc * sizeof(unsigned));
@@ -10361,7 +10575,7 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
          best = 0;
          victim = -1;
          victim_decl = false;
-         if (ctx.pressure || ctx.fragment_pressure_retry) {
+         if (victim < 0 && (ctx.pressure || ctx.fragment_pressure_retry)) {
             const int lim = ctx.oom_low ? 16 : 32;
             for (unsigned d = 0; d < ctx.num_decls; d++) {
                const unsigned k = key(ctx.decls[d], 0);
