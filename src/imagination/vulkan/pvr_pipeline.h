@@ -135,6 +135,8 @@ struct pvr_g9p_graphics_state {
    struct pvr_g9p_graphics_state *seamful;
    /* and with GL's magnification threshold in explicit levels */
    struct pvr_g9p_graphics_state *seamful_mag;
+   /* fallback with software border-colour and implicit LOD-bias lowering */
+   struct pvr_g9p_graphics_state *full_sampler;
    bool is_seamful;
    struct pvr_suballoc_bo *vs_bo, *fs_bo;
    /* vertex kick (code and data), fragment kick bundle, DOUTI program */

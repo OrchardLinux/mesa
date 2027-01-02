@@ -27,15 +27,16 @@ a9_alu_store_destination(struct g9p_ctx *ctx, nir_def *def)
    nir_def *decl = store->src[1].ssa;
    if (!nir_def_is_intrinsic(decl) ||
        nir_def_as_intrinsic(decl)->intrinsic != nir_intrinsic_decl_reg ||
-       (ctx->home && ctx->home[key(decl, 0)] >= 32))
+       (ctx->home && (ctx->home[key(decl, 0)] >= 32 || ctx->home[key(def, 0)] >= 0)))
       return -1;
-   return nir_reg(ctx, decl);
+   int r = nir_reg(ctx, decl);
+   return (r >= 0 && r < 32) ? r : -1;
 }
 
 static int
 a9_alu_single_destination(struct g9p_ctx *ctx, nir_alu_instr *alu)
 {
-   int dst = ctx->out->a9 ? a9_alu_store_destination(ctx, &alu->def) : -1;
+   int dst = a9_alu_store_destination(ctx, &alu->def);
    return dst >= 0 ? dst : alloc_reg(ctx);
 }
 
@@ -97,7 +98,7 @@ a9_alu_pack_half(struct g9p_ctx *ctx, nir_alu_instr *alu, nir_scalar s[3])
    } while (0)
 #   define G9P_A9_BRANCH_IMMEDIATE() do {                                \
       uint32_t value;                                                    \
-      if (ctx->out->a9 && !is_float && a >= 0 &&                          \
+      if (!is_float && a >= 0 && a < 16 &&                               \
           is_const(nir_get_scalar(cmp->src[1].src.ssa,                    \
                                   cmp->src[1].swizzle[0]), &value) &&    \
           value < 1024) {                                               \

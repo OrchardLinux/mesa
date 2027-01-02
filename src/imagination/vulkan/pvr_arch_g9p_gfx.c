@@ -1296,7 +1296,7 @@ compile_stage(struct pvr_device *device, nir_shader *nir,
               const struct g9p_vertex_attrib *attribs, int frag_coord_slot, bool point_coord,
               const nir_lower_blend_options *blend, const struct g9p_coverage *coverage,
               const struct g9p_target *targets, bool zs_attachment, struct g9p_shader *out,
-              bool point_size, bool robust, void *mem_ctx)
+              bool point_size, bool robust, bool fast_sampler, void *mem_ctx)
 {
    bool ok, capture_ok = false;
    /* G9P_CAPTURE: the shader as the backend got it, kept for a refusal (g9p_replay) */
@@ -1323,6 +1323,7 @@ compile_stage(struct pvr_device *device, nir_shader *nir,
       .point_size = point_size,
       .has_blend = blend != NULL,
       .has_coverage = coverage != NULL,
+      .fast_sampler = fast_sampler,
       .zs_attachment = zs_attachment,
    };
 
@@ -1345,6 +1346,7 @@ compile_stage(struct pvr_device *device, nir_shader *nir,
    key_args.point_size = args.point_size;
    key_args.has_blend = args.has_blend;
    key_args.has_coverage = args.has_coverage;
+   key_args.fast_sampler = args.fast_sampler;
    key_args.zs_attachment = args.zs_attachment;
    if (attribs)
       memcpy(key_args.attribs, attribs, sizeof(key_args.attribs));
@@ -1367,9 +1369,12 @@ compile_stage(struct pvr_device *device, nir_shader *nir,
    else if (stage->stage == VK_SHADER_STAGE_VERTEX_BIT)
       ok = g9p_compile_vertex(nir, attribs, frag_coord_slot, point_coord, out, point_size,
                               robust, mem_ctx);
-   else
+   else {
+      g9p_set_fast_sampler(fast_sampler);
       ok = g9p_compile_fragment(nir, frag_coord_slot, blend, coverage, targets, zs_attachment, out,
                                 mem_ctx);
+      g9p_set_fast_sampler(false);
+   }
    if (keyed && !cached) {
       if (ok)
          g9p_cache_put(dcache, key, out);
@@ -1437,7 +1442,7 @@ views_share_buffers(struct pvr_device *device, nir_shader *const nirs[PVR_MAX_MU
 
       result = compile_stage(device, nir_shader_clone(mem_ctx, nirs[v]), vs_info, attribs,
                              frag_coord_slot, point_coord, NULL, NULL, NULL, false, o, point_size,
-                             robust, mem_ctx);
+                             robust, false, mem_ctx);
       if (result == VK_SUCCESS &&
           (o->num_buffers != layout.num_buffers ||
            memcmp(o->buffers, layout.buffers, layout.num_buffers * sizeof(layout.buffers[0]))))
@@ -1715,7 +1720,7 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
                   struct pvr_graphics_pipeline *pipeline,
                   const struct vk_graphics_pipeline_state *vk_state,
                   struct pvr_g9p_graphics_state *state, bool seamful, bool mag_at_half,
-                  bool *has_cube)
+                  bool fast_sampler, bool *has_cube)
 {
    const bool point_size = vk_state->ia &&
                            vk_state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
@@ -1936,14 +1941,14 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
       result = compile_stage(device, fs_nir, fs_info, NULL, slot, false,
                              blend_options(vk_state, &blend) ? &blend : NULL, coverage_ptr,
                              g9p_group_of(targets, state, 0, group_targets),
-                             zs_attachment, &fs, false, robust, mem_ctx);
+                             zs_attachment, &fs, false, robust, fast_sampler, mem_ctx);
       for (unsigned g = 1; result == VK_SUCCESS && g < state->num_groups; g++) {
          struct g9p_shader *gs = rzalloc(mem_ctx, struct g9p_shader);
 
          result = compile_stage(device, nir_shader_clone(mem_ctx, fs_all), fs_info, NULL, slot, false,
                                 blend_options(vk_state, &blend) ? &blend : NULL, coverage_ptr,
                                 g9p_group_of(targets, state, g, group_targets),
-                                zs_attachment, gs, false, robust, mem_ctx);
+                                zs_attachment, gs, false, robust, fast_sampler, mem_ctx);
          if (result != VK_SUCCESS) {
             state->num_groups = 1;
             result = VK_SUCCESS;
@@ -1992,7 +1997,7 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
          memset(&fs, 0, sizeof(fs));
          result = compile_stage(device, fs_all, fs_info, NULL, slot, false,
                                 blend_options(vk_state, &blend) ? &blend : NULL, coverage_ptr, targets,
-                                zs_attachment, &fs, false, robust, mem_ctx);
+                                zs_attachment, &fs, false, robust, fast_sampler, mem_ctx);
       } else if (state->num_groups > 1) {
          fs.uses_fbfetch |= fs_union.uses_fbfetch;
          fs.uses_discard |= fs_union.uses_discard;
@@ -2002,11 +2007,11 @@ g9p_compile_state(struct pvr_device *device, const VkGraphicsPipelineCreateInfo 
       if (result == VK_SUCCESS)
          result = compile_stage(device, vs_nir, vs_info, attribs,
                                 fs.uses_frag_coord ? (int)slot : -1, fs.uses_point_coord, NULL, NULL, NULL, false, &vs,
-                                point_size, robust, mem_ctx);
+                                point_size, robust, false, mem_ctx);
       for (unsigned v = 1; result == VK_SUCCESS && vs_views[1] && v < PVR_MAX_MULTIVIEW; v++) {
          result = compile_stage(device, vs_views[v], vs_info, attribs,
                                 fs.uses_frag_coord ? (int)slot : -1, fs.uses_point_coord, NULL, NULL, NULL,
-                                false, &vs_view[v], point_size, robust, mem_ctx);
+                                false, &vs_view[v], point_size, robust, false, mem_ctx);
          if (result == VK_SUCCESS)
             vs.num_regs = MAX2(vs.num_regs, vs_view[v].num_regs);
       }
@@ -2215,17 +2220,31 @@ PVR_PER_ARCH(g9p_graphics_pipeline_compile)(struct pvr_device *device,
    bool has_cube = false;
    const int64_t t0 = os_time_get_nano();
 
+   const bool fast_sampler = !getenv("G9P_NO_FAST_SAMPLER");
+
    if (getenv("G9P_PIPELOG"))
       fprintf(stderr, "g9p: pipeline start %p\n", (void *)pipeline);
    VkResult result = g9p_compile_state(device, create_info, pipeline, vk_state, state, false,
-                                       false, &has_cube);
+                                       false, fast_sampler, &has_cube);
 
    if (getenv("G9P_PIPELOG"))
       fprintf(stderr, "g9p: pipeline %p id %u total %" PRId64 " us%s\n", (void *)pipeline, state->id,
               (os_time_get_nano() - t0) / 1000, result == VK_SUCCESS ? "" : " FAILED");
 
-   if (result != VK_SUCCESS || !has_cube)
+   if (result != VK_SUCCESS)
       return result;
+   if (fast_sampler && state->num_textures > 0) {
+      state->full_sampler = calloc(1, sizeof(*state->full_sampler));
+      if (!state->full_sampler)
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      if (g9p_compile_state(device, create_info, pipeline, vk_state, state->full_sampler, false,
+                            false, false, &has_cube) != VK_SUCCESS) {
+         free(state->full_sampler);
+         state->full_sampler = NULL;
+      }
+   }
+   if (!has_cube)
+      return VK_SUCCESS;
    /* too much for the backend: the draws filter across faces, as seamless ones do */
    for (unsigned i = 0; i < 2; i++) {
       struct pvr_g9p_graphics_state **v = i ? &state->seamful_mag : &state->seamful;
@@ -2234,7 +2253,7 @@ PVR_PER_ARCH(g9p_graphics_pipeline_compile)(struct pvr_device *device,
       if (!*v)
          return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
       if (g9p_compile_state(device, create_info, pipeline, vk_state, *v, true, i,
-                            &has_cube) != VK_SUCCESS) {
+                            false, &has_cube) != VK_SUCCESS) {
          free(*v);
          *v = NULL;
       }
@@ -2272,6 +2291,10 @@ g9p_state_destroy(struct pvr_g9p_graphics_state *state)
 void
 PVR_PER_ARCH(g9p_graphics_pipeline_destroy)(struct pvr_graphics_pipeline *pipeline)
 {
+   if (pipeline->g9p.full_sampler) {
+      g9p_state_destroy(pipeline->g9p.full_sampler);
+      free(pipeline->g9p.full_sampler);
+   }
    if (pipeline->g9p.seamful) {
       g9p_state_destroy(pipeline->g9p.seamful);
       free(pipeline->g9p.seamful);
@@ -2508,32 +2531,64 @@ tex_wants_seamful(const struct pvr_descriptor_state *desc, unsigned set_idx, uns
    return true;
 }
 
+static bool
+tex_wants_border_or_bias(const struct pvr_descriptor_state *desc, unsigned set_idx,
+                         unsigned binding, unsigned index,
+                         const struct pvr_descriptor_set *sampler_set, unsigned sampler_offset)
+{
+   const struct pvr_descriptor_set *set = desc->sets[set_idx];
+
+   if (!set || !set->mapping || !sampler_set || !sampler_set->mapping)
+      return false;
+
+   const struct pvr_descriptor_set_layout_binding *b = &set->layout->bindings[binding];
+   const uint8_t *image_desc = (const uint8_t *)set->mapping + b->offset + index * b->stride;
+   const uint8_t *sampler_desc = (const uint8_t *)sampler_set->mapping + sampler_offset;
+   uint64_t word;
+   uint32_t border[4] = { 0 };
+
+   memcpy(&word, sampler_desc, sizeof(word));
+   if (g9p_sampler_bias_word((uint32_t)(word >> 32)) != 0)
+      return true;
+   g9p_border_words(sampler_desc, image_desc, border);
+   return (border[0] | border[1] | border[2] | border[3]) != 0;
+}
+
 static const struct pvr_g9p_graphics_state *
 draw_state(const struct pvr_cmd_buffer *cmd_buffer, const struct pvr_g9p_graphics_state *state)
 {
    const struct pvr_descriptor_state *desc = &cmd_buffer->state.gfx_desc_state;
-   bool seamful = false, mag = false;
+   bool seamful = false, mag = false, need_full = false;
 
-   if (!state->seamful)
+   if (!state->seamful && !state->full_sampler)
       return state;
    for (unsigned t = 0; t < state->num_textures; t++) {
       unsigned so = 0;
       const struct pvr_descriptor_set *ss =
          TEX_FETCH_ONLY(desc, state->textures[t]) ? NULL : TEX_SAMPLER_AT(desc, state->textures[t], &so);
 
-      seamful |= tex_wants_seamful(desc, state->textures[t].set, state->textures[t].binding,
-                                   state->textures[t].index, ss, so, NULL);
+      if (state->seamful)
+         seamful |= tex_wants_seamful(desc, state->textures[t].set, state->textures[t].binding,
+                                      state->textures[t].index, ss, so, NULL);
+      if (state->full_sampler && !need_full)
+         need_full |= tex_wants_border_or_bias(desc, state->textures[t].set,
+                                               state->textures[t].binding, state->textures[t].index,
+                                               ss, so);
    }
-   for (unsigned t = 0; t < state->vs_num_textures; t++) {
-      unsigned so = 0;
-      const struct pvr_descriptor_set *ss =
-         TEX_FETCH_ONLY(desc, state->vs_textures[t]) ? NULL
-                                                     : TEX_SAMPLER_AT(desc, state->vs_textures[t], &so);
+   if (state->seamful) {
+      for (unsigned t = 0; t < state->vs_num_textures; t++) {
+         unsigned so = 0;
+         const struct pvr_descriptor_set *ss =
+            TEX_FETCH_ONLY(desc, state->vs_textures[t]) ? NULL
+                                                        : TEX_SAMPLER_AT(desc, state->vs_textures[t], &so);
 
-      seamful |= tex_wants_seamful(desc, state->vs_textures[t].set, state->vs_textures[t].binding,
-                                   state->vs_textures[t].index, ss, so, &mag);
+         seamful |= tex_wants_seamful(desc, state->vs_textures[t].set, state->vs_textures[t].binding,
+                                      state->vs_textures[t].index, ss, so, &mag);
+      }
    }
-   return !seamful ? state : mag && state->seamful_mag ? state->seamful_mag : state->seamful;
+   if (seamful)
+      return mag && state->seamful_mag ? state->seamful_mag : state->seamful;
+   return need_full && state->full_sampler ? state->full_sampler : state;
 }
 
 /*

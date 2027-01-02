@@ -438,6 +438,8 @@ struct g9p_coverage {
 
 bool g9p_folds_discards(const nir_shader *nir);
 
+void g9p_set_fast_sampler(bool fast);
+
 bool g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
                           const nir_lower_blend_options *blend, const struct g9p_coverage *coverage,
                           const struct g9p_target targets[G9P_MAX_TARGETS], bool zs_attachment,
@@ -450,7 +452,7 @@ bool g9p_compile_fragment(nir_shader *nir, unsigned frag_coord_slot,
 struct g9p_capture_args {
    uint32_t stage; /* gl_shader_stage */
    int32_t frag_coord_slot;
-   uint8_t point_coord, point_size, has_blend, has_coverage;
+   uint8_t point_coord, point_size, has_blend, has_coverage, fast_sampler;
    struct g9p_vertex_attrib attribs[G9P_MAX_ATTRIBS];
    nir_lower_blend_options blend;
    struct g9p_coverage coverage;
