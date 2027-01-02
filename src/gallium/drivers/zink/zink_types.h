@@ -2281,6 +2281,14 @@ struct zink_context {
       VkBuffer buffer;
       VkDeviceSize offset;
    } vstate_bound;
+
+   uint32_t g3_store_mask;
+   struct zink_g3_slice {
+      VkImage plane, volume;
+      VkImageLayout layout;
+      VkRect2D area;
+      unsigned level, z;
+   } g3_slices[PIPE_MAX_COLOR_BUFS];
 };
 
 static inline struct zink_context *

@@ -911,6 +911,18 @@ g5p_a7_clear(struct pvr_cmd_buffer *cmd_buffer, const struct pvr_renderpass_hwse
    const struct pvr_render_pass_info *info = &cmd_buffer->state.render_pass_info;
    struct pvr_g5p_job *g = &job->g5p;
 
+   /* A7 uses Rogue 3D twiddling, not an array of 2D surfaces. Its
+    * depth-plane PBE stores are suspect after an RGBA16I GPU fault.
+    */
+   for (unsigned i = 0; i < hw_render->eot_surface_count; i++) {
+      const unsigned idx = hw_render->eot_surfaces[i].attachment_idx;
+      const struct pvr_image *image = pvr_image_view_get_image(info->attachments[idx]);
+
+      if (image->vk.image_type == VK_IMAGE_TYPE_3D &&
+          image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED)
+         return G5P_REFUSE(cmd_buffer, "A7 twiddled 3D colour store (fragment hang risk)");
+   }
+
    /* a depth/stencil attachment only with upstream's draws (PVR_G3_GFX=tri): its ZLS words are the G5P ones
     * (pvr_arch_g5p_ds_pass()), not yet run on the A7 */
    const bool tri = pvr_g3_tri(true);

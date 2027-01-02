@@ -3434,6 +3434,117 @@ prep_fb_attachment(struct zink_context *ctx, struct zink_resource *res, unsigned
    return true;
 }
 
+/* A fragment hang was reported while rendering to a G3 volume.
+ * Avoid direct PBE stores. Give each attachment its own 2D image for
+ * this render only. Keep the volume's tracked layout across each copy.
+ * The copy must stay on the ordered command buffer even during a blit.
+ */
+static void
+g3_transition(struct zink_context *ctx, VkImage image, unsigned level,
+              VkImageLayout old, VkImageLayout next)
+{
+   const VkAccessFlags rw = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+   VkImageMemoryBarrier b = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+      .srcAccessMask = old == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : rw,
+      .dstAccessMask = rw,
+      .oldLayout = old,
+      .newLayout = next,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = image,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, 1 },
+   };
+   VKCTX(CmdPipelineBarrier)(ctx->bs->cmdbuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+}
+
+static void
+g3_copy_slice(struct zink_context *ctx, unsigned i, bool load)
+{
+   const struct zink_g3_slice *s = &ctx->g3_slices[i];
+   VkImageSubresourceLayers plane = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+   VkImageSubresourceLayers level = { VK_IMAGE_ASPECT_COLOR_BIT, s->level, 0, 1 };
+   VkOffset3D xy = { s->area.offset.x, s->area.offset.y, 0 };
+   VkOffset3D xyz = { xy.x, xy.y, s->z };
+   VkImageCopy r = {
+      .srcSubresource = load ? level : plane,
+      .dstSubresource = load ? plane : level,
+      .srcOffset = load ? xyz : xy,
+      .dstOffset = load ? xy : xyz,
+      .extent = { s->area.extent.width, s->area.extent.height, 1 },
+   };
+   VkImageLayout general = VK_IMAGE_LAYOUT_GENERAL;
+   g3_transition(ctx, s->volume, s->level, s->layout, general);
+   if (!load)
+      g3_transition(ctx, s->plane, 0, general, general);
+   VKCTX(CmdCopyImage)(ctx->bs->cmdbuf, load ? s->volume : s->plane, general,
+                       load ? s->plane : s->volume, general, 1, &r);
+   if (load)
+      g3_transition(ctx, s->plane, 0, general, general);
+   g3_transition(ctx, s->volume, s->level, general, s->layout);
+}
+
+static bool
+g3_begin_slices(struct zink_context *ctx)
+{
+   struct pipe_screen *screen = ctx->base.screen;
+   for (unsigned i = 0; i < ctx->fb_state.nr_cbufs; ++i) {
+      const struct pipe_surface *surf = &ctx->fb_state.cbufs[i];
+      if (!surf->texture || surf->texture->target != PIPE_TEXTURE_3D)
+         continue;
+
+      VkRenderingAttachmentInfo *a = &ctx->dynamic_fb.attachments[i];
+      /* Leave unsupported views to the driver's last-resort guard. */
+      if (surf->first_layer != surf->last_layer || ctx->dynamic_fb.info.layerCount != 1 ||
+          a->resolveMode || (ctx->transient_attachments & BITFIELD_BIT(i)) ||
+          (ctx->feedback_loops & BITFIELD_BIT(i)))
+         continue;
+
+      struct zink_resource *vol = zink_resource(surf->texture);
+      struct pipe_resource t = {
+         .target = PIPE_TEXTURE_2D, .format = surf->format,
+         .width0 = u_minify(surf->texture->width0, surf->level),
+         .height0 = u_minify(surf->texture->height0, surf->level),
+         .depth0 = 1, .array_size = 1,
+         .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
+      };
+      struct pipe_resource *tmp = screen->resource_create(screen, &t);
+      if (!tmp)
+         goto fail;
+      struct pipe_surface face = { .texture = tmp, .format = t.format };
+      struct zink_surface *view = zink_create_fb_surface(&ctx->base, &face);
+      if (!view || !view->image_view) {
+         pipe_resource_reference(&tmp, NULL);
+         goto fail;
+      }
+
+      struct zink_resource *plane = zink_resource(tmp);
+      zink_batch_reference_resource_rw(ctx, plane, true);
+      zink_resource_disable_unordered(vol, true);
+      struct zink_g3_slice *s = &ctx->g3_slices[i];
+      *s = (struct zink_g3_slice){
+         .plane = plane->obj->image, .volume = vol->obj->image,
+         .level = surf->level, .z = surf->first_layer, .layout = a->imageLayout,
+         .area = ctx->dynamic_fb.info.renderArea,
+      };
+      a->imageView = view->image_view;
+      a->imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+      g3_transition(ctx, s->plane, 0, VK_IMAGE_LAYOUT_UNDEFINED, a->imageLayout);
+      if (a->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
+         g3_copy_slice(ctx, i, true);
+      if (a->storeOp == VK_ATTACHMENT_STORE_OP_STORE)
+         ctx->g3_store_mask |= BITFIELD_BIT(i);
+      pipe_resource_reference(&tmp, NULL);
+   }
+   return true;
+
+fail:
+   ctx->g3_store_mask = 0;
+   mesa_loge("ZINK: failed to allocate A7 colour slice");
+   return false;
+}
+
 static unsigned
 begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
 {
@@ -3874,6 +3985,8 @@ begin_rendering(struct zink_context *ctx, bool check_attachment_shadow)
    };
    ctx->dynamic_fb.info.pNext = ctx->transient_msrtss && has_msrtss ? &msrtss : NULL;
 
+   if (screen->is_g3 && !g3_begin_slices(ctx))
+      return 0;
    VKCTX(CmdBeginRendering)(ctx->bs->cmdbuf, &ctx->dynamic_fb.info);
    ctx->in_rp = true;
    ctx->can_promote_depth_op = ctx->fb_state.zsbuf.texture && ctx->dynamic_fb.attachments[PIPE_MAX_COLOR_BUFS].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -4028,6 +4141,11 @@ zink_batch_no_rp_safe(struct zink_context *ctx)
          VKCTX(CmdBeginRendering)(ctx->bs->cmdbuf, &ctx->dynamic_fb.info);
          VKCTX(CmdEndRendering)(ctx->bs->cmdbuf);
       }
+   }
+   if (ctx->g3_store_mask) {
+      u_foreach_bit(i, ctx->g3_store_mask)
+         g3_copy_slice(ctx, i, false);
+      ctx->g3_store_mask = 0;
    }
    ctx->in_rp = false;
    zink_mark_atom_dirty(ctx, ZINK_ATOM_RENDERPASS);

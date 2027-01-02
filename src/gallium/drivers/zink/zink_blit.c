@@ -527,7 +527,14 @@ zink_blit(struct pipe_context *pctx,
 
    bool zsbuf_unused = ctx->zsbuf_unused;
    bool zsbuf_readonly = ctx->zsbuf_readonly;
-   ctx->unordered_blitting = !(info->render_condition_enable && ctx->render_condition_active) &&
+   /* A nested blit would consume the outer render's pending slice stores
+    * on the reordered command buffer. Keep slice blits ordered as well.
+    */
+   const bool g3_slice = ctx->g3_store_mask ||
+                         (zink_screen(pctx->screen)->is_g3 &&
+                          dst->base.b.target == PIPE_TEXTURE_3D);
+   ctx->unordered_blitting = !g3_slice &&
+                             !(info->render_condition_enable && ctx->render_condition_active) &&
                              !needs_present_readback &&
                              zink_get_cmdbuf(ctx, src, dst) == ctx->bs->reordered_cmdbuf;
    VkCommandBuffer cmdbuf = ctx->bs->cmdbuf;
