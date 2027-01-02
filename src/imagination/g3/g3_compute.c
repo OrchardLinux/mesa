@@ -347,19 +347,22 @@ g3_pds_data(const struct g3_program *p, uint32_t usc_offset, const uint64_t *buf
    data[1] = MAX2(DIV_ROUND_UP(p->usc_temps, 4), 2) << 3;
    for (unsigned i = 0; i < p->num_writes; i++) {
       const struct g3_pds_write *w = &p->writes[i];
-      const struct g3_store *s = &p->stores[w->store];
       uint64_t v = 0;
 
       switch (w->src) {
       case G3_PDS_LANE:
          break;
-      case G3_PDS_ADDRESS:
+      case G3_PDS_ADDRESS: {
+         const struct g3_store *s = &p->stores[w->store];
          /* 32-bit wrap of t * wgid + c, sign-extended as a byte offset */
          v = buffer[w->store] + (int64_t)(int32_t)(s->offset.wg * wgid + s->offset.c);
          break;
-      case G3_PDS_ADDEND:
+      }
+      case G3_PDS_ADDEND: {
+         const struct g3_store *s = &p->stores[w->store];
          v = (uint32_t)(s->value[0].wg * wgid + s->value[0].c);
          break;
+      }
       case G3_PDS_WGID:
          v = wgid | (uint64_t)num_wg << 32;
          break;
@@ -373,6 +376,7 @@ g3_pds_data(const struct g3_program *p, uint32_t usc_offset, const uint64_t *buf
          v = p->pool[2 * w->pair] | (uint64_t)(2 * w->pair + 1 < p->num_pool ? p->pool[2 * w->pair + 1] : 0) << 32;
          break;
       case G3_PDS_CONSTANTS: {
+         const struct g3_store *s = &p->stores[w->store];
          const unsigned c = 2 * w->pair;
          v = (uint32_t)(s->value[c].wg * wgid + s->value[c].c);
          if (c + 1 < s->components)

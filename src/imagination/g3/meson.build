@@ -29,3 +29,7 @@ g3_selftest = executable(
   dependencies : [idep_mesautil, idep_nir],
   install : false,
 )
+
+if with_tests
+  test('g3-selftest', g3_selftest, timeout : 60)
+endif
