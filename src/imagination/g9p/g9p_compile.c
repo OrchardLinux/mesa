@@ -1078,21 +1078,25 @@ release_src(nir_src *src, void *data)
 }
 
 /*
- * A scalar fneg whose sole use is one operand of a scalar fadd (and whose
- * source is not a mutable load_reg): folded into G9P_FADD | G9P_NEG_B at
- * the fadd, avoiding a 0x80000000 constant load and XOR.
+ * A scalar fneg (or fabs in A10/A10X fragment shaders) whose sole use is one
+ * operand of a scalar fadd/fmul/ffma (and whose source is not a mutable
+ * load_reg): folded into hardware source modifiers (.neg / .abs) at the user.
  */
 static nir_alu_instr *
-fneg_for_fadd(nir_def *def)
+fmod_for_falu(const struct g9p_ctx *ctx, nir_def *def)
 {
    if (!nir_def_is_alu(def) || def->num_components != 1 || def->bit_size != 32)
       return NULL;
    nir_alu_instr *alu = nir_def_as_alu(def);
+   const bool frag_mods = ctx->stage == MESA_SHADER_FRAGMENT && !ctx->out->a9 &&
+                          !getenv("G9P_NO_EXP7");
 
-   if (alu->op != nir_op_fneg)
+   if (alu->op != nir_op_fneg && (!frag_mods || alu->op != nir_op_fabs))
       return NULL;
    nir_def *src_def = alu->src[0].src.ssa;
 
+   if (nir_def_is_const(src_def))
+      return NULL;
    if (nir_def_is_intrinsic(src_def) &&
        nir_def_as_intrinsic(src_def)->intrinsic == nir_intrinsic_load_reg)
       return NULL;
@@ -1105,7 +1109,14 @@ fneg_for_fadd(nir_def *def)
       return NULL;
    nir_alu_instr *user = nir_instr_as_alu(parent);
 
-   if (user->op != nir_op_fadd || user->def.num_components != 1 || user->def.bit_size != 32)
+   if (user->def.num_components != 1 || user->def.bit_size != 32)
+      return NULL;
+   if (frag_mods) {
+      if (user->op != nir_op_fadd && user->op != nir_op_fmul && user->op != nir_op_ffma)
+         return NULL;
+      return alu;
+   }
+   if (user->op != nir_op_fadd)
       return NULL;
    if (user->src[0].src.ssa == def && user->src[1].src.ssa == def)
       return NULL;
@@ -1116,6 +1127,29 @@ fneg_for_fadd(nir_def *def)
    return alu;
 }
 
+/* Immediate sole-use nir_op_fsat following a scalar fadd/fmul/ffma in fragment
+ * shaders: folded into the instruction's hardware .saturate bit (opcode | 2). */
+static nir_alu_instr *
+fsat_after_falu(const struct g9p_ctx *ctx, nir_alu_instr *alu)
+{
+   if (!ctx->c->fragment || ctx->out->a9 || getenv("G9P_NO_EXP7"))
+      return NULL;
+   if (alu->op != nir_op_fadd && alu->op != nir_op_fmul && alu->op != nir_op_ffma)
+      return NULL;
+   if (nir_def_used_by_if(&alu->def) || !list_is_singular(&alu->def.uses))
+      return NULL;
+   nir_instr *next = nir_instr_next(&alu->instr);
+
+   if (!next || next->type != nir_instr_type_alu)
+      return NULL;
+   nir_alu_instr *sat = nir_instr_as_alu(next);
+
+   if (sat->op != nir_op_fsat || sat->def.num_components != 1 || sat->def.bit_size != 32 ||
+       sat->src[0].src.ssa != &alu->def)
+      return NULL;
+   return sat;
+}
+
 /* Release the sources whose last use is this instruction, and the temporaries */
 static void
 release(struct g9p_ctx *ctx, nir_instr *instr)
@@ -1124,10 +1158,13 @@ release(struct g9p_ctx *ctx, nir_instr *instr)
       nir_alu_instr *alu = nir_instr_as_alu(instr);
 
       for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
-         nir_alu_instr *neg = alu->op == nir_op_fadd ? fneg_for_fadd(alu->src[i].src.ssa) : NULL;
+         nir_alu_instr *mod =
+            (alu->op == nir_op_fadd || alu->op == nir_op_fmul || alu->op == nir_op_ffma)
+               ? fmod_for_falu(ctx, alu->src[i].src.ssa)
+               : NULL;
 
-         if (neg)
-            release_scalar(ctx, neg->src[0].src.ssa, neg->src[0].swizzle[0]);
+         if (mod)
+            release_scalar(ctx, mod->src[0].src.ssa, mod->src[0].swizzle[0]);
          else
             release_scalar(ctx, alu->src[i].src.ssa, alu->src[i].swizzle[0]);
       }
@@ -1294,13 +1331,14 @@ walk_liveness(struct g9p_ctx *ctx, struct exec_list *list, bool uses)
 
                for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
                   for (unsigned c = 0; c < alu->def.num_components; c++) {
-                     nir_alu_instr *neg =
-                        (alu->op == nir_op_fadd && alu->def.num_components == 1)
-                           ? fneg_for_fadd(alu->src[i].src.ssa)
+                     nir_alu_instr *mod =
+                        ((alu->op == nir_op_fadd || alu->op == nir_op_fmul ||
+                          alu->op == nir_op_ffma) && alu->def.num_components == 1)
+                           ? fmod_for_falu(ctx, alu->src[i].src.ssa)
                            : NULL;
 
-                     if (neg)
-                        use_scalar(ctx, neg->src[0].src.ssa, neg->src[0].swizzle[0]);
+                     if (mod)
+                        use_scalar(ctx, mod->src[0].src.ssa, mod->src[0].swizzle[0]);
                      else
                         use_scalar(ctx, alu->src[i].src.ssa, alu->src[i].swizzle[c]);
                   }
@@ -1721,33 +1759,131 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
    /* compared where it is used (emit_branch_cmp()) */
    if (branch_compare(&alu->def))
       return true;
-   /* folded into G9P_FADD | G9P_NEG_B at its sole fadd user */
-   if (fneg_for_fadd(&alu->def))
+   /* already fused into the preceding fadd/fmul/ffma's .saturate modifier */
+   if (alu->op == nir_op_fsat && ctx->reg[key(&alu->def, 0)] >= 0)
+      return true;
+   /* folded into hardware source modifiers (.neg/.abs) at its sole falu user */
+   if (fmod_for_falu(ctx, &alu->def))
       return true;
 
-   if (alu->op == nir_op_fadd) {
-      nir_alu_instr *neg0 = fneg_for_fadd(s[0].def);
-      nir_alu_instr *neg1 = fneg_for_fadd(s[1].def);
+   /* Folded source modifiers (.neg/.abs) and/or destination .saturate on
+    * fadd, fmul, ffma. */
+   if (alu->op == nir_op_fadd || alu->op == nir_op_fmul || alu->op == nir_op_ffma) {
+      nir_alu_instr *mod[3] = { NULL, NULL, NULL };
+      bool any_mod = false;
 
-      if (neg0 || neg1) {
-         nir_scalar pos = neg1 ? s[0] : s[1];
-         nir_alu_instr *neg = neg1 ? neg1 : neg0;
-         nir_scalar nsrc = nir_get_scalar(neg->src[0].src.ssa, neg->src[0].swizzle[0]);
-         int r0, r1;
+      for (unsigned i = 0; i < num_inputs; i++) {
+         mod[i] = fmod_for_falu(ctx, s[i].def);
+         any_mod |= mod[i] != NULL;
+      }
+      nir_alu_instr *sat = fsat_after_falu(ctx, alu);
+
+      if (any_mod || sat) {
+         nir_def *out_def = sat ? &sat->def : &alu->def;
+         nir_scalar eff[3];
+         bool neg[3] = { false, false, false };
+         bool abs_m[3] = { false, false, false };
+
+         for (unsigned i = 0; i < num_inputs; i++) {
+            if (mod[i]) {
+               eff[i] = nir_get_scalar(mod[i]->src[0].src.ssa, mod[i]->src[0].swizzle[0]);
+               neg[i] = mod[i]->op == nir_op_fneg;
+               abs_m[i] = mod[i]->op == nir_op_fabs;
+            } else {
+               eff[i] = s[i];
+            }
+         }
+
+         /* Fragment fadd with one constant operand and one modified/saturated
+          * register operand: single-instruction literal fadd (e.g. 1.0 - x,
+          * abs(x) - 0.5, sat(x + 0.5)). */
+         if (ctx->c->fragment && !ctx->out->a9 && alu->op == nir_op_fadd &&
+             !getenv("G9P_NO_LIT_ALU")) {
+            int cidx = -1;
+
+            if (is_const(eff[0], &imm) && !nir_scalar_is_const(eff[1]) && !neg[0] && !abs_m[0])
+               cidx = 0;
+            else if (is_const(eff[1], &imm) && !nir_scalar_is_const(eff[0]) && !neg[1] && !abs_m[1])
+               cidx = 1;
+            if (cidx >= 0) {
+               const int o = 1 - cidx;
+               const uint16_t h = _mesa_float_to_half(uif(imm));
+               const bool exact_h = fui(_mesa_half_to_float(h)) == imm;
+
+               if (exact_h || (!abs_m[o] && !sat)) {
+                  const int rb = src_reg(ctx, eff[o]);
+
+                  if (rb < 0)
+                     return false;
+                  release(ctx, &alu->instr);
+                  dst = a9_alu_store_destination(ctx, out_def);
+                  if (dst < 0)
+                     dst = alloc_reg(ctx);
+                  if (dst < 0)
+                     return false;
+                  uint8_t raw[G5P_USC_MAX];
+                  unsigned bytes = 0;
+
+                  if (exact_h)
+                     bytes = g5p_usc_fadd_literal_mods(raw, 2 * dst, h, 2 * rb, 0, 0, 0x01,
+                                                       neg[o], abs_m[o], sat != NULL);
+                  else
+                     bytes = g5p_usc_binary_literal2(raw, G5P_BIN_FADD, 2 * dst, imm, 2 * rb,
+                                                     0, 0, 0x01, G5P_LIT_F32, 1, 0, 0, neg[o]);
+                  if (bytes) {
+                     for (unsigned b = 0; b < bytes; b += 2)
+                        G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+                     ctx->reg[key(out_def, 0)] = dst;
+                     return true;
+                  }
+                  return false;
+               }
+            }
+         }
 
          ctx->zero_temp = -1;
          ctx->share_zero = true;
-         r0 = src_reg(ctx, pos);
-         r1 = r0 >= 0 ? src_reg(ctx, nsrc) : -1;
+         for (unsigned i = 0; i < num_inputs; i++) {
+            r[i] = src_reg(ctx, eff[i]);
+            if (r[i] < 0) {
+               ctx->share_zero = false;
+               return false;
+            }
+         }
          ctx->share_zero = false;
-         if (r0 < 0 || r1 < 0)
-            return false;
          release(ctx, &alu->instr);
-         dst = G9P_A9_ALU_SINGLE_DEST();
+         dst = a9_alu_store_destination(ctx, out_def);
+         if (dst < 0)
+            dst = alloc_reg(ctx);
          if (dst < 0)
             return false;
-         g9p_alu2(ctx->c, G9P_FADD | G9P_NEG_B, dst, r0, r1, false);
-         ctx->reg[key(&alu->def, 0)] = dst;
+
+         if (ctx->c->fragment && !ctx->out->a9) {
+            struct g5p_alu f = G5P_ALU(2 * dst);
+            uint8_t raw[G5P_USC_MAX];
+            unsigned bytes = 0;
+
+            f.bank = 0;
+            f.header = 0x01;
+            f.saturate = sat != NULL;
+            f.a = (struct g5p_src){ .half = 2 * r[0], .group = 0, .neg = neg[0], .abs = abs_m[0] };
+            f.b = (struct g5p_src){ .half = 2 * r[1], .group = 0, .neg = neg[1], .abs = abs_m[1] };
+            if (alu->op == nir_op_ffma) {
+               f.c = (struct g5p_src){ .half = 2 * r[2], .group = 0, .neg = neg[2], .abs = abs_m[2] };
+               bytes = g5p_usc_fma(raw, &f);
+            } else {
+               bytes = g5p_usc_binary(raw, alu->op == nir_op_fmul ? G5P_BIN_FMUL : G5P_BIN_FADD, &f);
+            }
+            if (!bytes)
+               return false;
+            for (unsigned b = 0; b < bytes; b += 2)
+               G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+         } else {
+            /* Non-fragment fallback: fadd with single fneg */
+            g9p_alu2(ctx->c, G9P_FADD | G9P_NEG_B, dst, neg[1] ? r[0] : r[1],
+                     neg[1] ? r[1] : r[0], false);
+         }
+         ctx->reg[key(out_def, 0)] = dst;
          return true;
       }
    }
@@ -1934,6 +2070,61 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
       }
    }
 
+   /* Fragment native integer min/max (g5p_usc_minmax / g5p_usc_minmax_literal):
+    * single 10-byte instruction with zero mask-stack overhead. */
+   if (ctx->c->fragment && !ctx->out->a9 && !getenv("G9P_NO_EXP7") &&
+       (alu->op == nir_op_imin || alu->op == nir_op_imax ||
+        alu->op == nir_op_umin || alu->op == nir_op_umax)) {
+      const enum g5p_minmax mop =
+         alu->op == nir_op_umin ? G5P_UMIN : alu->op == nir_op_umax ? G5P_UMAX :
+         alu->op == nir_op_imin ? G5P_IMIN : G5P_IMAX;
+      int cidx = -1;
+
+      if (is_const(s[1], &imm) && !nir_scalar_is_const(s[0]))
+         cidx = 1;
+      else if (is_const(s[0], &imm) && !nir_scalar_is_const(s[1]))
+         cidx = 0;
+      uint8_t raw[G5P_USC_MAX];
+      unsigned bytes = 0;
+
+      if (cidx >= 0) {
+         const int rb = src_reg(ctx, s[1 - cidx]);
+
+         if (rb < 0)
+            return false;
+         release(ctx, &alu->instr);
+         dst = G9P_A9_ALU_SINGLE_DEST();
+         if (dst < 0)
+            return false;
+         bytes = g5p_usc_minmax_literal(raw, mop, 2 * dst, imm, 2 * rb, 0, 0, 0x01);
+      } else {
+         ctx->zero_temp = -1;
+         ctx->share_zero = true;
+         r[0] = src_reg(ctx, s[0]);
+         r[1] = r[0] >= 0 ? src_reg(ctx, s[1]) : -1;
+         ctx->share_zero = false;
+         if (r[0] < 0 || r[1] < 0)
+            return false;
+         release(ctx, &alu->instr);
+         dst = G9P_A9_ALU_SINGLE_DEST();
+         if (dst < 0)
+            return false;
+         struct g5p_alu f = G5P_ALU(2 * dst);
+
+         f.bank = 0;
+         f.header = 0x01;
+         f.a = (struct g5p_src){ .half = 2 * r[0], .group = 0 };
+         f.b = (struct g5p_src){ .half = 2 * r[1], .group = 0 };
+         bytes = g5p_usc_minmax(raw, mop, &f);
+      }
+      if (!bytes)
+         return false;
+      for (unsigned b = 0; b < bytes; b += 2)
+         G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+      ctx->reg[key(&alu->def, 0)] = dst;
+      return true;
+   }
+
    /* Fragment standalone fabs / fneg / fsat via single-instruction fadd(-0.0h, mod(x)) */
    if (ctx->c->fragment && !ctx->out->a9 &&
        (alu->op == nir_op_fabs || alu->op == nir_op_fneg || alu->op == nir_op_fsat) &&
@@ -2034,6 +2225,29 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
       bool ok;
 
       dst = a9_alu_store_destination(ctx, &alu->def);
+      /* Reuse a temp (e.g. constant operand) or dying source register in place:
+       * emit_select reads both r[0] and r[1] in g9p_cmp_reg before overwriting dst,
+       * dropping one add_imm (10 B) and one register on every min/max with a dying
+       * or constant operand. */
+      if (dst < 0 && !getenv("G9P_NO_EXP7")) {
+         for (unsigned i = 0; i < 2; i++) {
+            const int ri = r[i];
+
+            if (ri < 0 || (ctx->pinned & BITFIELD64_BIT(ri)))
+               continue;
+            const bool is_temp = (ctx->temps & BITFIELD64_BIT(ri)) != 0;
+            const bool dying =
+               !is_temp && !nir_scalar_is_const(s[i]) &&
+               ctx->last_use[key(s[i].def, s[i].comp)] <= ctx->ip &&
+               (r[1 - i] != ri || nir_scalar_is_const(s[1 - i]) ||
+                ctx->last_use[key(s[1 - i].def, s[1 - i].comp)] <= ctx->ip);
+
+            if (is_temp || dying) {
+               dst = ri;
+               break;
+            }
+         }
+      }
       if (dst < 0)
          dst = alloc_reg(ctx);
       if (dst < 0)
@@ -2041,6 +2255,7 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
       ctx->reg[key(&alu->def, 0)] = dst;
       ok = emit_alu_op(ctx, alu, r, dst);
       release(ctx, &alu->instr);
+      ctx->busy |= BITFIELD64_BIT(dst);
       return ok;
    }
    case nir_op_flt32: case nir_op_fge32: case nir_op_feq32: case nir_op_fneu32:
