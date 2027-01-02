@@ -275,11 +275,43 @@ g9p_alu2_wide(struct g9p_code *c, uint16_t op, unsigned dst, unsigned a, unsigne
    }
 }
 
-/* Fragment FMA directly reading/writing r0..r127. */
+/* Fragment two-source float ALU (fadd/fmul) with .neg/.abs/.sat on r0..r127. */
 static inline void
-g9p_ffma_wide(struct g9p_code *c, unsigned dst, unsigned a, unsigned b, unsigned cc)
+g9p_alu2_wide_mods(struct g9p_code *c, uint8_t base_op, unsigned dst, unsigned a, unsigned b,
+                   bool neg_a, bool neg_b, bool abs_a, bool abs_b, bool sat)
+{
+   assert(c->fragment && dst < 128 && a < 128 && b < 128);
+   const uint8_t code = base_op | (sat ? 2u : 0u);
+   const uint8_t abs_bits = (abs_a ? 0x80u : 0u) | (abs_b ? 0x40u : 0u);
+   const uint8_t flags = (neg_a ? 0x80u : 0u) | (neg_b ? 0x40u : 0u) | (abs_bits ? 1u : 0u);
+   const uint16_t op_w = code | ((uint16_t)flags << 8);
+
+   G9P_EMIT(c, 0x0199, 0x0100 | 2 * dst);
+   if (a < 32 && b < 32) {
+      G9P_EMIT(c, g9p_srcs(a, b, false));
+   } else {
+      G9P_EMIT(c, g9p_srcs(a & 31, b & 31, false) | G9P_SRCS_EXT,
+               G9P_CONT | (a >> 5) << G9P_EXT_A_SHIFT | (b >> 5) << G9P_EXT_B_SHIFT);
+   }
+   if (abs_bits)
+      G9P_EMIT(c, op_w, (uint16_t)abs_bits << 8);
+   else
+      G9P_EMIT(c, op_w);
+}
+
+/* Fragment FMA directly reading/writing r0..r127 (with optional .neg/.abs/.sat). */
+static inline void
+g9p_ffma_wide_mods(struct g9p_code *c, unsigned dst, unsigned a, unsigned b, unsigned cc,
+                   bool neg_a, bool neg_b, bool neg_c,
+                   bool abs_a, bool abs_b, bool abs_c, bool sat)
 {
    assert(c->fragment && dst < 128 && a < 128 && b < 128 && cc < 128);
+   const uint8_t code = sat ? 0x4eu : 0x4cu;
+   const uint8_t abs_bits = (abs_a ? 0x80u : 0u) | (abs_b ? 0x40u : 0u) | (abs_c ? 0x20u : 0u);
+   const uint8_t flags = (neg_a ? 0x80u : 0u) | (neg_b ? 0x40u : 0u) | (neg_c ? 0x20u : 0u) |
+                         (abs_bits ? 1u : 0u);
+   const uint16_t op_w = code | ((uint16_t)flags << 8);
+
    G9P_EMIT(c, 0x019e, 0x0100 | 2 * dst);
    if (a < 32 && b < 32) {
       G9P_EMIT(c, g9p_srcs(a, b, false));
@@ -292,7 +324,16 @@ g9p_ffma_wide(struct g9p_code *c, unsigned dst, unsigned a, unsigned b, unsigned
    } else {
       G9P_EMIT(c, 0x0101 | (cc & 31) << 2, G9P_CONT | (cc >> 5) << G9P_EXT_A_SHIFT);
    }
-   G9P_EMIT(c, 0x004c);
+   if (abs_bits)
+      G9P_EMIT(c, op_w, (uint16_t)abs_bits << 8);
+   else
+      G9P_EMIT(c, op_w);
+}
+
+static inline void
+g9p_ffma_wide(struct g9p_code *c, unsigned dst, unsigned a, unsigned b, unsigned cc)
+{
+   g9p_ffma_wide_mods(c, dst, a, b, cc, false, false, false, false, false, false, false);
 }
 
 /* Fragment unary float op (floor/rcp/rsq/log2/exp2/sin1/sin2) directly reading/writing r0..r127. */
@@ -709,6 +750,20 @@ static inline void
 g9p_cmp_reg(struct g9p_code *c, unsigned cond, unsigned a, unsigned b, bool is_float)
 {
    G9P_EMIT(c, g9p_w0(c, 0x3181), g9p_srcs(a, b, false), (is_float ? 0x6000 : 0xa000) | cond);
+}
+
+/* Fragment register compare reading r0..r127 directly. */
+static inline void
+g9p_cmp_reg_wide(struct g9p_code *c, unsigned cond, unsigned a, unsigned b, bool is_float)
+{
+   assert(c->fragment && a < 128 && b < 128);
+   const uint16_t op = (is_float ? 0x6000 : 0xa000) | cond;
+   if (a < 32 && b < 32) {
+      G9P_EMIT(c, 0x0181, g9p_srcs(a, b, false), op);
+   } else {
+      G9P_EMIT(c, 0x0181, g9p_srcs(a & 31, b & 31, false) | G9P_SRCS_EXT,
+               G9P_CONT | (a >> 5) << G9P_EXT_A_SHIFT | (b >> 5) << G9P_EXT_B_SHIFT, op);
+   }
 }
 
 /* Mask stack: push (disable the lanes whose compare failed, or passed) */
