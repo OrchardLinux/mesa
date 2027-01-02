@@ -739,7 +739,7 @@ fs_for_draw_key(struct sgx_context *ctx, const struct pipe_draw_info *info,
    struct sgx_fs *fs;
    char why[128];
 
-   if (!sh || !sh->compiled)
+   if (!sh || (!sh->compiled && !sh->nsel))
       return NULL;
    /* (the key is compared as bytes: its padding zero too) */
    memset(&key, 0, sizeof(key));
@@ -851,6 +851,8 @@ fs_for_draw_key(struct sgx_context *ctx, const struct pipe_draw_info *info,
          key.sel_value[key.nsel++] = u[sh->sel_word[i]];
       }
    }
+   if (!sh->compiled && !key.nsel)
+      return NULL;
    if (!key.enable && key.colormask == 0xf && !key.tex_swap && !key.tex_x8 && !key.tex_srgb &&
        !key.front_ccw && !key.logicop && !key.tex_depth && !key.tex_swz && !key.tex_f16 &&
        !key.rt_kind && !key.rt_srgb && !key.rt_intensity && !key.texclamp_free && !key.nsel)
@@ -860,14 +862,14 @@ fs_for_draw_key(struct sgx_context *ctx, const struct pipe_draw_info *info,
          return sh->variant[i];
    /* (M47) values that keep changing: the uniforms left uniforms from now
     * on (the variants for other states made without them) */
-   if (key.nsel && ++sh->sel_variants > SGX_SEL_MAX_VARIANTS) {
+   if (sh->compiled && key.nsel && ++sh->sel_variants > SGX_SEL_MAX_VARIANTS) {
       if (sgx_debug("shader"))
          mesa_logi("sgx: a fragment shader's choosing uniforms changed %u times: "
                    "left uniforms", SGX_SEL_MAX_VARIANTS);
       sh->nsel = 0;
       return fs_for_draw(ctx, info, draws, num_draws);
    }
-   if (!(fs = sgx_compile_fs(sh->nir, &key, why, sizeof(why))) && key.nsel) {
+   if (!(fs = sgx_compile_fs(sh->nir, &key, why, sizeof(why))) && key.nsel && sh->compiled) {
       /* (not with them: not again) */
       sh->nsel = 0;
       return fs_for_draw(ctx, info, draws, num_draws);
@@ -3253,7 +3255,7 @@ sgx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       ctx->fs_constants_size = p ? cb->buffer_size : 0;
    }
    ctx->draw_fs = fs_for_draw(ctx, info, draws, num_draws);
-   if (ctx->fs && !ctx->fs->compiled && !ctx->fs->colour.ok && !ctx->warned_fs) {
+   if (ctx->fs && !ctx->draw_fs && !ctx->fs->colour.ok && !ctx->warned_fs) {
       mesa_logw("sgx: a fragment shader whose colour is not a varying, a constant or a "
                 "uniform per channel: drawn grey (M13a)");
       ctx->warned_fs = true;

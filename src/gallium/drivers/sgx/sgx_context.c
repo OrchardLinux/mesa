@@ -931,10 +931,13 @@ sgx_create_shader_state(struct pipe_context *pctx, const struct pipe_shader_stat
          nir_print_shader(sh->nir, stderr);
       }
       sh->compiled = sgx_compile_fs(sh->nir, NULL, why, sizeof(why));
-      if (!sh->compiled)
+      if (!sh->compiled && !sh->nsel)
          mesa_logw("sgx: a fragment shader not compiled (%s): its colour is worked "
                    "out per vertex", why);
-      else if (ctx->debug_draw || sgx_debug("shader")) {
+      else if (!sh->compiled && sgx_debug("shader"))
+         mesa_logi("sgx: a fragment shader not compiled without its choosing uniforms "
+                   "(%s): will try a variant per draw", why);
+      else if (sh->compiled && (ctx->debug_draw || sgx_debug("shader"))) {
          mesa_logi("sgx: a fragment shader compiled: %u instructions, %u temps, "
                    "%u inputs, %u sa words, %u textures", sh->compiled->prog.ncode,
                    sh->compiled->prog.ntemps, sh->compiled->prog.ninputs,
