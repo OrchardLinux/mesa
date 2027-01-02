@@ -766,19 +766,13 @@ g9p_cmp_reg_wide(struct g9p_code *c, unsigned cond, unsigned a, unsigned b, bool
    }
 }
 
-/* Fragment compare_write (0xc19e) directly reading/writing r0..r127. */
+/* Fragment compare_write (0xc19e) with r0..r31 a/b and r0..r127 dst/c. */
 static inline void
 g9p_compare_write_wide(struct g9p_code *c, uint8_t cmp_op, unsigned dst,
                        unsigned a, unsigned b, unsigned cc, unsigned rc)
 {
-   assert(c->fragment && dst < 128 && a < 128 && b < 128 && cc < 128);
-   G9P_EMIT(c, 0xc19e, 0x0100 | 2 * dst);
-   if (a < 32 && b < 32) {
-      G9P_EMIT(c, g9p_srcs(a, b, false));
-   } else {
-      G9P_EMIT(c, g9p_srcs(a & 31, b & 31, false) | G9P_SRCS_EXT,
-               G9P_CONT | (a >> 5) << G9P_EXT_A_SHIFT | (b >> 5) << G9P_EXT_B_SHIFT);
-   }
+   assert(c->fragment && dst < 128 && a < 32 && b < 32 && cc < 128);
+   G9P_EMIT(c, 0xc19e, 0x0100 | 2 * dst, g9p_srcs(a, b, false));
    if (cc < 32) {
       G9P_EMIT(c, 0x0100 | cc << 2);
    } else {
