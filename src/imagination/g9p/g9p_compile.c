@@ -1792,6 +1792,28 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
       }
    }
 
+   /* fmul(x, 2.0f) -> fadd(x, x): avoids a 7-word mov_imm 2.0f and temp register */
+   if (alu->op == nir_op_fmul) {
+      int xidx = -1;
+
+      if (is_const(s[1], &imm) && imm == fui(2.0f))
+         xidx = 0;
+      else if (is_const(s[0], &imm) && imm == fui(2.0f))
+         xidx = 1;
+      if (xidx >= 0) {
+         r[0] = src_reg(ctx, s[xidx]);
+         if (r[0] < 0)
+            return false;
+         release(ctx, &alu->instr);
+         dst = G9P_A9_ALU_SINGLE_DEST();
+         if (dst < 0)
+            return false;
+         g9p_alu2(ctx->c, G9P_FADD, dst, r[0], r[0], false);
+         ctx->reg[key(&alu->def, 0)] = dst;
+         return true;
+      }
+   }
+
    /* dst = src + small immediate */
    if (alu->op == nir_op_iadd) {
       if (is_const(s[0], &imm) && imm < 0x40) {
@@ -2252,15 +2274,34 @@ emit_alu_op(struct g9p_ctx *ctx, nir_alu_instr *alu, const int *r, int dst)
    }
 }
 
+static unsigned
+block_loop_depth(const nir_block *block)
+{
+   unsigned depth = 0;
+
+   for (const nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop)
+         depth++;
+   }
+   return depth;
+}
+
 /* Whether every use of @def is a select's source, or a binary ALU op that takes
- * a uniform operand directly (g9p_alu2_uniform()), or a single non-if use. */
+ * a uniform operand directly (g9p_alu2_uniform()), or a single non-if use at
+ * the same (or shallower) loop depth. */
 static bool
 fs_direct_uniform_uses(nir_def *def)
 {
    if (nir_def_is_unused(def))
       return false;
-   if (!nir_def_used_by_if(def) && list_is_singular(&def->uses))
-      return true;
+   const unsigned def_depth = block_loop_depth(nir_def_instr(def)->block);
+
+   if (!nir_def_used_by_if(def) && list_is_singular(&def->uses)) {
+      nir_src *use = list_first_entry(&def->uses, nir_src, use_link);
+
+      if (block_loop_depth(nir_src_use_instr(use)->block) <= def_depth)
+         return true;
+   }
    nir_foreach_use_including_if(src, def) {
       if (nir_src_is_if(src) || nir_src_use_instr(src)->type != nir_instr_type_alu)
          return false;
@@ -2269,6 +2310,9 @@ fs_direct_uniform_uses(nir_def *def)
       switch (alu->op) {
       case nir_op_b32csel:
       case nir_op_bcsel:
+         if (block_loop_depth(alu->instr.block) > def_depth)
+            return false;
+         break;
       case nir_op_fadd:
       case nir_op_fmul:
       case nir_op_iadd:
@@ -2743,7 +2787,10 @@ emit_varying_load(struct g9p_ctx *ctx, nir_intrinsic_instr *intr, bool persp)
    }
    else
       g9p_iterate(ctx->c, r, 4 * n + nir_intrinsic_component(intr), 1, persp);
-   g9p_wait(ctx->c);
+   if (!getenv("G9P_NO_DEFER_LOADS"))
+      ctx->pending_regs |= BITFIELD64_BIT(r);
+   else
+      g9p_wait(ctx->c);
    ctx->reg[key(&intr->def, 0)] = r;
    return true;
 }
@@ -5189,7 +5236,8 @@ emit_cf_list(struct g9p_ctx *ctx, struct exec_list *list)
             if (ctx->pending_regs) {
                const bool attrib = instr->type == nir_instr_type_intrinsic &&
                   (nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_input ||
-                   nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_per_vertex_input);
+                   nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_per_vertex_input ||
+                   nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_interpolated_input);
 
                if ((instr->type != nir_instr_type_alu && !attrib) ||
                    !nir_foreach_src(instr, src_not_pending, ctx))
@@ -7377,6 +7425,8 @@ rematerialize_loads(nir_shader *nir, bool every_use)
    bool progress = false;
 
    nir_foreach_block(block, impl) {
+      const unsigned def_depth = block_loop_depth(block);
+
       nir_foreach_instr_safe(instr, block) {
          nir_intrinsic_instr *intr;
 
@@ -7402,6 +7452,12 @@ rematerialize_loads(nir_shader *nir, bool every_use)
             nir_instr *copy;
 
             if (nir_src_is_if(src) || user->type == nir_instr_type_phi)
+               continue;
+            /*
+             * Don't sink loop-invariant loads into loops unless retrying under
+             * register pressure (@every_use).
+             */
+            if (!every_use && block_loop_depth(user->block) > def_depth)
                continue;
             /*
              * A load used once, in its block, stays: copying it (in program order every use
