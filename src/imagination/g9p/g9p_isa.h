@@ -535,6 +535,15 @@ g9p_alu2_uniform(struct g9p_code *c, unsigned op, unsigned dst, unsigned u, unsi
 }
 
 static inline void
+g9p_mov_uniform_fs(struct g9p_code *c, unsigned dst, unsigned u)
+{
+   /* Apple's direct uniform move in fragment shaders (pvr_arch_g9p_gfx.c clear_raw_usc),
+    * no zero register needed; W0 bit 13 is U(256) up. */
+   G9P_EMIT(c, 0x0198 | (u >> 8) << 13, g9p_dst(c, dst),
+            0x0181 | (u & 31) << 2, 0x4100 | ((u >> 5) & 7) << 1, 0x0154, 0x0038);
+}
+
+static inline void
 g9p_mov_uniform(struct g9p_code *c, unsigned dst, unsigned u, unsigned zero)
 {
    /* vertex shaders: 1199, the shared operand form of Apple's vertex iadd (PR #6, v_iadd_k) */

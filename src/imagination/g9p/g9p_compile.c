@@ -951,6 +951,12 @@ src_reg(struct g9p_ctx *ctx, nir_scalar s)
    if (r >= 0 && (ctx->pending_regs & BITFIELD64_BIT(r)))
       flush_loads(ctx);
    if (r < 0 && ctx->uni && ctx->uni[key(s.def, s.comp)] >= 0) {
+      if (ctx->c->fragment) {
+         r = alloc_temp(ctx);
+         if (r >= 0)
+            g9p_mov_uniform_fs(ctx->c, r, ctx->uni[key(s.def, s.comp)]);
+         return r;
+      }
       /*
        * a uniform in the common store: a temporary copy for this instruction. The ALU
        * operands of one instruction share one zero (emit_alu()): an ffma of three uniforms
@@ -971,15 +977,15 @@ src_reg(struct g9p_ctx *ctx, nir_scalar s)
    return r;
 }
 
-/* The common-store dword of @s when it is a vertex shader's uniform without a register, or -1 */
+/* The common-store dword of @s when it is a uniform without a register, or -1 */
 static int
 uni_of(struct g9p_ctx *ctx, nir_scalar s)
 {
    uint32_t value;
 
-   /* the operand form is the vertex one (g9p_alu2_uniform()); fragment uniforms go through src_reg() */
-   if (!ctx->uni || ctx->stage != MESA_SHADER_VERTEX || is_const(s, &value) ||
-       ctx->reg[key(s.def, s.comp)] >= 0)
+   if (!ctx->uni ||
+       (ctx->stage != MESA_SHADER_VERTEX && ctx->stage != MESA_SHADER_FRAGMENT) ||
+       is_const(s, &value) || ctx->reg[key(s.def, s.comp)] >= 0)
       return -1;
    return ctx->uni[key(s.def, s.comp)];
 }
@@ -2240,19 +2246,36 @@ emit_alu_op(struct g9p_ctx *ctx, nir_alu_instr *alu, const int *r, int dst)
    }
 }
 
-/* Whether every use of @def is a select's source (no if conditions, no other instructions) */
+/* Whether every use of @def is a select's source, or a binary ALU op that takes
+ * a uniform operand directly (g9p_alu2_uniform()), or a single non-if use. */
 static bool
-only_select_uses(nir_def *def)
+fs_direct_uniform_uses(nir_def *def)
 {
    if (nir_def_is_unused(def))
       return false;
+   if (!nir_def_used_by_if(def) && list_is_singular(&def->uses))
+      return true;
    nir_foreach_use_including_if(src, def) {
       if (nir_src_is_if(src) || nir_src_use_instr(src)->type != nir_instr_type_alu)
          return false;
-      const nir_op op = nir_instr_as_alu(nir_src_use_instr(src))->op;
+      const nir_alu_instr *alu = nir_instr_as_alu(nir_src_use_instr(src));
 
-      if (op != nir_op_b32csel && op != nir_op_bcsel)
+      switch (alu->op) {
+      case nir_op_b32csel:
+      case nir_op_bcsel:
+      case nir_op_fadd:
+      case nir_op_fmul:
+      case nir_op_iadd:
+      case nir_op_imul:
+      case nir_op_iand:
+      case nir_op_ior:
+      case nir_op_ixor:
+         if (alu->def.num_components != 1 || alu->def.bit_size != 32)
+            return false;
+         break;
+      default:
          return false;
+      }
    }
    return true;
 }
@@ -2397,17 +2420,16 @@ emit_mem(struct g9p_ctx *ctx, nir_intrinsic_instr *intr, int slot, nir_scalar of
        * dword's leaves of every tree reading the buffer, and a register each kept them all
        * live at once: Skia's many-stop gradient colorizer had 1096 live scalars.
        */
-      if (only_select_uses(&intr->def)) {
+      if (fs_direct_uniform_uses(&intr->def) && !getenv("G9P_NO_UNIFORM_OPERANDS")) {
          ctx->uni[key(&intr->def, 0)] = fs_dword(ctx, slot, byte / 4);
          release(ctx, &intr->instr);
          return true;
       }
-      zero = const_reg(ctx, 0);
       release(ctx, &intr->instr);
       data = alloc_reg(ctx);
-      if (zero < 0 || data < 0)
+      if (data < 0)
          return false;
-      g9p_mov_uniform(ctx->c, data, fs_dword(ctx, slot, byte / 4), zero);
+      g9p_mov_uniform_fs(ctx->c, data, fs_dword(ctx, slot, byte / 4));
       ctx->reg[key(&intr->def, 0)] = data;
       return true;
    }
