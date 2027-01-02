@@ -464,7 +464,8 @@ struct sgx_frame {
 
    uint32_t kick[3];            /* PB descriptor, render details, TA command */
    uint32_t w, h;
-   uint32_t consts0, idx, idx_count, vdm, vdm_size, ext, ext_size, heap, heap_size, pds;
+   uint32_t consts0, idx, idx_count, vdm, vdm_size, ext, ext_size, ext_vb, ext_frame;
+   uint32_t heap, heap_size, pds;
    unsigned max_draws;          /* in a gathered render */
    uint32_t fetch_tag, fetch_word;
    uint32_t tail[8];
@@ -803,6 +804,8 @@ load_pack(struct sgx_frame *f, const char *dir)
       } else if (!strcmp(key, "ext")) {
          f->ext = strtoul(a, 0, 0);
          f->ext_size = strtoul(b, 0, 0);
+         f->ext_vb = EXT_VB;
+         f->ext_frame = EXT_FRAME;
          f->max_draws = SGX_FRAME_MAX_DRAWS;
       } else if (!strcmp(key, "texheap")) {
          f->heap = strtoul(a, 0, 0);
@@ -851,7 +854,13 @@ load_pack(struct sgx_frame *f, const char *dir)
 #define BUILT_IDX       0x1000      /* the index buffer */
 #define BUILT_GL_SIZE   (BUILT_IDX + SGX_TMPL_IDX_COUNT * 2)
 #define BUILT_VDM_SIZE  0x1000      /* the template's own draws' stream */
-#define BUILT_EXT_SIZE  0x400000    /* the pack's 4 MiB */
+/* Compact EXT BO for built frames (784 KiB vs the legacy pack's 4 MiB).
+ * Keeps the full 508 KiB [0x1000..0x80000) PDS VMA heap, gives legacy
+ * single-draw render() 256 KiB of VB [0x80000..0xc0000) and 16 KiB of
+ * state+uniforms [0xc0000..0xc4000), saving 3.23 MiB per sgx_screen. */
+#define BUILT_EXT_VB    0x80000
+#define BUILT_EXT_FRAME 0xc0000
+#define BUILT_EXT_SIZE  0xc4000
 
 static struct sgx_bo *
 new_bo(struct sgx_frame *f, uint32_t size, uint32_t flags)
@@ -1160,6 +1169,8 @@ build_frame(struct sgx_frame *f, const char *dir)
    f->max_draws = SGX_FRAME_MAX_DRAWS;
    f->ext = ext->va;
    f->ext_size = BUILT_EXT_SIZE;
+   f->ext_vb = BUILT_EXT_VB;
+   f->ext_frame = BUILT_EXT_FRAME;
    f->heap = gl->va + BUILT_WHITE;
    f->heap_size = 0x400;
    f->pds = t.pds;
@@ -1319,7 +1330,7 @@ put_ours(struct sgx_frame *f)
    }
    f->fetch_pds = f->ext + EXT_FETCH_PDS;
    for (unsigned n = 0; n <= SGX_FRAME_MAX_VARYINGS; n++) {
-      unsigned len = fetch_program(f, pds, n, f->ext + EXT_VB);
+      unsigned len = fetch_program(f, pds, n, f->ext + f->ext_vb);
 
       assert(len * 4 <= FETCH_PDS_SIZE);
       ok = ok && put(f, f->fetch_pds + n * FETCH_PDS_SIZE, pds, len * 4);
@@ -1853,7 +1864,7 @@ quad(float *v, const float rgba[4])
 static unsigned
 max_vertices(struct sgx_frame *f, unsigned stride)
 {
-   unsigned n = MIN2(f->idx_count, (EXT_FRAME - EXT_VB) / stride);
+   unsigned n = MIN2(f->idx_count, (f->ext_frame - f->ext_vb) / stride);
 
    return n - n % 3;
 }
@@ -2211,13 +2222,13 @@ render(struct sgx_frame *f, struct sgx_resource *rt, const struct sgx_frame_layo
 {
    const struct sgx_frame_target t = { rt, 0, 0 };
    uint32_t vdm[32] = { 0 }, full[32], prog[16], fetch[32], bg[4], *v = vdm;
-   uint32_t frame = f->ext + EXT_FRAME, vb = f->ext + EXT_VB, d0, p0, fb, eot, fetch_word;
+   uint32_t frame = f->ext + f->ext_frame, vb = f->ext + f->ext_vb, d0, p0, fb, eot, fetch_word;
    unsigned stride = l ? sgx_frame_vertex_floats(l) * sizeof(float) :
                      PACK_VTX_FLOATS * sizeof(float);
    unsigned colour = l ? l->colour : PACK_COLOUR_VARYING;
    bool f32 = l && (l->f32 >> l->colour & 1);
-   uint32_t uni_pds = f->ext + EXT_FRAME + FRAME_UNI_PDS;
-   uint32_t uni = f->ext + EXT_FRAME + FRAME_UNIFORMS;
+   uint32_t uni_pds = frame + FRAME_UNI_PDS;
+   uint32_t uni = frame + FRAME_UNIFORMS;
    struct sgx_eot to;
    unsigned i;
    int ret;
@@ -2457,8 +2468,9 @@ draw_state(struct sgx_frame *f, const struct sgx_frame_draw *d, const struct sgx
    const struct sgx_pixel_program *pix = d->prog;
    bool f32 = !pix && (l->f32 >> l->colour & 1);
 
-   memset(full, 0, STATE_WORDS * 4);
    memcpy(full, f->tmpl + f->toff[T_FULL], f->tsize[T_FULL]);
+   if (f->tsize[T_FULL] < STATE_WORDS * 4)
+      memset((uint8_t *)full + f->tsize[T_FULL], 0, STATE_WORDS * 4 - f->tsize[T_FULL]);
    state_size(full, to->w, to->h);
    /* ISP state B: the depth compare in bits 24:22, bit 20 set when depth
     * is not written */
