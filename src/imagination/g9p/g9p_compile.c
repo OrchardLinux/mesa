@@ -1170,6 +1170,46 @@ fsat_after_falu(const struct g9p_ctx *ctx, nir_alu_instr *alu)
    return sat;
 }
 
+/*
+ * A scalar comparison whose sole use is src[0] of a b32csel in the same block
+ * (with no load_reg sources that a store_reg could clobber): fused into a
+ * 2-instruction compare_write + predicated_move with zero mask stack.
+ */
+static nir_alu_instr *
+sel_compare(const struct g9p_ctx *ctx, nir_def *def)
+{
+   if (!ctx->c->fragment || ctx->out->a9 || getenv("G9P_NO_FAST_SEL"))
+      return NULL;
+   if (!nir_def_is_alu(def) || def->num_components != 1 || def->bit_size != 32)
+      return NULL;
+   nir_alu_instr *cmp = nir_def_as_alu(def);
+   switch (cmp->op) {
+   case nir_op_flt32: case nir_op_fge32: case nir_op_feq32: case nir_op_fneu32:
+   case nir_op_ilt32: case nir_op_ige32: case nir_op_ult32: case nir_op_uge32:
+   case nir_op_ieq32: case nir_op_ine32:
+      break;
+   default:
+      return NULL;
+   }
+   if (nir_def_used_by_if(def) || !list_is_singular(&def->uses))
+      return NULL;
+   nir_src *use = list_first_entry(&def->uses, nir_src, use_link);
+   nir_instr *user = nir_src_use_instr(use);
+   if (user->type != nir_instr_type_alu || user->block != cmp->instr.block)
+      return NULL;
+   nir_alu_instr *sel = nir_instr_as_alu(user);
+   if (sel->op != nir_op_b32csel || sel->def.num_components != 1 || sel->def.bit_size != 32 ||
+       use != &sel->src[0].src)
+      return NULL;
+   for (unsigned i = 0; i < 2; i++) {
+      nir_def *s = cmp->src[i].src.ssa;
+      if (nir_def_is_intrinsic(s) &&
+          nir_def_as_intrinsic(s)->intrinsic == nir_intrinsic_load_reg)
+         return NULL;
+   }
+   return cmp;
+}
+
 /* Release the sources whose last use is this instruction, and the temporaries */
 static void
 release(struct g9p_ctx *ctx, nir_instr *instr)
@@ -1182,11 +1222,19 @@ release(struct g9p_ctx *ctx, nir_instr *instr)
             (alu->op == nir_op_fadd || alu->op == nir_op_fmul || alu->op == nir_op_ffma)
                ? fmod_for_falu(ctx, alu->src[i].src.ssa)
                : NULL;
+         nir_alu_instr *scmp =
+            (alu->op == nir_op_b32csel && i == 0)
+               ? sel_compare(ctx, alu->src[0].src.ssa)
+               : NULL;
 
-         if (mod)
+         if (mod) {
             release_scalar(ctx, mod->src[0].src.ssa, mod->src[0].swizzle[0]);
-         else
+         } else if (scmp) {
+            release_scalar(ctx, scmp->src[0].src.ssa, scmp->src[0].swizzle[0]);
+            release_scalar(ctx, scmp->src[1].src.ssa, scmp->src[1].swizzle[0]);
+         } else {
             release_scalar(ctx, alu->src[i].src.ssa, alu->src[i].swizzle[0]);
+         }
       }
    } else {
       nir_foreach_src(instr, release_src, ctx);
@@ -1364,11 +1412,19 @@ walk_liveness(struct g9p_ctx *ctx, struct exec_list *list, bool uses)
                           alu->op == nir_op_ffma) && alu->def.num_components == 1)
                            ? fmod_for_falu(ctx, alu->src[i].src.ssa)
                            : NULL;
+                     nir_alu_instr *scmp =
+                        (alu->op == nir_op_b32csel && i == 0 && alu->def.num_components == 1)
+                           ? sel_compare(ctx, alu->src[0].src.ssa)
+                           : NULL;
 
-                     if (mod)
+                     if (mod) {
                         use_scalar(ctx, mod->src[0].src.ssa, mod->src[0].swizzle[0]);
-                     else
+                     } else if (scmp) {
+                        use_scalar(ctx, scmp->src[0].src.ssa, scmp->src[0].swizzle[0]);
+                        use_scalar(ctx, scmp->src[1].src.ssa, scmp->src[1].swizzle[0]);
+                     } else {
                         use_scalar(ctx, alu->src[i].src.ssa, alu->src[i].swizzle[c]);
+                     }
                   }
                }
             } else {
@@ -1662,11 +1718,62 @@ emit_select(struct g9p_ctx *ctx, unsigned cond, bool is_float, int a, int b, int
    }
 }
 
+#include "../g5p/g5p_usc.h"
+
+/* Fragment 2-instruction predicated select (compare_write + predicated_move),
+ * zero mask stack. dst must not alias b, t, or f (compare_write writes dst
+ * before predicated_move reads f). */
+static bool
+emit_fs_cmp_select(struct g9p_ctx *ctx, enum g5p_cmp code, unsigned rc, bool swap,
+                   int a, int b, int t, int f, int dst)
+{
+   assert(ctx->c->fragment && !ctx->out->a9);
+   if (swap) {
+      int tmp = t;
+      t = f;
+      f = tmp;
+   }
+   assert(dst != b && dst != t && dst != f);
+   const struct g5p_ctl kw = { .bank = 0, .header = 0xc1, .source_extension = 4 };
+   const struct g5p_ctl km = { .bank = 0, .header = 0x01, .source_extension = 4 };
+   uint8_t raw[G5P_USC_MAX];
+   unsigned bytes = g5p_usc_compare_write(
+      raw, code, 2 * dst,
+      (struct g5p_src){ .half = 2 * a, .group = 0 },
+      (struct g5p_src){ .half = 2 * b, .group = 0 },
+      (struct g5p_src){ .half = 2 * t, .group = 0 }, kw, rc);
+
+   if (!bytes)
+      return false;
+   for (unsigned i = 0; i < bytes; i += 2)
+      G9P_EMIT(ctx->c, raw[i] | (uint16_t)raw[i + 1] << 8);
+   bytes = g5p_usc_predicated_move(raw, 2 * dst,
+                                   (struct g5p_src){ .half = 2 * f, .group = 0 }, km);
+   if (!bytes)
+      return false;
+   for (unsigned i = 0; i < bytes; i += 2)
+      G9P_EMIT(ctx->c, raw[i] | (uint16_t)raw[i + 1] << 8);
+   return true;
+}
+
 /* dst = (a COND b) ? x : y, with constant x and y (no temp registers needed) */
 static bool
 emit_select_const(struct g9p_ctx *ctx, unsigned cond, bool is_float, int a, int b,
                   uint32_t x, uint32_t y, int dst)
 {
+   if (ctx->c->fragment && !ctx->out->a9 && !getenv("G9P_NO_FAST_SEL")) {
+      enum g5p_cmp code = G5P_IEQ;
+
+      if (is_float)
+         code = cond == G9P_FLT ? G5P_FLT : G5P_FEQ;
+      else
+         code = cond == G9P_SLT ? G5P_ILT : cond == G9P_ULT ? G5P_ULT : G5P_IEQ;
+      const int rx = const_reg(ctx, x);
+      const int ry = rx >= 0 ? const_reg(ctx, y) : -1;
+
+      if (rx >= 0 && ry >= 0 && dst != b && dst != rx && dst != ry)
+         return emit_fs_cmp_select(ctx, code, 0, false, a, b, rx, ry, dst);
+   }
    g9p_mov_imm(ctx->c, dst, y);
    g9p_cmp_reg(ctx->c, cond, a, b, is_float);
    g9p_push_if(ctx->c, ctx->st, false);
@@ -1812,8 +1919,8 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
       s[i] = nir_get_scalar(alu->src[i].src.ssa, alu->src[i].swizzle[0]);
    G9P_A9_ALU_PACK_HALF();
    G9P_A9_ALU_LITERAL_FMA();
-   /* compared where it is used (emit_branch_cmp()) */
-   if (branch_compare(&alu->def))
+   /* compared where it is used (emit_branch_cmp() or fused b32csel) */
+   if (branch_compare(&alu->def) || sel_compare(ctx, &alu->def))
       return true;
    /* already fused into the preceding fadd/fmul/ffma's .saturate modifier */
    if (alu->op == nir_op_fsat && ctx->reg[key(&alu->def, 0)] >= 0)
@@ -2194,6 +2301,54 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
       }
    }
 
+   /* Fragment 1-instruction max(x, 0.0) / min(x, 0.0) via g5p_usc_literal_ternary:
+    * 0x5d (x > -0.0 ? x : 0.0) = max(x, 0.0), 0x59 (x < 0.0 ? x : 0.0) = min(x, 0.0). */
+   if (ctx->c->fragment && !ctx->out->a9 &&
+       (alu->op == nir_op_fmin || alu->op == nir_op_fmax) &&
+       !getenv("G9P_NO_FAST_SEL")) {
+      int cidx = -1;
+
+      if (is_const(s[1], &imm) && !nir_scalar_is_const(s[0]))
+         cidx = 1;
+      else if (is_const(s[0], &imm) && !nir_scalar_is_const(s[1]))
+         cidx = 0;
+      if (cidx >= 0 && (imm == 0u || imm == 0x80000000u)) {
+         const int rb = src_reg(ctx, s[1 - cidx]);
+
+         if (rb < 0)
+            return false;
+         release(ctx, &alu->instr);
+         dst = G9P_A9_ALU_SINGLE_DEST();
+         if (dst < 0)
+            return false;
+         const struct g5p_lit3 lt = {
+            .opcode = alu->op == nir_op_fmax ? 0x5d : 0x59,
+            .dst_half = 2 * dst,
+            .value = 0x80000000u,
+            .b_half = 2 * rb,
+            .b_group = 0,
+            .c_literal = false,
+            .c_half = 2 * rb,
+            .c_group = 0,
+            .k = { .bank = 0, .header = 0xc1, .source_extension = 4 },
+            .operation_control = 0,
+            .routing = 0x70,
+            .long_form = 1,
+            .c_long_form = -1,
+         };
+         uint8_t raw[G5P_USC_MAX];
+         const unsigned bytes = g5p_usc_literal_ternary(raw, &lt);
+
+         if (bytes) {
+            for (unsigned b = 0; b < bytes; b += 2)
+               G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+            ctx->reg[key(&alu->def, 0)] = dst;
+            return true;
+         }
+         return false;
+      }
+   }
+
    /* Fragment native integer min/max (g5p_usc_minmax / g5p_usc_minmax_literal):
     * single 10-byte instruction with zero mask-stack overhead. */
    if (ctx->c->fragment && !ctx->out->a9 && !getenv("G9P_NO_EXP7") &&
@@ -2340,6 +2495,54 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
       g9p_mov_imm(ctx->c, dst, imm);
       ctx->reg[key(&alu->def, 0)] = dst;
       return true;
+   }
+
+   /* Fragment 2-instruction predicated b32csel (with optional fused compare):
+    * zero mask stack, zero boolean materialization. */
+   if (ctx->c->fragment && !ctx->out->a9 && alu->op == nir_op_b32csel && !getenv("G9P_NO_FAST_SEL")) {
+      nir_alu_instr *scmp = sel_compare(ctx, s[0].def);
+      int ra = -1, rb = -1, rt = -1, rf = -1;
+      enum g5p_cmp code = G5P_IEQ;
+      unsigned rc = 0;
+      bool swap = true;
+
+      ctx->zero_temp = -1;
+      ctx->share_zero = true;
+      if (scmp) {
+         const nir_scalar ca = nir_get_scalar(scmp->src[0].src.ssa, scmp->src[0].swizzle[0]);
+         const nir_scalar cb = nir_get_scalar(scmp->src[1].src.ssa, scmp->src[1].swizzle[0]);
+
+         switch (scmp->op) {
+         case nir_op_flt32:  code = G5P_FLT; rc = 0;    swap = false; break;
+         case nir_op_fge32:  code = G5P_FLT; rc = 0x10; swap = false; break;
+         case nir_op_feq32:  code = G5P_FEQ; rc = 0;    swap = false; break;
+         case nir_op_fneu32: code = G5P_FEQ; rc = 0;    swap = true;  break;
+         case nir_op_ilt32:  code = G5P_ILT; rc = 0;    swap = false; break;
+         case nir_op_ige32:  code = G5P_ILT; rc = 0;    swap = true;  break;
+         case nir_op_ult32:  code = G5P_ULT; rc = 0;    swap = false; break;
+         case nir_op_uge32:  code = G5P_ULT; rc = 0;    swap = true;  break;
+         case nir_op_ieq32:  code = G5P_IEQ; rc = 0;    swap = false; break;
+         case nir_op_ine32:  code = G5P_IEQ; rc = 0;    swap = true;  break;
+         default: return false;
+         }
+         ra = src_reg(ctx, ca);
+         rb = ra >= 0 ? src_reg(ctx, cb) : -1;
+      } else {
+         ra = src_reg(ctx, s[0]);
+         rb = ra >= 0 ? (ctx->zero_temp >= 0 ? ctx->zero_temp : const_reg(ctx, 0)) : -1;
+      }
+      rt = rb >= 0 ? src_reg(ctx, s[1]) : -1;
+      rf = rt >= 0 ? src_reg(ctx, s[2]) : -1;
+      ctx->share_zero = false;
+      if (ra < 0 || rb < 0 || rt < 0 || rf < 0)
+         return false;
+      dst = alloc_reg(ctx);
+      if (dst < 0)
+         return false;
+      ctx->reg[key(&alu->def, 0)] = dst;
+      const bool ok = emit_fs_cmp_select(ctx, code, rc, swap, ra, rb, rt, rf, dst);
+      release(ctx, &alu->instr);
+      return ok;
    }
 
    /* b32csel with constant true/false value(s): write immediates directly to dst
@@ -2535,8 +2738,13 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
       /* Reuse a temp (e.g. constant operand) or dying source register in place:
        * emit_select reads both r[0] and r[1] in g9p_cmp_reg before overwriting dst,
        * dropping one add_imm (10 B) and one register on every min/max with a dying
-       * or constant operand. */
-      if (dst < 0 && !getenv("G9P_NO_EXP7")) {
+       * or constant operand. Skip aliasing for 2-insn compare_write + predicated_move
+       * fmin/fmax where dst must not alias b, t, or f. */
+      const bool fast_fminmax =
+         ctx->c->fragment && !ctx->out->a9 &&
+         (alu->op == nir_op_fmin || alu->op == nir_op_fmax) &&
+         !getenv("G9P_NO_FAST_SEL");
+      if (dst < 0 && !fast_fminmax && !getenv("G9P_NO_EXP7")) {
          for (unsigned i = 0; i < 2; i++) {
             const int ri = r[i];
 
@@ -3008,6 +3216,15 @@ emit_alu_op(struct g9p_ctx *ctx, nir_alu_instr *alu, const int *r, int dst)
    }
    case nir_op_fmin:
    case nir_op_fmax:
+      if (ctx->c->fragment && !ctx->out->a9 && !getenv("G9P_NO_FAST_SEL")) {
+         if (r[0] == r[1]) {
+            if (dst != r[0])
+               g9p_alu2(ctx->c, G9P_OR, dst, r[0], r[0], false);
+            return true;
+         }
+         return emit_fs_cmp_select(ctx, alu->op == nir_op_fmin ? G5P_FLT : G5P_FGT, 0, false,
+                                   r[0], r[1], r[0], r[1], dst);
+      }
       if (ctx->c->fragment && !ctx->out->a9 && !getenv("G9P_NO_FAST_FMINMAX")) {
          const int x = dst == r[1] ? r[1] : r[0];
          const int y = x == r[0] ? r[1] : r[0];
@@ -10245,8 +10462,6 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
                nir_var_mem_shared | nir_var_shader_in | nir_var_shader_out,
             NULL, NULL);
    NIR_PASS(_, nir, nir_opt_algebraic_late);
-   if (stage == MESA_SHADER_FRAGMENT && !out->a9 && !getenv("G9P_NO_NIR_OPT"))
-      NIR_PASS(_, nir, nir_opt_algebraic_distribute_src_mods);
    optimize(nir);
    if (ctx.pressure) {
       /* Fold constant shared addresses into a9_shared()'s word immediate;
