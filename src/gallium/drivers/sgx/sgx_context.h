@@ -35,6 +35,7 @@ struct sgx_shader {
                                            a fragment shader reads (M18) and the
                                            attributes' formats (M26) */
    unsigned nvs;
+   bool vs_instance_id;
    unsigned vs_nattrs;                  /* the attributes it reads (sgx_vs_attr_count) */
    bool vs_failed;                      /* it cannot be compiled: the draw module's */
    /* (M46) a fragment shader's TClampST lookup (sgx_fs_texclamp), if it has one */
@@ -158,6 +159,7 @@ struct sgx_batch {
 };
 
 struct sgx_vertex_elements {
+   bool instanced;
    unsigned count;
    struct pipe_vertex_element e[PIPE_MAX_ATTRIBS];
    uint8_t attr[PIPE_MAX_ATTRIBS];      /* how the fetch reads each: an SGX_ATTR, 0 if
