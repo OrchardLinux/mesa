@@ -824,7 +824,7 @@ is_float_format(GLenum internalFormat)
  */
 static GLboolean
 is_format_color_renderable(const struct gl_context *ctx, mesa_format format,
-                           GLenum internalFormat)
+                           GLenum internalFormat, bool surface_based)
 {
    const GLenum baseFormat =
       _mesa_get_format_base_format(format);
@@ -866,6 +866,12 @@ is_format_color_renderable(const struct gl_context *ctx, mesa_format format,
              _mesa_has_EXT_color_buffer_float(ctx) || _mesa_is_gles32(ctx);
    case GL_RGB10_A2:
       return _mesa_is_gles3(ctx);
+   case GL_RGB10:
+      /* EGLImage-backed XRGB2101010/XBGR2101010 scanout textures map to
+       * GL_RGB10 with B10G10R10X2/R10G10B10X2 storage, which is hardware-
+       * identical to GL_RGB10_A2 for rendering in GLES 3+.
+       */
+      return surface_based && _mesa_is_gles3(ctx);
    case GL_RGB32F:
    case GL_RGB32I:
    case GL_RGB32UI:
@@ -875,7 +881,6 @@ is_format_color_renderable(const struct gl_context *ctx, mesa_format format,
    case GL_RGB8I:
    case GL_RGB8UI:
    case GL_SRGB8:
-   case GL_RGB10:
    case GL_RGB9_E5:
    case GL_SR8_EXT:
    case GL_SRG8_EXT:
@@ -885,6 +890,7 @@ is_format_color_renderable(const struct gl_context *ctx, mesa_format format,
    }
 
    if (internalFormat != GL_RGB10_A2 &&
+       !(surface_based && internalFormat == GL_RGB10 && _mesa_is_gles3(ctx)) &&
        (format == MESA_FORMAT_B10G10R10A2_UNORM ||
         format == MESA_FORMAT_B10G10R10X2_UNORM ||
         format == MESA_FORMAT_R10G10B10A2_UNORM ||
@@ -929,7 +935,8 @@ gles_check_float_renderable(const struct gl_context *ctx,
       texObj->Image[att->CubeMapFace][att->TextureLevel];
 
    return is_format_color_renderable(ctx, texImage->TexFormat,
-                                     att->Renderbuffer->InternalFormat);
+                                     att->Renderbuffer->InternalFormat,
+                                     texObj->surface_based);
 }
 
 /**
@@ -1424,7 +1431,8 @@ _mesa_test_framebuffer_completeness(struct gl_context *ctx,
          numImages++;
 
          if (!is_format_color_renderable(ctx, attFormat,
-                                         texImg->InternalFormat) &&
+                                         texImg->InternalFormat,
+                                         att->Texture->surface_based) &&
              !is_legal_depth_format(ctx, f) &&
              f != GL_STENCIL_INDEX &&
             !util_format_is_yuv(attFormat)) {
