@@ -1563,11 +1563,24 @@ static void
 emit_select(struct g9p_ctx *ctx, unsigned cond, bool is_float, int a, int b, int x, int y,
             int dst)
 {
-   g9p_add_imm(ctx->c, dst, y, 0);
-   g9p_cmp_reg(ctx->c, cond, a, b, is_float);
-   g9p_push_if(ctx->c, ctx->st, false);
-   g9p_add_imm(ctx->c, dst, x, 0);
-   g9p_pop_levels(ctx->c, ctx->st, 1);
+   if (dst == y) {
+      g9p_cmp_reg(ctx->c, cond, a, b, is_float);
+      g9p_push_if(ctx->c, ctx->st, false);
+      if (dst != x)
+         g9p_add_imm(ctx->c, dst, x, 0);
+      g9p_pop_levels(ctx->c, ctx->st, 1);
+   } else if (dst == x) {
+      g9p_cmp_reg(ctx->c, cond, a, b, is_float);
+      g9p_push_if(ctx->c, ctx->st, true);
+      g9p_add_imm(ctx->c, dst, y, 0);
+      g9p_pop_levels(ctx->c, ctx->st, 1);
+   } else {
+      g9p_add_imm(ctx->c, dst, y, 0);
+      g9p_cmp_reg(ctx->c, cond, a, b, is_float);
+      g9p_push_if(ctx->c, ctx->st, false);
+      g9p_add_imm(ctx->c, dst, x, 0);
+      g9p_pop_levels(ctx->c, ctx->st, 1);
+   }
 }
 
 /* dst = (a COND b) ? x : y, with constant x and y (no temp registers needed) */
@@ -1717,7 +1730,7 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
          if (r0 < 0 || r1 < 0)
             return false;
          release(ctx, &alu->instr);
-         dst = alloc_reg(ctx);
+         dst = G9P_A9_ALU_SINGLE_DEST();
          if (dst < 0)
             return false;
          g9p_alu2(ctx->c, G9P_FADD | G9P_NEG_B, dst, r0, r1, false);
@@ -1758,7 +1771,7 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
          if (rb < 0)
             return false;
          release(ctx, &alu->instr);
-         dst = alloc_reg(ctx);
+         dst = G9P_A9_ALU_SINGLE_DEST();
          if (dst < 0)
             return false;
          g9p_alu2_uniform(ctx->c, op, dst, u, rb);
@@ -1860,11 +1873,23 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
     * release only afterwards.
     */
    switch (alu->op) {
+   case nir_op_fmin: case nir_op_fmax: case nir_op_imin: case nir_op_imax:
+   case nir_op_umin: case nir_op_umax: {
+      bool ok;
+
+      dst = a9_alu_store_destination(ctx, &alu->def);
+      if (dst < 0)
+         dst = alloc_reg(ctx);
+      if (dst < 0)
+         return false;
+      ctx->reg[key(&alu->def, 0)] = dst;
+      ok = emit_alu_op(ctx, alu, r, dst);
+      release(ctx, &alu->instr);
+      return ok;
+   }
    case nir_op_flt32: case nir_op_fge32: case nir_op_feq32: case nir_op_fneu32:
    case nir_op_ilt32: case nir_op_ige32: case nir_op_ult32: case nir_op_uge32:
    case nir_op_ieq32: case nir_op_ine32: case nir_op_b32csel:
-   case nir_op_fmin: case nir_op_fmax: case nir_op_imin: case nir_op_imax:
-   case nir_op_umin: case nir_op_umax:
    case nir_op_fneg: case nir_op_fabs: case nir_op_inot: case nir_op_ineg:
    case nir_op_fsin: case nir_op_fcos: case nir_op_fsign: case nir_op_b2f32:
    case nir_op_b2i32: case nir_op_slt: case nir_op_sge: case nir_op_seq: case nir_op_sne:
@@ -1896,7 +1921,7 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
             return false;
       }
       release(ctx, &alu->instr);
-      dst = alloc_reg(ctx);
+      dst = G9P_A9_ALU_SINGLE_DEST();
       if (dst < 0)
          return false;
       ctx->reg[key(&alu->def, 0)] = dst;
@@ -1960,7 +1985,8 @@ emit_alu_op(struct g9p_ctx *ctx, nir_alu_instr *alu, const int *r, int dst)
 {
    switch (alu->op) {
    case nir_op_mov:
-      g9p_add_imm(ctx->c, dst, r[0], 0);
+      if (dst != r[0])
+         g9p_add_imm(ctx->c, dst, r[0], 0);
       return true;
    case nir_op_iadd:
       g9p_alu2(ctx->c, G9P_IADD, dst, r[0], r[1], false);
