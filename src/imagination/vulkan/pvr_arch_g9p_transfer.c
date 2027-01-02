@@ -1771,6 +1771,399 @@ g9p_meta_image_ok(struct pvr_device *device, const struct pvr_image *image, VkFo
                                                     : props3.optimalTilingFeatures) & need;
 }
 
+/*
+ * Small-target (< 4x4) GPU blits via an attachment-less GFX render pass and
+ * fragment imageStore. PBE/EOT requires 64-byte aligned render targets and
+ * corrupts levels smaller than 4x4, while falling back to CPU transfers
+ * (or compute jobs on stock A10 firmware) calls vk_sync_wait() and drains
+ * the entire GPU pipeline mid-submission. Running a zero-attachment fragment
+ * draw keeps 2x2 and 1x1 mipmap blits completely asynchronous on the 3D engine.
+ */
+static bool
+g9p_small_blit_dst_format(VkFormat dst_fmt, VkFormat *view_fmt, bool *bgra, bool *srgb)
+{
+   *bgra = false;
+   *srgb = false;
+   switch (dst_fmt) {
+   case VK_FORMAT_R8G8B8A8_UNORM:
+      *view_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+      return true;
+   case VK_FORMAT_B8G8R8A8_UNORM:
+      *view_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+      *bgra = true;
+      return true;
+   case VK_FORMAT_R8G8B8A8_SRGB:
+      *view_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+      *srgb = true;
+      return true;
+   case VK_FORMAT_B8G8R8A8_SRGB:
+      *view_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+      *bgra = true;
+      *srgb = true;
+      return true;
+   case VK_FORMAT_R16G16B16A16_SFLOAT:
+   case VK_FORMAT_R32G32B32A32_SFLOAT:
+   case VK_FORMAT_R32_SFLOAT:
+   case VK_FORMAT_R32G32_SFLOAT:
+   case VK_FORMAT_R16G16_SFLOAT:
+   case VK_FORMAT_R16G16B16A16_UNORM:
+   case VK_FORMAT_R16G16_UNORM:
+   case VK_FORMAT_R8G8B8A8_SNORM:
+      *view_fmt = dst_fmt;
+      return true;
+   default:
+      return false;
+   }
+}
+
+struct g9p_small_blit_layout_key {
+   char name[16];
+};
+
+struct g9p_small_blit_key {
+   char name[16];
+   VkFormat view_fmt;
+   uint32_t flags;
+};
+
+struct g9p_small_blit_sampler_key {
+   char name[16];
+   VkFilter filter;
+};
+
+struct g9p_small_blit_push {
+   float ndc_x0, ndc_y0, ndc_x1, ndc_y1;
+   float uv_x0, uv_y0, uv_x1, uv_y1;
+   float dst_x0, dst_y0, dst_x1, dst_y1;
+};
+
+static nir_shader *
+g9p_small_blit_vs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, NULL, "g9p-small-blit-vs");
+   nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "coords");
+
+   pos->data.location = VARYING_SLOT_POS;
+   out->data.location = VARYING_SLOT_VAR0;
+
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *bx = nir_u2f32(&b, nir_iand_imm(&b, vid, 1));
+   nir_def *by = nir_u2f32(&b, nir_ushr_imm(&b, vid, 1));
+   nir_def *ndc = nir_load_push_constant(&b, 4, 32, nir_imm_int(&b, 0),
+                                         .base = 0, .range = sizeof(struct g9p_small_blit_push));
+   nir_def *uvp = nir_load_push_constant(&b, 4, 32, nir_imm_int(&b, 16),
+                                         .base = 0, .range = sizeof(struct g9p_small_blit_push));
+   nir_def *dsp = nir_load_push_constant(&b, 4, 32, nir_imm_int(&b, 32),
+                                         .base = 0, .range = sizeof(struct g9p_small_blit_push));
+
+   nir_def *px = nir_flrp(&b, nir_channel(&b, ndc, 0), nir_channel(&b, ndc, 2), bx);
+   nir_def *py = nir_flrp(&b, nir_channel(&b, ndc, 1), nir_channel(&b, ndc, 3), by);
+   nir_def *u = nir_flrp(&b, nir_channel(&b, uvp, 0), nir_channel(&b, uvp, 2), bx);
+   nir_def *v = nir_flrp(&b, nir_channel(&b, uvp, 1), nir_channel(&b, uvp, 3), by);
+   nir_def *dx = nir_flrp(&b, nir_channel(&b, dsp, 0), nir_channel(&b, dsp, 2), bx);
+   nir_def *dy = nir_flrp(&b, nir_channel(&b, dsp, 1), nir_channel(&b, dsp, 3), by);
+
+   nir_store_var(&b, pos, nir_vec4(&b, px, py, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)), 0xf);
+   nir_store_var(&b, out, nir_vec4(&b, u, v, dx, dy), 0xf);
+   return b.shader;
+}
+
+static nir_shader *
+g9p_small_blit_fs(enum pipe_format view_pfmt, bool bgra, bool srgb)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, NULL, "g9p-small-blit-fs");
+   nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "coords");
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT), "src_tex");
+   nir_variable *img = nir_variable_create(
+      b.shader, nir_var_image,
+      glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT), "dst_img");
+
+   in->data.location = VARYING_SLOT_VAR0;
+   tex->data.descriptor_set = 0;
+   tex->data.binding = 0;
+   img->data.descriptor_set = 0;
+   img->data.binding = 1;
+   img->data.image.format = view_pfmt;
+   img->data.access = ACCESS_NON_READABLE;
+
+   nir_def *v = nir_load_var(&b, in);
+   nir_deref_instr *t = nir_build_deref_var(&b, tex);
+   nir_def *color = nir_tex(&b, nir_channels(&b, v, 0x3), .lod = nir_imm_float(&b, 0.0f),
+                            .texture_deref = t, .sampler_deref = t);
+
+   if (srgb) {
+      nir_def *rgba[4];
+
+      for (unsigned c = 0; c < 3; c++) {
+         nir_def *lin = nir_fsat(&b, nir_channel(&b, color, c));
+         nir_def *lo = nir_fmul_imm(&b, lin, 12.92f);
+         nir_def *p = nir_fexp2(&b, nir_fmul_imm(&b, nir_flog2(&b, nir_fmax(&b, lin, nir_imm_float(&b, 1e-10f))),
+                                                 1.0f / 2.4f));
+         nir_def *hi = nir_fadd_imm(&b, nir_fmul_imm(&b, p, 1.055f), -0.055f);
+
+         rgba[c] = nir_bcsel(&b, nir_fle_imm(&b, lin, 0.0031308f), lo, hi);
+      }
+      rgba[3] = nir_channel(&b, color, 3);
+      color = nir_vec(&b, rgba, 4);
+   }
+   if (bgra)
+      color = nir_swizzle(&b, color, (unsigned[]){ 2, 1, 0, 3 }, 4);
+
+   nir_deref_instr *d = nir_build_deref_var(&b, img);
+   nir_def *coord = nir_vec4(&b, nir_f2u32(&b, nir_channel(&b, v, 2)),
+                             nir_f2u32(&b, nir_channel(&b, v, 3)),
+                             nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+
+   nir_image_deref_store(&b, &d->def, coord, nir_imm_int(&b, 0), color, nir_imm_int(&b, 0),
+                         .image_dim = GLSL_SAMPLER_DIM_2D, .format = view_pfmt,
+                         .src_type = nir_type_float32);
+   return b.shader;
+}
+
+static VkResult
+g9p_small_blit_sampler(struct pvr_device *device, VkFilter filter, VkSampler *sampler_out)
+{
+   struct g9p_small_blit_sampler_key key;
+
+   memset(&key, 0, sizeof(key));
+   memcpy(key.name, "g9p-sblit-smp", 13);
+   key.filter = filter;
+   *sampler_out = vk_meta_lookup_sampler(&device->meta, &key, sizeof(key));
+   if (*sampler_out != VK_NULL_HANDLE)
+      return VK_SUCCESS;
+
+   const VkSamplerCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .magFilter = filter,
+      .minFilter = filter,
+      .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .maxLod = 0.0f,
+   };
+
+   return vk_meta_create_sampler(&device->vk, &device->meta, &info, &key, sizeof(key), sampler_out);
+}
+
+static VkResult
+g9p_small_blit_pipeline(struct pvr_device *device, VkFormat view_fmt, bool bgra, bool srgb,
+                        VkPipelineLayout *layout_out, VkPipeline *pipeline_out)
+{
+   struct g9p_small_blit_layout_key lkey;
+   struct g9p_small_blit_key key;
+
+   memset(&lkey, 0, sizeof(lkey));
+   memcpy(lkey.name, "g9p-sblit-lay", 13);
+   const VkDescriptorSetLayoutBinding bindings[2] = {
+      {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      },
+      {
+         .binding = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      },
+   };
+   const VkDescriptorSetLayoutCreateInfo desc_info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+      .bindingCount = ARRAY_SIZE(bindings),
+      .pBindings = bindings,
+   };
+   const VkPushConstantRange push = { VK_SHADER_STAGE_VERTEX_BIT, 0,
+                                      sizeof(struct g9p_small_blit_push) };
+   VkResult result = vk_meta_get_pipeline_layout(&device->vk, &device->meta, &desc_info, &push,
+                                                 &lkey, sizeof(lkey), layout_out);
+
+   if (result != VK_SUCCESS)
+      return result;
+
+   memset(&key, 0, sizeof(key));
+   memcpy(key.name, "g9p-sblit-pip", 13);
+   key.view_fmt = view_fmt;
+   key.flags = (bgra ? 1u : 0u) | (srgb ? 2u : 0u);
+   *pipeline_out = vk_meta_lookup_pipeline(&device->meta, &key, sizeof(key));
+   if (*pipeline_out != VK_NULL_HANDLE)
+      return VK_SUCCESS;
+
+   VkPipelineShaderStageNirCreateInfoMESA vs_nir = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+      .nir = g9p_small_blit_vs(),
+   };
+   VkPipelineShaderStageNirCreateInfoMESA fs_nir = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+      .nir = g9p_small_blit_fs(vk_format_to_pipe_format(view_fmt), bgra, srgb),
+   };
+   const VkPipelineShaderStageCreateInfo stages[2] = {
+      { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &vs_nir,
+        .stage = VK_SHADER_STAGE_VERTEX_BIT, .pName = "main" },
+      { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &fs_nir,
+        .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .pName = "main" },
+   };
+   const VkPipelineVertexInputStateCreateInfo vi = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+   };
+   const VkPipelineInputAssemblyStateCreateInfo ia = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+      .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+   };
+   const VkPipelineViewportStateCreateInfo vp = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+      .viewportCount = 1, .scissorCount = 1,
+   };
+   const VkDynamicState dyn_states[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+   const VkPipelineDynamicStateCreateInfo dyn = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+      .dynamicStateCount = ARRAY_SIZE(dyn_states), .pDynamicStates = dyn_states,
+   };
+   const VkGraphicsPipelineCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .stageCount = 2, .pStages = stages,
+      .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vp,
+      .pDynamicState = &dyn, .layout = *layout_out,
+   };
+   const struct vk_meta_rendering_info render = {
+      .samples = 1,
+      .color_attachment_count = 0,
+   };
+
+   result = vk_meta_create_graphics_pipeline(&device->vk, &device->meta, &info, &render, &key,
+                                             sizeof(key), pipeline_out);
+   ralloc_free(vs_nir.nir);
+   ralloc_free(fs_nir.nir);
+   return result;
+}
+
+static bool
+g9p_meta_blit_small_region(struct pvr_cmd_buffer *cmd_buffer, const VkBlitImageInfo2 *info,
+                           const VkImageBlit2 *r, VkFormat view_fmt, VkPipelineLayout layout,
+                           VkPipeline pipeline, VkSampler sampler)
+{
+   struct pvr_device *device = cmd_buffer->device;
+   const struct vk_device_dispatch_table *disp = &device->vk.dispatch_table;
+   VkCommandBuffer cmd = pvr_cmd_buffer_to_handle(cmd_buffer);
+   VK_FROM_HANDLE(pvr_image, src, info->srcImage);
+   VK_FROM_HANDLE(pvr_image, dst, info->dstImage);
+   int32_t sx0 = r->srcOffsets[0].x, sy0 = r->srcOffsets[0].y;
+   int32_t sx1 = r->srcOffsets[1].x, sy1 = r->srcOffsets[1].y;
+   int32_t dx0 = r->dstOffsets[0].x, dy0 = r->dstOffsets[0].y;
+   int32_t dx1 = r->dstOffsets[1].x, dy1 = r->dstOffsets[1].y;
+
+   if (dx0 > dx1) {
+      int32_t t;
+      t = dx0; dx0 = dx1; dx1 = t;
+      t = sx0; sx0 = sx1; sx1 = t;
+   }
+   if (dy0 > dy1) {
+      int32_t t;
+      t = dy0; dy0 = dy1; dy1 = t;
+      t = sy0; sy0 = sy1; sy1 = t;
+   }
+   if (dx0 >= dx1 || dy0 >= dy1)
+      return true;
+
+   const uint32_t src_w = u_minify(src->vk.extent.width, r->srcSubresource.mipLevel);
+   const uint32_t src_h = u_minify(src->vk.extent.height, r->srcSubresource.mipLevel);
+   const uint32_t dst_w = u_minify(dst->vk.extent.width, r->dstSubresource.mipLevel);
+   const uint32_t dst_h = u_minify(dst->vk.extent.height, r->dstSubresource.mipLevel);
+
+   const VkImageViewUsageCreateInfo src_usage = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+      .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   const VkImageViewCreateInfo src_view_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .pNext = &src_usage,
+      .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+      .image = info->srcImage,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = src->vk.format,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, r->srcSubresource.mipLevel, 1,
+                            r->srcSubresource.baseArrayLayer, 1 },
+   };
+   const VkImageViewUsageCreateInfo dst_usage = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+      .usage = VK_IMAGE_USAGE_STORAGE_BIT,
+   };
+   const VkImageViewCreateInfo dst_view_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .pNext = &dst_usage,
+      .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+      .image = info->dstImage,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = view_fmt,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, r->dstSubresource.mipLevel, 1,
+                            r->dstSubresource.baseArrayLayer, 1 },
+   };
+   VkImageView src_view, dst_view;
+
+   if (vk_meta_create_image_view(&cmd_buffer->vk, &device->meta, &src_view_info, &src_view) != VK_SUCCESS ||
+       vk_meta_create_image_view(&cmd_buffer->vk, &device->meta, &dst_view_info, &dst_view) != VK_SUCCESS)
+      return false;
+
+   const VkDescriptorImageInfo img_infos[2] = {
+      { .sampler = sampler, .imageView = src_view, .imageLayout = info->srcImageLayout },
+      { .imageView = dst_view, .imageLayout = info->dstImageLayout },
+   };
+   const VkWriteDescriptorSet writes[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .pImageInfo = &img_infos[0],
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstBinding = 1,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .pImageInfo = &img_infos[1],
+      },
+   };
+   const VkRenderingInfo rendering = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = { { 0, 0 }, { dst_w, dst_h } },
+      .layerCount = 1,
+      .colorAttachmentCount = 0,
+   };
+   const VkViewport viewport = { 0, 0, (float)dst_w, (float)dst_h, 0, 1 };
+   const VkRect2D scissor = { { dx0, dy0 }, { (uint32_t)(dx1 - dx0), (uint32_t)(dy1 - dy0) } };
+   const struct g9p_small_blit_push pc = {
+      .ndc_x0 = 2.0f * dx0 / dst_w - 1.0f,
+      .ndc_y0 = 2.0f * dy0 / dst_h - 1.0f,
+      .ndc_x1 = 2.0f * dx1 / dst_w - 1.0f,
+      .ndc_y1 = 2.0f * dy1 / dst_h - 1.0f,
+      .uv_x0 = (float)sx0 / src_w,
+      .uv_y0 = (float)sy0 / src_h,
+      .uv_x1 = (float)sx1 / src_w,
+      .uv_y1 = (float)sy1 / src_h,
+      .dst_x0 = (float)dx0,
+      .dst_y0 = (float)dy0,
+      .dst_x1 = (float)dx1,
+      .dst_y1 = (float)dy1,
+   };
+
+   disp->CmdBeginRendering(cmd, &rendering);
+   disp->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+   disp->CmdSetViewport(cmd, 0, 1, &viewport);
+   disp->CmdSetScissor(cmd, 0, 1, &scissor);
+   disp->CmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, writes);
+   disp->CmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+   disp->CmdDraw(cmd, 4, 1, 0, 0);
+   disp->CmdEndRendering(cmd);
+   PVR_PER_ARCH(g9p_merge_flush)(cmd_buffer);
+   return true;
+}
+
 bool
 PVR_PER_ARCH(g9p_meta_blit)(struct pvr_cmd_buffer *cmd_buffer, const VkBlitImageInfo2 *info)
 {
@@ -1778,28 +2171,74 @@ PVR_PER_ARCH(g9p_meta_blit)(struct pvr_cmd_buffer *cmd_buffer, const VkBlitImage
    VK_FROM_HANDLE(pvr_image, src, info->srcImage);
    VK_FROM_HANDLE(pvr_image, dst, info->dstImage);
    struct g9p_meta_save save;
+   bool has_small = false;
 
    if (!device->meta_ready || !g9p_meta_image_ok(device, src, src->vk.format, false) ||
        !g9p_meta_image_ok(device, dst, dst->vk.format, true) ||
        (info->filter == VK_FILTER_LINEAR && util_format_is_pure_integer(vk_format_to_pipe_format(src->vk.format))))
       return false;
-   /*
-    * Destinations under 4x4 stay on the CPU: the GPU's mipmap levels of 2x2, 4x1, 2x4 and
-    * smaller came out wrong (the end of tile writing past such a small level, probably),
-    * and the CPU does them in microseconds. Scaled linear blits and blits into levels above
-    * 0 used to stay there too: their samplers came from the wrong place, their loads read
-    * the chain and their render target dataset was level 0's, fixed in the render state,
-    * upload_textures() and g9p_job_init().
-    */
    for (uint32_t i = 0; i < info->regionCount; i++) {
       const VkImageBlit2 *r = &info->pRegions[i];
 
       if (abs(r->dstOffsets[1].x - r->dstOffsets[0].x) < 4 ||
-          abs(r->dstOffsets[1].y - r->dstOffsets[0].y) < 4)
+          abs(r->dstOffsets[1].y - r->dstOffsets[0].y) < 4) {
+         has_small = true;
+         break;
+      }
+   }
+   if (!has_small) {
+      g9p_meta_begin(cmd_buffer, &save);
+      vk_meta_blit_image2(&cmd_buffer->vk, &device->meta, info);
+      g9p_meta_end(cmd_buffer, &save);
+      return true;
+   }
+
+   VkFormat view_fmt;
+   bool bgra, srgb;
+
+   if (getenv("G9P_NO_SMALL_BLIT") ||
+       util_format_is_pure_integer(vk_format_to_pipe_format(src->vk.format)) ||
+       (dst->memlayout != PVR_MEMLAYOUT_LINEAR && dst->memlayout != PVR_MEMLAYOUT_TWIDDLED) ||
+       !g9p_small_blit_dst_format(dst->vk.format, &view_fmt, &bgra, &srgb))
+      return false;
+   for (uint32_t i = 0; i < info->regionCount; i++) {
+      const VkImageBlit2 *r = &info->pRegions[i];
+
+      if (r->srcSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+          r->dstSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+          vk_image_subresource_layer_count(&src->vk, &r->srcSubresource) != 1 ||
+          vk_image_subresource_layer_count(&dst->vk, &r->dstSubresource) != 1 ||
+          abs(r->srcOffsets[1].z - r->srcOffsets[0].z) != 1 ||
+          abs(r->dstOffsets[1].z - r->dstOffsets[0].z) != 1)
          return false;
    }
+
+   VkPipelineLayout layout;
+   VkPipeline pipeline;
+   VkSampler sampler;
+
+   if (g9p_small_blit_sampler(device, info->filter, &sampler) != VK_SUCCESS ||
+       g9p_small_blit_pipeline(device, view_fmt, bgra, srgb, &layout, &pipeline) != VK_SUCCESS)
+      return false;
+
    g9p_meta_begin(cmd_buffer, &save);
-   vk_meta_blit_image2(&cmd_buffer->vk, &device->meta, info);
+   for (uint32_t i = 0; i < info->regionCount; i++) {
+      const VkImageBlit2 *r = &info->pRegions[i];
+
+      if (abs(r->dstOffsets[1].x - r->dstOffsets[0].x) < 4 ||
+          abs(r->dstOffsets[1].y - r->dstOffsets[0].y) < 4) {
+         if (!g9p_meta_blit_small_region(cmd_buffer, info, r, view_fmt, layout, pipeline, sampler)) {
+            g9p_meta_end(cmd_buffer, &save);
+            return false;
+         }
+      } else {
+         VkBlitImageInfo2 one = *info;
+
+         one.regionCount = 1;
+         one.pRegions = r;
+         vk_meta_blit_image2(&cmd_buffer->vk, &device->meta, &one);
+      }
+   }
    g9p_meta_end(cmd_buffer, &save);
    return true;
 }
