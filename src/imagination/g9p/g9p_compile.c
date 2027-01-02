@@ -27,6 +27,7 @@
 #include "compiler/nir/nir.h"
 #include "compiler/spirv/nir_spirv.h"
 #include "util/bitset.h"
+#include "util/half_float.h"
 #include "util/ralloc.h"
 #include "pvr_limits.h"
 #include "util/u_math.h"
@@ -222,7 +223,7 @@ static const nir_shader_compiler_options nir_options = {
    .lower_ftrunc = true,
    .lower_fround_even = true,
    .lower_flrp32 = true,
-   .lower_fsat = true,
+   .lower_fsat = false,
    .lower_bit_count = true,
    .lower_bitfield_reverse = true,
    .lower_find_lsb = true,
@@ -267,7 +268,7 @@ static const nir_shader_compiler_options nir_options_a9 = {
    .lower_ftrunc = true,
    .lower_fround_even = true,
    .lower_flrp32 = true,
-   .lower_fsat = true,
+   .lower_fsat = false,
    .lower_bit_count = true,
    .lower_bitfield_reverse = true,
    .lower_find_lsb = true,
@@ -1837,6 +1838,127 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
          return true;
       }
    }
+
+   /* Fragment inline literal binary ops (G5P/G9P USC literal forms): avoids
+    * materializing a 7-word mov_imm and temporary register for every constant
+    * operand in fadd, fmul, iadd, imul, and, or, xor. */
+   if (ctx->c->fragment && !ctx->out->a9 && num_inputs == 2 && !getenv("G9P_NO_LIT_ALU")) {
+      enum g5p_binop bop = G5P_BIN_COUNT;
+
+      switch (alu->op) {
+      case nir_op_fadd: bop = G5P_BIN_FADD; break;
+      case nir_op_fmul: bop = G5P_BIN_FMUL; break;
+      case nir_op_iadd: bop = G5P_BIN_IADD; break;
+      case nir_op_imul: bop = G5P_BIN_IMUL; break;
+      case nir_op_iand: bop = G5P_BIN_AND; break;
+      case nir_op_ior:  bop = G5P_BIN_OR; break;
+      case nir_op_ixor: bop = G5P_BIN_XOR; break;
+      default: break;
+      }
+      if (bop != G5P_BIN_COUNT) {
+         int cidx = -1;
+
+         if (is_const(s[1], &imm) && !nir_scalar_is_const(s[0]))
+            cidx = 1;
+         else if (is_const(s[0], &imm) && !nir_scalar_is_const(s[1]))
+            cidx = 0;
+         if (cidx >= 0) {
+            const int rb = src_reg(ctx, s[1 - cidx]);
+
+            if (rb < 0)
+               return false;
+            release(ctx, &alu->instr);
+            dst = G9P_A9_ALU_SINGLE_DEST();
+            if (dst < 0)
+               return false;
+            uint8_t raw[G5P_USC_MAX];
+            unsigned bytes = 0;
+
+            if (bop == G5P_BIN_FADD || bop == G5P_BIN_FMUL) {
+               const uint16_t h = _mesa_float_to_half(uif(imm));
+
+               if (fui(_mesa_half_to_float(h)) == imm)
+                  bytes = g5p_usc_binary_literal2(raw, bop, 2 * dst, h, 2 * rb, 0, 0, 0x01,
+                                                  G5P_LIT_F16, 0, 0, 0, false);
+               else
+                  bytes = g5p_usc_binary_literal2(raw, bop, 2 * dst, imm, 2 * rb, 0, 0, 0x01,
+                                                  G5P_LIT_F32, 1, 0, 0, false);
+            } else {
+               bytes = g5p_usc_binary_literal2(raw, bop, 2 * dst, imm, 2 * rb, 0, 0, 0x01,
+                                               G5P_LIT_U32, -1, 0, 0, false);
+            }
+            if (bytes) {
+               for (unsigned b = 0; b < bytes; b += 2)
+                  G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+               ctx->reg[key(&alu->def, 0)] = dst;
+               return true;
+            }
+            return false;
+         }
+      }
+   }
+
+   /* Fragment inline f16 literal FMA: dst = f16_imm * b + c in one instruction. */
+   if (ctx->c->fragment && !ctx->out->a9 && alu->op == nir_op_ffma && !getenv("G9P_NO_LIT_ALU")) {
+      int cidx = -1;
+
+      if (is_const(s[0], &imm) && !nir_scalar_is_const(s[1]) && !nir_scalar_is_const(s[2]))
+         cidx = 0;
+      else if (is_const(s[1], &imm) && !nir_scalar_is_const(s[0]) && !nir_scalar_is_const(s[2]))
+         cidx = 1;
+      if (cidx >= 0) {
+         const uint16_t h = _mesa_float_to_half(uif(imm));
+
+         if (fui(_mesa_half_to_float(h)) == imm) {
+            const int rb = src_reg(ctx, s[1 - cidx]);
+            const int rc = rb >= 0 ? src_reg(ctx, s[2]) : -1;
+
+            if (rb < 0 || rc < 0)
+               return false;
+            release(ctx, &alu->instr);
+            dst = G9P_A9_ALU_SINGLE_DEST();
+            if (dst < 0)
+               return false;
+            uint8_t raw[G5P_USC_MAX];
+            const unsigned bytes =
+               g5p_usc_fma_literal(raw, 2 * dst, h, 2 * rb, 2 * rc, 0, 0, 0, 0x01);
+
+            if (bytes) {
+               for (unsigned b = 0; b < bytes; b += 2)
+                  G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+               ctx->reg[key(&alu->def, 0)] = dst;
+               return true;
+            }
+            return false;
+         }
+      }
+   }
+
+   /* Fragment standalone fabs / fneg / fsat via single-instruction fadd(-0.0h, mod(x)) */
+   if (ctx->c->fragment && !ctx->out->a9 &&
+       (alu->op == nir_op_fabs || alu->op == nir_op_fneg || alu->op == nir_op_fsat) &&
+       !getenv("G9P_NO_LIT_ALU")) {
+      const int rb = src_reg(ctx, s[0]);
+
+      if (rb < 0)
+         return false;
+      release(ctx, &alu->instr);
+      dst = G9P_A9_ALU_SINGLE_DEST();
+      if (dst < 0)
+         return false;
+      uint8_t raw[G5P_USC_MAX];
+      const unsigned bytes = g5p_usc_fadd_literal_mods(
+         raw, 2 * dst, 0x8000, 2 * rb, 0, 0, 0x01, alu->op == nir_op_fneg,
+         alu->op == nir_op_fabs, alu->op == nir_op_fsat);
+
+      if (bytes) {
+         for (unsigned b = 0; b < bytes; b += 2)
+            G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+         ctx->reg[key(&alu->def, 0)] = dst;
+         return true;
+      }
+      return false;
+   }
    if (alu->op == nir_op_mov && is_const(s[0], &imm)) {
       release(ctx, &alu->instr);
       dst = G9P_A9_ALU_SINGLE_DEST();
@@ -1924,7 +2046,7 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
    case nir_op_flt32: case nir_op_fge32: case nir_op_feq32: case nir_op_fneu32:
    case nir_op_ilt32: case nir_op_ige32: case nir_op_ult32: case nir_op_uge32:
    case nir_op_ieq32: case nir_op_ine32: case nir_op_b32csel:
-   case nir_op_fneg: case nir_op_fabs: case nir_op_inot: case nir_op_ineg:
+   case nir_op_fneg: case nir_op_fabs: case nir_op_fsat: case nir_op_inot: case nir_op_ineg:
    case nir_op_fsin: case nir_op_fcos: case nir_op_fsign: case nir_op_b2f32:
    case nir_op_b2i32: case nir_op_slt: case nir_op_sge: case nir_op_seq: case nir_op_sne:
    case nir_op_flrp: {
@@ -2149,8 +2271,16 @@ emit_alu_op(struct g9p_ctx *ctx, nir_alu_instr *alu, const int *r, int dst)
       }
       g9p_funary(ctx->c, G9P_FFLOOR, t, dst);
       g9p_alu2(ctx->c, G9P_FADD | G9P_NEG_B, dst, dst, t, false);
-      g9p_mov_imm(ctx->c, k, fui(4.0f));
-      g9p_alu2(ctx->c, G9P_FMUL, dst, dst, k, false);
+      if (ctx->c->fragment && !ctx->out->a9 && dst < 32 && !getenv("G9P_NO_LIT_ALU")) {
+         uint8_t raw[G5P_USC_MAX];
+         const unsigned bytes = g5p_usc_binary_literal2(raw, G5P_BIN_FMUL, 2 * dst, 0x4400, 2 * dst,
+                                                        0, 0, 0x01, G5P_LIT_F16, 0, 0, 0, false);
+         for (unsigned b = 0; b < bytes; b += 2)
+            G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+      } else {
+         g9p_mov_imm(ctx->c, k, fui(4.0f));
+         g9p_alu2(ctx->c, G9P_FMUL, dst, dst, k, false);
+      }
       g9p_funary(ctx->c, G9P_FSIN1, t, dst);
       g9p_funary(ctx->c, G9P_FSIN2, k, t);
       g9p_alu2(ctx->c, G9P_FMUL, dst, t, k, false);
@@ -2246,6 +2376,17 @@ emit_alu_op(struct g9p_ctx *ctx, nir_alu_instr *alu, const int *r, int dst)
 
       emit_select(ctx, cond, cond == G9P_FLT, r[0], r[1], is_min ? r[0] : r[1],
                   is_min ? r[1] : r[0], dst);
+      return true;
+   }
+
+   case nir_op_fsat: {
+      /* Fallback for non-fragment shaders or G9P_NO_LIT_ALU: clamp(x, 0.0, 1.0) */
+      int zero = const_reg(ctx, 0), one = const_reg(ctx, fui(1.0f));
+
+      if (zero < 0 || one < 0)
+         return false;
+      emit_select(ctx, G9P_FLT, true, r[0], zero, zero, r[0], dst);
+      emit_select(ctx, G9P_FLT, true, one, dst, one, dst, dst);
       return true;
    }
 
