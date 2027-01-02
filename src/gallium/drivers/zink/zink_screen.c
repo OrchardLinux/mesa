@@ -739,7 +739,7 @@ zink_init_screen_caps(struct zink_screen *screen)
     * failed every glReadPixels from an XRGB8888 (BGRX) buffer: the desktop's GPU probe. */
    caps->prefer_persp = screen->is_g5p_a8;
    caps->prefer_opaque_draws =
-      debug_get_bool_option("ZINK_OPAQUE_DRAWS", screen->is_g3);
+      debug_get_bool_option("ZINK_OPAQUE_DRAWS", screen->is_apple_pvr);
    caps->throttle_frames = screen->frames_in_flight;
 
    /* Vulkan spec says the builtins count, so make GL count them towards

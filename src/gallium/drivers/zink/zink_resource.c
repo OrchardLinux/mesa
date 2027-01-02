@@ -3286,10 +3286,10 @@ zink_buffer_map(struct pipe_context *pctx,
          goto success;
       usage |= PIPE_MAP_UNSYNCHRONIZED;
    } else if (((usage & PIPE_MAP_READ) && !(usage & PIPE_MAP_PERSISTENT) &&
-               /* G3 has one coherent heap. Wait on the original buffer
+               /* Apple PowerVR (A7-A10X) has one coherent heap. Wait on the original buffer
                 * below instead of round-tripping reads through a GPU copy.
                 */
-               !(screen->is_g3 && res->obj->coherent) &&
+               !(screen->is_apple_pvr && res->obj->coherent) &&
                ((screen->info.mem_props.memoryTypes[res->obj->bo->base.placement].propertyFlags & VK_STAGING_RAM) != VK_STAGING_RAM)) ||
               !res->obj->host_visible || force_staging) {
       /* any read, non-HV write, or unmappable that reaches this point needs staging */
