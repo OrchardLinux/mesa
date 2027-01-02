@@ -5813,6 +5813,11 @@ zink_shader_init(struct zink_screen *screen, struct zink_shader *zs)
    NIR_PASS(_, nir, nir_opt_vectorize, NULL, NULL);
    if (nir->info.io_lowered) {
       NIR_PASS(_, nir, nir_opt_dce);
+      /* Resolve indirect inputs before G3 splits separable fragment
+       * inputs into variables that XFB slot matching can discard.
+       */
+      if (screen->is_g3 && nir->info.separate_shader && nir->info.stage == MESA_SHADER_FRAGMENT)
+         NIR_PASS(_, nir, nir_lower_io_indirect_loads, nir_var_shader_in, 0);
       /* for compute and separate shaders without xfb, ignore the intrinsics and generate derefs. */
       const bool keep_intrinsics = !(mesa_shader_stage_is_compute(nir->info.stage) || nir->info.separate_shader) ||
                                    (nir->info.has_transform_feedback_varyings);
