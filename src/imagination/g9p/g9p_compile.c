@@ -445,6 +445,13 @@ struct g9p_ctx {
    /* Jumps to the innermost loop's exit (after a break), patched at its end */
    unsigned *exit_jumps;
    unsigned num_exit_jumps, max_exit_jumps;
+
+   /* Fragment persistent constant pool hoisted into free high regs (r32..r119). */
+   struct {
+      uint32_t val;
+      uint8_t reg;
+   } const_pool[32];
+   unsigned num_const_pool;
 };
 
 /* Every compile_back failure reaches this helper, including control flow
@@ -1901,17 +1908,43 @@ fs_wide_dst(struct g9p_ctx *ctx, nir_def *def)
 }
 
 static int
-fs_wide_src(struct g9p_ctx *ctx, nir_scalar s)
+const_pool_reg(const struct g9p_ctx *ctx, uint32_t val)
+{
+   for (unsigned i = 0; i < ctx->num_const_pool; i++) {
+      if (ctx->const_pool[i].val == val)
+         return ctx->const_pool[i].reg;
+   }
+   return -1;
+}
+
+static bool
+fs_is_homed_high(const struct g9p_ctx *ctx, nir_scalar s)
 {
    uint32_t dummy;
 
-   if (ctx->c->fragment && !ctx->out->a9 && ctx->home && !getenv("G9P_NO_WIDE_ALU") &&
-       !is_const(s, &dummy) && uni_of(ctx, s) < 0) {
-      const unsigned k = key(s.def, s.comp);
-      const int h = ctx->home[k];
+   if (!ctx->c->fragment || ctx->out->a9 || !ctx->home || is_const(s, &dummy))
+      return false;
+   const unsigned k = key(s.def, s.comp);
+   return ctx->reg[k] < 0 && ctx->home[k] >= 32 && ctx->home[k] < 128;
+}
 
-      if (h >= 32 && h < 128 && ctx->reg[k] < 0)
-         return h;
+static int
+fs_wide_src(struct g9p_ctx *ctx, nir_scalar s)
+{
+   uint32_t imm;
+
+   if (ctx->c->fragment && !ctx->out->a9 && !getenv("G9P_NO_WIDE_ALU")) {
+      if (is_const(s, &imm)) {
+         const int pr = const_pool_reg(ctx, imm);
+         if (pr >= 0)
+            return pr;
+      } else if (ctx->home && uni_of(ctx, s) < 0) {
+         const unsigned k = key(s.def, s.comp);
+         const int h = ctx->home[k];
+
+         if (h >= 32 && h < 128 && ctx->reg[k] < 0)
+            return h;
+      }
    }
    return src_reg(ctx, s);
 }
@@ -2001,6 +2034,91 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
             }
          }
 
+         /* Fold fneg on the register operand into the constant operand of fmul/ffma:
+          * const * (-x) -> (-const) * x, unlocking 1-insn lit_fmul / lit_fma! */
+         if (ctx->c->fragment && !ctx->out->a9 &&
+             (alu->op == nir_op_fmul || alu->op == nir_op_ffma) &&
+             !getenv("G9P_NO_LIT_ALU")) {
+            int cidx = -1;
+
+            if (is_const(eff[0], &imm) && !nir_scalar_is_const(eff[1]) && !abs_m[0] && !abs_m[1])
+               cidx = 0;
+            else if (is_const(eff[1], &imm) && !nir_scalar_is_const(eff[0]) && !abs_m[0] && !abs_m[1])
+               cidx = 1;
+            if (cidx >= 0) {
+               const int o = 1 - cidx;
+               uint32_t m_imm = imm;
+               if (neg[cidx] ^ neg[o])
+                  m_imm ^= 0x80000000u;
+
+               if (alu->op == nir_op_ffma && !neg[2] && !abs_m[2] &&
+                   !(fs_is_homed_high(ctx, eff[o]) && const_pool_reg(ctx, m_imm) >= 0)) {
+                  uint32_t c_imm = 0;
+                  const bool c_is_const = is_const(eff[2], &c_imm);
+
+                  if (c_is_const && !(c_imm & 0x200u) && !getenv("G9P_NO_NATIVE_MATH")) {
+                     const int rb = src_reg(ctx, eff[o]);
+
+                     if (rb < 0)
+                        return false;
+                     release(ctx, &alu->instr);
+                     bool is_wide = false;
+                     dst = fs_alloc_dst(ctx, out_def, &is_wide);
+                     if (dst < 0)
+                        return false;
+                     uint8_t raw[G5P_USC_MAX];
+                     const unsigned bytes = g5p_usc_fma_f32_literals(raw, 2 * dst, 2 * rb, m_imm, c_imm, 0);
+                     if (bytes) {
+                        if (sat)
+                           raw[bytes - 4] |= 2;
+                        for (unsigned b = 0; b < bytes; b += 2)
+                           G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+                        fs_record_dst(ctx, out_def, dst, is_wide);
+                        return true;
+                     }
+                     return false;
+                  } else if (!sat) {
+                     const uint16_t h = _mesa_float_to_half(uif(m_imm));
+                     const bool exact_h = fui(_mesa_half_to_float(h)) == m_imm;
+                     if (exact_h || !getenv("G9P_NO_NATIVE_MATH")) {
+                        const int rb = src_reg(ctx, eff[o]);
+                        const int rc = rb >= 0 ? src_reg(ctx, eff[2]) : -1;
+
+                        if (rb < 0 || rc < 0)
+                           return false;
+                        release(ctx, &alu->instr);
+                        bool is_wide = false;
+                        dst = fs_alloc_dst(ctx, out_def, &is_wide);
+                        if (dst < 0)
+                           return false;
+                        uint8_t raw[G5P_USC_MAX];
+                        unsigned bytes = 0;
+                        if (exact_h) {
+                           bytes = g5p_usc_fma_literal(raw, 2 * dst, h, 2 * rb, 2 * rc, 0, 0, 0, 0x01);
+                        } else {
+                           const struct g5p_lit3 lt = {
+                              .opcode = 0x4c, .dst_half = 2 * dst,
+                              .value = m_imm, .b_half = 2 * rb, .b_group = 0,
+                              .c_literal = false, .c_half = 2 * rc, .c_group = 0,
+                              .k = { .bank = 0, .header = 0x01, .source_extension = 0 },
+                              .operation_control = 0, .routing = 0x70,
+                              .long_form = 1, .c_long_form = -1,
+                           };
+                           bytes = g5p_usc_literal_ternary(raw, &lt);
+                        }
+                        if (bytes) {
+                           for (unsigned b = 0; b < bytes; b += 2)
+                              G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+                           fs_record_dst(ctx, out_def, dst, is_wide);
+                           return true;
+                        }
+                        return false;
+                     }
+                  }
+               }
+            }
+         }
+
          /* Fragment fadd/fmul with one constant operand and one modified/saturated
           * register operand: single-instruction literal fadd/fmul (e.g. 1.0 - x,
           * abs(x) - 0.5, sat(x + 0.5), -x * c). */
@@ -2015,12 +2133,9 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
                cidx = 1;
             if (cidx >= 0) {
                const int o = 1 - cidx;
-               const uint16_t h = _mesa_float_to_half(uif(imm));
-               const bool exact_h = fui(_mesa_half_to_float(h)) == imm;
-               const bool ok_fadd = alu->op == nir_op_fadd && (exact_h || (!abs_m[o] && !sat));
-               const bool ok_fmul = alu->op == nir_op_fmul && !abs_m[o] && !sat;
-
-               if (ok_fadd || ok_fmul) {
+               if (!(fs_is_homed_high(ctx, eff[o]) && const_pool_reg(ctx, imm) >= 0)) {
+                  const uint16_t h = _mesa_float_to_half(uif(imm));
+                  const bool exact_h = fui(_mesa_half_to_float(h)) == imm;
                   const int rb = src_reg(ctx, eff[o]);
 
                   if (rb < 0)
@@ -2033,17 +2148,24 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
                   uint8_t raw[G5P_USC_MAX];
                   unsigned bytes = 0;
 
-                  if (alu->op == nir_op_fadd && exact_h)
+                  if (alu->op == nir_op_fadd && exact_h) {
                      bytes = g5p_usc_fadd_literal_mods(raw, 2 * dst, h, 2 * rb, 0, 0, 0x01,
                                                        neg[o], abs_m[o], sat != NULL);
-                  else if (exact_h)
+                  } else if (exact_h && !abs_m[o] && !sat) {
                      bytes = g5p_usc_binary_literal2(raw, G5P_BIN_FMUL, 2 * dst, h, 2 * rb,
                                                      0, 0, 0x01, G5P_LIT_F16, 0, 0, 0, neg[o]);
-                  else
+                  } else {
                      bytes = g5p_usc_binary_literal2(raw,
                                                      alu->op == nir_op_fmul ? G5P_BIN_FMUL : G5P_BIN_FADD,
                                                      2 * dst, imm, 2 * rb,
                                                      0, 0, 0x01, G5P_LIT_F32, 1, 0, 0, neg[o]);
+                     if (bytes) {
+                        if (sat)
+                           raw[bytes - 4] |= 2;
+                        if (abs_m[o])
+                           raw[bytes - 1] |= 0x80;
+                     }
+                  }
                   if (bytes) {
                      for (unsigned b = 0; b < bytes; b += 2)
                         G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
@@ -2205,7 +2327,7 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
             cidx = 1;
          else if (is_const(s[0], &imm) && !nir_scalar_is_const(s[1]))
             cidx = 0;
-         if (cidx >= 0) {
+         if (cidx >= 0 && !(fs_is_homed_high(ctx, s[1 - cidx]) && const_pool_reg(ctx, imm) >= 0)) {
             const int rb = src_reg(ctx, s[1 - cidx]);
 
             if (rb < 0)
@@ -2260,8 +2382,13 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
          const bool c_is_const = is_const(s[2], &c_imm);
          uint8_t raw[G5P_USC_MAX];
          unsigned bytes = 0;
+         const bool prefer_wide_pool =
+            fs_is_homed_high(ctx, s[1 - cidx]) && const_pool_reg(ctx, imm) >= 0 &&
+            (!c_is_const || const_pool_reg(ctx, c_imm) >= 0);
 
-         if (native_math && c_is_const && !(c_imm & 0x200u)) {
+         if (prefer_wide_pool) {
+            /* Fall through to g9p_ffma_wide using the hoisted constant pool: 1 insn instead of 2+. */
+         } else if (native_math && c_is_const && !(c_imm & 0x200u)) {
             const int rb = src_reg(ctx, s[1 - cidx]);
 
             if (rb < 0)
@@ -2642,26 +2769,54 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
       }
    }
 
+   /* Fragment wide flrp (a + (b - a) * t): directly reads/writes r0..r127. */
+   if (ctx->c->fragment && !ctx->out->a9 && alu->op == nir_op_flrp && !getenv("G9P_NO_WIDE_ALU")) {
+      const int ra = fs_wide_src(ctx, s[0]);
+      const int rb = ra >= 0 ? fs_wide_src(ctx, s[1]) : -1;
+      const int rt = rb >= 0 ? fs_wide_src(ctx, s[2]) : -1;
+      const int tmp = rt >= 0 ? alloc_temp(ctx) : -1;
+
+      if (ra < 0 || rb < 0 || rt < 0 || tmp < 0)
+         return false;
+      bool is_wide = false;
+      dst = (ctx->home) ? fs_wide_dst(ctx, &alu->def) : -1;
+      if (dst >= 32 && dst < 128) {
+         is_wide = true;
+      } else {
+         dst = alloc_reg(ctx);
+         if (dst < 0)
+            return false;
+      }
+      g9p_alu2_wide_mods(ctx->c, 0x44, tmp, rb, ra, false, true, false, false, false);
+      g9p_ffma_wide(ctx->c, dst, tmp, rt, ra);
+      release(ctx, &alu->instr);
+      fs_record_dst(ctx, &alu->def, dst, is_wide);
+      return true;
+   }
+
    /* Fragment direct high-register ALU / FMA / unary (r0..r127): avoids
     * mov_from_high / mov_to_high when operands or destination are homed. */
    if (ctx->c->fragment && !ctx->out->a9 && ctx->home && !getenv("G9P_NO_WIDE_ALU")) {
       const int hd = fs_wide_dst(ctx, &alu->def);
 
       if (alu->op == nir_op_ffma) {
-         uint32_t dummy;
-         const bool c0 = is_const(s[0], &dummy), c1 = is_const(s[1], &dummy), c2 = is_const(s[2], &dummy);
-         const int h0 = c0 ? -1 : ctx->home[key(s[0].def, s[0].comp)];
-         const int h1 = c1 ? -1 : ctx->home[key(s[1].def, s[1].comp)];
-         const int h2 = c2 ? -1 : ctx->home[key(s[2].def, s[2].comp)];
+         uint32_t v0 = 0, v1 = 0, v2 = 0;
+         const bool c0 = is_const(s[0], &v0), c1 = is_const(s[1], &v1), c2 = is_const(s[2], &v2);
+         const int p0 = c0 ? const_pool_reg(ctx, v0) : -1;
+         const int p1 = c1 ? const_pool_reg(ctx, v1) : -1;
+         const int p2 = c2 ? const_pool_reg(ctx, v2) : -1;
+         const int h0 = c0 ? p0 : ctx->home[key(s[0].def, s[0].comp)];
+         const int h1 = c1 ? p1 : ctx->home[key(s[1].def, s[1].comp)];
+         const int h2 = c2 ? p2 : ctx->home[key(s[2].def, s[2].comp)];
          const bool any_hi = (h0 >= 32 && h0 < 128) || (h1 >= 32 && h1 < 128) ||
                              (h2 >= 32 && h2 < 128) || (hd >= 32 && hd < 128);
 
-         if (any_hi && !(c0 || c1 || c2) &&
+         if (any_hi && (!c0 || p0 >= 0) && (!c1 || p1 >= 0) && (!c2 || p2 >= 0) &&
              (h0 < 0 || h0 < 128) && (h1 < 0 || h1 < 128) && (h2 < 0 || h2 < 128) &&
              uni_of(ctx, s[0]) < 0 && uni_of(ctx, s[1]) < 0 && uni_of(ctx, s[2]) < 0) {
-            const int ra = (h0 >= 32 && ctx->reg[key(s[0].def, s[0].comp)] < 0) ? h0 : src_reg(ctx, s[0]);
-            const int rb = ra >= 0 ? ((h1 >= 32 && ctx->reg[key(s[1].def, s[1].comp)] < 0) ? h1 : src_reg(ctx, s[1])) : -1;
-            const int rc = rb >= 0 ? ((h2 >= 32 && ctx->reg[key(s[2].def, s[2].comp)] < 0) ? h2 : src_reg(ctx, s[2])) : -1;
+            const int ra = fs_wide_src(ctx, s[0]);
+            const int rb = ra >= 0 ? fs_wide_src(ctx, s[1]) : -1;
+            const int rc = rb >= 0 ? fs_wide_src(ctx, s[2]) : -1;
 
             if (ra >= 0 && rb >= 0 && rc >= 0) {
                release(ctx, &alu->instr);
@@ -2728,23 +2883,21 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
          default: break;
          }
          if (wop) {
-            uint32_t dummy;
-            const bool c0 = is_const(s[0], &dummy), c1 = is_const(s[1], &dummy);
-            const int h0 = c0 ? -1 : ctx->home[key(s[0].def, s[0].comp)];
-            const int h1 = c1 ? -1 : ctx->home[key(s[1].def, s[1].comp)];
+            uint32_t v0 = 0, v1 = 0;
+            const bool c0 = is_const(s[0], &v0), c1 = is_const(s[1], &v1);
+            const int p0 = c0 ? const_pool_reg(ctx, v0) : -1;
+            const int p1 = c1 ? const_pool_reg(ctx, v1) : -1;
+            const int h0 = c0 ? p0 : ctx->home[key(s[0].def, s[0].comp)];
+            const int h1 = c1 ? p1 : ctx->home[key(s[1].def, s[1].comp)];
             const bool any_hi = (h0 >= 32 && h0 < 128) || (h1 >= 32 && h1 < 128) ||
                                 (hd >= 32 && hd < 128);
 
-            if (any_hi && !(c0 || c1) &&
+            if (any_hi && (!c0 || p0 >= 0) && (!c1 || p1 >= 0) &&
                 (h0 < 0 || h0 < 128) && (h1 < 0 || h1 < 128) &&
                 uni_of(ctx, s[0]) < 0 && uni_of(ctx, s[1]) < 0 &&
                 (alu->op != nir_op_ishr || nir_src_is_const(alu->src[1].src))) {
-               const int ra = (h0 >= 32 && ctx->reg[key(s[0].def, s[0].comp)] < 0)
-                                 ? h0 : src_reg(ctx, s[0]);
-               const int rb = ra >= 0
-                                 ? ((h1 >= 32 && ctx->reg[key(s[1].def, s[1].comp)] < 0)
-                                       ? h1 : src_reg(ctx, s[1]))
-                                 : -1;
+               const int ra = fs_wide_src(ctx, s[0]);
+               const int rb = ra >= 0 ? fs_wide_src(ctx, s[1]) : -1;
 
                if (ra >= 0 && rb >= 0) {
                   release(ctx, &alu->instr);
@@ -6736,6 +6889,8 @@ generate(struct g9p_ctx *ctx, nir_function_impl *impl, unsigned st)
 
    ctx->ip = 0; G9P_A9_GENERATE_INIT;
    ctx->num_frag_samples = 0;
+   for (unsigned i = 0; i < ctx->num_const_pool; i++)
+      g9p_mov_imm(ctx->c, ctx->const_pool[i].reg, ctx->const_pool[i].val);
    if (!emit_cf_list(ctx, &impl->body))
       return false;
    flush_loads(ctx);
@@ -10525,6 +10680,8 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
                nir_var_mem_shared | nir_var_shader_in | nir_var_shader_out,
             NULL, NULL);
    NIR_PASS(_, nir, nir_opt_algebraic_late);
+   if (stage == MESA_SHADER_FRAGMENT && !out->a9 && !getenv("G9P_NO_NIR_OPT"))
+      NIR_PASS(_, nir, nir_opt_licm, NULL);
    optimize(nir);
    if (ctx.pressure) {
       /* Fold constant shared addresses into a9_shared()'s word immediate;
@@ -11068,6 +11225,93 @@ compile_back(nir_shader *nir, struct g9p_shader *out, mesa_shader_stage stage,
          }
       }
    }
+   /* Fragment persistent constant pool: hoist hot loop/repeated constants into
+    * free high registers (up to r118, zero occupancy penalty on A10X) so wide
+    * ALU/FMA/branch-compare read them directly with zero mov_imm / mov_from_high. */
+   if (stage == MESA_SHADER_FRAGMENT && !out->a9 && !getenv("G9P_NO_CONST_POOL") &&
+       !getenv("G9P_NO_WIDE_ALU") && 32 + ctx.num_homes < 118) {
+      struct { uint32_t val; uint32_t score; } cand[256];
+      unsigned ncand = 0;
+      const unsigned budget = MIN2(16u, 118u - (32u + ctx.num_homes));
+
+      nir_foreach_block(block, impl) {
+         const unsigned depth = MIN2(block_loop_depth(block), 4u);
+         const uint32_t base_w = 1u << (depth * 3);
+
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->def.num_components != 1 || alu->def.bit_size != 32)
+               continue;
+            const bool is_bcmp = branch_compare(&alu->def) != NULL;
+            const bool is_arith = alu->op == nir_op_fadd || alu->op == nir_op_fmul ||
+                                  alu->op == nir_op_ffma || alu->op == nir_op_flrp ||
+                                  alu->op == nir_op_iadd || alu->op == nir_op_isub ||
+                                  alu->op == nir_op_imul;
+            if (!is_bcmp && !is_arith)
+               continue;
+            const unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+            bool other_hi = false;
+            for (unsigned j = 0; j < nsrc; j++) {
+               nir_scalar sj = nir_get_scalar(alu->src[j].src.ssa, alu->src[j].swizzle[0]);
+               uint32_t d;
+               if (!is_const(sj, &d) && ctx.home[key(sj.def, sj.comp)] >= 32)
+                  other_hi = true;
+            }
+            for (unsigned i = 0; i < nsrc; i++) {
+               nir_scalar si = nir_get_scalar(alu->src[i].src.ssa, alu->src[i].swizzle[0]);
+               uint32_t v;
+               if (!is_const(si, &v))
+                  continue;
+               /* Skip fmul(x, 2.0) which lowers to fadd(x, x) */
+               if (alu->op == nir_op_fmul && v == fui(2.0f))
+                  continue;
+               /* Only score uses that actually eliminate mov_imm or mov_from_high */
+               uint32_t mult = 0;
+               if (is_bcmp)
+                  mult = 4;
+               else if (alu->op == nir_op_ffma && i == 2)
+                  mult = 3;
+               else if (other_hi)
+                  mult = 3;
+               else if (alu->op == nir_op_flrp)
+                  mult = 2;
+               if (!mult)
+                  continue;
+               const uint32_t w = base_w * mult;
+               unsigned idx = ncand;
+               for (unsigned k = 0; k < ncand; k++) {
+                  if (cand[k].val == v) {
+                     cand[k].score += w;
+                     idx = k;
+                     break;
+                  }
+               }
+               if (idx == ncand && ncand < ARRAY_SIZE(cand)) {
+                  cand[ncand].val = v;
+                  cand[ncand].score = w;
+                  ncand++;
+               }
+            }
+         }
+      }
+      for (unsigned p = 0; p < budget; p++) {
+         unsigned best = ncand;
+         for (unsigned k = 0; k < ncand; k++) {
+            if (cand[k].score >= 8 && (best == ncand || cand[k].score > cand[best].score))
+               best = k;
+         }
+         if (best == ncand)
+            break;
+         ctx.const_pool[ctx.num_const_pool].val = cand[best].val;
+         ctx.const_pool[ctx.num_const_pool].reg = 32 + ctx.num_homes;
+         ctx.num_const_pool++;
+         ctx.num_homes++;
+         cand[best].score = 0;
+      }
+   }
+
    st = ctx.max_reg + 1;
    if (ctx.c->high_bank0 && ctx.value_cap && st + 1 > ctx.value_cap + 1) {
       g9p_fail(out, "bank-1 cap exceeded");
