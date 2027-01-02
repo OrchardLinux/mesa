@@ -219,7 +219,7 @@ static const nir_shader_compiler_options nir_options = {
    .lower_fpow = true,
    .lower_fsqrt = true,
    .lower_ffract = true,
-   .lower_fceil = true,
+   .lower_fceil = false,
    .lower_ftrunc = true,
    .lower_fround_even = true,
    .lower_flrp32 = true,
@@ -1102,7 +1102,23 @@ fmod_for_falu(const struct g9p_ctx *ctx, nir_def *def)
    if (nir_def_is_intrinsic(src_def) &&
        nir_def_as_intrinsic(src_def)->intrinsic == nir_intrinsic_load_reg)
       return NULL;
-   if (nir_def_used_by_if(def) || !list_is_singular(&def->uses))
+   if (nir_def_used_by_if(def) || list_is_empty(&def->uses))
+      return NULL;
+   if (frag_mods && !getenv("G9P_NO_NATIVE_MATH")) {
+      nir_foreach_use(use, def) {
+         nir_instr *parent = nir_src_use_instr(use);
+
+         if (parent->type != nir_instr_type_alu)
+            return NULL;
+         nir_alu_instr *user = nir_instr_as_alu(parent);
+
+         if (user->def.num_components != 1 || user->def.bit_size != 32 ||
+             (user->op != nir_op_fadd && user->op != nir_op_fmul && user->op != nir_op_ffma))
+            return NULL;
+      }
+      return alu;
+   }
+   if (!list_is_singular(&def->uses))
       return NULL;
    nir_src *use = list_first_entry(&def->uses, nir_src, use_link);
    nir_instr *parent = nir_src_use_instr(use);
@@ -2036,30 +2052,98 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
       }
    }
 
-   /* Fragment inline f16 literal FMA: dst = f16_imm * b + c in one instruction. */
+/* Fragment inline literal / shared-uniform FMA:
+    * - f32_imm * b + f32_imm (g5p_usc_fma_f32_literals, when c bit 9 == 0)
+    * - f16_imm * b + c (g5p_usc_fma_literal)
+    * - f32_imm * b + c (g5p_usc_literal_ternary)
+    * - uniform_a * b + uniform_c / register c (g5p_usc_fma_shared_ac / _a) */
    if (ctx->c->fragment && !ctx->out->a9 && alu->op == nir_op_ffma && !getenv("G9P_NO_LIT_ALU")) {
+      const bool native_math = !getenv("G9P_NO_NATIVE_MATH");
       int cidx = -1;
 
-      if (is_const(s[0], &imm) && !nir_scalar_is_const(s[1]) && !nir_scalar_is_const(s[2]))
+      if (is_const(s[0], &imm) && !nir_scalar_is_const(s[1]))
          cidx = 0;
-      else if (is_const(s[1], &imm) && !nir_scalar_is_const(s[0]) && !nir_scalar_is_const(s[2]))
+      else if (is_const(s[1], &imm) && !nir_scalar_is_const(s[0]))
          cidx = 1;
       if (cidx >= 0) {
-         const uint16_t h = _mesa_float_to_half(uif(imm));
+         uint32_t c_imm = 0;
+         const bool c_is_const = is_const(s[2], &c_imm);
+         uint8_t raw[G5P_USC_MAX];
+         unsigned bytes = 0;
 
-         if (fui(_mesa_half_to_float(h)) == imm) {
+         if (native_math && c_is_const && !(c_imm & 0x200u)) {
             const int rb = src_reg(ctx, s[1 - cidx]);
-            const int rc = rb >= 0 ? src_reg(ctx, s[2]) : -1;
 
-            if (rb < 0 || rc < 0)
+            if (rb < 0)
+               return false;
+            release(ctx, &alu->instr);
+            dst = G9P_A9_ALU_SINGLE_DEST();
+            if (dst < 0)
+               return false;
+            bytes = g5p_usc_fma_f32_literals(raw, 2 * dst, 2 * rb, imm, c_imm, 0);
+            if (bytes) {
+               for (unsigned b = 0; b < bytes; b += 2)
+                  G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+               ctx->reg[key(&alu->def, 0)] = dst;
+               return true;
+            }
+            return false;
+         } else if (!c_is_const) {
+            const uint16_t h = _mesa_float_to_half(uif(imm));
+            const bool exact_h = fui(_mesa_half_to_float(h)) == imm;
+
+            if (exact_h || native_math) {
+               const int rb = src_reg(ctx, s[1 - cidx]);
+               const int rc = rb >= 0 ? src_reg(ctx, s[2]) : -1;
+
+               if (rb < 0 || rc < 0)
+                  return false;
+               release(ctx, &alu->instr);
+               dst = G9P_A9_ALU_SINGLE_DEST();
+               if (dst < 0)
+                  return false;
+               if (exact_h) {
+                  bytes = g5p_usc_fma_literal(raw, 2 * dst, h, 2 * rb, 2 * rc, 0, 0, 0, 0x01);
+               } else {
+                  const struct g5p_lit3 lt = {
+                     .opcode = 0x4c, .dst_half = 2 * dst,
+                     .value = imm, .b_half = 2 * rb, .b_group = 0,
+                     .c_literal = false, .c_half = 2 * rc, .c_group = 0,
+                     .k = { .bank = 0, .header = 0x01, .source_extension = 0 },
+                     .operation_control = 0, .routing = 0x70,
+                     .long_form = 1, .c_long_form = -1,
+                  };
+                  bytes = g5p_usc_literal_ternary(raw, &lt);
+               }
+               if (bytes) {
+                  for (unsigned b = 0; b < bytes; b += 2)
+                     G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+                  ctx->reg[key(&alu->def, 0)] = dst;
+                  return true;
+               }
+               return false;
+            }
+         }
+      } else if (native_math && ctx->uni) {
+         const int u0 = uni_of(ctx, s[0]), u1 = uni_of(ctx, s[1]), u2 = uni_of(ctx, s[2]);
+         const int ua = (u0 >= 0 && u0 < 256) ? u0 : (u1 >= 0 && u1 < 256) ? u1 : -1;
+         const int bidx = (u0 >= 0 && u0 < 256) ? 1 : 0;
+
+         if (ua >= 0 && !nir_scalar_is_const(s[bidx]) && uni_of(ctx, s[bidx]) < 0) {
+            const bool uc_ok = u2 >= 0 && u2 < 256;
+            const int rb = src_reg(ctx, s[bidx]);
+            const int rc = (!uc_ok && rb >= 0) ? src_reg(ctx, s[2]) : 0;
+
+            if (rb < 0 || (!uc_ok && rc < 0))
                return false;
             release(ctx, &alu->instr);
             dst = G9P_A9_ALU_SINGLE_DEST();
             if (dst < 0)
                return false;
             uint8_t raw[G5P_USC_MAX];
-            const unsigned bytes =
-               g5p_usc_fma_literal(raw, 2 * dst, h, 2 * rb, 2 * rc, 0, 0, 0, 0x01);
+            const unsigned bytes = uc_ok
+               ? g5p_usc_fma_shared_ac(raw, 2 * dst, ua, 2 * rb, u2, 0, 0, 0x01, 0, 0, 0x70, 1, 1)
+               : g5p_usc_fma_shared_a(raw, 2 * dst, ua, 2 * rb, 2 * rc, 0, 0, 0, 0x01, 0, 0, -1, 1);
 
             if (bytes) {
                for (unsigned b = 0; b < bytes; b += 2)
@@ -2151,6 +2235,64 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
          return true;
       }
       return false;
+   }
+   /* Fragment single-instruction b2f32, b2i32, inot, ineg, and immediate shifts */
+   if (ctx->c->fragment && !ctx->out->a9 && !getenv("G9P_NO_NATIVE_MATH")) {
+      if (alu->op == nir_op_b2f32 || alu->op == nir_op_b2i32 || alu->op == nir_op_inot ||
+          alu->op == nir_op_ineg) {
+         const int rb = src_reg(ctx, s[0]);
+
+         if (rb < 0)
+            return false;
+         release(ctx, &alu->instr);
+         dst = G9P_A9_ALU_SINGLE_DEST();
+         if (dst < 0)
+            return false;
+         uint8_t raw[G5P_USC_MAX];
+         unsigned bytes = 0;
+
+         if (alu->op == nir_op_ineg) {
+            bytes = g5p_usc_isub_literal(raw, 2 * dst, 0, 2 * rb, 0, 0, 0x01);
+         } else if (alu->op == nir_op_inot) {
+            bytes = g5p_usc_binary_literal2(raw, G5P_BIN_XOR, 2 * dst, ~0u, 2 * rb,
+                                            0, 0, 0x01, G5P_LIT_U32, -1, 0, 0, false);
+         } else {
+            const uint32_t mask = alu->op == nir_op_b2f32 ? fui(1.0f) : 1u;
+            bytes = g5p_usc_binary_literal2(raw, G5P_BIN_AND, 2 * dst, mask, 2 * rb,
+                                            0, 0, 0x01, G5P_LIT_U32, -1, 0, 0, false);
+         }
+         if (bytes) {
+            for (unsigned b = 0; b < bytes; b += 2)
+               G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+            ctx->reg[key(&alu->def, 0)] = dst;
+            return true;
+         }
+         return false;
+      }
+      if ((alu->op == nir_op_ishl || alu->op == nir_op_ushr || alu->op == nir_op_ishr) &&
+          is_const(s[1], &imm)) {
+         const int rb = src_reg(ctx, s[0]);
+
+         if (rb < 0)
+            return false;
+         release(ctx, &alu->instr);
+         dst = G9P_A9_ALU_SINGLE_DEST();
+         if (dst < 0)
+            return false;
+         uint8_t raw[G5P_USC_MAX];
+         const unsigned sh = imm & 31u;
+         const unsigned bytes = alu->op == nir_op_ishr
+            ? g5p_usc_binary_literal(raw, G5P_BIN_ISHR, 2 * dst, sh, 2 * rb, 0, 0, 0x01, false, -1)
+            : g5p_usc_shift(raw, alu->op == nir_op_ishl, 2 * dst, 2 * rb, sh, true, 0, 0, 1, 0x01);
+
+         if (bytes) {
+            for (unsigned b = 0; b < bytes; b += 2)
+               G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+            ctx->reg[key(&alu->def, 0)] = dst;
+            return true;
+         }
+         return false;
+      }
    }
    if (alu->op == nir_op_mov && is_const(s[0], &imm)) {
       release(ctx, &alu->instr);
@@ -2264,8 +2406,8 @@ emit_alu(struct g9p_ctx *ctx, nir_alu_instr *alu)
    case nir_op_ilt32: case nir_op_ige32: case nir_op_ult32: case nir_op_uge32:
    case nir_op_ieq32: case nir_op_ine32: case nir_op_b32csel:
    case nir_op_fneg: case nir_op_fabs: case nir_op_fsat: case nir_op_inot: case nir_op_ineg:
-   case nir_op_fsin: case nir_op_fcos: case nir_op_fsign: case nir_op_b2f32:
-   case nir_op_b2i32: case nir_op_slt: case nir_op_sge: case nir_op_seq: case nir_op_sne:
+   case nir_op_fsin: case nir_op_fcos: case nir_op_fsign: case nir_op_fsqrt: case nir_op_fceil:
+   case nir_op_b2f32: case nir_op_b2i32: case nir_op_slt: case nir_op_sge: case nir_op_seq: case nir_op_sne:
    case nir_op_flrp: {
       bool ok;
 
@@ -2359,7 +2501,7 @@ emit_alu_op(struct g9p_ctx *ctx, nir_alu_instr *alu, const int *r, int dst)
    switch (alu->op) {
    case nir_op_mov:
       if (dst != r[0])
-         g9p_add_imm(ctx->c, dst, r[0], 0);
+         g9p_alu2(ctx->c, G9P_OR, dst, r[0], r[0], false);
       return true;
    case nir_op_iadd:
       g9p_alu2(ctx->c, G9P_IADD, dst, r[0], r[1], false);
@@ -2466,12 +2608,102 @@ emit_alu_op(struct g9p_ctx *ctx, nir_alu_instr *alu, const int *r, int dst)
       g9p_funary(ctx->c, G9P_FEXP2, dst, r[0]);
       return true;
 
+   case nir_op_fsqrt:
+      if (ctx->c->fragment && !ctx->out->a9 && !getenv("G9P_NO_NATIVE_MATH")) {
+         /* Apple G5P_RC_SQRT: rsqrt_approx + zero fixup + multiply (1 SFU op, no mask stack) */
+         int t = alloc_temp(ctx);
+         uint8_t raw[G5P_USC_MAX];
+         unsigned bytes;
+
+         if (t < 0)
+            return false;
+         bytes = g5p_usc_sfu_core(raw, G5P_RSQRT_APPROX, 2 * t,
+                                  (struct g5p_src){ .half = 2 * r[0], .group = 0 },
+                                  (struct g5p_ctl){ .header = 0x01, .source_extension = 4 }, false);
+         for (unsigned b = 0; b < bytes; b += 2)
+            G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+         const struct g5p_lit3 fix = {
+            .opcode = 0x59, .dst_half = 2 * t, .value = 0x80800000u,
+            .b_half = 2 * r[0], .b_group = 0,
+            .c_literal = false, .c_half = 2 * t, .c_group = 0,
+            .k = { .header = 0x41, .source_extension = 4 },
+            .operation_control = 0, .routing = 0x9070,
+            .long_form = -1, .c_long_form = -1,
+         };
+         bytes = g5p_usc_literal_ternary(raw, &fix);
+         for (unsigned b = 0; b < bytes; b += 2)
+            G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+         g9p_alu2(ctx->c, G9P_FMUL, dst, t, r[0], false);
+         return true;
+      }
+      g9p_funary(ctx->c, G9P_FRSQ, dst, r[0]);
+      g9p_funary(ctx->c, G9P_FRCP, dst, dst);
+      return true;
+
+   case nir_op_fceil:
+      if (ctx->c->fragment && !ctx->out->a9 && !getenv("G9P_NO_NATIVE_MATH")) {
+         /* Apple G5P_RC_CEIL: -floor(-x) in 2 instructions, 0 temps */
+         uint8_t raw[G5P_USC_MAX];
+         unsigned bytes = g5p_usc_unary2(raw, G5P_FLOOR, 2 * dst, 2 * r[0], 0, 0, 0x01,
+                                         true, 0, 0, false);
+         for (unsigned b = 0; b < bytes; b += 2)
+            G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+         bytes = g5p_usc_binary_literal2(raw, G5P_BIN_FADD, 2 * dst, 0x8000, 2 * dst,
+                                         0, 0, 0x01, G5P_LIT_F16, -1, 0, 0, true);
+         for (unsigned b = 0; b < bytes; b += 2)
+            G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+         return true;
+      } else {
+         int sign = const_reg(ctx, 0x80000000u);
+
+         if (sign < 0)
+            return false;
+         g9p_alu2(ctx->c, G9P_XOR, dst, r[0], sign, false);
+         g9p_funary(ctx->c, G9P_FFLOOR, dst, dst);
+         g9p_alu2(ctx->c, G9P_XOR, dst, dst, sign, false);
+         return true;
+      }
+
    case nir_op_fsin:
    case nir_op_fcos: {
       /*
        * As Apple's compiler: turns = x / 2pi (+ 1/4 for cos), its fraction
        * times 4, then the two hardware steps, multiplied.
        */
+      if (ctx->c->fragment && !ctx->out->a9 && dst < 32 && !getenv("G9P_NO_NATIVE_MATH")) {
+         int t = alloc_temp(ctx);
+         uint8_t raw[G5P_USC_MAX];
+         unsigned bytes;
+
+         if (t < 0)
+            return false;
+         if (alu->op == nir_op_fcos) {
+            const struct g5p_lit3 cs = {
+               .opcode = 0x4c, .dst_half = 2 * dst, .value = 0x3e22f983u,
+               .b_half = 2 * r[0], .b_group = 0,
+               .c_literal = true, .c_value = 0x3400u,
+               .k = { .header = 0x01, .source_extension = 0 },
+               .operation_control = 0x10, .routing = 0x70,
+               .long_form = -1, .c_long_form = 0,
+            };
+            bytes = g5p_usc_literal_ternary(raw, &cs);
+         } else {
+            bytes = g5p_usc_binary_literal2(raw, G5P_BIN_FMUL, 2 * dst, 0x3e22f983u, 2 * r[0],
+                                            0, 0, 0x01, G5P_LIT_F32, -1, 0, 0, false);
+         }
+         for (unsigned b = 0; b < bytes; b += 2)
+            G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+         g9p_funary(ctx->c, G9P_FFLOOR, t, dst);
+         g9p_alu2(ctx->c, G9P_FADD | G9P_NEG_B, dst, dst, t, false);
+         bytes = g5p_usc_binary_literal2(raw, G5P_BIN_FMUL, 2 * dst, 0x4400u, 2 * dst,
+                                         0, 0, 0x01, G5P_LIT_F16, 0, 0, 0, false);
+         for (unsigned b = 0; b < bytes; b += 2)
+            G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+         g9p_funary(ctx->c, G9P_FSIN1, t, dst);
+         g9p_funary(ctx->c, G9P_FSIN2, dst, t);
+         g9p_alu2(ctx->c, G9P_FMUL, dst, t, dst, false);
+         return true;
+      }
       int k = const_reg(ctx, fui(0.15915494309189535f));
       int t = alloc_temp(ctx);
 
@@ -2504,6 +2736,38 @@ emit_alu_op(struct g9p_ctx *ctx, nir_alu_instr *alu, const int *r, int dst)
       return true;
    }
    case nir_op_fsign: {
+      if (ctx->c->fragment && !ctx->out->a9 && !getenv("G9P_NO_NATIVE_MATH")) {
+         /* Apple G5P_RC_SIGN: 2 instructions, 1 temp, zero mask stack */
+         int t = alloc_temp(ctx);
+         uint8_t raw[G5P_USC_MAX];
+         unsigned bytes;
+
+         if (t < 0)
+            return false;
+         const struct g5p_lit3 s1 = {
+            .opcode = 0x5d, .dst_half = 2 * t, .value = 0x80000000u,
+            .b_half = 2 * r[0], .b_group = 0,
+            .c_literal = true, .c_value = 0x3f800000u,
+            .k = { .header = 0x41, .source_extension = 4 },
+            .operation_control = 0, .routing = 0x70,
+            .long_form = -1, .c_long_form = -1,
+         };
+         bytes = g5p_usc_literal_ternary(raw, &s1);
+         for (unsigned b = 0; b < bytes; b += 2)
+            G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+         const struct g5p_lit3 s2 = {
+            .opcode = 0x58, .dst_half = 2 * dst, .value = 0xbf800000u,
+            .b_half = 2 * r[0], .b_group = 0,
+            .c_literal = false, .c_half = 2 * t, .c_group = 0,
+            .k = { .header = 0x01, .source_extension = 0 },
+            .operation_control = 0, .routing = 0x2058,
+            .long_form = -1, .c_long_form = -1,
+         };
+         bytes = g5p_usc_literal_ternary(raw, &s2);
+         for (unsigned b = 0; b < bytes; b += 2)
+            G9P_EMIT(ctx->c, raw[b] | (uint16_t)raw[b + 1] << 8);
+         return true;
+      }
       /* 0, then 1 where x > 0, -1 where x < 0 */
       int zero = const_reg(ctx, 0), one = const_reg(ctx, fui(1.0f)),
           minus = const_reg(ctx, fui(-1.0f));
